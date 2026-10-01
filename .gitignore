@@ -1,0 +1,23 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 本地 / 编辑器
+.env
+.idea/
+.vscode/
+
+# 运行时数据与产物
+data/
+checkpoints/
+wandb/
+logs/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
