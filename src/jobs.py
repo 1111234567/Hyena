@@ -1,10 +1,12 @@
-"""训练作业控制：启动 / 停止 / 强制终止。
+"""作业控制：训练 / 编码（词表训练沿用同一协议）。
 
-控制台与训练进程通过 run 目录内的文件通信（不共享生命周期）：
+控制台与作业进程通过工作目录内的文件通信（不共享生命周期）：
 
-- 启动：控制台建 run 目录 + 写 intent.json，以游离进程方式启动训练（脱离控制台
-  与父子生命周期；控制台重启不影响训练）；
-- 停止：写入 stop.flag，训练循环在步边界响应并收尾；
+- 启动：控制台建工作目录并以游离进程方式启动（脱离控制台与父子生命周期；
+  控制台重启不影响作业）；训练作业另写 intent.json；
+- 记录：启动后在产物目录写 job.json（pid / argv / 参数快照）——供状态推导与
+  强制终止；训练作业的 job.json 由训练进程自身写入；
+- 停止：训练写入 stop.flag（步边界响应）；编码类作业直接强杀（可续算）；
 - 强杀：依据 job.json 记录的 pid（终止前校验进程创建时间，防 pid 复用误杀）。
 
 本模块只依赖标准库与 src.config / src.experiment（均不依赖 torch）。
@@ -96,8 +98,8 @@ def _create_run_dir(runs_dir: Path, name: str) -> Path:
     raise RuntimeError(f"无法为 {name!r} 分配唯一的 run 目录名")
 
 
-def spawn_detached(cmd: list[str], *, cwd: str, log_path: Path) -> None:
-    """启动游离训练进程：脱离控制台与父子生命周期；输出重定向到 launch.log。"""
+def spawn_detached(cmd: list[str], *, cwd: str, log_path: Path) -> subprocess.Popen:
+    """启动游离进程：脱离控制台与父子生命周期；输出重定向到 launch.log。"""
     _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
     with open(log_path, "ab") as log_fh:
         kwargs = {}
@@ -107,6 +109,7 @@ def spawn_detached(cmd: list[str], *, cwd: str, log_path: Path) -> None:
         proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=log_fh, stderr=subprocess.STDOUT, **kwargs)
     _SPAWNED.append(proc)
+    return proc
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +130,7 @@ def force_kill(run_dir: str | Path) -> dict:
     Windows 下终止前校验进程创建时间，防 pid 被系统复用后误杀无关进程。
     """
     run_dir = Path(run_dir)
-    info = _read_job_info(run_dir)
+    info = read_job_info(run_dir)
     pid = info.get("pid")
     if not isinstance(pid, int) or pid <= 0:
         return {"ok": False, "error": "job.json 缺少有效 pid（无法定位进程）"}
@@ -146,8 +149,9 @@ def force_kill(run_dir: str | Path) -> dict:
         return {"ok": False, "error": f"无权终止进程 {pid}"}
 
 
-def _read_job_info(run_dir: Path) -> dict:
-    path = run_dir / "job.json"
+def read_job_info(run_dir: str | Path) -> dict:
+    """读取工作目录内的 job.json（不存在或损坏时返回空字典）。"""
+    path = Path(run_dir) / "job.json"
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -156,10 +160,14 @@ def _read_job_info(run_dir: Path) -> dict:
 
 
 def _force_kill_windows(pid: int, started_at: float | None) -> dict:
+    """强制终止进程树（taskkill /T）；先校验进程身份防 pid 复用误杀。
+
+    Windows 下杀「进程树」而非单进程：编码等作业会派生 multiprocessing
+    子进程，只杀主进程会留下继续运行的孤儿。
+    """
     import ctypes
     from ctypes import wintypes
 
-    PROCESS_TERMINATE = 0x0001
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -171,13 +179,10 @@ def _force_kill_windows(pid: int, started_at: float | None) -> dict:
                                          ctypes.POINTER(wintypes.FILETIME),
                                          ctypes.POINTER(wintypes.FILETIME))
     kernel32.GetProcessTimes.restype = wintypes.BOOL
-    kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
-    kernel32.TerminateProcess.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel32.CloseHandle.restype = wintypes.BOOL
 
-    handle = kernel32.OpenProcess(
-        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return {"ok": False, "error": f"无法打开进程 {pid}（可能已退出）"}
     try:
@@ -194,9 +199,201 @@ def _force_kill_windows(pid: int, started_at: float | None) -> dict:
                 if created_epoch > started_at + 60.0:
                     return {"ok": False,
                             "error": "进程身份校验失败（pid 可能已被系统复用），已拒绝终止"}
-        if not kernel32.TerminateProcess(handle, 1):
-            return {"ok": False,
-                    "error": f"TerminateProcess 失败（错误码 {ctypes.get_last_error()}）"}
+        proc = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            return {"ok": False, "error": f"taskkill 失败：{err}"}
         return {"ok": True}
     finally:
         kernel32.CloseHandle(handle)
+
+
+# ---------------------------------------------------------------------------
+# 作业发现（状态推导）
+# ---------------------------------------------------------------------------
+
+def is_process_alive(pid: int, started_at: float | None = None) -> bool:
+    """判断进程是否存活；提供 started_at 时要求进程创建时间与之匹配（防 pid 复用）。
+
+    匹配容差 120 秒：控制台在 spawn 之后写记录，进程真实创建时间略早于记录时刻。
+    """
+    if sys.platform == "win32":
+        return _is_process_alive_windows(pid, started_at)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _is_process_alive_windows(pid: int, started_at: float | None) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE,
+                                            ctypes.POINTER(wintypes.DWORD))
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME))
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        # 进程已终止但句柄未关闭（僵尸态）时 OpenProcess 仍会成功，
+        # 必须用退出码区分：STILL_ACTIVE 才是在运行。
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        if code.value != STILL_ACTIVE:
+            return False
+        if started_at is not None:
+            created = wintypes.FILETIME()
+            exit_t = wintypes.FILETIME()
+            kernel_t = wintypes.FILETIME()
+            user_t = wintypes.FILETIME()
+            ok = kernel32.GetProcessTimes(handle, ctypes.byref(created),
+                                          ctypes.byref(exit_t),
+                                          ctypes.byref(kernel_t),
+                                          ctypes.byref(user_t))
+            if ok:
+                created_epoch = (((created.dwHighDateTime << 32) | created.dwLowDateTime)
+                                 / 1e7 - 11644473600.0)
+                if abs(created_epoch - started_at) > 120.0:
+                    return False       # 创建时间不匹配：pid 已被系统复用
+        return True
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+# ---------------------------------------------------------------------------
+# 编码作业启动
+# ---------------------------------------------------------------------------
+
+def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str | Path,
+                 limit: int | None = None, workers: int = 8,
+                 python: str | None = None, project_root: str | Path | None = None,
+                 spawn=None) -> Path:
+    """启动编码作业（游离进程）；返回产物目录。
+
+    - source：数据源（jsonl 目录或单文件）；out_dir：产物目录（不存在则创建，
+      已存在则续编：tok_encode 自动跳过已完成分片）；
+    - limit：只处理前 N 个文件（None = 全部）；workers：并行进程数；
+    - 产物目录内写 job.json（pid / argv / 参数快照〔含目标分片数〕）与 launch.log。
+    """
+    root = Path(project_root) if project_root is not None else PROJECT_ROOT
+    source = Path(source)
+    out_dir = Path(out_dir)
+
+    if not source.exists():
+        raise ValueError(f"数据源不存在：{source}")
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit 必须是 >= 1 的整数（或省略）")
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError("workers 必须是 >= 1 的整数")
+
+    if source.is_dir():
+        total = len(list(source.glob("*.jsonl")))
+    else:
+        total = 1
+    if total == 0:
+        raise ValueError(f"数据源中没有 .jsonl 文件：{source}")
+    if limit is not None:
+        total = min(total, limit)
+
+    tokenizer_dir = Path(tokenizer_dir)
+    if not (tokenizer_dir / "tokenizer.json").is_file():
+        raise ValueError(f"词表目录无效（缺 tokenizer.json）：{tokenizer_dir}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        python or default_python(root),
+        "-m", "src.tok_encode",
+        "--input", str(source),
+        "--out", str(out_dir),
+        "--tokenizer", str(tokenizer_dir),
+        "--workers", str(workers),
+    ]
+    if limit is not None:
+        cmd += ["--limit-files", str(limit)]
+
+    proc = (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
+    pid = getattr(proc, "pid", None)
+
+    info = {
+        "type": "encode",
+        "pid": pid,
+        "argv": cmd,
+        "started_at": time.time(),
+        "params": {
+            "source": str(source),
+            "out": str(out_dir),
+            "tokenizer": str(tokenizer_dir),
+            "limit": limit,
+            "workers": workers,
+            "total": total,
+        },
+    }
+    (out_dir / "job.json").write_text(
+        json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out_dir
+
+
+# ---------------------------------------------------------------------------
+# 作业聚合扫描
+# ---------------------------------------------------------------------------
+
+def list_jobs(*, runs_dir: str | Path, derived_dir: str | Path,
+              tokenizer_dir: str | Path) -> list[dict]:
+    """聚合扫描三类作业的工作目录（runs / data/derived / assets/tokenizer）。
+
+    每个含 job.json 的目录产生一条记录：type / name / dir / pid / started_at /
+    alive（pid 存活且创建时间匹配）/ params（参数快照）。训练作业的 job.json 由
+    训练进程写入（无 type 字段 → 视为 train）。返回含全部历史记录；调用方可按
+    alive 过滤出活跃作业。
+    """
+    out: list[dict] = []
+    for base, default_type in ((Path(runs_dir), "train"),
+                               (Path(derived_dir), "encode"),
+                               (Path(tokenizer_dir), "tok_train")):
+        if not base.is_dir():
+            continue
+        for d in sorted(base.iterdir()):
+            if not d.is_dir():
+                continue
+            info = read_job_info(d)
+            if not info:
+                continue
+            pid = info.get("pid")
+            started = info.get("started_at")
+            started_ok = isinstance(started, (int, float)) and not isinstance(started, bool)
+            alive = False
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                alive = is_process_alive(pid, started if started_ok else None)
+            out.append({
+                "type": info.get("type", default_type),
+                "name": d.name,
+                "dir": str(d),
+                "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+                "started_at": float(started) if started_ok else None,
+                "alive": alive,
+                "params": info.get("params") or {},
+            })
+    return out

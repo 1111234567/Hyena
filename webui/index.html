@@ -9,13 +9,21 @@
 <body>
   <header id="topbar">
     <div id="brand">model-training <span class="muted">控制台</span></div>
-    <div id="topbar-gpu" class="muted"></div>
-    <div id="topbar-active" hidden>
-      <span class="dot running"></span>
-      <a id="active-name" class="mono"></a>
-      <span id="active-meta" class="muted"></span>
-      <button id="btn-stop-active" class="btn small danger">停止</button>
-      <button id="btn-kill-active" class="btn small danger">强制终止</button>
+    <nav id="nav">
+      <a href="#/" data-view="overview">总览</a>
+      <a href="#/data" data-view="data">数据</a>
+      <a href="#/experiments" data-view="runs">实验</a>
+    </nav>
+    <div id="topbar-right">
+      <span id="topbar-jobs" class="muted" hidden></span>
+      <div id="topbar-gpu" class="muted"></div>
+      <div id="topbar-active" hidden>
+        <span class="dot running"></span>
+        <a id="active-name" class="mono"></a>
+        <span id="active-meta" class="muted"></span>
+        <button id="btn-stop-active" class="btn small danger">停止</button>
+        <button id="btn-kill-active" class="btn small danger">强制终止</button>
+      </div>
     </div>
   </header>
 
@@ -28,6 +36,66 @@
     </aside>
 
     <main id="main">
+      <section id="view-overview" hidden>
+        <div id="stage-strip" class="stage-strip"></div>
+        <div class="ov-grid">
+          <div class="panel">
+            <h3>活跃作业</h3>
+            <div id="ov-jobs" class="rows"></div>
+          </div>
+          <div class="panel">
+            <h3>数据资产</h3>
+            <div id="ov-assets" class="rows"></div>
+          </div>
+          <div class="panel">
+            <h3>磁盘</h3>
+            <div id="ov-disk" class="rows"></div>
+          </div>
+          <div class="panel wide">
+            <h3>最近实验</h3>
+            <div id="ov-runs" class="rows"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-data" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h3>数据源</h3>
+            <button id="btn-add-source" class="btn small">＋ 登记数据源</button>
+          </div>
+          <div id="src-form" class="inline-form" hidden>
+            <label>名称 <input id="src-name" type="text" placeholder="如 skypile-zh"></label>
+            <label>路径 <input id="src-path" type="text" size="48" placeholder="绝对路径（含 jsonl 分片的目录）"></label>
+            <button id="src-submit" class="btn small primary">登记</button>
+            <button id="src-cancel" class="btn small">取消</button>
+          </div>
+          <div id="src-list" class="rows"></div>
+        </div>
+
+        <div class="panel" id="derived-panel">
+          <div class="panel-head">
+            <h3>编码产物（缓存）</h3>
+            <button id="btn-encode" class="btn small primary">发起编码</button>
+          </div>
+          <div id="encode-form" class="inline-form" hidden>
+            <label>数据源 <select id="enc-source"></select></label>
+            <label>词表 <select id="enc-tokenizer"></select></label>
+            <label>范围 <input id="enc-limit" type="number" min="1" placeholder="全部分片"></label>
+            <label>并行 <input id="enc-workers" type="number" min="1" value="8"></label>
+            <label>输出名 <input id="enc-out" type="text" placeholder="默认：源名-词表指纹"></label>
+            <button id="enc-submit" class="btn small primary">启动</button>
+            <button id="enc-cancel" class="btn small">取消</button>
+          </div>
+          <div id="derived-list" class="rows"></div>
+        </div>
+
+        <div class="panel" id="tok-panel">
+          <h3>词表</h3>
+          <div id="tok-list" class="rows"></div>
+        </div>
+      </section>
+
       <section id="view-runs">
         <div id="empty" class="muted">选择左侧的 run 查看详情</div>
 

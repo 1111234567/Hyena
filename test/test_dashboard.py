@@ -10,6 +10,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import src.jobs as jobs_mod
@@ -164,15 +165,32 @@ def server(tmp_path):
     _make_run(runs_dir, "a-run", exit_reason="done")
     (configs_dir / "smoke.json").write_text(json.dumps(_valid_intent("smoke")),
                                              encoding="utf-8")
+
+    data_dir = tmp_path / "data"
+    derived = data_dir / "derived" / "prod-a"
+    derived.mkdir(parents=True)
+    np.save(derived / "p1.npy", np.zeros(7, dtype=np.uint16))
+    tokenizer_dir = tmp_path / "tokenizer"
+    tiny = tokenizer_dir / "tiny"
+    tiny.mkdir(parents=True)
+    (tiny / "tokenizer.json").write_text(
+        json.dumps({"vocab_size": 3, "bos_id": 2, "merges": [[0, 1]]}),
+        encoding="utf-8")
+    console_dir = tmp_path / "console"
+
     DashboardHandler.runs_dir = runs_dir
     DashboardHandler.configs_dir = configs_dir
+    DashboardHandler.data_dir = data_dir
+    DashboardHandler.tokenizer_dir = tokenizer_dir
+    DashboardHandler.console_dir = console_dir
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
     httpd.daemon_threads = True
     port = httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     yield {"base": f"http://127.0.0.1:{port}", "runs_dir": runs_dir,
-           "configs_dir": configs_dir}
+           "configs_dir": configs_dir, "data_dir": data_dir,
+           "tokenizer_dir": tokenizer_dir, "console_dir": console_dir}
     httpd.shutdown()
     httpd.server_close()
     t.join(timeout=5)
@@ -317,3 +335,112 @@ def test_http_delete(server):
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("DELETE", base + "/api/run/a-run")
     assert err.value.code == 404
+
+
+# ---------------------------------------------------------------------------
+# 数据域（期 A）
+# ---------------------------------------------------------------------------
+
+def test_http_data_domain(server):
+    base = server["base"]
+    overview = json.loads(_request("GET", base + "/api/overview").read())
+    for key in ("jobs", "sources", "derived", "tokenizers", "disk", "stages", "runs"):
+        assert key in overview
+
+    derived = json.loads(_request("GET", base + "/api/derived").read())
+    assert [d["name"] for d in derived] == ["prod-a"]
+    assert derived[0]["tokens"] == 7
+
+    toks = json.loads(_request("GET", base + "/api/tokenizers").read())
+    assert toks[0]["name"] == "tiny"
+    assert toks[0]["fingerprint"].startswith("bpe-3-")
+
+    detail = json.loads(_request("GET", base + "/api/derived/prod-a").read())
+    assert detail["files"][0]["tokens"] == 7
+
+    jobs = json.loads(_request("GET", base + "/api/jobs").read())
+    assert isinstance(jobs, list)
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/derived/not-exist")
+    assert err.value.code == 404
+
+
+def test_http_sources_crud(server, tmp_path):
+    base = server["base"]
+    src = tmp_path / "corpus"
+    src.mkdir()
+    (src / "a.jsonl").write_text("{}\n", encoding="utf-8")
+
+    res = json.loads(_request("POST", base + "/api/sources",
+                              {"name": "demo", "path": str(src)}).read())
+    assert res["ok"] is True
+    sources = json.loads(_request("GET", base + "/api/sources").read())
+    assert sources[0]["name"] == "demo" and sources[0]["n_files"] == 1
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/sources", {"name": "demo", "path": str(tmp_path)})
+    assert err.value.code == 400
+
+    res = json.loads(_request("DELETE", base + "/api/sources/demo").read())
+    assert res["ok"] is True
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("DELETE", base + "/api/sources/demo")
+    assert err.value.code == 404
+
+
+def test_http_encode_start_and_stop(server, monkeypatch, tmp_path):
+    base = server["base"]
+    calls = []
+
+    def fake_start(**kw):
+        calls.append(kw)
+        return Path(kw["out_dir"])
+
+    monkeypatch.setattr(jobs_mod, "start_encode", fake_start)
+
+    src = tmp_path / "corpus"
+    src.mkdir()
+    (src / "a.jsonl").write_text("{}\n", encoding="utf-8")
+    _request("POST", base + "/api/sources", {"name": "demo", "path": str(src)})
+
+    res = json.loads(_request("POST", base + "/api/encode",
+                              {"source": "demo", "tokenizer": "tiny"}).read())
+    assert res["out"].startswith("demo-")
+    assert calls[-1]["limit"] is None
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/encode", {"source": "nope", "tokenizer": "tiny"})
+    assert err.value.code == 404
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/encode", {"source": "demo", "tokenizer": "nope"})
+    assert err.value.code == 404
+
+    # stop：job.json 指向不存在的进程 → 409
+    d = server["data_dir"] / "derived" / "prod-a"
+    (d / "job.json").write_text(json.dumps({"pid": 99999999, "started_at": time.time()}),
+                                 encoding="utf-8")
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/derived/prod-a/stop")
+    assert err.value.code == 409
+
+
+def test_http_derived_delete(server):
+    base = server["base"]
+    res = json.loads(_request("DELETE", base + "/api/derived/prod-a").read())
+    assert res["ok"] is True
+    assert not (server["data_dir"] / "derived" / "prod-a").exists()
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("DELETE", base + "/api/derived/prod-a")
+    assert err.value.code == 404
+
+
+def test_http_derived_delete_running_rejected(server):
+    """运行中的产物（pid 存活）拒绝删除。"""
+    base = server["base"]
+    d = server["data_dir"] / "derived" / "prod-a"
+    (d / "job.json").write_text(json.dumps(
+        {"pid": os.getpid(), "started_at": time.time()}), encoding="utf-8")
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("DELETE", base + "/api/derived/prod-a")
+    assert err.value.code == 409

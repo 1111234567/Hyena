@@ -30,3 +30,20 @@ export function toast(msg, kind = "info") {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, 4000);
 }
+
+export function fmtBytes(n) {
+  if (n == null) return "—";
+  const TB = 1024 ** 4, GB = 1024 ** 3, MB = 1024 ** 2, KB = 1024;
+  if (n >= TB) return (n / TB).toFixed(2) + " TB";
+  if (n >= GB) return (n / GB).toFixed(2) + " GB";
+  if (n >= MB) return (n / MB).toFixed(1) + " MB";
+  if (n >= KB) return (n / KB).toFixed(1) + " KB";
+  return n + " B";
+}
+
+export function fmtCount(n) {
+  if (n == null) return "—";
+  if (n >= 1e8) return (n / 1e8).toFixed(2) + " 亿";
+  if (n >= 1e4) return (n / 1e4).toFixed(1) + " 万";
+  return String(n);
+}

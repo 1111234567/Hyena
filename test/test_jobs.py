@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
 
 from src.config import ConfigError
 from src.experiment import STOP_FLAG_NAME
-from src.jobs import default_python, force_kill, request_stop, start_training
+from src.jobs import (default_python, force_kill, is_process_alive, list_jobs,
+                      request_stop, start_encode, start_training)
 
 
 class FakeSpawn:
@@ -113,3 +116,141 @@ def test_force_kill_missing_pid(tmp_path):
 def test_default_python():
     p = default_python()
     assert isinstance(p, str) and p.lower().endswith("python.exe")
+
+
+def test_is_process_alive():
+    assert is_process_alive(os.getpid(), time.time()) is True
+    assert is_process_alive(os.getpid(), time.time() + 100000) is False   # 创建时间不匹配
+    assert is_process_alive(99999999) is False                            # 不存在
+
+
+def test_is_process_alive_zombie_handle():
+    """进程已终止但句柄未关闭（僵尸态）时必须判 False（OpenProcess 仍会成功）。"""
+    import subprocess as sp
+
+    p = sp.Popen([sp.sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert is_process_alive(p.pid, time.time()) is True
+        sp.run(["taskkill", "/PID", str(p.pid), "/F"],
+               capture_output=True, text=True)
+        time.sleep(0.5)
+        # 父进程（本测试）仍持有 Popen 句柄 → 僵尸态
+        assert is_process_alive(p.pid, time.time()) is False
+    finally:
+        p.poll()
+        p.wait(timeout=5)
+
+
+def test_start_encode_creates_job_and_spawns(tmp_path):
+    src = tmp_path / "corpus"
+    src.mkdir()
+    for i in range(3):
+        (src / f"f{i}.jsonl").write_text("{}\n", encoding="utf-8")
+    tok = tmp_path / "tok"
+    tok.mkdir()
+    (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    spawn = FakeSpawn()
+    out = start_encode(source=src, out_dir=tmp_path / "out", tokenizer_dir=tok,
+                       limit=2, workers=4, spawn=spawn, project_root=tmp_path)
+    assert out.is_dir()
+
+    info = json.loads((out / "job.json").read_text(encoding="utf-8"))
+    assert info["type"] == "encode"
+    assert info["params"]["total"] == 2
+    assert info["params"]["limit"] == 2
+
+    cmd = spawn.calls[0]["cmd"]
+    assert "src.tok_encode" in cmd
+    assert "--limit-files" in cmd and "2" in cmd
+    assert "--workers" in cmd and "4" in cmd
+    assert str(out) in cmd
+    assert spawn.calls[0]["log_path"] == out / "launch.log"
+
+
+def test_start_encode_validation(tmp_path):
+    src = tmp_path / "corpus"
+    src.mkdir()
+    (src / "a.jsonl").write_text("{}\n", encoding="utf-8")
+    tok = tmp_path / "tok"
+    tok.mkdir()
+    (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        start_encode(source=tmp_path / "nope", out_dir=tmp_path / "o1",
+                     tokenizer_dir=tok, spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_encode(source=src, out_dir=tmp_path / "o2", tokenizer_dir=tok,
+                     limit=0, spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_encode(source=src, out_dir=tmp_path / "o3", tokenizer_dir=tok,
+                     workers=0, spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_encode(source=src, out_dir=tmp_path / "o4",
+                     tokenizer_dir=tmp_path / "notok", spawn=FakeSpawn(),
+                     project_root=tmp_path)
+    empty = tmp_path / "empty-src"
+    empty.mkdir()
+    with pytest.raises(ValueError):
+        start_encode(source=empty, out_dir=tmp_path / "o5", tokenizer_dir=tok,
+                     spawn=FakeSpawn(), project_root=tmp_path)
+
+
+def test_list_jobs_scan(tmp_path):
+    run1 = tmp_path / "runs" / "run-1"
+    run1.mkdir(parents=True)
+    (run1 / "job.json").write_text(json.dumps(
+        {"pid": 99999999, "started_at": time.time()}), encoding="utf-8")
+    enc1 = tmp_path / "derived" / "enc-1"
+    enc1.mkdir(parents=True)
+    (enc1 / "job.json").write_text(json.dumps(
+        {"type": "encode", "pid": 99999999, "started_at": time.time(),
+         "params": {"total": 5}}), encoding="utf-8")
+    tok1 = tmp_path / "tok" / "t1"
+    tok1.mkdir(parents=True)
+    (tok1 / "job.json").write_text(json.dumps(
+        {"type": "tok_train", "pid": 99999999}), encoding="utf-8")
+
+    out = list_jobs(runs_dir=tmp_path / "runs", derived_dir=tmp_path / "derived",
+                    tokenizer_dir=tmp_path / "tok")
+    by = {(j["type"], j["name"]): j for j in out}
+    assert len(out) == 3
+    assert by[("train", "run-1")]["alive"] is False
+    assert by[("encode", "enc-1")]["params"]["total"] == 5
+    assert by[("tok_train", "t1")]["pid"] == 99999999
+    assert all(j["alive"] is False for j in out)
+
+
+def test_force_kill_tree(tmp_path):
+    """强杀会终止整棵进程树（父进程 + 派生子进程），不留孤儿。"""
+    import subprocess as sp
+
+    child_code = "import time; time.sleep(60)"
+    parent_code = (
+        "import subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    parent = sp.Popen([sp.sys.executable, "-c", parent_code],
+                      stdout=sp.PIPE, text=True)
+    child_pid = int(parent.stdout.readline().strip())
+
+    d = tmp_path / "job"
+    d.mkdir()
+    (d / "job.json").write_text(json.dumps(
+        {"pid": parent.pid, "started_at": time.time()}), encoding="utf-8")
+
+    res = force_kill(d)
+    assert res["ok"] is True
+    time.sleep(0.8)
+    assert parent.poll() is not None
+    parent.wait(timeout=5)
+
+    probe = sp.run(
+        [sp.sys.executable, "-c",
+         "import ctypes; "
+         f"h = ctypes.windll.kernel32.OpenProcess(0x1000, False, {child_pid}); "
+         "print('alive' if h else 'dead')"],
+        capture_output=True, text=True)
+    assert "dead" in probe.stdout

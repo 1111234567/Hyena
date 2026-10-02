@@ -49,7 +49,6 @@ body {
 #topbar-gpu { font-size: 12px; }
 
 #topbar-active {
-  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -371,4 +370,135 @@ select, input[type="number"] {
   #layout { grid-template-columns: 230px 1fr; }
   #charts, #lower { grid-template-columns: 1fr; }
   #new-grid { grid-template-columns: 1fr; }
+}
+
+/* ---------- 导航（期 A） ---------- */
+
+#nav { display: flex; gap: 4px; }
+
+#nav a {
+  color: var(--muted);
+  text-decoration: none;
+  padding: 4px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+#nav a:hover { color: var(--text); background: var(--panel-2); }
+#nav a.active { color: var(--text); background: var(--panel-2); border: 1px solid var(--border); }
+
+#topbar-right { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+#topbar-jobs { font-size: 12px; color: var(--orange); cursor: pointer; }
+
+/* 非实验页：无侧栏全宽 */
+body.view-overview #sidebar,
+body.view-data #sidebar { display: none; }
+body.view-overview #layout,
+body.view-data #layout { grid-template-columns: 1fr; }
+
+/* ---------- 总览 ---------- */
+
+.stage-strip { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+
+.stage-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+}
+
+.stage-chip .st {
+  font-size: 12px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--muted);
+  color: var(--muted);
+}
+
+.stage-chip .st.ready { border-color: var(--green); color: var(--green); }
+.stage-chip .st.running { border-color: var(--green); color: var(--green); }
+.stage-chip .st.started { border-color: var(--accent); color: var(--accent); }
+.stage-chip .st.empty, .stage-chip .st.planned { border-color: var(--gray); color: var(--gray); }
+.stage-arrow { color: var(--muted); }
+
+.ov-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.ov-grid .panel.wide { grid-column: 1 / -1; }
+
+/* ---------- 行列表 ---------- */
+
+.rows > .row-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 2px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.rows > .row-item:last-child { border-bottom: none; }
+.rows .grow { flex: 1; min-width: 0; word-break: break-all; }
+.rows .grow b { font-weight: 600; }
+.rows .sub { color: var(--muted); font-size: 12px; }
+.rows .empty-hint { color: var(--muted); padding: 8px 2px; font-size: 13px; }
+
+/* 磁盘条 */
+.disk-bar { background: var(--panel-2); border-radius: 4px; height: 8px; flex: 1; overflow: hidden; }
+.disk-bar i { display: block; height: 100%; background: var(--accent); }
+.disk-bar i.low { background: var(--red); }
+
+/* ---------- 数据页 ---------- */
+
+#derived-panel, #tok-panel { margin-top: 12px; }
+
+.inline-form {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 0 10px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+
+.inline-form label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+
+.inline-form input[type="text"],
+.inline-form input[type="number"] {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 13px;
+  width: 120px;
+}
+
+.inline-form input#src-path { width: 380px; }
+
+.detail-box {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 4px 0 10px;
+  font-size: 12px;
+  max-height: 280px;
+  overflow: auto;
+}
+
+.detail-box table { border-collapse: collapse; width: 100%; }
+.detail-box td, .detail-box th { text-align: left; padding: 3px 12px 3px 0; white-space: nowrap; }
+.detail-box th { color: var(--muted); font-weight: 500; }
+
+/* 产物状态徽章补充 */
+.badge.ready { border-color: var(--accent); color: var(--accent); }
+.badge.complete { border-color: var(--green); color: var(--green); }
+.badge.partial { border-color: var(--orange); color: var(--orange); }
+
+@media (max-width: 1100px) {
+  .ov-grid { grid-template-columns: 1fr; }
 }

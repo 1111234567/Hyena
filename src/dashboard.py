@@ -17,6 +17,13 @@
     GET /api/configs                   → configs/ 列表
     GET /api/configs/<name>            → 意图配置原文
     GET /api/gpu                       → GPU 状态（nvidia-smi）
+    GET /api/overview                  → 总览聚合（作业 + 资产 + 磁盘 + 阶段 + runs）
+    GET /api/disk                      → 磁盘余量（项目盘 + 数据源盘）
+    GET /api/sources                   → 数据源列表（含分片数/大小）
+    GET /api/derived                   → 编码产物列表（含统计与状态）
+    GET /api/derived/<name>            → 产物详情（分片清单 + 潜在引用）
+    GET /api/tokenizers                → 词表列表（含指纹）
+    GET /api/jobs                      → 作业聚合列表（含 alive 标记）
 
 控制接口：
     POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
@@ -25,6 +32,11 @@
     POST /api/configs/derive           → 校验并推导预览（body = 意图本体）
     PUT  /api/configs/<name>           → 保存意图配置（body = 意图本体）
     DELETE /api/run/<name>             → 删除 run（运行中拒绝）
+    POST /api/sources                  → 登记数据源（{name, path}）
+    DELETE /api/sources/<name>         → 移除登记（不碰文件）
+    POST /api/encode                   → 发起编码作业（{source, tokenizer, limit?, workers?, out?}）
+    POST /api/derived/<name>/stop      → 停止编码作业（强杀，pid 校验）
+    DELETE /api/derived/<name>         → 删除编码产物（运行中拒绝）
 """
 from __future__ import annotations
 
@@ -38,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import jobs
+from . import console_data, jobs
 from .config import ConfigError, config_to_dict, derive
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -262,9 +274,12 @@ def list_configs(configs_dir: Path) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    runs_dir: Path        # 由 serve() 注入
-    configs_dir: Path     # 由 serve() 注入
-    server_version = "ModelTrainingConsole/0.5"
+    runs_dir: Path        # 由 serve() 注入（测试可覆盖）
+    configs_dir: Path
+    data_dir: Path = PROJECT_ROOT / "data"
+    tokenizer_dir: Path = PROJECT_ROOT / "assets" / "tokenizer"
+    console_dir: Path = PROJECT_ROOT / "console"
+    server_version = "ModelTrainingConsole/0.6"
 
     # ---- 工具 ----
 
@@ -374,6 +389,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._get_config(parts[2])
             if len(parts) >= 3 and parts[1] == "run":
                 return self._get_run(parts[2], parts[3:])
+            if parts == ["api", "overview"]:
+                return self._get_overview()
+            if parts == ["api", "disk"]:
+                return self._get_disk()
+            if parts == ["api", "sources"]:
+                return self._get_sources()
+            if parts == ["api", "derived"]:
+                return self._get_derived()
+            if len(parts) == 3 and parts[1] == "derived":
+                return self._get_derived_detail(parts[2])
+            if parts == ["api", "tokenizers"]:
+                return self._send_json(console_data.scan_tokenizers(self.tokenizer_dir))
+            if parts == ["api", "jobs"]:
+                return self._get_jobs()
         elif method == "POST":
             if parts == ["api", "jobs"]:
                 return self._post_jobs(body)
@@ -383,12 +412,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_stop(parts[2], body, body_present)
             if len(parts) == 4 and parts[1] == "run" and parts[3] == "rerun":
                 return self._post_rerun(parts[2])
+            if parts == ["api", "sources"]:
+                return self._post_sources(body)
+            if parts == ["api", "encode"]:
+                return self._post_encode(body)
+            if len(parts) == 4 and parts[1] == "derived" and parts[3] == "stop":
+                return self._post_derived_stop(parts[2])
         elif method == "PUT":
             if len(parts) == 3 and parts[1] == "configs":
                 return self._put_config(parts[2], body)
         elif method == "DELETE":
             if len(parts) == 3 and parts[1] == "run":
                 return self._delete_run(parts[2])
+            if len(parts) == 3 and parts[1] == "sources":
+                return self._delete_source(parts[2])
+            if len(parts) == 3 and parts[1] == "derived":
+                return self._delete_derived(parts[2])
         self._send_json({"error": "not found"}, 404)
 
     # ---- GET 子路由 ----
@@ -519,6 +558,141 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "运行中的 run 不能删除（请先停止）"}, 409)
         shutil.rmtree(run_dir)
         return self._send_json({"ok": True})
+
+    # ---- 数据域（期 A） ----
+
+    def _all_jobs(self) -> list[dict]:
+        """作业聚合扫描（一次，供各接口复用）。"""
+        return jobs.list_jobs(runs_dir=self.runs_dir,
+                              derived_dir=self.data_dir / "derived",
+                              tokenizer_dir=self.tokenizer_dir)
+
+    def _get_overview(self) -> None:
+        """总览聚合：活跃作业 + 资产统计 + 磁盘 + 阶段 + 最近实验。"""
+        jobs_list = self._all_jobs()
+        sources = [console_data.describe_source(s)
+                   for s in console_data.load_sources(self.console_dir)]
+        derived = console_data.scan_derived(self.data_dir / "derived", jobs_list)
+        tokenizers = console_data.scan_tokenizers(self.tokenizer_dir)
+        runs = list_runs(self.runs_dir)
+        disk_paths = [PROJECT_ROOT] + [s["path"] for s in sources]
+        stages = console_data.stages_overview(
+            tokenizers=tokenizers, derived=derived, n_runs=len(runs),
+            jobs_list=jobs_list)
+        self._send_json({
+            "jobs": [j for j in jobs_list if j["alive"]],
+            "sources": sources,
+            "derived": derived,
+            "tokenizers": tokenizers,
+            "disk": console_data.disk_usage(disk_paths),
+            "stages": stages,
+            "runs": runs[:12],
+            "n_runs": len(runs),
+        })
+
+    def _get_disk(self) -> None:
+        paths = [PROJECT_ROOT] + [s["path"]
+                                 for s in console_data.load_sources(self.console_dir)]
+        self._send_json(console_data.disk_usage(paths))
+
+    def _get_sources(self) -> None:
+        sources = [console_data.describe_source(s)
+                   for s in console_data.load_sources(self.console_dir)]
+        self._send_json(sources)
+
+    def _post_sources(self, body: dict | None) -> None:
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        try:
+            s = console_data.add_source(self.console_dir,
+                                        str(body.get("name") or ""),
+                                        str(body.get("path") or ""))
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json({"ok": True, **s}, 201)
+
+    def _delete_source(self, name: str) -> None:
+        if not console_data.remove_source(self.console_dir, name):
+            return self._send_json({"error": "no such source"}, 404)
+        return self._send_json({"ok": True})
+
+    def _get_derived(self) -> None:
+        jobs_list = self._all_jobs()
+        self._send_json(console_data.scan_derived(self.data_dir / "derived", jobs_list))
+
+    def _get_derived_detail(self, name: str) -> None:
+        detail = console_data.read_derived_detail(self.data_dir / "derived", name,
+                                                  runs_dir=self.runs_dir)
+        if detail is None:
+            return self._send_json({"error": "no such derived"}, 404)
+        self._send_json(detail)
+
+    def _post_encode(self, body: dict | None) -> None:
+        """发起编码作业：{source, tokenizer, limit?, workers?, out?}。"""
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        src_name = str(body.get("source") or "")
+        source = next((s for s in console_data.load_sources(self.console_dir)
+                       if s["name"] == src_name), None)
+        if source is None:
+            return self._send_json({"error": f"数据源未登记：{src_name!r}"}, 404)
+        tok_name = str(body.get("tokenizer") or "")
+        tok_dir = console_data.resolve_child(self.tokenizer_dir, tok_name)
+        if tok_dir is None:
+            return self._send_json({"error": f"词表不存在：{tok_name!r}"}, 404)
+        infos = {t["name"]: t for t in console_data.scan_tokenizers(self.tokenizer_dir)}
+        fp = (infos.get(tok_name) or {}).get("fingerprint") or tok_name
+        out_name = str(body.get("out") or f"{src_name}-{fp}")
+        out_dir = console_data.resolve_new_child(self.data_dir / "derived", out_name)
+        if out_dir is None:
+            return self._send_json({"error": f"输出目录名非法：{out_name!r}"}, 400)
+        if any(j["type"] == "encode" and j["alive"] and j["name"] == out_name
+               for j in self._all_jobs()):
+            return self._send_json({"error": f"该输出已有运行中的编码作业：{out_name}"}, 409)
+        # 目录内近期有编码写入（可能存在外部编码进程）——防并发写同一分片
+        if out_dir.is_dir():
+            fresh = [f for f in out_dir.glob("*.tmp")
+                     if time.time() - f.stat().st_mtime < 600]
+            if fresh:
+                return self._send_json(
+                    {"error": "目标目录近期有编码写入（可能有编码进程在运行），请确认后再发起"}, 409)
+        try:
+            out = jobs.start_encode(source=source["path"], out_dir=out_dir,
+                                    tokenizer_dir=tok_dir, limit=body.get("limit"),
+                                    workers=body.get("workers", 8))
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json({"out": out.name, "dir": str(out)}, 201)
+
+    def _post_derived_stop(self, name: str) -> None:
+        d = console_data.resolve_child(self.data_dir / "derived", name)
+        if d is None:
+            return self._send_json({"error": "no such derived"}, 404)
+        result = jobs.force_kill(d)
+        if not result.get("ok"):
+            return self._send_json({"ok": False, "error": result.get("error")}, 409)
+        return self._send_json({"ok": True})
+
+    def _delete_derived(self, name: str) -> None:
+        d = console_data.resolve_child(self.data_dir / "derived", name)
+        if d is None:
+            return self._send_json({"error": "no such derived"}, 404)
+        info = jobs.read_job_info(d)
+        pid = info.get("pid")
+        started = info.get("started_at")
+        if (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                and jobs.is_process_alive(
+                    pid, started if isinstance(started, (int, float)) else None)):
+            return self._send_json({"error": "该产物有运行中的作业，不能删除（请先停止）"}, 409)
+        try:
+            shutil.rmtree(d)
+        except OSError as exc:
+            # 目录内文件被占用（如外部进程正在写入）
+            return self._send_json({"error": f"目录内文件被占用，可能正在写入：{exc}"}, 409)
+        return self._send_json({"ok": True})
+
+    def _get_jobs(self) -> None:
+        self._send_json(self._all_jobs())
 
     # ---- 日志（精简） ----
 
