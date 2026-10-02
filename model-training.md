@@ -25,7 +25,7 @@
 
 项目分两层：**模型层**（实验对象）与**基座层**（其余一切）。
 
-模型层由 `src/model.py` 承载，装的是被反复实验的架构本身——结构定义、前向（loss 计算）、采样。基座层承载其余全部——配置、数据、训练、评估、检查点、运行记录——并保证一条纪律：**新增一个架构实验，只动模型文件，基座文件不动**。
+模型层由 `src/model.py` 承载，装的是被反复实验的架构本身——结构定义、前向（loss 计算）、采样。基座层承载其余全部——配置、数据、训练、评估、检查点、运行记录、控制台——并保证一条纪律：**新增一个架构实验，只动模型文件，基座文件不动**。
 
 分界判断原则：某个组件会不会随架构实验而改变？会，归模型侧；不该，归基座侧。基座对模型的使用完全通过下文的「模型契约」，不依赖任何其他假设。
 
@@ -35,13 +35,13 @@
 python -m src.train --config configs/<实验>.json
   1. config      载入意图配置 → 推导完整配置 → 校验（不合法立即报错）
   2. common      设备探测 / 计算精度 / 随机种子
-  3. experiment  建 run 目录；写入配置快照 + 环境信息
+  3. experiment  建 run 目录；写入配置快照 + 环境信息 + 意图原文 + 进程信息
   4. dataset     语料读取 → 分词 → 离线分片（带缓存）
   5. dataloader  打包 → 批次流（携带恢复状态）
   6. model       build_model(config)   （唯一来自模型侧的调用）
   7. optim       参数分组 → 优化器与学习率调度
-  8. train 循环  步进 / 周期评估 / 检查点 / 采样 / 指标记录
-  9. 收尾        最终检查点 + 摘要
+  8. train 循环  步进 / 周期评估 / 检查点 / 采样 / 指标记录 / 停止检查
+  9. 收尾        最终检查点 + 摘要 + 终态事件（exit）
 ```
 
 ### 模块清单
@@ -50,7 +50,7 @@ python -m src.train --config configs/<实验>.json
 |---|---|---|
 | `src/config.py` | 配置三层：意图 → 推导 → 快照；校验 | `load_config(path)` |
 | `src/common.py` | 设备探测、计算精度开关、随机种子、计时 | `COMPUTE_DTYPE` / `seed_all()` |
-| `src/experiment.py` | run 目录、指标记录（jsonl）、摘要 | `RunLogger.create()` |
+| `src/experiment.py` | run 目录、指标记录（jsonl）、日志、控制协议（stop.flag） | `RunLogger.create()` |
 | `src/tokenizer.py` | 分词器加载工厂（byte / bpe 两种实现） | `load_tokenizer(kind, dir)` |
 | `src/bpe.py` | 自实现 byte-level BPE（训练 / 编码 / 存储） | `BPETokenizer.train()` / `.load()` |
 | `src/tok_train.py` | BPE 词表训练入口（jsonl / 文本语料） | `python -m src.tok_train` |
@@ -60,9 +60,10 @@ python -m src.train --config configs/<实验>.json
 | `src/optim.py` | 参数分组、优化器与学习率调度装配 | `build_optimizer()` |
 | `src/checkpoint.py` | 原子保存 / 加载（含数据位置与随机状态） | `save()` / `load()` |
 | `src/evaluate.py` | 验证集 bpb 计算、采样输出 | `evaluate_bpb()` |
-| `src/train.py` | 训练循环与命令行入口 | `python -m src.train` |
+| `src/train.py` | 训练循环与命令行入口（停止协议、终态事件） | `python -m src.train` |
 | `src/sample.py` | 从检查点采样（薄入口） | `python -m src.sample` |
-| `src/dashboard.py` | 监控面板：本地只读 WebUI（run 列表 / 曲线 / 采样） | `python -m src.dashboard` |
+| `src/dashboard.py` | 训练控制台：本地 WebUI（监控 + 启停控制 + 配置库） | `python -m src.dashboard` |
+| `src/jobs.py` | 作业控制：游离启动 / 停止 / 强制终止（run 目录文件协议） | `start_training()` / `request_stop()` |
 
 ### 模型契约
 
@@ -84,7 +85,7 @@ python -m src.train --config configs/<实验>.json
 
 ### 关键机制
 
-**配置三层与零兜底。** 意图层只写实验要动的量（depth、序列长度、token 预算、数据源、输出名）；推导层从意图算出完整配置（例如由 depth 换算宽度与头数；学习率、批大小与训练时长的幂律推导待标定后接入）；快照层把生效配置原样写入 run 目录。校验失败立即报错并指出字段路径，绝不静默兜底。
+**配置三层与零兜底。** 意图层只写实验要动的量（depth、序列长度、token 预算、数据源、输出名）；推导层从意图算出完整配置（例如由 depth 换算宽度与头数；学习率、批大小与训练时长的幂律推导待标定后接入）；快照层把生效配置原样写入 run 目录。校验失败立即报错并指出字段路径，绝不静默兜底。JSON 的 1 与 1.0 跨语言往返不可区分：float 字段接受 int 并统一为 float。
 
 **精度。** 权重统一以 fp32 存储，前向内部转换到 bf16 计算（不用 autocast，让「什么在什么精度下运行」完全可见）；损失在 fp32 下计算。fp16 与嵌入表省内存存放留待后续。
 
@@ -92,29 +93,33 @@ python -m src.train --config configs/<实验>.json
 
 **优化与调度。** 三组参数（矩阵 / 嵌入 / 标量）各自独立学习率，由基座自动分桶。一期使用 AdamW；Muon 作为后续实验项接入。学习率调度为线性预热 → 峰值 → 线性衰减。
 
-**训练循环。** 微批次前向 → 反向传播 → 梯度累积 →（裁剪）→ 优化步 →（按步设定学习率）→ 记录。周期动作按步触发：验证评估、检查点、采样。中断时保存后退出。
+**训练循环。** 微批次前向 → 反向传播 → 梯度累积 →（裁剪）→ 优化步 →（按步设定学习率）→ 记录 → 步边界检查停止请求。周期动作按步触发：验证评估、检查点、采样。中断时保存后退出。
 
 **评估。** 主指标为 bpb（bits per byte），按预测 token 的 UTF-8 字节数精确加权计算，固定评估集，跨分词器与跨配置可比。采样使用固定提示集合，产出存入 run 目录供检查。
 
-**实验记录。** 一次实验 = 一份配置文件 + 一个 run 目录。目录内含：生效配置快照、环境信息、逐步指标（jsonl）、标准输出日志、检查点、样本。
+**实验记录。** 一次实验 = 一份配置文件 + 一个 run 目录。目录内含：意图原文（intent.json）、生效配置快照、环境信息、进程信息（job.json）、逐步指标（jsonl）、标准输出日志、检查点、样本。
+
+**训练控制面协议。** 控制台与训练进程不共享生命周期，通过 run 目录内的文件通信。启动时控制台预分配 run 目录并写入 intent.json，训练进程以游离方式运行（脱离控制台，控制台重启不影响训练）；job.json 记录进程信息（pid / 启动时间），供存活探测与强制终止；停止请求写入 stop.flag，训练循环在步边界响应并收尾（只清理早于进程启动时刻的陈旧标记，不丢用户请求）；训练退出时写终态事件（metrics.jsonl 的 exit 记录，reason 取 done / stopped / error）。状态完全从 run 目录推导（心跳 + 终态事件），终端直接启动的训练同样受控。
 
 ### 测试
 
 | 文件 | 覆盖点 |
 |---|---|
-| `test/test_config.py` | 推导换算、非法配置必须报错 |
+| `test/test_config.py` | 推导换算、非法配置必须报错、int/float 边界 |
 | `test/test_tokenizer.py` | 编解码往返、特殊 token、字节表 |
 | `test/test_dataloader.py` | 打包性质（每行 BOS 开头、零填充、利用率）、恢复状态 |
 | `test/test_model.py` | 前向形状、loss 有限、参数量、采样形状 |
-| `test/test_train_smoke.py` | 单批过拟合（loss 显著下降）、同种子可复现 |
-| `test/test_dashboard.py` | 数据读取、路径安全、HTTP 冒烟 |
+| `test/test_train_smoke.py` | 单批过拟合（loss 显著下降）、端到端微跑、终态事件、停止协议 |
+| `test/test_experiment.py` | run 目录规划、控制协议（stop.flag）、启动元信息 |
+| `test/test_jobs.py` | 启动参数校验、run 目录与意图落盘、停止协议、强杀错误路径 |
+| `test/test_dashboard.py` | 状态分类、数据读取、路径安全、HTTP 冒烟（读取 + 控制） |
 | `test/test_evaluate.py` | bpb 与手算对照 |
 | `test/test_bpe.py` | BPE 训练 / 编解码往返（fuzz）/ 存储 / 字节表 / 分块无损 |
 
 ## 现状
 
-- **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；BPE 分词器与首个正式词表已完成（`assets/tokenizer/bpe-32k/`：SkyPile-150B 10M 字符 / 32768 词表 / 32511 merges / 训练 685s / held-out 压缩率 4.67 字节/token）；checkpoint / sample 入口与 bpb 对照测试属期 3。
-- **验证**：pytest 全绿（48 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）。
-- **监控面板**：`python -m src.dashboard`（127.0.0.1:8901）——run 列表 / 4 张曲线（loss / bpb / lr / 吞吐）/ 采样查看 / 配置 / 环境 / live 自动刷新（2026-10-02 新增）。
+- **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；BPE 分词器与首个正式词表已完成（`assets/tokenizer/bpe-32k/`：SkyPile-150B 10M 字符 / 32768 词表 / 32511 merges / 训练 685s / held-out 压缩率 4.67 字节/token）；训练控制台已上线（监控 → 读写控制）；checkpoint / sample 入口与 bpb 对照测试属期 3。
+- **验证**：pytest 全绿（72 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）；控制台端到端实测通过（新建 / 启动（CPU 与 GPU）/ 停止 / 强制终止 / 重跑 / 删除 / 双实例防呆）。
+- **训练控制台**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——run 列表（四态：运行中 / 已完成 / 已停止 / 中断）/ 4 张曲线（loss / bpb / lr / 吞吐）/ 采样查看 / 日志（stdout + launch）/ 配置与环境 / GPU 状态；控制：新建实验（意图编辑 + 推导预览 + 启动）/ 优雅停止 / 强制终止 / 重跑 / 删除 / 配置库管理。
 - **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
 - **命令**：见 `README.md`。

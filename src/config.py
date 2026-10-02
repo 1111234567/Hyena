@@ -99,6 +99,8 @@ def _get(d: dict, key: str, typ: type, where: str):
     if key not in d:
         raise ConfigError(f"{where}: 缺少字段 {key}")
     v = d[key]
+    if typ is float and isinstance(v, int) and not isinstance(v, bool):
+        return float(v)      # JSON 的 1 与 1.0 跨语言往返不可区分：接受 int 并统一为 float
     ok = isinstance(v, typ) and not (typ is int and isinstance(v, bool))
     if not ok:
         raise ConfigError(

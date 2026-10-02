@@ -2,6 +2,15 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.5.0 — 2026-10-02
+
+- **训练控制台**：监控面板升级为读写控制台（`src/dashboard.py` + `webui/` 重写）——新建实验（意图编辑 + 推导预览 + 启动）、优雅停止、强制终止、重跑、删除、配置库管理、日志查看（stdout / launch）、GPU 状态；run 四态分类（运行中 / 已完成 / 已停止 / 中断）。
+- **训练侧控制协议**（`src/train.py` / `src/experiment.py`）：新增 `--run-dir / --device / --max-steps` 参数；停止协议（stop.flag 步边界响应；只清理早于进程启动时刻的陈旧标记，不丢用户请求）；终态事件（metrics.jsonl 的 exit 记录，reason 取 done / stopped / error）；意图原文与进程信息落盘（intent.json / job.json）；torch 延迟导入（控制台无重依赖加载）。
+- **作业控制模块**（`src/jobs.py`）：游离进程启动（脱离控制台与父子生命周期，控制台重启不影响训练）；停止 / 强制终止（Windows 下终止前校验进程创建时间，防 pid 复用误杀）；默认解释器优先项目 venv。
+- **修复**：① JSON 的 1 与 1.0 跨语言往返不可区分——float 字段接受 int 并统一为 float（config）；② WebUI `hidden` 属性被组件级 display 声明覆盖（全局 `[hidden]` 兜底）；③ 控制台双实例可同时绑定同一端口（Windows SO_REUSEADDR 语义）——启动前端口探测防呆。
+- **测试**：48 → 72 项（新增 experiment / jobs 模块测试与 HTTP 控制端点测试；train_smoke 扩展终态事件与停止协议集成测试）。
+- 控制台端到端实测通过：新建 / 启动（CPU 与 GPU）/ 停止 / 强制终止 / 重跑 / 删除 / 双实例防呆。
+
 ## v0.4.0 — 2026-10-02
 
 - 自实现 byte-level BPE 分词器（`src/bpe.py`：训练 / 编码 / 存储；零第三方依赖）+ 词表训练入口（`src/tok_train.py`）。

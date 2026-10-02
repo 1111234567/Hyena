@@ -1,26 +1,45 @@
-"""训练监控面板：本地只读 WebUI（标准库 http.server，零依赖）。
+"""训练控制台：本地 WebUI（标准库 http.server，零依赖）。
 
 用法：
-    python -m src.dashboard [--runs-dir runs] [--port 8901]
+    python -m src.dashboard [--runs-dir runs] [--configs-dir configs] [--port 8901]
 
-接口：
-    GET /                                → webui/index.html
-    GET /<静态文件>                       → webui/ 下的静态文件
-    GET /api/runs                        → run 列表 + 摘要
-    GET /api/run/<name>/metrics          → metrics.jsonl 解析数组
-    GET /api/run/<name>/config           → 配置快照
-    GET /api/run/<name>/env              → 环境信息
-    GET /api/run/<name>/samples          → 采样文件列表
-    GET /api/run/<name>/samples/<file>   → 采样文本
+读取接口：
+    GET /                              → webui/index.html
+    GET /<静态文件>                     → webui/ 下静态文件
+    GET /api/runs                      → run 列表 + 摘要（含状态分类）
+    GET /api/run/<name>/metrics        → metrics.jsonl 解析数组
+    GET /api/run/<name>/config         → 配置快照（推导后）
+    GET /api/run/<name>/env            → 环境信息
+    GET /api/run/<name>/intent         → 启动意图原文
+    GET /api/run/<name>/samples        → 采样文件列表
+    GET /api/run/<name>/samples/<file> → 采样文本
+    GET /api/run/<name>/log            → {"stdout": 尾部, "launch": 尾部}
+    GET /api/configs                   → configs/ 列表
+    GET /api/configs/<name>            → 意图配置原文
+    GET /api/gpu                       → GPU 状态（nvidia-smi）
+
+控制接口：
+    POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
+    POST /api/run/<name>/stop          → 停止（{"force": true} 时强制终止）
+    POST /api/run/<name>/rerun         → 用 intent.json 原文重跑
+    POST /api/configs/derive           → 校验并推导预览（body = 意图本体）
+    PUT  /api/configs/<name>           → 保存意图配置（body = 意图本体）
+    DELETE /api/run/<name>             → 删除 run（运行中拒绝）
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import socket
+import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
+
+from . import jobs
+from .config import ConfigError, config_to_dict, derive
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_DIR = PROJECT_ROOT / "webui"
@@ -34,6 +53,10 @@ CONTENT_TYPES = {
     ".png": "image/png",
     ".ico": "image/x-icon",
 }
+
+LIVE_WINDOW_S = 30.0          # 无终态事件时，心跳新鲜度窗口（秒）
+LOG_TAIL_LINES = 400          # 日志接口返回的最大行数
+MAX_BODY_BYTES = 2 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -82,26 +105,52 @@ def read_metrics(run_dir: Path) -> list[dict]:
     return out
 
 
+def classify_status(run_dir: Path, metrics: list[dict]) -> str:
+    """状态分类：running / done / stopped / error / interrupted / empty。
+
+    - 有终态事件（exit）→ 按 reason 归类；
+    - 无终态事件 → 看心跳新鲜度（metrics / job.json 的活动时间）；
+    - 完全没有活动痕迹（无 metrics / job / intent）→ empty。
+    """
+    for m in reversed(metrics):
+        if m.get("event") == "exit":
+            reason = m.get("reason")
+            return reason if reason in ("done", "stopped", "error") else "interrupted"
+    activity = [p.stat().st_mtime for p in
+                (run_dir / "metrics.jsonl", run_dir / "job.json") if p.is_file()]
+    if not activity:
+        intent = run_dir / "intent.json"
+        if not intent.is_file():
+            return "empty"
+        activity = [intent.stat().st_mtime]
+    return "running" if (time.time() - max(activity)) < LIVE_WINDOW_S else "interrupted"
+
+
+def _latest_mtime(run_dir: Path) -> float:
+    """run 目录内活动时间（metrics / job 取新；缺省目录 mtime）。"""
+    mtimes = [p.stat().st_mtime for p in
+              (run_dir / "metrics.jsonl", run_dir / "job.json") if p.is_file()]
+    return max(mtimes) if mtimes else run_dir.stat().st_mtime
+
+
 def summarize_run(run_dir: Path) -> dict:
-    """摘要：最后一步 / 最后评估 / 累计耗时 / 是否进行中。"""
+    """摘要：状态分类 / 最后一步 / 最后评估 / 累计耗时。"""
     metrics = read_metrics(run_dir)
     steps = [m for m in metrics if m.get("event") == "step"]
     evals = [m for m in metrics if m.get("event") == "eval"]
     samples = [m for m in metrics if m.get("event") == "sample"]
     last_step = steps[-1] if steps else {}
     last_eval = evals[-1] if evals else {}
-    metrics_path = run_dir / "metrics.jsonl"
-    mtime = metrics_path.stat().st_mtime if metrics_path.is_file() else run_dir.stat().st_mtime
     return {
         "name": run_dir.name,
-        "mtime": mtime,
+        "mtime": _latest_mtime(run_dir),
+        "status": classify_status(run_dir, metrics),
         "steps": last_step.get("step"),
         "loss": last_step.get("loss"),
         "bpb": last_eval.get("val_bpb"),
         "train_time_s": round(sum(float(s.get("dt_s") or 0.0) for s in steps), 1),
         "n_steps": len(steps),
         "n_samples": len(samples),
-        "live": (time.time() - mtime) < 30.0,
     }
 
 
@@ -134,13 +183,88 @@ def read_sample_text(run_dir: Path, fname: str) -> str | None:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def read_log_tail(run_dir: Path, tail: int = LOG_TAIL_LINES) -> dict:
+    """读取 stdout.log / launch.log 的尾部文本。"""
+    out: dict[str, str] = {}
+    for key, fname in (("stdout", "stdout.log"), ("launch", "launch.log")):
+        path = run_dir / fname
+        if path.is_file():
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            out[key] = "\n".join(lines[-tail:])
+        else:
+            out[key] = ""
+    return out
+
+
+# ---------------------------------------------------------------------------
+# GPU 状态
+# ---------------------------------------------------------------------------
+
+_GPU_CACHE: dict = {"t": 0.0, "data": None}
+GPU_CACHE_TTL_S = 3.0
+
+
+def read_gpu_status() -> dict:
+    """nvidia-smi 查询 GPU 状态（3 秒进程内缓存；不可用时返回 available=False）。"""
+    now = time.time()
+    cached = _GPU_CACHE["data"]
+    if cached is not None and now - _GPU_CACHE["t"] < GPU_CACHE_TTL_S:
+        return cached
+    data: dict = {"available": False, "gpus": []}
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3)
+        if proc.returncode == 0:
+            gpus = []
+            for line in proc.stdout.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) == 5:
+                    gpus.append({
+                        "name": parts[0],
+                        "util": int(parts[1]),
+                        "mem_used": int(parts[2]),
+                        "mem_total": int(parts[3]),
+                        "temp": int(parts[4]),
+                    })
+            data = {"available": bool(gpus), "gpus": gpus}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        data = {"available": False, "gpus": []}
+    _GPU_CACHE["t"] = now
+    _GPU_CACHE["data"] = data
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 配置库（configs/）
+# ---------------------------------------------------------------------------
+
+def resolve_config_path(configs_dir: Path, name: str) -> Path | None:
+    """把配置名解析为 configs_dir 内的 <name>.json；非法名返回 None。"""
+    if not name or name in (".", ".."):
+        return None
+    if any(c in name for c in '\\/:*?"<>|'):
+        return None
+    return configs_dir / f"{name}.json"
+
+
+def list_configs(configs_dir: Path) -> list[dict]:
+    if not configs_dir.is_dir():
+        return []
+    return [{"name": p.stem, "mtime": p.stat().st_mtime}
+            for p in sorted(configs_dir.glob("*.json"))]
+
+
 # ---------------------------------------------------------------------------
 # HTTP 层
 # ---------------------------------------------------------------------------
 
 class DashboardHandler(BaseHTTPRequestHandler):
     runs_dir: Path        # 由 serve() 注入
-    server_version = "ModelTrainingDashboard/0.3"
+    configs_dir: Path     # 由 serve() 注入
+    server_version = "ModelTrainingConsole/0.5"
 
     # ---- 工具 ----
 
@@ -166,19 +290,66 @@ class DashboardHandler(BaseHTTPRequestHandler):
         ctype = CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
         self._send_bytes(path.read_bytes(), 200, ctype)
 
-    # ---- 路由 ----
+    def _read_body_json(self) -> tuple[dict | None, bool]:
+        """读取并解析请求体；返回（对象或 None, 是否提供了请求体）。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None, True
+        if length <= 0:
+            return None, False
+        if length > MAX_BODY_BYTES:
+            return None, True
+        raw = self.rfile.read(length)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, True
+        return (obj if isinstance(obj, dict) else None), True
+
+    # ---- HTTP 方法 ----
 
     def do_GET(self) -> None:  # noqa: N802（BaseHTTPRequestHandler 约定命名）
         path = unquote(self.path.split("?", 1)[0])
         try:
-            if path == "/":
-                self._send_file(WEBUI_DIR / "index.html")
-            elif path.startswith("/api/"):
-                self._route_api(path)
-            else:
-                self._serve_static(path)
+            self._route("GET", path, None, False)
         except Exception as exc:  # 服务端兜底：不让异常打断连接
             self._send_json({"error": str(exc)}, 500)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = unquote(self.path.split("?", 1)[0])
+        body, present = self._read_body_json()
+        try:
+            self._route("POST", path, body, present)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, 500)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        path = unquote(self.path.split("?", 1)[0])
+        body, present = self._read_body_json()
+        try:
+            self._route("PUT", path, body, present)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, 500)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        path = unquote(self.path.split("?", 1)[0])
+        try:
+            self._route("DELETE", path, None, False)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, 500)
+
+    # ---- 路由 ----
+
+    def _route(self, method: str, path: str, body: dict | None,
+               body_present: bool) -> None:
+        if method == "GET" and path == "/":
+            return self._send_file(WEBUI_DIR / "index.html")
+        if path.startswith("/api/"):
+            return self._route_api(method, path, body, body_present)
+        if method == "GET":
+            return self._serve_static(path)
+        self._send_json({"error": "not found"}, 404)
 
     def _serve_static(self, path: str) -> None:
         rel = path.lstrip("/")
@@ -189,29 +360,165 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "forbidden"}, 403)
         self._send_file(target)
 
-    def _route_api(self, path: str) -> None:
+    def _route_api(self, method: str, path: str, body: dict | None,
+                   body_present: bool) -> None:
         parts = [p for p in path.split("/") if p]        # ["api", ...]
-        if parts == ["api", "runs"]:
-            return self._send_json(list_runs(self.runs_dir))
-        if len(parts) >= 3 and parts[1] == "run":
-            run_dir = resolve_run_dir(self.runs_dir, parts[2])
-            if run_dir is None:
-                return self._send_json({"error": "no such run"}, 404)
-            sub = parts[3] if len(parts) > 3 else ""
-            if sub == "metrics":
-                return self._send_json(read_metrics(run_dir))
-            if sub == "config":
-                return self._send_json(_read_json(run_dir / "config.json") or {})
-            if sub == "env":
-                return self._send_json(_read_json(run_dir / "env.json") or {})
-            if sub == "samples":
-                if len(parts) >= 5:
-                    text = read_sample_text(run_dir, parts[4])
-                    if text is None:
-                        return self._send_json({"error": "no such sample"}, 404)
-                    return self._send_text(text)
-                return self._send_json(list_samples(run_dir))
+        if method == "GET":
+            if parts == ["api", "runs"]:
+                return self._send_json(list_runs(self.runs_dir))
+            if parts == ["api", "gpu"]:
+                return self._send_json(read_gpu_status())
+            if parts == ["api", "configs"]:
+                return self._send_json(list_configs(self.configs_dir))
+            if len(parts) == 3 and parts[1] == "configs":
+                return self._get_config(parts[2])
+            if len(parts) >= 3 and parts[1] == "run":
+                return self._get_run(parts[2], parts[3:])
+        elif method == "POST":
+            if parts == ["api", "jobs"]:
+                return self._post_jobs(body)
+            if parts == ["api", "configs", "derive"]:
+                return self._post_derive(body)
+            if len(parts) == 4 and parts[1] == "run" and parts[3] == "stop":
+                return self._post_stop(parts[2], body, body_present)
+            if len(parts) == 4 and parts[1] == "run" and parts[3] == "rerun":
+                return self._post_rerun(parts[2])
+        elif method == "PUT":
+            if len(parts) == 3 and parts[1] == "configs":
+                return self._put_config(parts[2], body)
+        elif method == "DELETE":
+            if len(parts) == 3 and parts[1] == "run":
+                return self._delete_run(parts[2])
         self._send_json({"error": "not found"}, 404)
+
+    # ---- GET 子路由 ----
+
+    def _get_config(self, name: str) -> None:
+        path = resolve_config_path(self.configs_dir, name)
+        if path is None or not path.is_file():
+            return self._send_json({"error": "no such config"}, 404)
+        obj = _read_json(path)
+        if obj is None:
+            return self._send_json({"error": "配置文件不是合法 JSON"}, 400)
+        self._send_json(obj)
+
+    def _get_run(self, name: str, subs: list[str]) -> None:
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        sub = subs[0] if subs else ""
+        if sub == "metrics":
+            return self._send_json(read_metrics(run_dir))
+        if sub == "config":
+            return self._send_json(_read_json(run_dir / "config.json") or {})
+        if sub == "env":
+            return self._send_json(_read_json(run_dir / "env.json") or {})
+        if sub == "intent":
+            return self._send_json(_read_json(run_dir / "intent.json") or {})
+        if sub == "log":
+            return self._send_json(read_log_tail(run_dir))
+        if sub == "samples":
+            if len(subs) >= 2:
+                text = read_sample_text(run_dir, subs[1])
+                if text is None:
+                    return self._send_json({"error": "no such sample"}, 404)
+                return self._send_text(text)
+            return self._send_json(list_samples(run_dir))
+        self._send_json({"error": "not found"}, 404)
+
+    # ---- 控制子路由 ----
+
+    def _post_jobs(self, body: dict | None) -> None:
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        try:
+            if "intent" in body:
+                intent = body["intent"]
+                if not isinstance(intent, dict):
+                    return self._send_json({"error": "intent 必须是 JSON 对象"}, 400)
+            elif "config" in body:
+                path = resolve_config_path(self.configs_dir, str(body["config"]))
+                if path is None or not path.is_file():
+                    return self._send_json({"error": "配置不存在"}, 404)
+                intent = _read_json(path)
+                if intent is None:
+                    return self._send_json({"error": "配置文件不是合法 JSON"}, 400)
+            else:
+                return self._send_json({"error": "需要 config 或 intent 字段"}, 400)
+            try:
+                run_dir = jobs.start_training(
+                    intent, runs_dir=self.runs_dir,
+                    device=str(body.get("device", "auto")),
+                    max_steps=body.get("max_steps"))
+            except ConfigError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            return self._send_json({"run": run_dir.name}, 201)
+        except OSError as exc:
+            return self._send_json({"error": f"启动失败：{exc}"}, 500)
+
+    def _post_stop(self, name: str, body: dict | None, body_present: bool) -> None:
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        if body_present and body is None:
+            return self._send_json({"error": "请求体必须是合法 JSON 对象"}, 400)
+        if body and body.get("force"):
+            result = jobs.force_kill(run_dir)
+            if not result.get("ok"):
+                return self._send_json({"ok": False, "error": result.get("error")}, 409)
+            return self._send_json({"ok": True, "mode": "force"})
+        jobs.request_stop(run_dir)
+        return self._send_json({"ok": True, "mode": "graceful"})
+
+    def _post_rerun(self, name: str) -> None:
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        intent = _read_json(run_dir / "intent.json")
+        if intent is None:
+            return self._send_json({"error": "该 run 没有 intent.json（无法重跑）"}, 400)
+        try:
+            new_dir = jobs.start_training(intent, runs_dir=self.runs_dir)
+        except ConfigError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json({"run": new_dir.name}, 201)
+
+    def _post_derive(self, body: dict | None) -> None:
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        try:
+            cfg = derive(body)
+        except ConfigError as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, 400)
+        return self._send_json({"ok": True, "derived": config_to_dict(cfg)})
+
+    def _put_config(self, name: str, body: dict | None) -> None:
+        path = resolve_config_path(self.configs_dir, name)
+        if path is None:
+            return self._send_json({"error": "非法的配置名"}, 400)
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象（意图本体）"}, 400)
+        try:
+            derive(body)
+        except ConfigError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        self.configs_dir.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8")
+        return self._send_json({"ok": True, "name": name})
+
+    def _delete_run(self, name: str) -> None:
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        if classify_status(run_dir, read_metrics(run_dir)) == "running":
+            return self._send_json({"error": "运行中的 run 不能删除（请先停止）"}, 409)
+        shutil.rmtree(run_dir)
+        return self._send_json({"ok": True})
 
     # ---- 日志（精简） ----
 
@@ -223,25 +530,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
 # 启动
 # ---------------------------------------------------------------------------
 
-def serve(runs_dir: Path, port: int = 8901) -> None:
-    DashboardHandler.runs_dir = runs_dir
+def _port_in_use(port: int) -> bool:
+    """探测端口是否已被监听（Windows 下双实例可同时绑定同一端口，需主动防呆）。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
+    if _port_in_use(port):
+        raise SystemExit(f"端口 {port} 已被占用（控制台可能已在运行）；如需另起请换 --port")
+    DashboardHandler.runs_dir = Path(runs_dir)
+    DashboardHandler.configs_dir = Path(configs_dir)
     httpd = ThreadingHTTPServer(("127.0.0.1", port), DashboardHandler)
     httpd.daemon_threads = True
-    print(f"dashboard: http://127.0.0.1:{port}  (runs: {runs_dir})")
+    print(f"控制台: http://127.0.0.1:{port}  (runs: {runs_dir} / configs: {configs_dir})")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\ndashboard: 停止")
+        print("\n控制台: 停止")
     finally:
         httpd.server_close()
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(description="训练监控面板")
+    parser = argparse.ArgumentParser(description="训练控制台")
     parser.add_argument("--runs-dir", default=str(PROJECT_ROOT / "runs"))
+    parser.add_argument("--configs-dir", default=str(PROJECT_ROOT / "configs"))
     parser.add_argument("--port", type=int, default=8901)
     args = parser.parse_args(argv)
-    serve(Path(args.runs_dir), args.port)
+    serve(Path(args.runs_dir), Path(args.configs_dir), args.port)
 
 
 if __name__ == "__main__":

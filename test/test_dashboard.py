@@ -1,8 +1,10 @@
-"""dashboard 模块测试：数据读取、路径安全、HTTP 冒烟。"""
+"""dashboard 模块测试：状态分类、数据读取、路径安全、HTTP 冒烟（读取 + 控制）。"""
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -10,12 +12,20 @@ from pathlib import Path
 
 import pytest
 
-from src.dashboard import (DashboardHandler, list_runs, list_samples,
-                           read_metrics, read_sample_text, resolve_run_dir,
-                           summarize_run)
+import src.jobs as jobs_mod
+from src.dashboard import (DashboardHandler, classify_status, list_configs,
+                           list_runs, list_samples, read_gpu_status, read_log_tail,
+                           read_metrics, read_sample_text, resolve_config_path,
+                           resolve_run_dir, summarize_run)
 
 
-def _make_run(root: Path, name: str, steps: int = 5) -> Path:
+# ---------------------------------------------------------------------------
+# 测试数据制造
+# ---------------------------------------------------------------------------
+
+def _make_run(root: Path, name: str, steps: int = 5, exit_reason: str | None = None,
+              age_s: float | None = None) -> Path:
+    """造一个 run 目录：step/eval/坏行；可选 exit 终态事件与老化 mtime。"""
     d = root / name
     (d / "samples").mkdir(parents=True)
     lines = []
@@ -24,13 +34,45 @@ def _make_run(root: Path, name: str, steps: int = 5) -> Path:
                                  "loss": 5.0 - i * 0.1, "lr": 0.003,
                                  "tok_per_sec": 100.0, "dt_s": 1.0}))
     lines.append(json.dumps({"event": "eval", "step": steps, "val_bpb": 2.5}))
+    if exit_reason:
+        lines.append(json.dumps({"event": "exit", "reason": exit_reason}))
     lines.append("坏行{{{ not json")
     (d / "metrics.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (d / "config.json").write_text(json.dumps({"name": name}), encoding="utf-8")
     (d / "env.json").write_text(json.dumps({"device": "cpu"}), encoding="utf-8")
     (d / "samples" / "step_000005.txt").write_text("hello", encoding="utf-8")
+    (d / "job.json").write_text(
+        json.dumps({"pid": 99999999, "started_at": time.time()}), encoding="utf-8")
+    if age_s is not None:
+        stamp = time.time() - age_s
+        for f in ("metrics.jsonl", "job.json"):
+            os.utime(d / f, (stamp, stamp))
     return d
 
+
+def _status(d: Path) -> str:
+    return classify_status(d, read_metrics(d))
+
+
+def _valid_intent(name="t"):
+    return {
+        "name": name,
+        "model": {"depth": 2, "sequence_len": 32, "aspect_ratio": 64,
+                  "head_dim": 64, "n_kv_heads": None},
+        "data": {"kind": "byte", "corpus": "assets/toy-corpus.txt", "val_fraction": 0.1},
+        "train": {"total_tokens": 512, "batch_tokens": 128, "micro_batch_size": 2,
+                  "lr": 0.003, "warmup_steps": 1, "warmdown_ratio": 0.5,
+                  "final_lr_frac": 0.5, "grad_clip": 1.0, "weight_decay": 0.0,
+                  "log_every": 1, "seed": 0},
+        "eval": {"eval_every": 2, "eval_batches": 1, "sample_every": -1,
+                 "sample_prompts": ["hi"]},
+        "checkpoint": {"save_every": -1},
+    }
+
+
+# ---------------------------------------------------------------------------
+# 纯函数
+# ---------------------------------------------------------------------------
 
 def test_read_metrics_tolerates_bad_lines(tmp_path):
     d = _make_run(tmp_path, "a-run")
@@ -40,26 +82,31 @@ def test_read_metrics_tolerates_bad_lines(tmp_path):
     assert metrics[-1]["event"] == "eval"
 
 
+def test_classify_status(tmp_path):
+    assert _status(_make_run(tmp_path, "done-r", exit_reason="done")) == "done"
+    assert _status(_make_run(tmp_path, "stop-r", exit_reason="stopped")) == "stopped"
+    assert _status(_make_run(tmp_path, "err-r", exit_reason="error")) == "error"
+    assert _status(_make_run(tmp_path, "run-r")) == "running"           # 新鲜心跳
+    assert _status(_make_run(tmp_path, "old-r", age_s=3600)) == "interrupted"
+    empty = tmp_path / "empty-r"
+    empty.mkdir()
+    assert _status(empty) == "empty"
+
+
 def test_summarize_run(tmp_path):
-    d = _make_run(tmp_path, "a-run", steps=5)
+    d = _make_run(tmp_path, "a-run", steps=5, exit_reason="done")
     s = summarize_run(d)
     assert s["name"] == "a-run"
+    assert s["status"] == "done"
     assert s["steps"] == 5
     assert s["loss"] == pytest.approx(4.6)
     assert s["bpb"] == 2.5
     assert s["train_time_s"] == pytest.approx(5.0)
-    assert s["live"] is True             # 刚创建 → 视为进行中
-    import os
-    os.utime(d / "metrics.jsonl", (1000, 1000))
-    assert summarize_run(d)["live"] is False
 
 
 def test_list_runs_sorted_by_mtime(tmp_path):
-    import os
-    a = _make_run(tmp_path, "old-run")
-    b = _make_run(tmp_path, "new-run")
-    os.utime(a / "metrics.jsonl", (1000, 1000))
-    os.utime(b / "metrics.jsonl", (2000, 2000))
+    _make_run(tmp_path, "old-run", age_s=3600)
+    _make_run(tmp_path, "new-run", age_s=10)
     runs = list_runs(tmp_path)
     assert [r["name"] for r in runs] == ["new-run", "old-run"]
 
@@ -73,44 +120,200 @@ def test_resolve_run_dir_security(tmp_path):
     assert resolve_run_dir(tmp_path, "not-exist") is None
 
 
-def test_samples_access(tmp_path):
+def test_samples_and_log(tmp_path):
     d = _make_run(tmp_path, "a-run")
     assert list_samples(d) == ["step_000005.txt"]
     assert read_sample_text(d, "step_000005.txt") == "hello"
     assert read_sample_text(d, "../config.json") is None
-    assert read_sample_text(d, "not-exist.txt") is None
+
+    (d / "stdout.log").write_text("\n".join(f"L{i}" for i in range(500)), encoding="utf-8")
+    (d / "launch.log").write_text("launch line", encoding="utf-8")
+    tail = read_log_tail(d)
+    assert len(tail["stdout"].splitlines()) == 400     # LOG_TAIL_LINES
+    assert tail["stdout"].splitlines()[-1] == "L499"
+    assert tail["launch"] == "launch line"
 
 
-def test_http_smoke(tmp_path):
+def test_configs_helpers(tmp_path):
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "a.json").write_text("{}", encoding="utf-8")
+    assert [c["name"] for c in list_configs(configs)] == ["a"]
+    assert resolve_config_path(configs, "a") == configs / "a.json"
+    assert resolve_config_path(configs, "a/b") is None
+    assert resolve_config_path(configs, "..") is None
+    assert resolve_config_path(configs, "a:b") is None
+
+
+def test_gpu_status_shape():
+    s = read_gpu_status()
+    assert isinstance(s, dict)
+    assert "available" in s and "gpus" in s
+
+
+# ---------------------------------------------------------------------------
+# HTTP（读取 + 控制）
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def server(tmp_path):
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
-    _make_run(runs_dir, "a-run")
-
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir()
+    _make_run(runs_dir, "a-run", exit_reason="done")
+    (configs_dir / "smoke.json").write_text(json.dumps(_valid_intent("smoke")),
+                                             encoding="utf-8")
     DashboardHandler.runs_dir = runs_dir
+    DashboardHandler.configs_dir = configs_dir
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
     httpd.daemon_threads = True
     port = httpd.server_address[1]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
-        runs = json.loads(urllib.request.urlopen(base + "/api/runs", timeout=5).read())
-        assert runs[0]["name"] == "a-run"
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    yield {"base": f"http://127.0.0.1:{port}", "runs_dir": runs_dir,
+           "configs_dir": configs_dir}
+    httpd.shutdown()
+    httpd.server_close()
+    t.join(timeout=5)
 
-        metrics = json.loads(urllib.request.urlopen(base + "/api/run/a-run/metrics", timeout=5).read())
-        assert len(metrics) == 6
 
-        text = urllib.request.urlopen(
-            base + "/api/run/a-run/samples/step_000005.txt", timeout=5).read().decode("utf-8")
-        assert text == "hello"
+def _request(method, url, body=None):
+    data = None
+    headers = {}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    return urllib.request.urlopen(req, timeout=5)
 
-        page = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8")
-        assert "<!DOCTYPE html>" in page
 
-        with pytest.raises(urllib.error.HTTPError) as err:
-            urllib.request.urlopen(base + "/api/run/not-exist/metrics", timeout=5)
-        assert err.value.code == 404
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
+def test_http_read_endpoints(server):
+    base = server["base"]
+    runs = json.loads(_request("GET", base + "/api/runs").read())
+    assert runs[0]["name"] == "a-run"
+    assert runs[0]["status"] == "done"
+
+    metrics = json.loads(_request("GET", base + "/api/run/a-run/metrics").read())
+    assert len(metrics) == 7            # 5 step + eval + exit
+
+    text = _request("GET", base + "/api/run/a-run/samples/step_000005.txt").read().decode("utf-8")
+    assert text == "hello"
+
+    log = json.loads(_request("GET", base + "/api/run/a-run/log").read())
+    assert "stdout" in log and "launch" in log
+
+    intent = json.loads(_request("GET", base + "/api/run/a-run/intent").read())
+    assert intent == {}                 # 未写 intent.json → 空对象
+
+    gpu = json.loads(_request("GET", base + "/api/gpu").read())
+    assert "available" in gpu
+
+    page = _request("GET", base + "/").read().decode("utf-8")
+    assert "<!DOCTYPE html>" in page
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/run/not-exist/metrics")
+    assert err.value.code == 404
+
+
+def test_http_configs(server):
+    base = server["base"]
+    configs = json.loads(_request("GET", base + "/api/configs").read())
+    assert [c["name"] for c in configs] == ["smoke"]
+
+    obj = json.loads(_request("GET", base + "/api/configs/smoke").read())
+    assert obj["name"] == "smoke"
+
+    res = json.loads(_request("POST", base + "/api/configs/derive", _valid_intent()).read())
+    assert res["ok"] is True
+    assert res["derived"]["model"]["n_embd"] == 128       # depth 2 × aspect 64
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/configs/derive", {"name": "x"})
+    assert err.value.code == 400
+
+    new_intent = _valid_intent("new-one")
+    res = json.loads(_request("PUT", base + "/api/configs/new-one", new_intent).read())
+    assert res["ok"] is True
+    saved = json.loads((server["configs_dir"] / "new-one.json").read_text(encoding="utf-8"))
+    assert saved["name"] == "new-one"
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("PUT", base + "/api/configs/bad:name", new_intent)
+    assert err.value.code == 400
+
+
+def test_http_jobs_start(server, monkeypatch):
+    base = server["base"]
+    calls = []
+
+    def fake_start(intent, **kw):
+        calls.append({"intent": intent, **kw})
+        d = server["runs_dir"] / "fake-run"
+        d.mkdir(exist_ok=True)
+        return d
+
+    monkeypatch.setattr(jobs_mod, "start_training", fake_start)
+
+    res = json.loads(_request("POST", base + "/api/jobs",
+                              {"intent": _valid_intent("t"), "device": "cpu",
+                               "max_steps": 3}).read())
+    assert res["run"] == "fake-run"
+    assert calls[-1]["device"] == "cpu" and calls[-1]["max_steps"] == 3
+
+    res = json.loads(_request("POST", base + "/api/jobs", {"config": "smoke"}).read())
+    assert res["run"] == "fake-run"
+    assert calls[-1]["intent"]["name"] == "smoke"
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/jobs", {"config": "nope"})
+    assert err.value.code == 404
+
+
+def test_http_jobs_bad_intent(server):
+    # 真 start_training：derive 阶段失败（校验在最前，不会启动进程）
+    base = server["base"]
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/jobs", {"intent": {"name": "x"}})
+    assert err.value.code == 400
+
+
+def test_http_stop_and_force(server):
+    base = server["base"]
+    _make_run(server["runs_dir"], "live-run")             # 新鲜 → running
+
+    res = json.loads(_request("POST", base + "/api/run/live-run/stop").read())
+    assert res["ok"] is True and res["mode"] == "graceful"
+    assert (server["runs_dir"] / "live-run" / "stop.flag").is_file()
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/live-run/stop", {"force": True})
+    assert err.value.code == 409                        # pid 不存在 → 拒绝
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/not-exist/stop")
+    assert err.value.code == 404
+
+
+def test_http_rerun_requires_intent(server):
+    base = server["base"]
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/a-run/rerun")
+    assert err.value.code == 400                        # 无 intent.json
+
+
+def test_http_delete(server):
+    base = server["base"]
+    _make_run(server["runs_dir"], "live-run")
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("DELETE", base + "/api/run/live-run")
+    assert err.value.code == 409                        # 运行中拒绝
+
+    res = json.loads(_request("DELETE", base + "/api/run/a-run").read())
+    assert res["ok"] is True
+    assert not (server["runs_dir"] / "a-run").exists()
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("DELETE", base + "/api/run/a-run")
+    assert err.value.code == 404

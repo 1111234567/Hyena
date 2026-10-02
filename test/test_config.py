@@ -95,3 +95,22 @@ def test_load_from_file(tmp_path):
 def test_load_missing_file(tmp_path):
     with pytest.raises(ConfigError, match="不存在"):
         load_config(tmp_path / "nope.json")
+
+
+def test_int_accepted_for_float():
+    """JSON 的 1 与 1.0 不可区分：float 字段接受 int 并转为 float。"""
+    intent = _intent()
+    intent["train"]["grad_clip"] = 1
+    intent["train"]["weight_decay"] = 0
+    cfg = derive(intent)
+    assert cfg.train.grad_clip == 1.0
+    assert isinstance(cfg.train.grad_clip, float)
+    assert cfg.train.weight_decay == 0.0
+    assert isinstance(cfg.train.weight_decay, float)
+
+
+def test_bool_not_accepted_for_float():
+    intent = _intent()
+    intent["train"]["grad_clip"] = True
+    with pytest.raises(ConfigError, match="grad_clip"):
+        derive(intent)
