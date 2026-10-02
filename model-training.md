@@ -21,8 +21,94 @@
 
 ## 设计
 
-（待填——模型架构 / 训练循环 / 数据管线 / 配置系统）
+### 总体架构
+
+项目分两层：**模型层**（实验对象）与**基座层**（其余一切）。
+
+模型层由 `src/model.py` 承载，装的是被反复实验的架构本身——结构定义、前向（loss 计算）、采样。基座层承载其余全部——配置、数据、训练、评估、检查点、运行记录——并保证一条纪律：**新增一个架构实验，只动模型文件，基座文件不动**。
+
+分界判断原则：某个组件会不会随架构实验而改变？会，归模型侧；不该，归基座侧。基座对模型的使用完全通过下文的「模型契约」，不依赖任何其他假设。
+
+### 一次训练的装配流程
+
+```
+python -m src.train --config configs/<实验>.json
+  1. config      载入意图配置 → 推导完整配置 → 校验（不合法立即报错）
+  2. common      设备探测 / 计算精度 / 随机种子
+  3. experiment  建 run 目录；写入配置快照 + 环境信息
+  4. dataset     语料读取 → 分词 → 离线分片（带缓存）
+  5. dataloader  打包 → 批次流（携带恢复状态）
+  6. model       build_model(config)   （唯一来自模型侧的调用）
+  7. optim       参数分组 → 优化器与学习率调度
+  8. train 循环  步进 / 周期评估 / 检查点 / 采样 / 指标记录
+  9. 收尾        最终检查点 + 摘要
+```
+
+### 模块清单
+
+| 模块 | 职责 | 关键接口 |
+|---|---|---|
+| `src/config.py` | 配置三层：意图 → 推导 → 快照；校验 | `load_config(path)` |
+| `src/common.py` | 设备探测、计算精度开关、随机种子、计时 | `COMPUTE_DTYPE` / `seed_all()` |
+| `src/experiment.py` | run 目录、指标记录（jsonl）、摘要 | `RunLogger.create()` |
+| `src/tokenizer.py` | 分词器（一期 byte 级；自写 BPE 后续接入） | `encode` / `decode` / `token_bytes` |
+| `src/dataset.py` | 语料 → 分词 → uint16 分片（离线管线） | `prepare_corpus()` |
+| `src/dataloader.py` | 打包（BOS 对齐 best-fit）→ 批次流 | `TokenStream.next_batch()` |
+| `src/model.py` | 基线 GPT（实验对象） | `build_model(config)` |
+| `src/optim.py` | 参数分组、优化器与学习率调度装配 | `build_optimizer()` |
+| `src/checkpoint.py` | 原子保存 / 加载（含数据位置与随机状态） | `save()` / `load()` |
+| `src/evaluate.py` | 验证集 bpb 计算、采样输出 | `evaluate_bpb()` |
+| `src/train.py` | 训练循环与命令行入口 | `python -m src.train` |
+| `src/sample.py` | 从检查点采样（薄入口） | `python -m src.sample` |
+
+### 模型契约
+
+基座与模型之间的全部界面只有四条约定：
+
+```python
+# 模型模块（src/model.py）只需满足四条：
+① build_model(config) -> nn.Module          # 构造期完成参数初始化
+② forward(idx, targets=None) -> (logits, loss)
+   # idx 为 [B, T] int64；targets 存在时 loss 为 fp32 标量（均值），否则为 None
+③ generate(idx, max_new_tokens, temperature=1.0, top_k=None) -> [B, T+new]
+④ 对外始终表现为 fp32 参数（供优化器直接使用）；
+   计算精度转换在模型内部完成（全局开关 COMPUTE_DTYPE，默认 bf16）
+```
+
+基座对模型的承诺：批次张量已就位（dtype 与 device 正确）；优化器、学习率调度、梯度累积、裁剪、检查点、评估全部由基座处理，模型不感知。
+
+参数分组不需要模型实现：基座按形状与名称自动分桶（二维权重归矩阵组；名称含 `embed` 或 `lm_head` 归嵌入组；其余归标量组）。特殊结构出现时在 `src/optim.py` 增加约定，仍不碰模型。
+
+### 关键机制
+
+**配置三层与零兜底。** 意图层只写实验要动的量（depth、序列长度、token 预算、数据源、输出名）；推导层从意图算出完整配置（例如由 depth 换算宽度与头数；学习率、批大小与训练时长的幂律推导待标定后接入）；快照层把生效配置原样写入 run 目录。校验失败立即报错并指出字段路径，绝不静默兜底。
+
+**精度。** 权重统一以 fp32 存储，前向内部转换到 bf16 计算（不用 autocast，让「什么在什么精度下运行」完全可见）；损失在 fp32 下计算。fp16 与嵌入表省内存存放留待后续。
+
+**数据管线。** 离线分词一次、训练多次复用：分片以 uint16 `.npy` 落盘，目录名包含分词器指纹，避免不同分词器的数据混用。验证集按文档边界在语料尾部划出。打包采用 BOS 对齐的 best-fit 算法（每行从文档开头起，放不下时截断填充，行利用率 100%）。恢复粒度到样本组，允许整组重放、不重不漏。
+
+**优化与调度。** 三组参数（矩阵 / 嵌入 / 标量）各自独立学习率，由基座自动分桶。一期使用 AdamW；Muon 作为后续实验项接入。学习率调度为线性预热 → 峰值 → 线性衰减。
+
+**训练循环。** 微批次前向 → 反向传播 → 梯度累积 →（裁剪）→ 优化步 →（按步设定学习率）→ 记录。周期动作按步触发：验证评估、检查点、采样。中断时保存后退出。
+
+**评估。** 主指标为 bpb（bits per byte），按预测 token 的 UTF-8 字节数精确加权计算，固定评估集，跨分词器与跨配置可比。采样使用固定提示集合，产出存入 run 目录供检查。
+
+**实验记录。** 一次实验 = 一份配置文件 + 一个 run 目录。目录内含：生效配置快照、环境信息、逐步指标（jsonl）、标准输出日志、检查点、样本。
+
+### 测试
+
+| 文件 | 覆盖点 |
+|---|---|
+| `test/test_config.py` | 推导换算、非法配置必须报错 |
+| `test/test_tokenizer.py` | 编解码往返、特殊 token、字节表 |
+| `test/test_dataloader.py` | 打包性质（每行 BOS 开头、零填充、利用率）、恢复状态 |
+| `test/test_model.py` | 前向形状、loss 有限、参数量、采样形状 |
+| `test/test_train_smoke.py` | 单批过拟合（loss 显著下降）、同种子可复现 |
+| `test/test_evaluate.py` | bpb 与手算对照 |
 
 ## 现状
 
-（待填）
+- **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；checkpoint / sample 入口与 bpb 对照测试属期 3。
+- **验证**：pytest 全绿（28 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）。
+- **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
+- **命令**：见 `README.md`。

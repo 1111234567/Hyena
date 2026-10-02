@@ -13,6 +13,7 @@ __pycache__/
 
 # 运行时数据与产物
 data/
+runs/
 checkpoints/
 wandb/
 logs/

@@ -1,0 +1,97 @@
+"""config 模块测试：推导换算与非法配置报错。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from src.config import ConfigError, derive, load_config
+
+
+def _intent() -> dict:
+    return {
+        "name": "t",
+        "model": {"depth": 4, "sequence_len": 512, "aspect_ratio": 64,
+                  "head_dim": 128, "n_kv_heads": None},
+        "data": {"kind": "byte", "corpus": "x.txt", "val_fraction": 0.02},
+        "train": {"total_tokens": 65536, "batch_tokens": 8192, "micro_batch_size": 4,
+                  "lr": 0.003, "warmup_steps": 2, "warmdown_ratio": 0.5,
+                  "final_lr_frac": 0.05, "grad_clip": 1.0, "weight_decay": 0.1,
+                  "log_every": 2, "seed": 0},
+        "eval": {"eval_every": 5, "eval_batches": 2, "sample_every": 10,
+                 "sample_prompts": ["a"]},
+        "checkpoint": {"save_every": -1},
+    }
+
+
+def test_derive_basic():
+    cfg = derive(_intent())
+    assert cfg.model.n_embd == 256
+    assert cfg.model.n_head == 2
+    assert cfg.model.n_head_kv == 2
+    assert cfg.train.num_steps == 8
+    assert cfg.train.rows_per_batch == 16
+    assert cfg.train.grad_accum_steps == 4
+
+
+def test_derive_gqa():
+    intent = _intent()
+    intent["model"]["depth"] = 8       # n_embd=512，n_head=4
+    intent["model"]["n_kv_heads"] = 2
+    cfg = derive(intent)
+    assert cfg.model.n_head == 4
+    assert cfg.model.n_head_kv == 2
+
+
+def test_missing_field():
+    intent = _intent()
+    del intent["train"]["lr"]
+    with pytest.raises(ConfigError, match="lr"):
+        derive(intent)
+
+
+def test_unknown_field():
+    intent = _intent()
+    intent["model"]["widht"] = 512
+    with pytest.raises(ConfigError, match="未知字段"):
+        derive(intent)
+
+
+def test_bad_type():
+    intent = _intent()
+    intent["train"]["micro_batch_size"] = "4"
+    with pytest.raises(ConfigError, match="micro_batch_size"):
+        derive(intent)
+
+
+def test_bool_is_not_int():
+    intent = _intent()
+    intent["model"]["depth"] = True
+    with pytest.raises(ConfigError, match="depth"):
+        derive(intent)
+
+
+def test_bad_divisibility():
+    intent = _intent()
+    intent["train"]["batch_tokens"] = 8000   # 不能被 sequence_len(512) 整除
+    with pytest.raises(ConfigError, match="batch_tokens"):
+        derive(intent)
+
+
+def test_bad_kv_heads():
+    intent = _intent()
+    intent["model"]["n_kv_heads"] = 3        # n_head=2，超出范围
+    with pytest.raises(ConfigError, match="n_kv_heads"):
+        derive(intent)
+
+
+def test_load_from_file(tmp_path):
+    p = tmp_path / "cfg.json"
+    p.write_text(json.dumps(_intent(), ensure_ascii=False), encoding="utf-8")
+    cfg = load_config(p)
+    assert cfg.name == "t"
+
+
+def test_load_missing_file(tmp_path):
+    with pytest.raises(ConfigError, match="不存在"):
+        load_config(tmp_path / "nope.json")

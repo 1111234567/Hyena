@@ -1,0 +1,258 @@
+"""配置系统：意图 → 推导 → 快照。
+
+- 意图层：JSON 文件，只写实验要动的量（depth / 序列长度 / 语料 / 训练预算等）。
+- 推导层：由意图算出完整配置（宽度、头数、批结构、步数等）。
+- 快照层：生效的完整配置由 experiment 模块原样写进 run 目录。
+
+校验失败立即抛 ConfigError 并指明字段路径；不做任何静默兜底。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+
+class ConfigError(Exception):
+    """配置校验失败。"""
+
+
+# ---------------------------------------------------------------------------
+# 完整配置（推导产物）。
+# 类型为 int | None 的字段：n_kv_heads 的 None 表示与查询头数相同（标准多头
+# 注意力）；vocab_size 在装配期由分词器注入。
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ModelConfig:
+    depth: int
+    sequence_len: int
+    aspect_ratio: int
+    head_dim: int
+    n_kv_heads: int | None
+    vocab_size: int | None       # 装配期注入
+    n_embd: int                 # 推导：depth * aspect_ratio，向上对齐到 head_dim 的倍数
+    n_head: int                 # 推导：n_embd // head_dim
+    n_head_kv: int              # 推导：n_kv_heads 或 n_head
+
+
+@dataclass
+class DataConfig:
+    kind: str                   # 分词器种类："byte"（一期）；后续 "bpe"
+    corpus: str                 # 原始语料路径（相对项目根或绝对路径）
+    val_fraction: float         # 语料尾部划作验证集的比例
+
+
+@dataclass
+class TrainConfig:
+    total_tokens: int
+    batch_tokens: int           # 全局批大小（token 数）
+    micro_batch_size: int       # 单次前向的样本行数
+    lr: float
+    warmup_steps: int
+    warmdown_ratio: float
+    final_lr_frac: float
+    grad_clip: float
+    weight_decay: float         # 矩阵参数组的权重衰减
+    log_every: int
+    seed: int
+    # 推导
+    num_steps: int              # = total_tokens // batch_tokens
+    rows_per_batch: int         # = batch_tokens // sequence_len
+    grad_accum_steps: int       # = rows_per_batch // micro_batch_size
+
+
+@dataclass
+class EvalConfig:
+    eval_every: int
+    eval_batches: int
+    sample_every: int
+    sample_prompts: list[str]
+
+
+@dataclass
+class CheckpointConfig:
+    save_every: int             # -1 表示不周期性保存（仅结束时保存）
+
+
+@dataclass
+class Config:
+    name: str
+    model: ModelConfig
+    data: DataConfig
+    train: TrainConfig
+    eval: EvalConfig
+    checkpoint: CheckpointConfig
+
+
+def config_to_dict(cfg: Config) -> dict:
+    """转为可 JSON 序列化的字典（供 run 目录写配置快照）。"""
+    return asdict(cfg)
+
+
+# ---------------------------------------------------------------------------
+# 校验小工具（内部）
+# ---------------------------------------------------------------------------
+
+def _get(d: dict, key: str, typ: type, where: str):
+    if key not in d:
+        raise ConfigError(f"{where}: 缺少字段 {key}")
+    v = d[key]
+    ok = isinstance(v, typ) and not (typ is int and isinstance(v, bool))
+    if not ok:
+        raise ConfigError(
+            f"{where}: 字段 {key} 类型不正确（期望 {typ.__name__}，得到 {type(v).__name__}）"
+        )
+    return v
+
+
+def _get_int_or_none(d: dict, key: str, where: str):
+    if key not in d:
+        raise ConfigError(f"{where}: 缺少字段 {key}")
+    v = d[key]
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ConfigError(f"{where}: 字段 {key} 类型不正确（期望 int 或 null）")
+    return v
+
+
+def _no_extra(d: dict, allowed: set, where: str) -> None:
+    extra = set(d) - set(allowed)
+    if extra:
+        raise ConfigError(f"{where}: 未知字段 {sorted(extra)}")
+
+
+def _check(cond: bool, msg: str, where: str) -> None:
+    if not cond:
+        raise ConfigError(f"{where}: {msg}")
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+def load_config(path: str | Path) -> Config:
+    """读取意图配置 JSON，校验并推导出完整配置。"""
+    p = Path(path)
+    if not p.exists():
+        raise ConfigError(f"配置文件不存在: {p}")
+    try:
+        intent = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"配置文件不是合法 JSON: {e}") from e
+    if not isinstance(intent, dict):
+        raise ConfigError("配置根节点必须是 JSON 对象")
+    return derive(intent)
+
+
+def derive(intent: dict) -> Config:
+    """校验意图并推导完整配置。"""
+    _no_extra(intent, {"name", "model", "data", "train", "eval", "checkpoint"}, "根")
+    name = _get(intent, "name", str, "根")
+
+    # ---- 模型段 ----
+    m = _get(intent, "model", dict, "根")
+    _no_extra(m, {"depth", "sequence_len", "aspect_ratio", "head_dim", "n_kv_heads"}, "model")
+    depth = _get(m, "depth", int, "model")
+    sequence_len = _get(m, "sequence_len", int, "model")
+    aspect_ratio = _get(m, "aspect_ratio", int, "model")
+    head_dim = _get(m, "head_dim", int, "model")
+    n_kv_heads = _get_int_or_none(m, "n_kv_heads", "model")
+    _check(depth >= 1, "depth 必须 >= 1", "model")
+    _check(sequence_len >= 2, "sequence_len 必须 >= 2", "model")
+    _check(aspect_ratio >= 1, "aspect_ratio 必须 >= 1", "model")
+    _check(head_dim % 8 == 0, "head_dim 必须是 8 的倍数", "model")
+    base_dim = depth * aspect_ratio
+    n_embd = ((base_dim + head_dim - 1) // head_dim) * head_dim
+    n_head = n_embd // head_dim
+    if n_kv_heads is None:
+        n_head_kv = n_head
+    else:
+        _check(1 <= n_kv_heads <= n_head, f"n_kv_heads 必须在 [1, {n_head}] 范围内", "model")
+        _check(n_head % n_kv_heads == 0, "n_head 必须是 n_kv_heads 的整数倍", "model")
+        n_head_kv = n_kv_heads
+
+    # ---- 数据段 ----
+    d = _get(intent, "data", dict, "根")
+    _no_extra(d, {"kind", "corpus", "val_fraction"}, "data")
+    kind = _get(d, "kind", str, "data")
+    _check(kind in {"byte"}, f"data.kind 目前仅支持 byte，得到 {kind}", "data")
+    corpus = _get(d, "corpus", str, "data")
+    val_fraction = _get(d, "val_fraction", float, "data")
+    _check(0.0 < val_fraction < 1.0, "val_fraction 必须在 (0, 1) 范围内", "data")
+
+    # ---- 训练段 ----
+    t = _get(intent, "train", dict, "根")
+    _no_extra(t, {"total_tokens", "batch_tokens", "micro_batch_size", "lr",
+                  "warmup_steps", "warmdown_ratio", "final_lr_frac",
+                  "grad_clip", "weight_decay", "log_every", "seed"}, "train")
+    total_tokens = _get(t, "total_tokens", int, "train")
+    batch_tokens = _get(t, "batch_tokens", int, "train")
+    micro_batch_size = _get(t, "micro_batch_size", int, "train")
+    lr = _get(t, "lr", float, "train")
+    warmup_steps = _get(t, "warmup_steps", int, "train")
+    warmdown_ratio = _get(t, "warmdown_ratio", float, "train")
+    final_lr_frac = _get(t, "final_lr_frac", float, "train")
+    grad_clip = _get(t, "grad_clip", float, "train")
+    weight_decay = _get(t, "weight_decay", float, "train")
+    log_every = _get(t, "log_every", int, "train")
+    seed = _get(t, "seed", int, "train")
+    _check(lr > 0.0, "lr 必须 > 0", "train")
+    _check(0.0 < warmdown_ratio <= 1.0, "warmdown_ratio 必须在 (0, 1] 范围内", "train")
+    _check(0.0 < final_lr_frac <= 1.0, "final_lr_frac 必须在 (0, 1] 范围内", "train")
+    _check(grad_clip > 0.0, "grad_clip 必须 > 0", "train")
+    _check(weight_decay >= 0.0, "weight_decay 必须 >= 0", "train")
+    _check(log_every >= 1, "log_every 必须 >= 1", "train")
+    _check(warmup_steps >= 0, "warmup_steps 必须 >= 0", "train")
+    _check(batch_tokens % sequence_len == 0, "batch_tokens 必须是 sequence_len 的整数倍", "train")
+    _check(total_tokens % batch_tokens == 0, "total_tokens 必须是 batch_tokens 的整数倍", "train")
+    rows_per_batch = batch_tokens // sequence_len
+    _check(rows_per_batch % micro_batch_size == 0,
+           "batch_tokens / sequence_len 必须是 micro_batch_size 的整数倍", "train")
+    num_steps = total_tokens // batch_tokens
+    grad_accum_steps = rows_per_batch // micro_batch_size
+
+    # ---- 评估段 ----
+    e = _get(intent, "eval", dict, "根")
+    _no_extra(e, {"eval_every", "eval_batches", "sample_every", "sample_prompts"}, "eval")
+    eval_every = _get(e, "eval_every", int, "eval")
+    eval_batches = _get(e, "eval_batches", int, "eval")
+    sample_every = _get(e, "sample_every", int, "eval")
+    sample_prompts = _get(e, "sample_prompts", list, "eval")
+    _check(eval_every >= 1, "eval_every 必须 >= 1", "eval")
+    _check(eval_batches >= 1, "eval_batches 必须 >= 1", "eval")
+    _check(sample_every >= -1, "sample_every 必须 >= -1（-1 表示不采样）", "eval")
+    _check(len(sample_prompts) >= 1, "sample_prompts 不能为空", "eval")
+    for i, p in enumerate(sample_prompts):
+        if not isinstance(p, str):
+            raise ConfigError(f"eval: sample_prompts[{i}] 必须是字符串")
+
+    # ---- 检查点段 ----
+    c = _get(intent, "checkpoint", dict, "根")
+    _no_extra(c, {"save_every"}, "checkpoint")
+    save_every = _get(c, "save_every", int, "checkpoint")
+    _check(save_every >= -1, "save_every 必须 >= -1（-1 表示只存最后）", "checkpoint")
+
+    return Config(
+        name=name,
+        model=ModelConfig(
+            depth=depth, sequence_len=sequence_len, aspect_ratio=aspect_ratio,
+            head_dim=head_dim, n_kv_heads=n_kv_heads, vocab_size=None,
+            n_embd=n_embd, n_head=n_head, n_head_kv=n_head_kv,
+        ),
+        data=DataConfig(kind=kind, corpus=corpus, val_fraction=val_fraction),
+        train=TrainConfig(
+            total_tokens=total_tokens, batch_tokens=batch_tokens,
+            micro_batch_size=micro_batch_size, lr=lr, warmup_steps=warmup_steps,
+            warmdown_ratio=warmdown_ratio, final_lr_frac=final_lr_frac,
+            grad_clip=grad_clip, weight_decay=weight_decay, log_every=log_every,
+            seed=seed, num_steps=num_steps, rows_per_batch=rows_per_batch,
+            grad_accum_steps=grad_accum_steps,
+        ),
+        eval=EvalConfig(
+            eval_every=eval_every, eval_batches=eval_batches,
+            sample_every=sample_every, sample_prompts=sample_prompts,
+        ),
+        checkpoint=CheckpointConfig(save_every=save_every),
+    )
