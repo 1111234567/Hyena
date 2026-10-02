@@ -36,5 +36,6 @@
 
 ## 遗留
 
-- 旧视图文件删除：待确认（runs-view.js / data-view.js / new-view.js / overview-view.js）
+- ~~旧视图文件删除：待确认（runs-view.js / data-view.js / new-view.js / overview-view.js）~~ ✅ 已删除（提交 6aaf389）
+- ✅ v0.9.0 UI 美学升级（提交 4e7c53e）+ taskkill 竞态修复（提交 6d1d574）
 - 期 2（对比）与期 3（衔接）按 console-design §9 推进
