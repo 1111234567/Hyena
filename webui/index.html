@@ -9,178 +9,102 @@
 <body>
   <header id="topbar">
     <div id="brand">model-training <span class="muted">控制台</span></div>
-    <nav id="nav">
-      <a href="#/" data-view="overview">总览</a>
-      <a href="#/data" data-view="data">数据</a>
-      <a href="#/runs" data-view="runs">训练</a>
-    </nav>
     <div id="topbar-right">
-      <span id="topbar-jobs" class="muted" hidden></span>
+      <div id="stages" class="stages"></div>
+      <div id="topbar-disk" class="muted"></div>
+      <span id="degraded-note" class="muted" hidden title="进程扫描不可用：仅显示文件证据">进程扫描不可用</span>
       <div id="topbar-gpu" class="muted"></div>
-      <div id="topbar-active" hidden>
-        <span class="dot running"></span>
-        <a id="active-name" class="mono"></a>
-        <span id="active-meta" class="muted"></span>
-        <button id="btn-stop-active" class="btn small danger">停止</button>
-        <button id="btn-kill-active" class="btn small danger">强制终止</button>
-      </div>
     </div>
   </header>
 
-  <div id="layout">
-    <aside id="sidebar">
-      <div id="sidebar-actions">
-        <a id="link-new" class="btn block" href="#/new">＋ 新建训练</a>
+  <section id="activity-bar">
+    <div id="activity-jobs"></div>
+    <div id="activity-idle" class="activity-idle muted" hidden>当前空闲</div>
+  </section>
+
+  <div id="workbench">
+    <aside id="data-panel">
+      <div class="panel-head">
+        <h3>数据</h3>
+        <button id="btn-data-manage" class="btn small">管理</button>
       </div>
-      <ul id="runs-list"></ul>
+      <div id="tok-summary" class="tok-summary"></div>
+      <div id="derived-list" class="rows"></div>
+      <div class="panel-foot">
+        <button id="btn-encode" class="btn small primary">＋ 发起编码</button>
+      </div>
     </aside>
 
-    <main id="main">
-      <section id="view-overview" hidden>
-        <div id="stage-strip" class="stage-strip"></div>
-        <div class="ov-grid">
-          <div class="panel">
-            <h3>活跃作业</h3>
-            <div id="ov-jobs" class="rows"></div>
+    <main id="main-panel">
+      <section id="mode-list">
+        <div class="panel-head">
+          <div class="tabs" id="run-filter">
+            <button class="tab active" data-filter="all">全部</button>
+            <button class="tab" data-filter="running">运行中</button>
+            <button class="tab" data-filter="finished">已结束</button>
           </div>
-          <div class="panel">
-            <h3>数据资产</h3>
-            <div id="ov-assets" class="rows"></div>
-          </div>
-          <div class="panel">
-            <h3>磁盘</h3>
-            <div id="ov-disk" class="rows"></div>
-          </div>
-          <div class="panel wide">
-            <h3>最近训练</h3>
-            <div id="ov-runs" class="rows"></div>
-          </div>
+          <button id="btn-new-run" class="btn small primary">＋ 新建训练</button>
         </div>
+        <ul id="runs-list"></ul>
       </section>
 
-      <section id="view-data" hidden>
-        <div class="panel">
-          <div class="panel-head">
-            <h3>数据源</h3>
-            <button id="btn-add-source" class="btn small">＋ 登记数据源</button>
+      <section id="mode-detail" hidden>
+        <div id="detail-head">
+          <button id="btn-back" class="btn small">← 返回</button>
+          <div class="grow">
+            <h2 id="run-name"></h2>
+            <div id="run-meta" class="muted"></div>
           </div>
-          <div id="src-form" class="inline-form" hidden>
-            <label>名称 <input id="src-name" type="text" placeholder="如 skypile-zh"></label>
-            <label>路径 <input id="src-path" type="text" size="48" placeholder="绝对路径（含 jsonl 分片的目录）"></label>
-            <button id="src-submit" class="btn small primary">登记</button>
-            <button id="src-cancel" class="btn small">取消</button>
-          </div>
-          <div id="src-list" class="rows"></div>
+          <span id="run-status" class="badge"></span>
+          <button id="btn-stop" class="btn small danger" hidden>停止</button>
+          <button id="btn-kill" class="btn small danger" hidden>强制终止</button>
+          <button id="btn-rerun" class="btn small" hidden>重跑</button>
+          <button id="btn-delete" class="btn small danger" hidden>删除</button>
         </div>
 
-        <div class="panel" id="derived-panel">
-          <div class="panel-head">
-            <h3>编码产物（缓存）</h3>
-            <button id="btn-encode" class="btn small primary">发起编码</button>
+        <div id="run-source" class="sub" hidden></div>
+
+        <section id="charts">
+          <div class="chart-card"><h3>训练 loss</h3><canvas id="chart-loss"></canvas></div>
+          <div class="chart-card"><h3>验证 bpb</h3><canvas id="chart-bpb"></canvas></div>
+          <div class="chart-card"><h3>学习率 lr</h3><canvas id="chart-lr"></canvas></div>
+          <div class="chart-card"><h3>吞吐 tok/s</h3><canvas id="chart-tps"></canvas></div>
+        </section>
+
+        <section id="lower">
+          <div class="panel">
+            <h3>采样输出</h3>
+            <select id="samples-select"></select>
+            <pre id="sample-text" class="mono"></pre>
           </div>
-          <div id="encode-form" class="inline-form" hidden>
-            <label>数据源 <select id="enc-source"></select></label>
-            <label>词表 <select id="enc-tokenizer"></select></label>
-            <label>范围 <input id="enc-limit" type="number" min="1" placeholder="全部分片"></label>
-            <label>并行 <input id="enc-workers" type="number" min="1" value="8"></label>
-            <label>输出名 <input id="enc-out" type="text" placeholder="默认：源名-词表指纹"></label>
-            <button id="enc-submit" class="btn small primary">启动</button>
-            <button id="enc-cancel" class="btn small">取消</button>
-          </div>
-          <div id="derived-list" class="rows"></div>
-        </div>
-
-        <div class="panel" id="tok-panel">
-          <h3>词表</h3>
-          <div id="tok-list" class="rows"></div>
-        </div>
-      </section>
-
-      <section id="view-runs">
-        <div id="empty" class="muted">选择左侧的 run 查看详情</div>
-
-        <div id="detail" hidden>
-          <header id="detail-header">
-            <div>
-              <h2 id="run-name"></h2>
-              <div id="run-meta" class="muted"></div>
-            </div>
-            <div id="detail-actions">
-              <span id="run-status" class="badge"></span>
-              <button id="btn-stop" class="btn small danger" hidden>停止</button>
-              <button id="btn-kill" class="btn small danger" hidden>强制终止</button>
-              <button id="btn-rerun" class="btn small" hidden>重跑</button>
-              <button id="btn-delete" class="btn small danger" hidden>删除</button>
-            </div>
-          </header>
-
-          <section id="charts">
-            <div class="chart-card"><h3>训练 loss</h3><canvas id="chart-loss"></canvas></div>
-            <div class="chart-card"><h3>验证 bpb</h3><canvas id="chart-bpb"></canvas></div>
-            <div class="chart-card"><h3>学习率 lr</h3><canvas id="chart-lr"></canvas></div>
-            <div class="chart-card"><h3>吞吐 tok/s</h3><canvas id="chart-tps"></canvas></div>
-          </section>
-
-          <section id="lower">
-            <div class="panel">
-              <h3>采样输出</h3>
-              <select id="samples-select"></select>
-              <pre id="sample-text" class="mono"></pre>
-            </div>
-            <div class="panel">
-              <div class="panel-head">
-                <h3>日志</h3>
-                <div class="tabs">
-                  <button id="log-tab-stdout" class="tab active">stdout.log</button>
-                  <button id="log-tab-launch" class="tab">launch.log</button>
-                </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h3>日志</h3>
+              <div class="tabs">
+                <button id="log-tab-stdout" class="tab active">stdout.log</button>
+                <button id="log-tab-launch" class="tab">launch.log</button>
               </div>
-              <pre id="log-text" class="mono"></pre>
             </div>
-          </section>
-
-          <section id="lower2">
-            <div class="panel">
-              <details open><summary>config.json（生效配置）</summary><pre id="config-json" class="mono"></pre></details>
-              <details><summary>env.json（环境）</summary><pre id="env-json" class="mono"></pre></details>
-            </div>
-          </section>
-        </div>
-      </section>
-
-      <section id="view-new" hidden>
-        <h2>新建训练</h2>
-        <div id="new-grid">
-          <div id="new-editor">
-            <div class="row">
-              <label>载入：<select id="new-template"><option value="">（空白模板）</option></select></label>
-            </div>
-            <textarea id="new-intent" spellcheck="false"></textarea>
-            <div class="row">
-              <label>设备
-                <select id="new-device">
-                  <option value="auto">auto</option>
-                  <option value="cuda">cuda</option>
-                  <option value="cpu">cpu</option>
-                </select>
-              </label>
-              <label>冒烟步数 <input id="new-max-steps" type="number" min="1" placeholder="完整训练"></label>
-            </div>
-            <div class="row" id="new-actions">
-              <button id="btn-derive" class="btn">校验预览</button>
-              <button id="btn-save" class="btn">保存到配置库</button>
-              <button id="btn-save-start" class="btn primary">保存并启动</button>
-              <button id="btn-start-direct" class="btn">直接启动</button>
-            </div>
+            <pre id="log-text" class="mono"></pre>
           </div>
-          <div id="new-preview">
-            <h3>推导预览</h3>
-            <pre id="derive-output" class="mono muted">（尚未校验）</pre>
-          </div>
-        </div>
+        </section>
+
+        <section id="lower2">
+          <details open><summary>config.json（生效配置）</summary><pre id="config-json" class="mono"></pre></details>
+          <details><summary>env.json（环境）</summary><pre id="env-json" class="mono"></pre></details>
+        </section>
       </section>
     </main>
   </div>
+
+  <div id="drawer-mask" hidden></div>
+  <aside id="drawer" hidden>
+    <div id="drawer-head">
+      <h2 id="drawer-title"></h2>
+      <button id="drawer-close" class="btn small">×</button>
+    </div>
+    <div id="drawer-body"></div>
+  </aside>
 
   <div id="toast" hidden></div>
 

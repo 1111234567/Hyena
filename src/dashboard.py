@@ -488,6 +488,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_rerun(parts[2])
             if parts == ["api", "sources"]:
                 return self._post_sources(body)
+            if parts == ["api", "activity", "stop"]:
+                return self._post_activity_stop(body)
             if parts == ["api", "encode"]:
                 return self._post_encode(body)
             if len(parts) == 4 and parts[1] == "derived" and parts[3] == "stop":
@@ -807,6 +809,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _get_activity(self) -> None:
         self._send_json(activity.snapshot())
+
+    def _post_activity_stop(self, body: dict | None) -> None:
+        """停止进程发现的作业（编码 / 词表训练；训练走 /api/run/<name>/stop）。"""
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        jtype = str(body.get("type") or "")
+        name = str(body.get("name") or "")
+        if jtype not in ("train", "encode", "tok_train") or not name:
+            return self._send_json({"error": "需要 type 与 name 字段"}, 400)
+        snap = activity.snapshot()
+        act = next((j for j in snap["jobs"]
+                    if j["type"] == jtype and j["name"] == name), None)
+        if act is None:
+            return self._send_json({"ok": False, "error": "未发现该运行中的作业"}, 409)
+        result = jobs.kill_pid_tree(act.get("root_pid") or act.get("pid"),
+                                    act.get("started_at"))
+        if not result.get("ok"):
+            return self._send_json({"ok": False, "error": result.get("error")}, 409)
+        return self._send_json({"ok": True})
 
     def _get_jobs(self) -> None:
         self._send_json(self._all_jobs())

@@ -1,104 +1,95 @@
-// 控制台入口：路由（#/ 总览 / #/data 数据 / #/runs 训练 / #/run/<name> / #/new）+ 顶栏 + 轮询。
+// 控制台入口：装配、轮询、主区模式（列表 / 详情）。
 import { getJSON } from "./api.js";
-import { $ } from "./ui.js";
-import { initRunsView, renderList, openRun, refreshDetail, showEmpty,
-         stopRun, killRun } from "./runs-view.js";
-import { initNewView, enterNewView } from "./new-view.js";
-import { refreshOverview } from "./overview-view.js";
-import { initDataView, refreshData } from "./data-view.js";
+import { $, initDrawer } from "./ui.js";
+import { initActivityBar, renderActivity } from "./activity-bar.js";
+import { initDataPanel, renderDataPanel } from "./data-panel.js";
+import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
+import { initRunDetail, openRunDetail, refreshRunDetail, clearDetail } from "./run-detail.js";
+import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
+         openDerivedDetail, openTokenizerDetail } from "./launch-drawer.js";
 
-const state = { runs: [], current: null, view: "overview" };
-const liveState = {};        // run 名 → 上轮是否运行中（用于停止瞬间补拉最后一次详情）
+const state = {
+  activity: null,
+  runs: [],
+  derived: [],
+  tokenizers: [],
+  mode: "list",
+  current: null,
+};
 
 // ---------------------------------------------------------------------------
-// 路由
+// 视图切换（主区两模式；无页面导航）
 // ---------------------------------------------------------------------------
 
-const VIEW_IDS = { overview: "view-overview", data: "view-data",
-                   runs: "view-runs", new: "view-new" };
-
-function setView(view) {
-  state.view = view;
-  for (const [k, id] of Object.entries(VIEW_IDS)) {
-    $(id).hidden = k !== view;
-  }
-  document.body.className = `view-${view}`;
-  for (const a of document.querySelectorAll("#nav a")) {
-    a.classList.toggle("active", a.dataset.view === view);
-  }
+function showList() {
+  state.mode = "list";
+  state.current = null;
+  $("mode-list").hidden = false;
+  $("mode-detail").hidden = true;
+  clearDetail();
+  renderRunsPanel(state.runs, null);
 }
 
-function route() {
-  const hash = location.hash || "#/";
-  const runMatch = hash.match(/^#\/run\/(.+)$/);
-  if (hash.startsWith("#/new")) {
-    state.current = null;
-    setView("new");
-    renderList(state.runs, null);
-    enterNewView();
-    return;
+function showDetail(name) {
+  state.mode = "detail";
+  state.current = name;
+  $("mode-list").hidden = true;
+  $("mode-detail").hidden = false;
+  renderRunsPanel(state.runs, name);
+  openRunDetail(name, state.runs);
+}
+
+function routeFromHash() {
+  const m = location.hash.match(/^#\/run\/(.+)$/);
+  if (m) {
+    showDetail(decodeURIComponent(m[1]));
+  } else {
+    showList();
   }
-  if (hash.startsWith("#/data")) {
-    state.current = null;
-    setView("data");
-    refreshData();
-    return;
-  }
-  if (hash.startsWith("#/runs") || runMatch) {
-    setView("runs");
-    if (runMatch) {
-      const name = decodeURIComponent(runMatch[1]);
-      state.current = name;
-      renderList(state.runs, name);
-      openRun(name);
-    } else {
-      state.current = null;
-      showEmpty();
-      renderList(state.runs, null);
-    }
-    return;
-  }
-  // 默认：#/ → 总览
-  state.current = null;
-  setView("overview");
-  refreshOverview();
 }
 
 // ---------------------------------------------------------------------------
 // 顶栏
 // ---------------------------------------------------------------------------
 
-function updateTopbar(runs) {
-  const active = runs.find((r) => r.status === "running");
-  const box = $("topbar-active");
-  if (!active) {
-    box.hidden = true;
-    return;
-  }
-  box.hidden = false;
-  const a = $("active-name");
-  a.textContent = active.name;
-  a.href = `#/run/${encodeURIComponent(active.name)}`;
-  const parts = [];
-  if (active.steps != null) parts.push(`step ${active.steps}`);
-  if (active.loss != null) parts.push(`loss ${Number(active.loss).toFixed(2)}`);
-  if (active.bpb != null) parts.push(`bpb ${Number(active.bpb).toFixed(3)}`);
-  $("active-meta").textContent = parts.join(" · ");
+const STAGE_SHORT = { bpe: "词表", pretrain: "预训练", post: "后训练" };
 
-  const stopBtn = $("btn-stop-active");
-  const killBtn = $("btn-kill-active");
-  if (stopBtn.dataset.run !== active.name) {       // 换了一个 run：重置按钮态
-    stopBtn.dataset.run = active.name;
-    stopBtn.disabled = false;
-    stopBtn.textContent = "停止";
-  }
-  stopBtn.onclick = async () => {
-    stopBtn.disabled = true;
-    stopBtn.textContent = "等待停止…";
-    const ok = await stopRun(active.name);
-    if (!ok) { stopBtn.disabled = false; stopBtn.textContent = "停止"; }
-  };
-  killBtn.onclick = () => killRun(active.name);
+function renderStages(stages) {
+  const box = $("stages");
+  box.innerHTML = "";
+  (stages || []).forEach((s, i) => {
+    if (i > 0) {
+      const a = document.createElement("span");
+      a.className = "stage-arrow";
+      a.textContent = "→";
+      box.appendChild(a);
+    }
+    const el = document.createElement("span");
+    el.className = "stage";
+    el.title = `${s.label}：${s.summary || ""}`;
+    const dot = document.createElement("i");
+    dot.className = `st-dot ${s.status}`;
+    const label = document.createElement("span");
+    label.textContent = STAGE_SHORT[s.key] || s.label;
+    el.append(dot, label);
+    box.appendChild(el);
+  });
+}
+
+function renderDisk(disk) {
+  const el = $("topbar-disk");
+  if (!el) return;
+  if (!disk || !disk.length) { el.textContent = ""; return; }
+  el.innerHTML = "";
+  disk.forEach((d, i) => {
+    if (i > 0) el.append(" · ");
+    const span = document.createElement("span");
+    const freeGb = d.free / 1024 ** 3;
+    span.textContent = `${d.drive} 可用 `
+      + (freeGb >= 1024 ? `${(freeGb / 1024).toFixed(2)} TB` : `${freeGb.toFixed(0)} GB`);
+    if (freeGb < 50) span.style.color = "var(--red)";
+    el.appendChild(span);
+  });
 }
 
 function updateGpu(gpu) {
@@ -121,60 +112,73 @@ async function tick() {
   if (ticking) return;
   ticking = true;
   try {
-    const runs = await getJSON("/api/runs");
+    const [activity, runs, overview] = await Promise.all([
+      getJSON("/api/activity"),
+      getJSON("/api/runs"),
+      getJSON("/api/overview"),
+    ]);
+    state.activity = activity;
     state.runs = runs;
-    if (state.view === "runs") renderList(runs, state.current);
-    updateTopbar(runs);
+    state.derived = overview.derived || [];
+    state.tokenizers = overview.tokenizers || [];
 
-    if (state.view === "runs" && state.current) {
-      const cur = runs.find((r) => r.name === state.current);
-      const was = liveState[state.current] === true;
-      if (cur && (cur.status === "running" || was)) {
-        await refreshDetail();
-      }
-      liveState[state.current] = !!(cur && cur.status === "running");
+    renderActivity(activity, runs);
+    renderDataPanel(state.derived, state.tokenizers);
+    renderStages(overview.stages);
+    renderDisk(overview.disk);
+    $("degraded-note").hidden = !(activity && activity.degraded);
+
+    if (state.mode === "detail" && state.current) {
+      renderRunsPanel(runs, state.current);
+      refreshRunDetail(state.current, runs);
+    } else {
+      renderRunsPanel(runs, null);
     }
 
-    try {
-      updateJobsBadge(await getJSON("/api/jobs"));
-    } catch { /* 作业查询失败忽略 */ }
-
-    if (state.view === "overview") await refreshOverview();
-    if (state.view === "data") await refreshData();
-
-    try {
-      updateGpu(await getJSON("/api/gpu"));
-    } catch { /* GPU 查询失败忽略 */ }
+    try { updateGpu(await getJSON("/api/gpu")); } catch { /* GPU 查询失败忽略 */ }
   } catch { /* 服务未就绪：静默 */ }
   finally {
     ticking = false;
   }
 }
 
-function updateJobsBadge(jobs) {
-  const el = $("topbar-jobs");
-  const n = (jobs || []).filter((j) => j.alive).length;
-  if (!n) {
-    el.hidden = true;
-    return;
-  }
-  el.hidden = false;
-  el.textContent = `● ${n} 个作业运行中`;
-  el.onclick = () => { location.hash = "#/"; };
-}
-
 // ---------------------------------------------------------------------------
 // 装配
 // ---------------------------------------------------------------------------
 
-initRunsView({ onChanged: () => { tick(); } });
-initNewView({
-  onStarted: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
-});
-initDataView({ onChanged: () => { tick(); } });
+initDrawer();
 
-window.addEventListener("hashchange", route);
+initActivityBar({
+  onOpenRun: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
+  onOpenDerived: (name) => openDerivedDetail(name),
+  onChanged: () => tick(),
+});
+
+initRunsPanel({
+  onOpen: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
+});
+
+initRunDetail({
+  onChanged: () => tick(),
+  onClose: () => showList(),
+});
+
+initDataPanel({
+  onOpenDerived: (name) => openDerivedDetail(name),
+});
+
+initLaunchDrawer({
+  onStarted: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
+  onChanged: () => tick(),
+});
+
+$("btn-new-run").addEventListener("click", () => openLaunch());
+$("btn-encode").addEventListener("click", () => openEncodeDrawer());
+$("btn-data-manage").addEventListener("click", () => openDataManage());
+$("tok-summary").addEventListener("click", () => openTokenizerDetail());
+
+window.addEventListener("hashchange", routeFromHash);
 
 await tick();
-route();
+routeFromHash();
 setInterval(tick, 5000);
