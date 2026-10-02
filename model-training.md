@@ -121,8 +121,8 @@ python -m src.train --config configs/<实验>.json
 ## 现状
 
 - **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；BPE 分词器与首个正式词表已完成（`assets/tokenizer/bpe-32k/`：SkyPile-150B 10M 字符 / 32768 词表 / 32511 merges / 训练 685s / held-out 压缩率 4.67 字节/token）；训练控制台已上线（监控 → 读写控制）；checkpoint / sample 入口与 bpb 对照测试属期 3。
-- **验证**：pytest 全绿（78 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）；控制台端到端实测通过（新建 / 启动（CPU 与 GPU）/ 停止 / 强制终止 / 重跑 / 删除 / 双实例防呆）；编码提速对拍通过（114 样本逐位一致）与压测通过（8 分片 × 85MB / 8 worker：10.08 MB/s）。
+- **验证**：pytest 全绿（79 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）；控制台端到端实测通过（新建 / 启动（CPU 与 GPU）/ 停止 / 强制终止 / 重跑 / 删除 / 双实例防呆）；编码提速对拍通过（114 样本逐位一致）与压测通过（8 分片 × 85MB / 8 worker：10.08 MB/s）；段级清理改造对拍通过（15.8MB 语料新旧逐位一致，含短段长多次清理场景）。
 - **训练控制台**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——run 列表（四态：运行中 / 已完成 / 已停止 / 中断）/ 4 张曲线（loss / bpb / lr / 吞吐）/ 采样查看 / 日志（stdout + launch）/ 配置与环境 / GPU 状态；控制：新建实验（意图编辑 + 推导预览 + 启动）/ 优雅停止 / 强制终止 / 重跑 / 删除 / 配置库管理。
-- **批量编码**：`python -m src.tok_encode`——jsonl → uint16 npy（多进程文件级并行；每文档 [BOS] + tokens 拼接；已存在时跳过）。实测（8 分片 × 85MB / 8 worker）：总吞吐 **10.08 MB/s**（单 worker 1.28 MB/s，近线性）；单 worker 峰值内存约 0.6GB（大文件更高，见工具 docstring）。
+- **批量编码**：`python -m src.tok_encode`——jsonl → uint16 npy（多进程文件级并行；每文档 [BOS] + tokens 拼接；已存在时跳过）。输出采用「占位 header + 段级追加写 + 回填」，编码缓存按段清理（`--segment-chars`，默认 2500 万字符）——内存与文件大小解耦（2500 万段长下单 worker 峰值约 1GB 量级）。实测（8 分片 × 85MB / 8 worker）：总吞吐 **10.08 MB/s**（单 worker 1.28 MB/s，近线性）。
 - **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
 - **命令**：见 `README.md`。

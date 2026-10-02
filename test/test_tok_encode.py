@@ -94,3 +94,19 @@ def test_main_end_to_end(tmp_path, capsys):
     main(["--input", str(corpus), "--out", str(out), "--workers", "2"])
     captured = capsys.readouterr()
     assert "跳过" in captured.out
+
+
+def test_encode_file_segment_clearing_same_output(tmp_path):
+    """段级清理不影响输出：小段长（多次清理）与不清理逐位一致。"""
+    src = tmp_path / "a.jsonl"
+    out_a = tmp_path / "a.npy"
+    out_b = tmp_path / "b.npy"
+    texts = [f"第{i}条：机器学习与深度学习模型训练。" for i in range(500)]
+    _write_jsonl(src, texts)
+
+    encode_file(str(src), str(out_a), TOK_DIR, False, segment_chars=0)
+    encode_file(str(src), str(out_b), TOK_DIR, False, segment_chars=1000)
+    a = np.load(out_a)
+    b = np.load(out_b, mmap_mode="r")
+    assert a.tolist() == _expected(texts)
+    assert a.tolist() == b.tolist()

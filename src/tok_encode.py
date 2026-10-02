@@ -3,21 +3,27 @@
 
 用法：
     python -m src.tok_encode --input <语料路径或目录> --out <输出目录> [--workers 8] \
-        [--tokenizer assets/tokenizer/bpe-32k] [--limit-files N] [--overwrite]
+        [--tokenizer assets/tokenizer/bpe-32k] [--limit-files N] [--overwrite] \
+        [--segment-chars 25000000]
 
 语义：
 - 输入 .jsonl：逐行解析 {"text": ...}（一行 = 一篇文档）；
 - 每篇文档编码为 [BOS] + tokens，按顺序拼接；
 - 每个输入文件产出 <stem>.npy（uint16 数组）；已存在时默认跳过（重跑续算），--overwrite 强制重算；
-- 并行：文件级分发到进程池；每个 worker 独立加载分词器；文件之间清空编码缓存。
+- 并行：文件级分发到进程池；每个 worker 独立加载分词器；文件内部按「段」清空编码
+  缓存（--segment-chars），文件之间也清空。
+- 输出：占位 header + 段级追加写 + 文件完成时回填（npy uint16）——写入内存与
+  文件大小解耦。
 
-内存：单文件处理峰值约为输出规模的 2 倍（分块累积 + 合并）；并行时按 worker 数叠加。
+内存：峰值 = 段内编码缓存（由 --segment-chars 控制）+ 输出分块缓冲（CHUNK_TOKENS），
+与文件大小解耦；并行时按 worker 数叠加。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import struct
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -33,6 +39,8 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TOKENIZER = "assets/tokenizer/bpe-32k"
 CHUNK_TOKENS = 2_000_000      # 编码输出分块大小（控制单进程内存）
+SEGMENT_CHARS = 25_000_000    # 块缓存段长（字符）：每段清一次缓存（0 = 不清）
+HDR_ROOM = 512                # npy 头部占位区（10 字节固定 + header 区）
 
 # worker 进程内缓存的 tokenizer（每进程一份）
 _TOK = None
@@ -47,7 +55,24 @@ def _get_tokenizer(tok_dir: str):
     return _TOK
 
 
-def encode_file(src: str, out_path: str, tok_dir: str, overwrite: bool) -> dict:
+def _patch_npy_header(path: Path, n_tokens: int) -> None:
+    """回填 uint16 一维数组的 npy header（占位区 HDR_ROOM 字节内）。"""
+    header_len = HDR_ROOM - 10
+    s = "{'descr': '<u2', 'fortran_order': False, 'shape': (%d,), }" % n_tokens
+    raw = s.encode("latin1")
+    pad = header_len - len(raw) - 1
+    if pad < 0:
+        raise ValueError("npy 头部占位区不足")
+    with open(path, "r+b") as f:
+        f.seek(0)
+        f.write(b"\x93NUMPY")
+        f.write(bytes([1, 0]))
+        f.write(struct.pack("<H", header_len))
+        f.write(raw + b" " * pad + b"\n")
+
+
+def encode_file(src: str, out_path: str, tok_dir: str, overwrite: bool,
+                segment_chars: int = SEGMENT_CHARS) -> dict:
     """编码单个 jsonl 文件并保存为 npy；返回统计。"""
     t0 = time.perf_counter()
     src_p = Path(src)
@@ -59,11 +84,14 @@ def encode_file(src: str, out_path: str, tok_dir: str, overwrite: bool) -> dict:
                 "dt": time.perf_counter() - t0, "bytes": 0}
 
     tok = _get_tokenizer(tok_dir)
-    chunks: list[np.ndarray] = []
     buf: list[int] = []
     n_docs = 0
     n_chars = 0
-    with open(src_p, encoding="utf-8") as fh:
+    n_tokens = 0
+    last_seg = 0
+    tmp_p = out_p.parent / (out_p.name + ".tmp")
+    with open(tmp_p, "wb") as f, open(src_p, encoding="utf-8") as fh:
+        f.write(b" " * HDR_ROOM)  # 占位 header（文件完成时回填）
         for line in fh:
             line = line.strip()
             if not line:
@@ -80,25 +108,22 @@ def encode_file(src: str, out_path: str, tok_dir: str, overwrite: bool) -> dict:
             buf.append(tok.bos_id)
             buf.extend(tok.encode(text))
             if len(buf) >= CHUNK_TOKENS:
-                chunks.append(np.array(buf, dtype=np.uint16))
+                f.write(np.array(buf, dtype=np.uint16).tobytes())
+                n_tokens += len(buf)
                 buf = []
-    if buf:
-        chunks.append(np.array(buf, dtype=np.uint16))
-    if not chunks:
-        arr = np.zeros(0, dtype=np.uint16)
-    elif len(chunks) == 1:
-        arr = chunks[0]
-    else:
-        arr = np.concatenate(chunks)
-    tmp_p = out_p.parent / (out_p.name + ".tmp")
-    with open(tmp_p, "wb") as f:
-        np.save(f, arr)  # 传文件对象：绕开 np.save 的 .npy 后缀自动追加行为
+            if segment_chars and n_chars - last_seg >= segment_chars:
+                tok.clear_cache()
+                last_seg = n_chars
+        if buf:
+            f.write(np.array(buf, dtype=np.uint16).tobytes())
+            n_tokens += len(buf)
+    _patch_npy_header(tmp_p, n_tokens)
     os.replace(tmp_p, out_p)  # 原子替换：崩溃时不留半截文件
     tok.clear_cache()
 
     dt = time.perf_counter() - t0
     return {"src": src, "out": out_path, "skipped": False,
-            "tokens": int(arr.size), "docs": n_docs, "chars": n_chars,
+            "tokens": int(n_tokens), "docs": n_docs, "chars": n_chars,
             "dt": dt, "bytes": int(src_p.stat().st_size)}
 
 
@@ -141,6 +166,8 @@ def main(argv=None) -> None:
                         help="只处理前 N 个输入文件（调试用）")
     parser.add_argument("--overwrite", action="store_true",
                         help="输出已存在时强制重算")
+    parser.add_argument("--segment-chars", type=int, default=SEGMENT_CHARS,
+                        help="块缓存段长（字符）：每段清一次缓存，0 表示不清")
     args = parser.parse_args(argv)
 
     tok_dir = Path(args.tokenizer)
@@ -167,7 +194,8 @@ def main(argv=None) -> None:
 
     workers = max(1, min(args.workers, len(inputs)))
     print(f"输入 {len(inputs)} 个文件 | 输出 {out_dir}", flush=True)
-    print(f"并行 {workers} 进程 | 词表 {tok_dir.name}", flush=True)
+    print(f"并行 {workers} 进程 | 词表 {tok_dir.name} | "
+          f"段长 {args.segment_chars:,} 字符", flush=True)
 
     jobs = [(str(src), str(out_dir / (src.stem + ".npy"))) for src in inputs]
 
@@ -179,7 +207,8 @@ def main(argv=None) -> None:
     total_bytes = 0
 
     with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(encode_file, src, out, str(tok_dir), args.overwrite): src
+        futs = {ex.submit(encode_file, src, out, str(tok_dir), args.overwrite,
+                          segment_chars=args.segment_chars): src
                 for src, out in jobs}
         for fut in as_completed(futs):
             src = futs[fut]

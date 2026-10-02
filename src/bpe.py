@@ -51,8 +51,7 @@ class BPETokenizer:
     """byte-level BPE 分词器。"""
 
     def __init__(self, merges: list[tuple[int, int]], *, bos_id: int,
-                 pattern: str = SPLIT_PATTERN, source: str | None = None,
-                 max_cache_entries: int = 2_000_000) -> None:
+                 pattern: str = SPLIT_PATTERN, source: str | None = None) -> None:
         self.merges = list(merges)
         self.num_merges = len(self.merges)
         self.vocab_size = _MERGE_OFFSET + self.num_merges + 1
@@ -73,7 +72,6 @@ class BPETokenizer:
         self._ranks = ranks
         self._special_ids = {self.bos_id}
         self._cache: dict[str, list[int]] = {}
-        self.max_cache_entries = int(max_cache_entries)
         self.fingerprint = self._compute_fingerprint()
 
     # ------------------------------------------------------------------
@@ -90,13 +88,11 @@ class BPETokenizer:
                 syms = self._merge_symbols(list(chunk.encode("utf-8")), ranks)
                 cached = syms
                 cache[chunk] = cached
-                if len(cache) >= self.max_cache_entries:
-                    cache.clear()  # 上限保险丝：只影响速度，不影响结果
             ids.extend(cached)
         return ids
 
     def clear_cache(self) -> None:
-        '''清空块级编码缓存（批量编码时按文件调用；缓存只影响速度，不影响结果）。'''
+        '''清空块级编码缓存（批量编码时按段或文件调用；缓存只影响速度，不影响结果）。'''
         self._cache.clear()
 
     @staticmethod
