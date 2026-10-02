@@ -1,4 +1,4 @@
-// 新建实验视图：模板载入 / 编辑 / 校验预览 / 保存 / 启动。
+// 新建训练视图：模板载入 / 编辑 / 校验预览 / 保存 / 启动。
 import { getJSON, postJSON, putJSON } from "./api.js";
 import { $, toast } from "./ui.js";
 

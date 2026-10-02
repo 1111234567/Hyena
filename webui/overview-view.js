@@ -1,4 +1,4 @@
-// 总览视图：流水线状态条 + 活跃作业 + 数据资产 + 磁盘 + 最近实验。
+// 总览视图：流水线状态条 + 活跃作业 + 数据资产 + 磁盘 + 最近训练。
 import { getJSON } from "./api.js";
 import { $, timeAgo, fmtBytes, fmtCount } from "./ui.js";
 
@@ -150,7 +150,7 @@ function renderRuns(runs, nRuns) {
   const el = $("ov-runs");
   el.innerHTML = "";
   if (!runs.length) {
-    el.innerHTML = '<div class="empty-hint">（尚无实验）</div>';
+    el.innerHTML = '<div class="empty-hint">（尚无训练）</div>';
     return;
   }
   for (const r of runs) {
@@ -178,7 +178,7 @@ function renderRuns(runs, nRuns) {
   if (nRuns > runs.length) {
     const more = document.createElement("div");
     more.className = "empty-hint";
-    more.textContent = `共 ${nRuns} 个实验（显示最近 ${runs.length} 个）`;
+    more.textContent = `共 ${nRuns} 个训练（显示最近 ${runs.length} 个）`;
     el.appendChild(more);
   }
 }

@@ -1,4 +1,4 @@
-// 控制台入口：路由（#/ 总览 / #/data 数据 / #/experiments 实验 / #/run/<name> / #/new）+ 顶栏 + 轮询。
+// 控制台入口：路由（#/ 总览 / #/data 数据 / #/runs 训练 / #/run/<name> / #/new）+ 顶栏 + 轮询。
 import { getJSON } from "./api.js";
 import { $ } from "./ui.js";
 import { initRunsView, renderList, openRun, refreshDetail, showEmpty,
@@ -44,7 +44,7 @@ function route() {
     refreshData();
     return;
   }
-  if (hash.startsWith("#/experiments") || runMatch) {
+  if (hash.startsWith("#/runs") || runMatch) {
     setView("runs");
     if (runMatch) {
       const name = decodeURIComponent(runMatch[1]);

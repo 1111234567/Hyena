@@ -1,6 +1,6 @@
-"""实验记录：run 目录、指标流、日志输出。
+"""训练记录：run 目录、指标流、日志输出。
 
-一次实验 = 一份意图配置 + 一个 run 目录。目录结构：
+一次训练 = 一份意图配置 + 一个 run 目录。目录结构：
 
     runs/<name>-<时间戳>/
         intent.json     启动意图原文（控制台启动时写入；终端启动时由训练进程复制）
@@ -39,7 +39,7 @@ def plan_run_dir(root: str | Path, name: str) -> Path:
 
 
 class RunLogger:
-    """一次实验的落盘记录器。"""
+    """一次训练的落盘记录器。"""
 
     def __init__(self, run_dir: str | Path):
         self.run_dir = Path(run_dir)

@@ -380,7 +380,7 @@ def stages_overview(*, tokenizers: list[dict], derived: list[dict],
         {"key": "pretrain", "label": "预训练",
          "status": "running" if pt_active else ("started" if (derived or n_runs) else "empty"),
          "summary": (f"编码产物 {len(derived)} 个 · {_fmt_tokens(n_tokens)} token · "
-                     f"实验 {n_runs}")},
+                     f"训练 {n_runs}")},
         {"key": "post", "label": "后训练",
          "status": "planned", "summary": "未开始（预留）"},
     ]

@@ -1,7 +1,7 @@
 """训练循环与命令行入口。
 
 用法：
-    python -m src.train --config configs/<实验>.json
+    python -m src.train --config configs/<配置名>.json
     python -m src.train --config <intent.json> --run-dir runs/<目录>   # 控制台启动路径
 
 停止协议：控制面（控制台）向 run 目录写入 stop.flag 请求停止；训练循环在步边界

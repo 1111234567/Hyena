@@ -281,7 +281,7 @@ body {
 .panel details { margin-bottom: 8px; }
 .panel summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 6px; }
 
-/* ---------- 新建实验 ---------- */
+/* ---------- 新建训练 ---------- */
 
 #new-grid {
   display: grid;
@@ -390,7 +390,7 @@ select, input[type="number"] {
 #topbar-right { margin-left: auto; display: flex; align-items: center; gap: 14px; }
 #topbar-jobs { font-size: 12px; color: var(--orange); cursor: pointer; }
 
-/* 非实验页：无侧栏全宽 */
+/* 非训练页：无侧栏全宽 */
 body.view-overview #sidebar,
 body.view-data #sidebar { display: none; }
 body.view-overview #layout,

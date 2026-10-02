@@ -222,7 +222,7 @@ function renderDetail(box, detail) {
     const ref = document.createElement("div");
     ref.className = "sub";
     ref.style.marginTop = "6px";
-    ref.textContent = `潜在引用此产物的实验：${detail.references.join("、")}`;
+    ref.textContent = `潜在引用此产物的训练：${detail.references.join("、")}`;
     box.appendChild(ref);
   }
 }

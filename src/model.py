@@ -1,4 +1,4 @@
-"""基线 GPT 模型（实验对象的样板）。
+"""基线 GPT 模型（模型层样板）。
 
 架构要点：RoPE（无位置嵌入）、QK-Norm、RMSNorm（无参数）、ReLU² 的 MLP、
 无 bias、GQA 可选（n_head_kv <= n_head）。

@@ -60,9 +60,9 @@ def start_training(intent: dict, *, runs_dir: str | Path, device: str = "auto",
 
     cfg = derive(intent)                      # 校验失败抛 ConfigError
     if not cfg.name:
-        raise ValueError("实验名不能为空")
+        raise ValueError("训练名不能为空")
     if any(c in cfg.name for c in '\\/:*?"<>|'):
-        raise ValueError(f"实验名包含非法字符：{cfg.name!r}")
+        raise ValueError(f"训练名包含非法字符：{cfg.name!r}")
 
     runs_dir = Path(runs_dir)
     runs_dir.mkdir(parents=True, exist_ok=True)

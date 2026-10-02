@@ -568,7 +568,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                               tokenizer_dir=self.tokenizer_dir)
 
     def _get_overview(self) -> None:
-        """总览聚合：活跃作业 + 资产统计 + 磁盘 + 阶段 + 最近实验。"""
+        """总览聚合：活跃作业 + 资产统计 + 磁盘 + 阶段 + 最近训练。"""
         jobs_list = self._all_jobs()
         sources = [console_data.describe_source(s)
                    for s in console_data.load_sources(self.console_dir)]
