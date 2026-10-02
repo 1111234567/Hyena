@@ -51,7 +51,9 @@ python -m src.train --config configs/<实验>.json
 | `src/config.py` | 配置三层：意图 → 推导 → 快照；校验 | `load_config(path)` |
 | `src/common.py` | 设备探测、计算精度开关、随机种子、计时 | `COMPUTE_DTYPE` / `seed_all()` |
 | `src/experiment.py` | run 目录、指标记录（jsonl）、摘要 | `RunLogger.create()` |
-| `src/tokenizer.py` | 分词器（一期 byte 级；自写 BPE 后续接入） | `encode` / `decode` / `token_bytes` |
+| `src/tokenizer.py` | 分词器加载工厂（byte / bpe 两种实现） | `load_tokenizer(kind, dir)` |
+| `src/bpe.py` | 自实现 byte-level BPE（训练 / 编码 / 存储） | `BPETokenizer.train()` / `.load()` |
+| `src/tok_train.py` | BPE 词表训练入口（jsonl / 文本语料） | `python -m src.tok_train` |
 | `src/dataset.py` | 语料 → 分词 → uint16 分片（离线管线） | `prepare_corpus()` |
 | `src/dataloader.py` | 打包（BOS 对齐 best-fit）→ 批次流 | `TokenStream.next_batch()` |
 | `src/model.py` | 基线 GPT（实验对象） | `build_model(config)` |
@@ -107,11 +109,12 @@ python -m src.train --config configs/<实验>.json
 | `test/test_train_smoke.py` | 单批过拟合（loss 显著下降）、同种子可复现 |
 | `test/test_dashboard.py` | 数据读取、路径安全、HTTP 冒烟 |
 | `test/test_evaluate.py` | bpb 与手算对照 |
+| `test/test_bpe.py` | BPE 训练 / 编解码往返（fuzz）/ 存储 / 字节表 / 分块无损 |
 
 ## 现状
 
-- **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；checkpoint / sample 入口与 bpb 对照测试属期 3。
-- **验证**：pytest 全绿（34 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）。
+- **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；BPE 分词器与首个正式词表已完成（`assets/tokenizer/bpe-32k/`：SkyPile-150B 10M 字符 / 32768 词表 / 32511 merges / 训练 685s / held-out 压缩率 4.67 字节/token）；checkpoint / sample 入口与 bpb 对照测试属期 3。
+- **验证**：pytest 全绿（48 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）。
 - **监控面板**：`python -m src.dashboard`（127.0.0.1:8901）——run 列表 / 4 张曲线（loss / bpb / lr / 吞吐）/ 采样查看 / 配置 / 环境 / live 自动刷新（2026-10-02 新增）。
 - **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
 - **命令**：见 `README.md`。

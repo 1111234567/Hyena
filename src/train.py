@@ -36,7 +36,10 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     run.write_env_info(device, compute_dtype)
 
     # ---- 数据 ----
-    tokenizer = load_tokenizer(cfg.data.kind)
+    tok_dir = cfg.data.tokenizer_dir
+    if tok_dir is not None and not Path(tok_dir).is_absolute():
+        tok_dir = root / tok_dir
+    tokenizer = load_tokenizer(cfg.data.kind, tok_dir)
     cfg.model.vocab_size = tokenizer.vocab_size          # 装配期注入
     data = prepare_corpus(cfg.data, tokenizer, root)
     train_stream = TokenStream(data["train_path"], cfg.model.sequence_len, device)

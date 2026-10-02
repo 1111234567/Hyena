@@ -1,12 +1,18 @@
-"""分词器。
+"""分词器加载工厂。
 
-一期为字节级（每个 token 是一个字节，词表 0..255，另加 BOS=256），
-用于把「数据 → 模型 → loss → 采样」链路先跑通；自写 BPE 作为后续接入项，
-接入时替换本模块实现，对外接口不变。
+两种实现：
+- byte：字节级（每个 token 是一个字节，词表 0..255，另加 BOS=256）——用于链路起步；
+- bpe：自实现 byte-level BPE（src/bpe.py），从训练好的词表目录加载——正式使用。
+
+对外接口一致：encode / decode / token_bytes / fingerprint / vocab_size / bos_id。
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
+
+from .bpe import BPETokenizer
 
 
 class ByteTokenizer:
@@ -35,8 +41,12 @@ class ByteTokenizer:
         return arr
 
 
-def load_tokenizer(kind: str):
-    """按种类构建分词器。一期仅支持 byte。"""
+def load_tokenizer(kind: str, tokenizer_dir: str | Path | None = None):
+    """按种类构建分词器。kind="bpe" 时从 tokenizer_dir 加载词表目录。"""
     if kind == "byte":
         return ByteTokenizer()
+    if kind == "bpe":
+        if tokenizer_dir is None:
+            raise ValueError("kind=bpe 时必须提供 tokenizer_dir")
+        return BPETokenizer.load(tokenizer_dir)
     raise ValueError(f"未知分词器种类: {kind}")

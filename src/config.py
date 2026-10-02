@@ -38,9 +38,10 @@ class ModelConfig:
 
 @dataclass
 class DataConfig:
-    kind: str                   # 分词器种类："byte"（一期）；后续 "bpe"
+    kind: str                   # 分词器种类："byte" | "bpe"
     corpus: str                 # 原始语料路径（相对项目根或绝对路径）
     val_fraction: float         # 语料尾部划作验证集的比例
+    tokenizer_dir: str | None      # kind="bpe" 时的词表目录（相对项目根或绝对）
 
 
 @dataclass
@@ -175,12 +176,19 @@ def derive(intent: dict) -> Config:
 
     # ---- 数据段 ----
     d = _get(intent, "data", dict, "根")
-    _no_extra(d, {"kind", "corpus", "val_fraction"}, "data")
+    _no_extra(d, {"kind", "corpus", "val_fraction", "tokenizer_dir"}, "data")
     kind = _get(d, "kind", str, "data")
-    _check(kind in {"byte"}, f"data.kind 目前仅支持 byte，得到 {kind}", "data")
+    _check(kind in {"byte", "bpe"}, f"data.kind 仅支持 byte 或 bpe，得到 {kind}", "data")
     corpus = _get(d, "corpus", str, "data")
     val_fraction = _get(d, "val_fraction", float, "data")
     _check(0.0 < val_fraction < 1.0, "val_fraction 必须在 (0, 1) 范围内", "data")
+    tokenizer_dir = d.get("tokenizer_dir")
+    if tokenizer_dir is not None and not isinstance(tokenizer_dir, str):
+        raise ConfigError("data: 字段 tokenizer_dir 类型不正确（期望 str 或 null）")
+    if kind == "bpe":
+        _check(bool(tokenizer_dir), "kind=bpe 时必须提供 tokenizer_dir", "data")
+    else:
+        _check(tokenizer_dir is None, "kind=byte 时不接受 tokenizer_dir", "data")
 
     # ---- 训练段 ----
     t = _get(intent, "train", dict, "根")
@@ -241,7 +249,8 @@ def derive(intent: dict) -> Config:
             head_dim=head_dim, n_kv_heads=n_kv_heads, vocab_size=None,
             n_embd=n_embd, n_head=n_head, n_head_kv=n_head_kv,
         ),
-        data=DataConfig(kind=kind, corpus=corpus, val_fraction=val_fraction),
+        data=DataConfig(kind=kind, corpus=corpus, val_fraction=val_fraction,
+                        tokenizer_dir=tokenizer_dir),
         train=TrainConfig(
             total_tokens=total_tokens, batch_tokens=batch_tokens,
             micro_batch_size=micro_batch_size, lr=lr, warmup_steps=warmup_steps,

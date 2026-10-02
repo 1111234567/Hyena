@@ -4,7 +4,7 @@
 
 ## 状态
 
-基座期 1/2 已落地：配置系统、数据管线（byte 级）、基线 GPT、训练循环、评估（bpb）、测试与本地监控面板（`webui/`）；测试全绿（34 项），冒烟训练通过（产物见 `runs/`）。
+基座期 1/2 已落地：配置系统、数据管线（byte 级）、基线 GPT、训练循环、评估（bpb）、测试与本地监控面板（`webui/`）；测试全绿（48 项），冒烟训练通过（产物见 `runs/`）。另已完成自实现 byte-level BPE 分词器与首个正式词表（`assets/tokenizer/bpe-32k/`，基于 SkyPile-150B 语料）。
 
 ## 结构
 
@@ -31,6 +31,9 @@
 
 # 训练（冒烟配置；产物写到 runs/）
 .venv\Scripts\python -m src.train --config configs/smoke-d4.json
+
+# 训练 BPE 词表（例：SkyPile 分片、10M 字符；产物写到 assets/tokenizer/）
+.venv\Scripts\python -m src.tok_train --corpus <语料路径或目录> --vocab-size 32768 --max-chars 10000000 --out assets/tokenizer/bpe-32k
 
 # 监控面板（本地打开 http://127.0.0.1:8901）
 .venv\Scripts\python -m src.dashboard

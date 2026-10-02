@@ -1,0 +1,138 @@
+# -*- coding: utf-8 -*-
+"""BPE 词表训练入口。
+
+用法：
+    python -m src.tok_train --corpus <路径> [--corpus <路径> ...] \
+        [--vocab-size 32768] [--max-chars 50000000] [--doc-cap 10000] \
+        [--out assets/tokenizer/bpe-32k]
+
+--corpus 可给文件（.jsonl 每行一个 {"text": ...} 文档；其它文件整文件作文档）
+或目录（取其下 *.jsonl）。相对路径按项目根解析。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from itertools import islice
+from pathlib import Path
+from typing import Iterator
+
+from .bpe import BPETokenizer
+
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def iter_documents(paths: list[Path], doc_cap: int) -> Iterator[str]:
+    """从一组路径（文件或目录）迭代文档文本。
+
+    目录取其下的 *.jsonl；.jsonl 每行一个 {"text": ...} 文档（截断到 doc_cap）；
+    其它文件整文件作文档（同样截断）。
+    """
+    for p in paths:
+        files = sorted(p.glob("*.jsonl")) if p.is_dir() else [p]
+        for f in files:
+            if f.suffix == ".jsonl":
+                with open(f, encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        text = obj.get("text")
+                        if isinstance(text, str) and text:
+                            yield text[:doc_cap]
+            else:
+                text = f.read_text(encoding="utf-8")
+                if text:
+                    yield text[:doc_cap]
+
+
+def resolve_paths(raw: list[str]) -> list[Path]:
+    """把命令行参数解析为路径列表（相对路径按项目根解析）。"""
+    paths = []
+    for item in raw:
+        p = Path(item)
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
+        if not p.exists():
+            raise FileNotFoundError(f"语料路径不存在: {p}")
+        paths.append(p)
+    return paths
+
+
+def capped_documents(paths: list[Path], doc_cap: int, max_chars: int,
+                     log) -> Iterator[str]:
+    """按路径均分预算迭代文档：每条路径读至多 max_chars/len(paths) 字符。"""
+    per_path = max(1, max_chars // len(paths))
+    total = 0
+    for p in paths:
+        sub = 0
+        for doc in iter_documents([p], doc_cap):
+            sub += len(doc)
+            total += len(doc)
+            yield doc
+            if sub >= per_path:
+                break
+        if total >= max_chars:
+            break
+    log(f"读取完成：实读 {total:,} 字符（max_chars={max_chars:,}，路径 {len(paths)} 条）")
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="训练 BPE 词表")
+    parser.add_argument("--corpus", action="append", required=True,
+                        help="语料路径（文件或目录），可多次提供")
+    parser.add_argument("--vocab-size", type=int, default=32768,
+                        help="词表总大小（含特殊 token）")
+    parser.add_argument("--max-chars", type=int, default=50_000_000,
+                        help="训练读取的最大字符数")
+    parser.add_argument("--doc-cap", type=int, default=10000,
+                        help="单文档截断字符数")
+    parser.add_argument("--min-count", type=int, default=1,
+                        help="pair 频次下限（低于则停止学习）")
+    parser.add_argument("--log-every", type=int, default=1000,
+                        help="每 N 个合并打印一行进度")
+    parser.add_argument("--out", default="assets/tokenizer/bpe-32k",
+                        help="词表输出目录（相对项目根）")
+    args = parser.parse_args(argv)
+
+    def log(msg: str) -> None:
+        print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+    paths = resolve_paths(args.corpus)
+    out_dir = Path(args.out)
+    if not out_dir.is_absolute():
+        out_dir = PROJECT_ROOT / out_dir
+
+    log(f"语料路径：{[str(p) for p in paths]}")
+    t0 = time.time()
+    tokenizer = BPETokenizer.train(
+        capped_documents(paths, args.doc_cap, args.max_chars, log),
+        vocab_size=args.vocab_size, log=log, min_count=args.min_count,
+        log_every=args.log_every,
+    )
+    train_time = time.time() - t0
+    log(f"训练完成：{train_time:.0f}s | vocab {tokenizer.vocab_size} | "
+        f"merges {tokenizer.num_merges}")
+
+    # 压缩率抽样（用读取到的前若干文档）
+    sample = "".join(islice(iter_documents(paths, args.doc_cap), 50))[:1_000_000]
+    if sample:
+        n_bytes = len(sample.encode("utf-8"))
+        n_tokens = len(tokenizer.encode(sample))
+        if n_tokens:
+            log(f"样本压缩率：{n_bytes / n_tokens:.2f} 字节/token"
+                f"（{n_bytes:,} 字节 -> {n_tokens:,} token）")
+
+    path = tokenizer.save(out_dir)
+    log(f"词表已保存：{path}")
+    log(f"指纹：{tokenizer.fingerprint}")
+
+
+if __name__ == "__main__":
+    main()
