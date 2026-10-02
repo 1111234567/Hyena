@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>model-training 监控面板</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <aside id="sidebar">
+    <header id="sidebar-header">
+      <h1>model-training</h1>
+      <span id="runs-count" class="muted"></span>
+    </header>
+    <ul id="runs-list"></ul>
+  </aside>
+
+  <main id="main">
+    <div id="empty" class="muted">选择左侧的 run 查看详情</div>
+
+    <div id="detail" hidden>
+      <header id="detail-header">
+        <div>
+          <h2 id="run-name"></h2>
+          <div id="run-meta" class="muted"></div>
+        </div>
+        <span id="run-live" class="badge" hidden>live</span>
+      </header>
+
+      <section id="charts">
+        <div class="chart-card"><h3>训练 loss</h3><canvas id="chart-loss"></canvas></div>
+        <div class="chart-card"><h3>验证 bpb</h3><canvas id="chart-bpb"></canvas></div>
+        <div class="chart-card"><h3>学习率 lr</h3><canvas id="chart-lr"></canvas></div>
+        <div class="chart-card"><h3>吞吐 tok/s</h3><canvas id="chart-tps"></canvas></div>
+      </section>
+
+      <section id="lower">
+        <div class="panel">
+          <h3>采样输出</h3>
+          <select id="samples-select"></select>
+          <pre id="sample-text" class="mono"></pre>
+        </div>
+        <div class="panel">
+          <h3>配置 / 环境</h3>
+          <details><summary>config.json</summary><pre id="config-json" class="mono"></pre></details>
+          <details><summary>env.json</summary><pre id="env-json" class="mono"></pre></details>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

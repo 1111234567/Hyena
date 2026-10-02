@@ -60,6 +60,7 @@ python -m src.train --config configs/<实验>.json
 | `src/evaluate.py` | 验证集 bpb 计算、采样输出 | `evaluate_bpb()` |
 | `src/train.py` | 训练循环与命令行入口 | `python -m src.train` |
 | `src/sample.py` | 从检查点采样（薄入口） | `python -m src.sample` |
+| `src/dashboard.py` | 监控面板：本地只读 WebUI（run 列表 / 曲线 / 采样） | `python -m src.dashboard` |
 
 ### 模型契约
 
@@ -104,11 +105,13 @@ python -m src.train --config configs/<实验>.json
 | `test/test_dataloader.py` | 打包性质（每行 BOS 开头、零填充、利用率）、恢复状态 |
 | `test/test_model.py` | 前向形状、loss 有限、参数量、采样形状 |
 | `test/test_train_smoke.py` | 单批过拟合（loss 显著下降）、同种子可复现 |
+| `test/test_dashboard.py` | 数据读取、路径安全、HTTP 冒烟 |
 | `test/test_evaluate.py` | bpb 与手算对照 |
 
 ## 现状
 
 - **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；checkpoint / sample 入口与 bpb 对照测试属期 3。
-- **验证**：pytest 全绿（28 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）。
+- **验证**：pytest 全绿（34 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）。
+- **监控面板**：`python -m src.dashboard`（127.0.0.1:8901）——run 列表 / 4 张曲线（loss / bpb / lr / 吞吐）/ 采样查看 / 配置 / 环境 / live 自动刷新（2026-10-02 新增）。
 - **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
 - **命令**：见 `README.md`。

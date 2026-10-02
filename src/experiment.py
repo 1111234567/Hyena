@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -28,6 +29,7 @@ class RunLogger:
         (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
         (run_dir / "samples").mkdir(parents=True, exist_ok=True)
         self._log_fh = (run_dir / "stdout.log").open("a", encoding="utf-8")
+        self._t0 = time.time()
         self._metrics_fh = (run_dir / "metrics.jsonl").open("a", encoding="utf-8")
 
     @classmethod
@@ -69,7 +71,7 @@ class RunLogger:
 
     def log_metrics(self, record: dict) -> None:
         """追加一条指标记录（JSON Lines）。"""
-        self._metrics_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._metrics_fh.write(json.dumps({**record, "t": round(time.time() - self._t0, 3)}, ensure_ascii=False) + "\n")
         self._metrics_fh.flush()
 
     def close(self) -> None:

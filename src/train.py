@@ -89,13 +89,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         loss_val = float(loss_acc) / accum
         tok_per_sec = cfg.train.batch_tokens / dt
 
+        lr_now = max(g["lr"] for g in optimizer.param_groups)
+        run.log_metrics({"event": "step", "step": step + 1, "loss": loss_val,
+                         "lr": lr_now, "tok_per_sec": tok_per_sec,
+                         "epoch": train_stream.epoch, "dt_s": dt})
         if step % cfg.train.log_every == 0 or step == total_steps - 1:
-            lr_now = max(g["lr"] for g in optimizer.param_groups)
             run.log_line(f"step {step + 1}/{total_steps} | loss {loss_val:.4f} | "
                          f"lr {lr_now:.2e} | {tok_per_sec:,.0f} tok/s")
-            run.log_metrics({"event": "step", "step": step + 1, "loss": loss_val,
-                             "lr": lr_now, "tok_per_sec": tok_per_sec,
-                             "epoch": train_stream.epoch, "dt_s": dt})
 
         if (step + 1) % cfg.eval.eval_every == 0 or step == total_steps - 1:
             final_bpb = do_eval(step + 1)
