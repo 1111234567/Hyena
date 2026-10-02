@@ -2,6 +2,14 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.8.0 — 2026-10-03
+
+- **控制台重新设计（期 1：真实 + 单屏）**：按 `console-design.md`（重写版）实施——取消三页导航，单屏工作台：活跃条（常驻）+ 数据卡 + 训练区；详情为主区模式切换，发起与管理走抽屉。
+- **状态引擎 v2（机器事实）**（`src/activity.py` 新）：进程快照（PowerShell 查询，10 秒节流）+ 命令行解析 + 三源合并（进程 / 文件活动 / 作业自述）——与「谁发起」无关，命令行启动的作业同样可见；输出进度、速率与预计完成时间。集成：`GET /api/activity` 与 `POST /api/activity/stop` 新增；`/api/runs` 状态词表修正（`interrupted` → `ended`；步数达目标补判 `done`）；`/api/derived` 接入进程发现；外部启动作业可停止（`kill_pid_tree`）。
+- **前端重写**（webui/）：`activity-bar.js` / `data-panel.js` / `runs-panel.js` / `run-detail.js` / `launch-drawer.js`（五个抽屉：新建训练 / 发起编码 / 数据源管理 / 产物详情 / 词表详情）；`app.js` 改为装配 + 轮询 + 主区模式；hash 深链 `#/run/<name>`；运行中训练列表显示实时进度条与 ETA；详情页新增「数据来源」行（语料与词表）。
+- **实测**：44 集编码活体验收（命令行启动的作业在活跃条与数据卡均显示 17/44 · 速率 · 预计完成时间）；3 个历史 run 由「中断」补判为「已完成」；浏览器端到端（列表 / 详情 / 抽屉 / 过滤 / Esc / 深链）。
+- **测试**：99 → 111（新增 `test/test_activity.py` 12 项；词表变更与进程扫描隔离适配）。
+
 ## v0.7.1 — 2026-10-03
 
 - **术语正名**：项目定位为「模型训练平台」——全库「实验」字样改为「训练」：文档（主文档 / README / console-design）、webui 文案与路由（`#/experiments` → `#/runs`）、代码 docstring 与错误消息、pyproject description。
