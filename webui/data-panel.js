@@ -10,26 +10,43 @@ export function initDataPanel(options) {
 }
 
 export function renderDataPanel(derived, tokenizers) {
-  renderTokenizers(tokenizers);
+  renderKpi(derived, tokenizers);
   renderDerived(derived);
 }
 
-function renderTokenizers(toks) {
+function renderKpi(derived, toks) {
   const el = $("tok-summary");
   el.innerHTML = "";
-  if (!toks || !toks.length) {
-    el.innerHTML = '<span class="sub">（暂无词表）</span>';
-    return;
+  const nTokens = (derived || []).reduce((s, d) => s + (Number(d.tokens) || 0), 0);
+  const nDone = (derived || []).reduce((s, d) => s + (Number(d.count) || 0), 0);
+  const nTotal = (derived || []).reduce((s, d) => s + (Number(d.total) || 0), 0);
+  const kpi = document.createElement("div");
+  kpi.className = "kpi-row";
+  kpi.appendChild(buildKpi(fmtCount(nTokens), "token"));
+  kpi.appendChild(buildKpi(nTotal ? `${nDone}/${nTotal}` : String(nDone), "分片"));
+  const t0 = toks && toks.length ? toks[0] : null;
+  kpi.appendChild(buildKpi(t0 && t0.vocab_size
+    ? `${Math.round(t0.vocab_size / 1024)}k` : "—", "词表"));
+  el.appendChild(kpi);
+  if (t0) {
+    const line = document.createElement("div");
+    line.className = "tok-line";
+    line.textContent = `${t0.name} · vocab ${t0.vocab_size} · ${t0.n_merges} merges`;
+    el.appendChild(line);
   }
-  const t = toks[0];
-  const b = document.createElement("b");
-  b.textContent = `词表 ${t.name}`;
-  const sub = document.createElement("div");
-  sub.className = "sub";
-  sub.textContent = t.error
-    ? t.error
-    : `vocab ${t.vocab_size} · ${t.n_merges} merges · ${t.fingerprint || ""}`;
-  el.append(b, sub);
+}
+
+function buildKpi(num, label) {
+  const box = document.createElement("div");
+  box.className = "kpi";
+  const n = document.createElement("span");
+  n.className = "kpi-num";
+  n.textContent = num;
+  const l = document.createElement("span");
+  l.className = "kpi-label";
+  l.textContent = label;
+  box.append(n, l);
+  return box;
 }
 
 function renderDerived(ds) {

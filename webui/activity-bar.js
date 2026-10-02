@@ -45,6 +45,10 @@ function buildRow(j) {
   type.textContent = TYPE_TEXT[j.type] || j.type;
   row.appendChild(type);
 
+  const live = document.createElement("span");
+  live.className = "a-live";
+  row.appendChild(live);
+
   const name = document.createElement("span");
   name.className = "a-name";
   name.textContent = j.name || "（未命名）";
@@ -60,8 +64,8 @@ function buildRow(j) {
     bar.appendChild(i);
     row.appendChild(bar);
     const num = document.createElement("span");
-    num.className = "a-meta";
-    num.textContent = `${p.done}/${p.total}（${Math.round(p.fraction * 100)}%）`;
+    num.className = "a-num";
+    num.textContent = `${p.done}/${p.total}`;
     row.appendChild(num);
   } else if (p && p.done != null) {
     const num = document.createElement("span");
@@ -73,6 +77,7 @@ function buildRow(j) {
   const meta = document.createElement("span");
   meta.className = "a-meta";
   const parts = [];
+  if (p && p.fraction != null) parts.push(`${Math.round(p.fraction * 100)}%`);
   if (j.type === "train" && j.metrics) {
     if (j.metrics.loss != null) parts.push(`loss ${fmt3(j.metrics.loss)}`);
     if (j.metrics.bpb != null) parts.push(`bpb ${fmt3(j.metrics.bpb)}`);

@@ -1,4 +1,4 @@
-// 极简 canvas 折线图组件（无依赖）。
+// 极简 canvas 折线图组件（无依赖；v0.9.0：渐变面积 + 发光折线 + 精修网格）。
 // 用法：const c = new LineChart(canvasEl, {color}); c.setData([{x, y}...]); c.render();
 
 export class LineChart {
@@ -68,9 +68,10 @@ export class LineChart {
     const dpr = window.devicePixelRatio || 1;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, g.cssW, g.cssH);
+    ctx.shadowBlur = 0;
 
     if (!this.points.length) {
-      ctx.fillStyle = "#8b94a3";
+      ctx.fillStyle = "#5b6472";
       ctx.font = "12px sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("暂无数据", g.cssW / 2, g.cssH / 2);
@@ -78,10 +79,10 @@ export class LineChart {
     }
 
     const { pad, w, h, X, Y, xMin, xMax, yMin, yMax } = g;
-    ctx.font = "11px sans-serif";
+    ctx.font = "11px Consolas, monospace";
 
     // 横向网格 + y 刻度
-    ctx.strokeStyle = "#262b35";
+    ctx.strokeStyle = "#1b2027";
     ctx.fillStyle = "#8b94a3";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
@@ -103,15 +104,34 @@ export class LineChart {
       ctx.fillText(String(Math.round(v)), X(v), pad.t + h + 4);
     }
 
-    // 折线
+    // 渐变面积填充
+    const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + h);
+    grad.addColorStop(0, hexToRgba(this.color, 0.22));
+    grad.addColorStop(1, hexToRgba(this.color, 0));
+    ctx.beginPath();
+    this.points.forEach((p, i) => {
+      const px = X(p.x), py = Y(p.y);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.lineTo(X(this.points[this.points.length - 1].x), pad.t + h);
+    ctx.lineTo(X(this.points[0].x), pad.t + h);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // 折线（发光层 + 主线）
+    ctx.save();
+    ctx.shadowColor = hexToRgba(this.color, 0.55);
+    ctx.shadowBlur = 7;
     ctx.strokeStyle = this.color;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 1.8;
     ctx.beginPath();
     this.points.forEach((p, i) => {
       const px = X(p.x), py = Y(p.y);
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     });
     ctx.stroke();
+    ctx.restore();
 
     // 点（点数较少时）
     if (this.points.length <= 80) {
@@ -129,28 +149,43 @@ export class LineChart {
       const px = X(p.x), py = Y(p.y);
       ctx.save();
       ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = "#8b94a3";
+      ctx.strokeStyle = "rgba(139, 148, 163, 0.6)";
       ctx.beginPath();
       ctx.moveTo(px, pad.t);
       ctx.lineTo(px, pad.t + h);
       ctx.stroke();
       ctx.restore();
       ctx.fillStyle = this.color;
+      ctx.shadowColor = hexToRgba(this.color, 0.7);
+      ctx.shadowBlur = 8;
       ctx.beginPath();
       ctx.arc(px, py, 3, 0, Math.PI * 2);
       ctx.fill();
+      ctx.shadowBlur = 0;
       const label = `${fmtNum(p.x)} · ${fmtNum(p.y)}`;
-      ctx.font = "12px sans-serif";
+      ctx.font = "12px Consolas, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       const tw = ctx.measureText(label).width;
       const lx = Math.min(Math.max(px, pad.l + tw / 2 + 6), pad.l + w - tw / 2 - 6);
-      ctx.fillStyle = "rgba(15,17,21,0.85)";
+      ctx.fillStyle = "rgba(12, 14, 18, 0.9)";
       ctx.fillRect(lx - tw / 2 - 6, pad.t, tw + 12, 18);
       ctx.fillStyle = "#dbe2ea";
       ctx.fillText(label, lx, pad.t + 3);
     }
   }
+}
+
+function hexToRgba(hex, alpha) {
+  let h = String(hex).replace("#", "");
+  if (h.length === 3) {
+    h = h.split("").map((c) => c + c).join("");
+  }
+  const n = parseInt(h, 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
 function fmtNum(v) {

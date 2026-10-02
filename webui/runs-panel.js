@@ -53,6 +53,7 @@ function applyFilter(r) {
 function buildRow(r, active) {
   const li = document.createElement("li");
   if (active) li.classList.add("active");
+  if (r.status === "running") li.classList.add("run-running");
 
   const title = document.createElement("div");
   title.className = "run-title";
