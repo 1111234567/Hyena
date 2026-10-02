@@ -151,6 +151,7 @@ window.addEventListener("resize", () => {
 });
 
 let ticking = false;
+const liveState = {};
 
 async function tick() {
   if (ticking) return;
@@ -158,7 +159,11 @@ async function tick() {
   try {
     await refreshRuns();
     const cur = state.runs.find((r) => r.name === state.current);
-    if (cur && cur.live) await loadDetail();
+    if (!cur) return;
+    $("run-live").hidden = !cur.live;
+    const wasLive = liveState[state.current] === true;
+    if (cur.live || wasLive) await loadDetail();
+    liveState[state.current] = cur.live;
   } finally {
     ticking = false;
   }
