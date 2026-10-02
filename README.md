@@ -4,7 +4,7 @@
 
 ## 状态
 
-基座期 1/2 已落地：配置系统、数据管线（byte 级）、基线 GPT、训练循环、评估（bpb）、测试与本地训练控制台（`webui/`）；测试全绿（72 项），冒烟训练通过（产物见 `runs/`）。另已完成自实现 byte-level BPE 分词器与首个正式词表（`assets/tokenizer/bpe-32k/`，基于 SkyPile-150B 语料）。
+基座期 1/2 已落地：配置系统、数据管线（byte 级）、基线 GPT、训练循环、评估（bpb）、测试与本地训练控制台（`webui/`）；测试全绿（78 项），冒烟训练通过（产物见 `runs/`）。另已完成自实现 byte-level BPE 分词器与首个正式词表（`assets/tokenizer/bpe-32k/`，基于 SkyPile-150B 语料），以及批量编码工具（`src/tok_encode.py`，多进程，实测 10 MB/s 级）。
 
 ## 结构
 
@@ -34,6 +34,9 @@
 
 # 训练 BPE 词表（例：SkyPile 分片、10M 字符；产物写到 assets/tokenizer/）
 .venv\Scripts\python -m src.tok_train --corpus <语料路径或目录> --vocab-size 32768 --max-chars 10000000 --out assets/tokenizer/bpe-32k
+
+# 批量编码（jsonl → uint16 token ids；多进程并行；默认输出 data/derived/<语料名>-<指纹>/）
+.venv\Scripts\python -m src.tok_encode --input <语料路径或目录> --workers 8
 
 # 训练控制台（本地打开 http://127.0.0.1:8901）
 #   监控：run 列表（四态）/ 曲线 / 采样 / 日志 / 配置 / GPU 状态

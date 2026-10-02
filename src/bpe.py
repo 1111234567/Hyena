@@ -14,6 +14,7 @@ fingerprint / vocab_size / bos_id），可直接替换；词表由本模块的 t
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import re
 import time
@@ -50,7 +51,8 @@ class BPETokenizer:
     """byte-level BPE 分词器。"""
 
     def __init__(self, merges: list[tuple[int, int]], *, bos_id: int,
-                 pattern: str = SPLIT_PATTERN, source: str | None = None) -> None:
+                 pattern: str = SPLIT_PATTERN, source: str | None = None,
+                 max_cache_entries: int = 2_000_000) -> None:
         self.merges = list(merges)
         self.num_merges = len(self.merges)
         self.vocab_size = _MERGE_OFFSET + self.num_merges + 1
@@ -71,6 +73,7 @@ class BPETokenizer:
         self._ranks = ranks
         self._special_ids = {self.bos_id}
         self._cache: dict[str, list[int]] = {}
+        self.max_cache_entries = int(max_cache_entries)
         self.fingerprint = self._compute_fingerprint()
 
     # ------------------------------------------------------------------
@@ -87,24 +90,67 @@ class BPETokenizer:
                 syms = self._merge_symbols(list(chunk.encode("utf-8")), ranks)
                 cached = syms
                 cache[chunk] = cached
+                if len(cache) >= self.max_cache_entries:
+                    cache.clear()  # 上限保险丝：只影响速度，不影响结果
             ids.extend(cached)
         return ids
 
+    def clear_cache(self) -> None:
+        '''清空块级编码缓存（批量编码时按文件调用；缓存只影响速度，不影响结果）。'''
+        self._cache.clear()
+
     @staticmethod
     def _merge_symbols(syms: list[int], ranks: dict[tuple[int, int], int]) -> list[int]:
-        """块内迭代合并：反复合并优先级最高（rank 最小）的相邻 pair，直至不可合并。"""
-        while len(syms) >= 2:
-            best_rank = None
-            best_i = -1
-            for i in range(len(syms) - 1):
-                r = ranks.get((syms[i], syms[i + 1]))
-                if r is not None and (best_rank is None or r < best_rank):
-                    best_rank = r
-                    best_i = i
-            if best_i < 0:
-                break
-            syms = syms[:best_i] + [_MERGE_OFFSET + best_rank] + syms[best_i + 2:]
-        return syms
+        """块内合并：按 rank 升序反复合并相邻 pair（堆 + 邻接链表，O(L log L)）。
+
+        输出与逐轮全局扫描的朴素实现逐位一致；同 rank 时一律取最左位置。
+        """
+        n = len(syms)
+        if n < 2:
+            return syms
+        prev = [i - 1 for i in range(n)]
+        nxt = [i + 1 for i in range(n)]
+        nxt[n - 1] = -1
+        alive = [True] * n
+        heap: list[tuple[int, int]] = []
+        rget = ranks.get
+        for i in range(n - 1):
+            r = rget((syms[i], syms[i + 1]))
+            if r is not None:
+                heap.append((r, i))
+        heapq.heapify(heap)
+        heappop = heapq.heappop
+        heappush = heapq.heappush
+        while heap:
+            r, i = heappop(heap)
+            if not alive[i]:
+                continue
+            j = nxt[i]
+            if j == -1:
+                continue
+            if rget((syms[i], syms[j])) != r:
+                continue
+            syms[i] = _MERGE_OFFSET + r
+            alive[j] = False
+            k = nxt[j]
+            nxt[i] = k
+            if k != -1:
+                prev[k] = i
+            p = prev[i]
+            if p != -1:
+                r2 = rget((syms[p], syms[i]))
+                if r2 is not None:
+                    heappush(heap, (r2, p))
+            if k != -1:
+                r3 = rget((syms[i], syms[k]))
+                if r3 is not None:
+                    heappush(heap, (r3, i))
+        out = []
+        i = 0
+        while i != -1:
+            out.append(syms[i])
+            i = nxt[i]
+        return out
 
     def decode(self, ids) -> str:
         """token id 序列 -> 文本（跳过特殊 token；非法字节以替换符展现）。"""

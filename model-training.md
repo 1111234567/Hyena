@@ -53,6 +53,7 @@ python -m src.train --config configs/<实验>.json
 | `src/experiment.py` | run 目录、指标记录（jsonl）、日志、控制协议（stop.flag） | `RunLogger.create()` |
 | `src/tokenizer.py` | 分词器加载工厂（byte / bpe 两种实现） | `load_tokenizer(kind, dir)` |
 | `src/bpe.py` | 自实现 byte-level BPE（训练 / 编码 / 存储） | `BPETokenizer.train()` / `.load()` |
+| `src/tok_encode.py` | BPE 批量编码入口（jsonl → npy，多进程并行） | `python -m src.tok_encode` |
 | `src/tok_train.py` | BPE 词表训练入口（jsonl / 文本语料） | `python -m src.tok_train` |
 | `src/dataset.py` | 语料 → 分词 → uint16 分片（离线管线） | `prepare_corpus()` |
 | `src/dataloader.py` | 打包（BOS 对齐 best-fit）→ 批次流 | `TokenStream.next_batch()` |
@@ -115,11 +116,13 @@ python -m src.train --config configs/<实验>.json
 | `test/test_dashboard.py` | 状态分类、数据读取、路径安全、HTTP 冒烟（读取 + 控制） |
 | `test/test_evaluate.py` | bpb 与手算对照 |
 | `test/test_bpe.py` | BPE 训练 / 编解码往返（fuzz）/ 存储 / 字节表 / 分块无损 |
+| `test/test_tok_encode.py` | 批量编码（BOS 拼接语义 / 跳过逻辑 / 端到端小语料） |
 
 ## 现状
 
 - **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；BPE 分词器与首个正式词表已完成（`assets/tokenizer/bpe-32k/`：SkyPile-150B 10M 字符 / 32768 词表 / 32511 merges / 训练 685s / held-out 压缩率 4.67 字节/token）；训练控制台已上线（监控 → 读写控制）；checkpoint / sample 入口与 bpb 对照测试属期 3。
-- **验证**：pytest 全绿（72 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）；控制台端到端实测通过（新建 / 启动（CPU 与 GPU）/ 停止 / 强制终止 / 重跑 / 删除 / 双实例防呆）。
+- **验证**：pytest 全绿（78 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）；控制台端到端实测通过（新建 / 启动（CPU 与 GPU）/ 停止 / 强制终止 / 重跑 / 删除 / 双实例防呆）；编码提速对拍通过（114 样本逐位一致）与压测通过（8 分片 × 85MB / 8 worker：10.08 MB/s）。
 - **训练控制台**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——run 列表（四态：运行中 / 已完成 / 已停止 / 中断）/ 4 张曲线（loss / bpb / lr / 吞吐）/ 采样查看 / 日志（stdout + launch）/ 配置与环境 / GPU 状态；控制：新建实验（意图编辑 + 推导预览 + 启动）/ 优雅停止 / 强制终止 / 重跑 / 删除 / 配置库管理。
+- **批量编码**：`python -m src.tok_encode`——jsonl → uint16 npy（多进程文件级并行；每文档 [BOS] + tokens 拼接；已存在时跳过）。实测（8 分片 × 85MB / 8 worker）：总吞吐 **10.08 MB/s**（单 worker 1.28 MB/s，近线性）；单 worker 峰值内存约 0.6GB（大文件更高，见工具 docstring）。
 - **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
 - **命令**：见 `README.md`。
