@@ -177,11 +177,13 @@ def _scan_derived_dir(d: Path) -> dict:
             "total_bytes": total_bytes, "newest": newest}
 
 
-def scan_derived(data_dir: Path, jobs_list: list[dict] | None = None) -> list[dict]:
+def scan_derived(data_dir: Path, jobs_list: list[dict] | None = None,
+                    active_encode: dict[str, dict] | None = None) -> list[dict]:
     """扫描编码产物目录。
 
-    jobs_list 为 jobs.list_jobs 的输出（可选）——用于获取目标分片数与运行中
-    判定；不提供时仅从本地 job.json 读取目标分片数（无法判定运行中）。
+    jobs_list 为 jobs.list_jobs 的输出（可选）；active_encode 为进程事实层
+    （activity.snapshot 的 by_encode，可选）——活跃状态与目标分片数优先取自
+    进程层，其次 job.json；二者都没有时仅给出产出统计。
     目录统计按目录 mtime 缓存（目录内容增删/替换时失效）。
     """
     data_dir = Path(data_dir)
@@ -206,6 +208,7 @@ def scan_derived(data_dir: Path, jobs_list: list[dict] | None = None) -> list[di
         job = job_map.get(d.name) or _read_json_file(d / "job.json")
         if not isinstance(job, dict):
             job = None
+        act_job = (active_encode or {}).get(d.name)
         total = None
         alive = False
         if job:
@@ -214,16 +217,22 @@ def scan_derived(data_dir: Path, jobs_list: list[dict] | None = None) -> list[di
             if isinstance(t, int) and not isinstance(t, bool) and t > 0:
                 total = t
             alive = bool(job.get("alive"))
+        if act_job is not None:
+            alive = True
+            prog = act_job.get("progress")
+            t = prog.get("total") if isinstance(prog, dict) else None
+            if isinstance(t, int) and not isinstance(t, bool) and t > 0:
+                total = t
+            else:
+                t = (act_job.get("params") or {}).get("limit")
+                if isinstance(t, int) and not isinstance(t, bool) and t > 0:
+                    total = t
         if alive:
             status = "running"
         elif total is not None and st["count"] >= total:
             status = "complete"
-        elif total is not None and st["count"] > 0:
-            status = "partial"
-        elif total is not None and job is not None:
-            status = "stopped"       # 有作业记录、无产出（已停止 / 失败退出）
         elif st["count"] > 0:
-            status = "ready"        # 无目标分片数（无 job.json）：无法判定完整度
+            status = "partial"
         else:
             status = "empty"
         out.append({
@@ -235,6 +244,9 @@ def scan_derived(data_dir: Path, jobs_list: list[dict] | None = None) -> list[di
             "bytes": st["total_bytes"],
             "mtime": st["newest"] or dir_mtime,
             "status": status,
+            "active": alive,
+            "eta_seconds": (act_job or {}).get("eta_seconds"),
+            "rate_per_s": (act_job or {}).get("rate"),
             "job": ({"started_at": job.get("started_at"),
                      "params": job.get("params") or {}} if job else None),
         })
@@ -360,6 +372,10 @@ def _fmt_tokens(n: int) -> str:
     return str(n)
 
 
+def _is_active(j: dict) -> bool:
+    """作业记录是否活跃：兼容 job.json 层（alive）与进程事实层（status）。"""
+    return bool(j.get("alive")) or j.get("status") == "running"
+
 def stages_overview(*, tokenizers: list[dict], derived: list[dict],
                     n_runs: int, jobs_list: list[dict]) -> list[dict]:
     """三段状态：BPE / 预训练 / 后训练。
@@ -368,9 +384,9 @@ def stages_overview(*, tokenizers: list[dict], derived: list[dict],
     预训练：有活跃编码/训练作业 → running；有产物或 runs → started；否则 empty。
     后训练：planned（静态，直至未来接入）。
     """
-    bpe_active = any(j.get("type") == "tok_train" and j.get("alive")
+    bpe_active = any(j.get("type") == "tok_train" and _is_active(j)
                      for j in jobs_list)
-    pt_active = any(j.get("type") in ("encode", "train") and j.get("alive")
+    pt_active = any(j.get("type") in ("encode", "train") and _is_active(j)
                     for j in jobs_list)
     n_tokens = sum(int(d.get("tokens") or 0) for d in derived)
     return [

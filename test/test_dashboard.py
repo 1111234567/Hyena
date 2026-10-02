@@ -51,6 +51,16 @@ def _make_run(root: Path, name: str, steps: int = 5, exit_reason: str | None = N
     return d
 
 
+@pytest.fixture(autouse=True)
+def _no_process_scan(monkeypatch):
+    """隔离进程扫描：测试不依赖本机真实进程表（activity 快照取空）。"""
+    import src.activity as activity_mod
+    monkeypatch.setattr(activity_mod, "snapshot",
+                        lambda **kw: {"jobs": [], "degraded": False,
+                                      "scanned_at": 0.0,
+                                      "by_run": {}, "by_encode": {}})
+
+
 def _status(d: Path) -> str:
     return classify_status(d, read_metrics(d))
 
@@ -88,7 +98,7 @@ def test_classify_status(tmp_path):
     assert _status(_make_run(tmp_path, "stop-r", exit_reason="stopped")) == "stopped"
     assert _status(_make_run(tmp_path, "err-r", exit_reason="error")) == "error"
     assert _status(_make_run(tmp_path, "run-r")) == "running"           # 新鲜心跳
-    assert _status(_make_run(tmp_path, "old-r", age_s=3600)) == "interrupted"
+    assert _status(_make_run(tmp_path, "old-r", age_s=3600)) == "ended"
     empty = tmp_path / "empty-r"
     empty.mkdir()
     assert _status(empty) == "empty"
@@ -360,6 +370,9 @@ def test_http_data_domain(server):
 
     jobs = json.loads(_request("GET", base + "/api/jobs").read())
     assert isinstance(jobs, list)
+
+    act = json.loads(_request("GET", base + "/api/activity").read())
+    assert "jobs" in act and "degraded" in act
 
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("GET", base + "/api/derived/not-exist")

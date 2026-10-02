@@ -149,6 +149,25 @@ def force_kill(run_dir: str | Path) -> dict:
         return {"ok": False, "error": f"无权终止进程 {pid}"}
 
 
+def kill_pid_tree(pid: int, created_at: float | None = None) -> dict:
+    """终止进程树（供进程发现路径使用——作业无 job.json 记录时）。
+
+    返回 {"ok": True} 或 {"ok": False, "error": ...}。
+    Windows 下先校验创建时间，防 pid 被系统复用后误杀无关进程。
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return {"ok": False, "error": "无效 pid"}
+    if sys.platform == "win32":
+        return _force_kill_windows(pid, created_at)
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return {"ok": True}
+    except ProcessLookupError:
+        return {"ok": False, "error": f"进程 {pid} 不存在"}
+    except PermissionError:
+        return {"ok": False, "error": f"无权终止进程 {pid}"}
+
+
 def read_job_info(run_dir: str | Path) -> dict:
     """读取工作目录内的 job.json（不存在或损坏时返回空字典）。"""
     path = Path(run_dir) / "job.json"

@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import console_data, jobs
+from . import activity, console_data, jobs
 from .config import ConfigError, config_to_dict, derive
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -117,26 +117,69 @@ def read_metrics(run_dir: Path) -> list[dict]:
     return out
 
 
-def classify_status(run_dir: Path, metrics: list[dict]) -> str:
-    """状态分类：running / done / stopped / error / interrupted / empty。
+def classify_status(run_dir: Path, metrics: list[dict], *,
+                    active_job: dict | None = None,
+                    processes_known: bool = True) -> str:
+    """状态分类：running / done / stopped / error / ended / empty。
 
+    - 进程在（active_job）→ running；
     - 有终态事件（exit）→ 按 reason 归类；
-    - 无终态事件 → 看心跳新鲜度（metrics / job.json 的活动时间）；
-    - 完全没有活动痕迹（无 metrics / job / intent）→ empty。
+    - 无终态事件：进程确知结束 → 步数达目标补判 done，否则 ended；
+      进程表不可用（降级）→ 心跳新鲜度兜底。
     """
+    if active_job is not None:
+        return "running"
     for m in reversed(metrics):
         if m.get("event") == "exit":
             reason = m.get("reason")
-            return reason if reason in ("done", "stopped", "error") else "interrupted"
-    activity = [p.stat().st_mtime for p in
-                (run_dir / "metrics.jsonl", run_dir / "job.json") if p.is_file()]
-    if not activity:
-        intent = run_dir / "intent.json"
-        if not intent.is_file():
-            return "empty"
-        activity = [intent.stat().st_mtime]
-    return "running" if (time.time() - max(activity)) < LIVE_WINDOW_S else "interrupted"
+            return reason if reason in ("done", "stopped", "error") else "ended"
+    has_trace = any(p.is_file() for p in
+                    (run_dir / "metrics.jsonl", run_dir / "job.json",
+                     run_dir / "intent.json"))
+    if not has_trace:
+        return "empty"
+    mtimes = [p.stat().st_mtime for p in
+              (run_dir / "metrics.jsonl", run_dir / "job.json") if p.is_file()]
+    if not processes_known:
+        if not mtimes:
+            mtimes = [(run_dir / "intent.json").stat().st_mtime]
+        return "running" if (time.time() - max(mtimes)) < LIVE_WINDOW_S else "ended"
+    total = target_steps(run_dir)
+    last = last_step_no(metrics)
+    if isinstance(total, int) and isinstance(last, int) and last >= total:
+        return "done"
+    if mtimes and (time.time() - max(mtimes)) < LIVE_WINDOW_S:
+        return "running"
+    return "ended"
 
+
+def target_steps(run_dir: Path) -> int | None:
+    """目标步数：job.json 的 --max-steps 优先，否则配置快照的 train.num_steps。"""
+    info = jobs.read_job_info(run_dir)
+    argv = info.get("argv")
+    if isinstance(argv, list):
+        for i, a in enumerate(argv):
+            if a == "--max-steps" and i + 1 < len(argv):
+                try:
+                    n = int(argv[i + 1])
+                except (TypeError, ValueError):
+                    return None
+                return n if n > 0 else None
+    cfg = _read_json(run_dir / "config.json")
+    if isinstance(cfg, dict):
+        t = cfg.get("train")
+        if isinstance(t, dict) and isinstance(t.get("num_steps"), int):
+            return t["num_steps"]
+    return None
+
+
+def last_step_no(metrics: list[dict]) -> int | None:
+    """metrics 中最后一条 step 事件的步数。"""
+    for m in reversed(metrics):
+        if m.get("event") == "step":
+            s = m.get("step")
+            return s if isinstance(s, int) else None
+    return None
 
 def _latest_mtime(run_dir: Path) -> float:
     """run 目录内活动时间（metrics / job 取新；缺省目录 mtime）。"""
@@ -145,34 +188,63 @@ def _latest_mtime(run_dir: Path) -> float:
     return max(mtimes) if mtimes else run_dir.stat().st_mtime
 
 
-def summarize_run(run_dir: Path) -> dict:
-    """摘要：状态分类 / 最后一步 / 最后评估 / 累计耗时。"""
+def summarize_run(run_dir: Path, *, active_job: dict | None = None,
+                  processes_known: bool = True) -> dict:
+    """摘要：状态分类 / 最后一步 / 最后评估 / 累计耗时；活跃时含实时字段。"""
     metrics = read_metrics(run_dir)
     steps = [m for m in metrics if m.get("event") == "step"]
     evals = [m for m in metrics if m.get("event") == "eval"]
     samples = [m for m in metrics if m.get("event") == "sample"]
     last_step = steps[-1] if steps else {}
     last_eval = evals[-1] if evals else {}
-    return {
+    out = {
         "name": run_dir.name,
         "mtime": _latest_mtime(run_dir),
-        "status": classify_status(run_dir, metrics),
+        "status": classify_status(run_dir, metrics, active_job=active_job,
+                                  processes_known=processes_known),
         "steps": last_step.get("step"),
         "loss": last_step.get("loss"),
         "bpb": last_eval.get("val_bpb"),
         "train_time_s": round(sum(float(s.get("dt_s") or 0.0) for s in steps), 1),
         "n_steps": len(steps),
         "n_samples": len(samples),
+        "active": active_job is not None,
+        "progress": None,
+        "eta_seconds": None,
     }
+    done = last_step.get("step")
+    total = target_steps(run_dir)
+    if isinstance(done, int) and isinstance(total, int) and total > 0:
+        out["progress"] = {"done": done, "total": total,
+                           "fraction": min(1.0, done / total)}
+    if active_job is not None:
+        out["pid"] = active_job.get("pid")
+        out["external"] = bool(active_job.get("external"))
+        out["workers"] = active_job.get("workers")
+        out["eta_seconds"] = active_job.get("eta_seconds")
+        if isinstance(active_job.get("progress"), dict):
+            out["progress"] = active_job["progress"]
+        m = active_job.get("metrics")
+        if isinstance(m, dict):
+            if isinstance(m.get("tok_per_sec"), (int, float)):
+                out["tok_per_sec"] = m["tok_per_sec"]
+            if isinstance(m.get("loss"), (int, float)):
+                out["loss"] = m["loss"]
+            if isinstance(m.get("bpb"), (int, float)):
+                out["bpb"] = m["bpb"]
+    return out
 
 
-def list_runs(runs_dir: Path) -> list[dict]:
+def list_runs(runs_dir: Path, *, active_by_run: dict[str, dict] | None = None,
+              processes_known: bool = True) -> list[dict]:
     if not runs_dir.is_dir():
         return []
-    runs = [summarize_run(p) for p in runs_dir.iterdir() if p.is_dir()]
+    active_map = active_by_run or {}
+    runs = [summarize_run(p, active_job=active_map.get(p.name),
+                          processes_known=processes_known)
+            for p in runs_dir.iterdir() if p.is_dir()]
     runs.sort(key=lambda r: r["mtime"], reverse=True)
     return runs
-
 
 def list_samples(run_dir: Path) -> list[str]:
     d = run_dir / "samples"
@@ -379,8 +451,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                    body_present: bool) -> None:
         parts = [p for p in path.split("/") if p]        # ["api", ...]
         if method == "GET":
+            if parts == ["api", "activity"]:
+                return self._get_activity()
             if parts == ["api", "runs"]:
-                return self._send_json(list_runs(self.runs_dir))
+                return self._send_json(self._list_runs())
             if parts == ["api", "gpu"]:
                 return self._send_json(read_gpu_status())
             if parts == ["api", "configs"]:
@@ -504,7 +578,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if body_present and body is None:
             return self._send_json({"error": "请求体必须是合法 JSON 对象"}, 400)
         if body and body.get("force"):
-            result = jobs.force_kill(run_dir)
+            snap = activity.snapshot()
+            act = (snap.get("by_run") or {}).get(name)
+            if act is not None:
+                # 进程发现路径：从进程树根终止（覆盖 venv 启动器与 worker）
+                result = jobs.kill_pid_tree(act.get("root_pid") or act.get("pid"),
+                                            act.get("started_at"))
+            else:
+                result = jobs.force_kill(run_dir)
             if not result.get("ok"):
                 return self._send_json({"ok": False, "error": result.get("error")}, 409)
             return self._send_json({"ok": True, "mode": "force"})
@@ -554,12 +635,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
-        if classify_status(run_dir, read_metrics(run_dir)) == "running":
+        snap = activity.snapshot()
+        act = (snap.get("by_run") or {}).get(name)
+        status = classify_status(run_dir, read_metrics(run_dir), active_job=act,
+                                 processes_known=not snap.get("degraded"))
+        if status == "running":
             return self._send_json({"error": "运行中的 run 不能删除（请先停止）"}, 409)
         shutil.rmtree(run_dir)
         return self._send_json({"ok": True})
-
-    # ---- 数据域（期 A） ----
 
     def _all_jobs(self) -> list[dict]:
         """作业聚合扫描（一次，供各接口复用）。"""
@@ -567,20 +650,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
                               derived_dir=self.data_dir / "derived",
                               tokenizer_dir=self.tokenizer_dir)
 
+    def _snapshot(self) -> dict:
+        """进程事实层快照（活跃作业；进程扫描 10 秒节流）。"""
+        return activity.snapshot()
+
+    def _list_runs(self) -> list[dict]:
+        snap = activity.snapshot()
+        return list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {},
+                         processes_known=not snap.get("degraded"))
+
     def _get_overview(self) -> None:
         """总览聚合：活跃作业 + 资产统计 + 磁盘 + 阶段 + 最近训练。"""
-        jobs_list = self._all_jobs()
+        snap = activity.snapshot()
+        known = not snap.get("degraded")
         sources = [console_data.describe_source(s)
                    for s in console_data.load_sources(self.console_dir)]
-        derived = console_data.scan_derived(self.data_dir / "derived", jobs_list)
+        derived = console_data.scan_derived(
+            self.data_dir / "derived", jobs_list=self._all_jobs(),
+            active_encode={j["name"]: j for j in snap["jobs"]
+                           if j["type"] == "encode" and j.get("name")})
         tokenizers = console_data.scan_tokenizers(self.tokenizer_dir)
-        runs = list_runs(self.runs_dir)
+        runs = list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {},
+                         processes_known=known)
         disk_paths = [PROJECT_ROOT] + [s["path"] for s in sources]
         stages = console_data.stages_overview(
             tokenizers=tokenizers, derived=derived, n_runs=len(runs),
-            jobs_list=jobs_list)
+            jobs_list=snap["jobs"])
         self._send_json({
-            "jobs": [j for j in jobs_list if j["alive"]],
+            "jobs": snap["jobs"],
+            "degraded": snap.get("degraded", False),
             "sources": sources,
             "derived": derived,
             "tokenizers": tokenizers,
@@ -618,7 +716,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _get_derived(self) -> None:
         jobs_list = self._all_jobs()
-        self._send_json(console_data.scan_derived(self.data_dir / "derived", jobs_list))
+        snap = activity.snapshot()
+        self._send_json(console_data.scan_derived(
+            self.data_dir / "derived", jobs_list=jobs_list,
+            active_encode={j["name"]: j for j in snap["jobs"]
+                           if j["type"] == "encode" and j.get("name")}))
 
     def _get_derived_detail(self, name: str) -> None:
         detail = console_data.read_derived_detail(self.data_dir / "derived", name,
@@ -646,8 +748,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         out_dir = console_data.resolve_new_child(self.data_dir / "derived", out_name)
         if out_dir is None:
             return self._send_json({"error": f"输出目录名非法：{out_name!r}"}, 400)
-        if any(j["type"] == "encode" and j["alive"] and j["name"] == out_name
-               for j in self._all_jobs()):
+        snap = activity.snapshot()
+        if any(j["type"] == "encode" and j.get("name") == out_name
+               for j in snap["jobs"]):
             return self._send_json({"error": f"该输出已有运行中的编码作业：{out_name}"}, 409)
         # 目录内近期有编码写入（可能存在外部编码进程）——防并发写同一分片
         if out_dir.is_dir():
@@ -668,7 +771,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         d = console_data.resolve_child(self.data_dir / "derived", name)
         if d is None:
             return self._send_json({"error": "no such derived"}, 404)
-        result = jobs.force_kill(d)
+        snap = activity.snapshot()
+        act = (snap.get("by_encode") or {}).get(name)
+        if act is not None:
+            result = jobs.kill_pid_tree(act.get("root_pid") or act.get("pid"),
+                                        act.get("started_at"))
+        else:
+            result = jobs.force_kill(d)
         if not result.get("ok"):
             return self._send_json({"ok": False, "error": result.get("error")}, 409)
         return self._send_json({"ok": True})
@@ -677,19 +786,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
         d = console_data.resolve_child(self.data_dir / "derived", name)
         if d is None:
             return self._send_json({"error": "no such derived"}, 404)
+        snap = activity.snapshot()
+        if (snap.get("by_encode") or {}).get(name) is not None:
+            return self._send_json(
+                {"error": "该产物有运行中的作业，不能删除（请先停止）"}, 409)
         info = jobs.read_job_info(d)
         pid = info.get("pid")
         started = info.get("started_at")
         if (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
                 and jobs.is_process_alive(
                     pid, started if isinstance(started, (int, float)) else None)):
-            return self._send_json({"error": "该产物有运行中的作业，不能删除（请先停止）"}, 409)
+            return self._send_json(
+                {"error": "该产物有运行中的作业，不能删除（请先停止）"}, 409)
         try:
             shutil.rmtree(d)
         except OSError as exc:
-            # 目录内文件被占用（如外部进程正在写入）
-            return self._send_json({"error": f"目录内文件被占用，可能正在写入：{exc}"}, 409)
+            return self._send_json(
+                {"error": f"目录内文件被占用，可能正在写入：{exc}"}, 409)
         return self._send_json({"ok": True})
+
+    def _get_activity(self) -> None:
+        self._send_json(activity.snapshot())
 
     def _get_jobs(self) -> None:
         self._send_json(self._all_jobs())
