@@ -218,12 +218,18 @@ def _force_kill_windows(pid: int, started_at: float | None) -> dict:
                 if created_epoch > started_at + 60.0:
                     return {"ok": False,
                             "error": "进程身份校验失败（pid 可能已被系统复用），已拒绝终止"}
-        proc = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                              capture_output=True, text=True)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            return {"ok": False, "error": f"taskkill 失败：{err}"}
-        return {"ok": True}
+        last_err = ""
+        for attempt in range(2):
+            proc = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                  capture_output=True, text=True)
+            if proc.returncode == 0:
+                return {"ok": True}
+            last_err = (proc.stderr or proc.stdout or "").strip()
+            time.sleep(0.35)
+            if not _is_process_alive_windows(pid, None):
+                # taskkill error + main process gone => treat as stopped
+                return {"ok": True}
+        return {"ok": False, "error": f"taskkill 失败：{last_err}"}
     finally:
         kernel32.CloseHandle(handle)
 

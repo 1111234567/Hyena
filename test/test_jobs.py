@@ -242,7 +242,7 @@ def test_force_kill_tree(tmp_path):
         {"pid": parent.pid, "started_at": time.time()}), encoding="utf-8")
 
     res = force_kill(d)
-    assert res["ok"] is True
+    assert res["ok"] is True, res
     time.sleep(0.8)
     assert parent.poll() is not None
     parent.wait(timeout=5)
