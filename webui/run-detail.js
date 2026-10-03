@@ -1,7 +1,7 @@
 // 训练详情：曲线 / 采样 / 日志 / 配置 + 操作（停止 / 强杀 / 重跑 / 删除）。
 import { getJSON, postJSON, delJSON } from "./api.js";
 import { openLaunch } from "./launch-drawer.js";
-import { $, fmtDur, timeAgo, toast } from "./ui.js";
+import { $, fmtDur, timeAgo, toast, openDrawer } from "./ui.js";
 import { LineChart } from "./chart.js";
 
 const STATUS_TEXT = {
@@ -50,6 +50,7 @@ export function initRunDetail(options) {
   $("btn-resume").addEventListener("click", () => resumeRun(current));
   $("btn-sample-latest").addEventListener("click", () => triggerSample(current, false));
   $("btn-eval-latest").addEventListener("click", () => triggerSample(current, true));
+  $("btn-generate").addEventListener("click", () => { if (current) openGenerate(current); });
   $("btn-open-run-dir").addEventListener("click", () => openRunDir(current));
   $("btn-copy-run-path").addEventListener("click", () => copyRunPath(current));
 
@@ -325,9 +326,65 @@ function renderCheckpoints(name, ckpts, running, config) {
 
   $("btn-sample-latest").hidden = !last;
   $("btn-eval-latest").hidden = !last;
+  $("btn-generate").hidden = !last;
   const canResume = !running && !!last && last.step != null
     && Number.isInteger(numSteps) && last.step < numSteps;
   $("btn-resume").hidden = !canResume;
+}
+
+function openGenerate(name) {
+  openDrawer(`试跑 · ${name}`, (body) => {
+    body.innerHTML = `
+      <div class="f-grid">
+        <div class="row muted" id="g-note" style="font-size:12px"></div>
+        <div class="row">
+          <label class="gen-label">提示词
+            <textarea id="g-prompt" rows="3"
+              placeholder="输入一段文本，模型会接着往下写（例如：人工智能的未来）"></textarea>
+          </label>
+        </div>
+        <div class="row">
+          <label>生成长度 <input id="g-max" type="number" min="1" max="2000" value="120" style="width:90px"></label>
+          <label>温度 <input id="g-temp" type="number" min="0" max="5" step="0.1" value="0.8" style="width:80px"></label>
+          <label>top-k <input id="g-topk" type="number" min="1" value="50" style="width:80px"></label>
+        </div>
+        <div class="row">
+          <button id="g-submit" class="btn primary">生成</button>
+          <span id="g-status" class="muted" style="font-size:12px"></span>
+        </div>
+        <div class="row">
+          <pre id="g-out" class="mono" style="white-space:pre-wrap;width:100%;min-height:80px;margin:0"></pre>
+        </div>
+      </div>`;
+    getJSON("/api/activity").then((act) => {
+      const j = (act && act.by_run && act.by_run[name]) || null;
+      if (j) $("g-note").textContent = "该训练正在进行 —— 生成与训练共享 GPU，可能较慢。";
+    }).catch(() => { /* 提示失败不影响使用 */ });
+    $("g-submit").addEventListener("click", async () => {
+      const prompt = $("g-prompt").value.trim();
+      if (!prompt) { toast("请输入提示词", "error"); return; }
+      const btn = $("g-submit");
+      btn.disabled = true;
+      $("g-status").textContent = "生成中…（首次需加载模型，小模型约 10~30 秒）";
+      $("g-out").textContent = "";
+      try {
+        const res = await postJSON(`/api/run/${encodeURIComponent(name)}/generate`, {
+          prompt,
+          max_new_tokens: Number($("g-max").value || 120),
+          temperature: Number($("g-temp").value || 0.8),
+          top_k: Number($("g-topk").value || 50),
+        });
+        $("g-out").textContent = res.output;
+        $("g-status").textContent =
+          `${res.output_tokens} token · ${res.elapsed_s} 秒 · ${res.checkpoint}（step ${res.step}）`;
+      } catch (e) {
+        $("g-status").textContent = "";
+        toast(`生成失败：${e.message}`, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 }
 
 function renderFiles(files) {

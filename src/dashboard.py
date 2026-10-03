@@ -63,6 +63,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -76,6 +77,9 @@ from .queue import TrainingQueue
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_DIR = PROJECT_ROOT / "webui"
+
+# 试跑（生成）并发防呆：同步子进程耗时较长，本地单人工具同一时刻只允许一个
+_GENERATE_STATE = {"lock": threading.Lock(), "busy": False}
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -568,6 +572,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_resume(parts[2])
             if len(parts) == 4 and parts[1] == "run" and parts[3] == "sample":
                 return self._post_sample(parts[2], body)
+            if len(parts) == 4 and parts[1] == "run" and parts[3] == "generate":
+                return self._post_generate(parts[2], body)
             if parts == ["api", "sources"]:
                 return self._post_sources(body)
             if parts == ["api", "activity", "stop"]:
@@ -762,6 +768,76 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             return self._send_json({"error": str(exc)}, 400)
         return self._send_json({"ok": True, "run": name}, 201)
+
+    def _post_generate(self, name: str, body: dict | None) -> None:
+        """简易推理：对提示词续写生成（同步子进程；本机单人工具）。
+
+        body：{prompt, max_new_tokens?, temperature?, top_k?, checkpoint?}。
+        生成需加载模型（首次约几秒），无 KV 缓存时逐 token 重算——小模型
+        试跑足够；训练运行时共享 GPU（并发由 _GENERATE_STATE 防呆）。
+        """
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return self._send_json({"error": "prompt 必填（非空字符串）"}, 400)
+        mn = body.get("max_new_tokens", 120)
+        if isinstance(mn, bool) or not isinstance(mn, int) or not 1 <= mn <= 2000:
+            return self._send_json({"error": "max_new_tokens 必须是 [1, 2000] 的整数"}, 400)
+        temp = body.get("temperature", 0.8)
+        if (isinstance(temp, bool) or not isinstance(temp, (int, float))
+                or not 0.0 <= float(temp) <= 5.0):
+            return self._send_json({"error": "temperature 必须在 [0, 5] 范围内"}, 400)
+        tk = body.get("top_k", 50)
+        if isinstance(tk, bool) or not isinstance(tk, int) or tk < 1:
+            return self._send_json({"error": "top_k 必须是 >= 1 的整数"}, 400)
+        ck = body.get("checkpoint")
+        if ck is not None and not isinstance(ck, str):
+            return self._send_json({"error": "checkpoint 必须是字符串或省略"}, 400)
+
+        with _GENERATE_STATE["lock"]:
+            if _GENERATE_STATE["busy"]:
+                return self._send_json(
+                    {"error": "已有生成任务在进行，请等它完成"}, 409)
+            _GENERATE_STATE["busy"] = True
+        try:
+            cmd = [jobs.default_python(PROJECT_ROOT), "-m", "src.generate",
+                   "--run-dir", str(run_dir), "--prompt", prompt,
+                   "--max-new-tokens", str(mn),
+                   "--temperature", str(float(temp)),
+                   "--top-k", str(tk)]
+            if ck:
+                cmd += ["--checkpoint", ck]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace",
+                                      timeout=300, cwd=str(PROJECT_ROOT))
+            except subprocess.TimeoutExpired:
+                return self._send_json({"error": "生成超时（超过 300 秒）"}, 504)
+            if proc.returncode != 0:
+                tail = [ln for ln in (proc.stderr or "").strip().splitlines()
+                        if ln.strip()][-3:]
+                return self._send_json(
+                    {"error": "生成失败：" + " / ".join(tail)}, 500)
+            payload = None
+            for line in reversed((proc.stdout or "").splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                    break
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(payload, dict):
+                return self._send_json({"error": "生成结果解析失败"}, 500)
+            return self._send_json({"ok": True, **payload})
+        finally:
+            with _GENERATE_STATE["lock"]:
+                _GENERATE_STATE["busy"] = False
 
     def _post_sample(self, name: str, body: dict | None) -> None:
         """手动采样 / 评估：起子进程（src.sample；日志 → samples/manual.log）。"""

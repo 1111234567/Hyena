@@ -661,6 +661,19 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 
 .f-grid pre.err { color: var(--red); }
 
+/* 试跑抽屉：提示词标签纵向布局 + 适度高度的输入框 */
+.gen-label {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+}
+.gen-label textarea {
+  height: auto;
+  min-height: 88px;
+  font: 13px/1.6 inherit;
+}
+
 .detail-box {
   background: rgba(10, 12, 16, 0.55);
   border: 1px solid var(--border);

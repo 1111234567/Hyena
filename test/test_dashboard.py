@@ -669,3 +669,57 @@ def test_http_derived_delete_running_rejected(server):
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("DELETE", base + "/api/derived/prod-a")
     assert err.value.code == 409
+
+
+def test_http_generate_ok(server, monkeypatch):
+    """试跑端点：子进程成功 → 返回解析后的生成结果；命令含全部参数。"""
+    import subprocess
+
+    calls = {}
+
+    def fake_run(cmd, **kw):
+        calls["cmd"] = cmd
+        payload = {"prompt": "你好", "output": "你好世界", "output_tokens": 4,
+                   "elapsed_s": 0.5, "checkpoint": "step_000005.pt", "step": 5}
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0,
+            stdout="junk line\n" + json.dumps(payload, ensure_ascii=False) + "\n",
+            stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = json.loads(_request("POST", server["base"] + "/api/run/a-run/generate",
+                              {"prompt": "你好", "max_new_tokens": 4}).read())
+    assert res["ok"] is True and res["output"] == "你好世界"
+    assert res["step"] == 5
+    cmd = calls["cmd"]
+    assert "src.generate" in cmd and "--prompt" in cmd and "你好" in cmd
+
+
+def test_http_generate_validation(server, monkeypatch):
+    """试跑端点：参数非法 / run 不存在 / 子进程失败 的拒绝路径。"""
+    import subprocess
+
+    base = server["base"]
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/a-run/generate", {"prompt": ""})
+    assert err.value.code == 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/a-run/generate",
+                 {"prompt": "hi", "max_new_tokens": 0})
+    assert err.value.code == 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/a-run/generate",
+                 {"prompt": "hi", "top_k": 0})
+    assert err.value.code == 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/not-exist/generate", {"prompt": "hi"})
+    assert err.value.code == 404
+
+    def fake_fail(cmd, **kw):
+        return subprocess.CompletedProcess(args=cmd, returncode=1,
+                                           stdout="", stderr="boom")
+
+    monkeypatch.setattr(subprocess, "run", fake_fail)
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/a-run/generate", {"prompt": "hi"})
+    assert err.value.code == 500

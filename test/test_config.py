@@ -50,6 +50,17 @@ def test_missing_field():
         derive(intent)
 
 
+def test_compute_defaults_bf16_when_missing():
+    """compute 为后期新增字段：旧版本文档缺该字段时按 bf16 解（值非法仍报错）。"""
+    intent = _intent()
+    del intent["train"]["compute"]
+    cfg = derive(intent)
+    assert cfg.train.compute == "bf16"
+    intent["train"]["compute"] = "fp4"
+    with pytest.raises(ConfigError, match="compute"):
+        derive(intent)
+
+
 def test_unknown_field():
     intent = _intent()
     intent["model"]["widht"] = 512

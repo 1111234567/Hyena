@@ -133,6 +133,22 @@ def latest_checkpoint(run_dir: str | Path) -> Path | None:
 # 一致性校验（续训 / 离线检视共用）
 # ---------------------------------------------------------------------------
 
+# 已知「后期新增字段」的默认值：旧检查点的配置快照早于该字段引入时缺失，语义上
+# 等于该默认值（compute 引入前不存在 FP8 路径，即 bf16）。比较前在内存中补齐，
+# 不改文件、不掩盖真差异。
+_CONFIG_DEFAULTS = {"train": {"compute": "bf16"}}
+
+
+def _filled_saved_config(saved: dict) -> dict:
+    """为旧检查点的配置快照补齐已知新增字段的默认值（仅内存）。"""
+    out = dict(saved)
+    for section, defaults in _CONFIG_DEFAULTS.items():
+        sec = out.get(section)
+        if isinstance(sec, dict):
+            out[section] = {**defaults, **sec}
+    return out
+
+
 def _diff(saved, current, prefix: str = "") -> list[str]:
     diffs: list[str] = []
     if isinstance(saved, dict) and isinstance(current, dict):
@@ -153,7 +169,7 @@ def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> None:
     """校验检查点与当前配置 / 分词器一致；不一致时抛 ValueError 并列出差异字段。"""
     if cfg.model.vocab_size is None:
         raise ValueError("校验前必须先把 tokenizer.vocab_size 注入 cfg.model.vocab_size")
-    diffs = _diff(payload["config"], config_to_dict(cfg))
+    diffs = _diff(_filled_saved_config(payload["config"]), config_to_dict(cfg))
     saved_tok = payload["tokenizer"]
     if saved_tok["vocab_size"] != tokenizer.vocab_size:
         diffs.append(f"tokenizer.vocab_size: 检查点 {saved_tok['vocab_size']}"

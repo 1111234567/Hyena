@@ -157,3 +157,18 @@ def test_assert_matches(tmp_path):
 
     with pytest.raises(ValueError, match="注入"):
         assert_matches(loaded, cfg=_make_cfg(), tokenizer=tok)
+
+
+def test_assert_matches_fills_legacy_defaults(tmp_path):
+    """旧快照缺后期新增字段（compute）：比较前内存补齐默认值，不误报差异。"""
+    cfg, tok, model, opt = _make_state()
+    path = tmp_path / "step_000001.pt"
+    save_checkpoint(path, step=1, model=model, optimizer=opt,
+                    data_state={"pos": 0, "epoch": 0}, cfg=cfg, tokenizer=tok)
+    loaded = load_checkpoint(path)
+    del loaded["config"]["train"]["compute"]      # 模拟旧版本文档
+    assert_matches(loaded, cfg=cfg, tokenizer=tok)   # 应通过（defaults 补齐）
+
+    loaded["config"]["train"]["depth"] = 99      # 真实差异仍报错
+    with pytest.raises(ValueError, match="depth"):
+        assert_matches(loaded, cfg=cfg, tokenizer=tok)

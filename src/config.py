@@ -209,7 +209,9 @@ def derive(intent: dict) -> Config:
     weight_decay = _get(t, "weight_decay", float, "train")
     log_every = _get(t, "log_every", int, "train")
     seed = _get(t, "seed", int, "train")
-    compute = _get(t, "compute", str, "train")
+    # compute 为后期新增字段：缺失（旧版本文档）按 bf16 解释——当时不存在 FP8 路径，
+    # 语义确定；值非法仍报错（不静默兜底）。
+    compute = t.get("compute", "bf16")
     _check(compute in {"bf16", "fp8"},
            f"compute 仅支持 bf16 或 fp8，得到 {compute}", "train")
     _check(lr > 0.0, "lr 必须 > 0", "train")
