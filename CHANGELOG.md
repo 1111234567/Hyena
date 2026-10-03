@@ -2,6 +2,13 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.12.0 — 2026-10-03
+
+- **训练闭环**（console-design §13.5 批 2）：检查点管理界面（`GET /api/run/<name>/checkpoints` 列表 + `DELETE .../checkpoints/<file>` 删除〔运行中拒绝〕）；`POST /api/run/<name>/resume` 从最新检查点续训（前置校验：非运行中 / 有检查点 / 未跑满）；`POST /api/run/<name>/sample` 手动采样 / 评估（子进程；日志 → samples/manual.log，`GET .../manual-log` 读取）；run 详情新增检查点区与文件区。
+- **文件资源管理**（§13.2）：新增模块 `src/files.py`（四资产域白名单：sources / derived / runs / tokenizers——resolve + relative_to 校验；列目录 / 资源管理器打开 / 单文件删除）；接口 `GET /api/files`、`POST /api/files/open`、`POST /api/files/delete`（运行中拒绝）、`DELETE /api/tokenizers/<name>`；前端——数据卡「数据集」区块与详情抽屉（分片清单 / 目录导航 / 打开 / 删除文件）、产物抽屉（打开文件夹 / 校验）、词表抽屉（打开 / 删除）。
+- **产物校验**（§13.2 要点 4）：`POST /api/derived/<name>/verify`——结构完整性（全部 npy 可读 / dtype / 形状）+ token 总量统计（对账）+ 抽样 decode 预览（词表解析：job.json 记录优先，目录名指纹回退）。
+- **验证**：160 测试全绿；浏览器端到端（续训真实链路〔截断 run 200→1024 步、metrics 无缺口〕；采样 / 评估；检查点删除；数据集 437 分片清单与导航；44 集校验〔44/44 可读 / 10,339,420,451 token / decode 中文预览〕；资源管理器打开实测）。
+
 ## v0.11.0 — 2026-10-03
 
 - **对比视图**（console-design §6 / §13.4）：`GET /api/compare?runs=a,b,c`（序列 loss / bpb + 指标摘要 + 配置差异）——新增模块 `src/compare.py`（纯函数：序列提取 / 摘要 / 嵌套配置展平 diff）；前端训练列表勾选（≥2 出现「对比 →」）+ 对比模式（多序列叠加曲线与图例、指标表、配置差异表）+ hash 深链 `#/compare/`；`chart.js` 扩展多序列模式（保留单序列 API）。
