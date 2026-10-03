@@ -4,7 +4,7 @@
 
 ## 状态
 
-基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、测试与控制台；测试全绿（99 项），冒烟训练通过（产物见 `runs/`）。另已完成自实现 byte-level BPE 分词器与首个正式词表（`assets/tokenizer/bpe-32k/`，基于 SkyPile-150B 语料），以及批量编码工具（`src/tok_encode.py`，多进程；可从控制台发起 / 停止 / 续编）。控制台已升级为项目驾驶舱：总览（流水线状态 / 活跃作业 / 数据资产 / 磁盘）、数据（数据源登记 / 编码产物管理 / 词表）、训练（run 详情与控制）。
+基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、测试与控制台；测试全绿（111 项），冒烟训练通过（产物见 `runs/`）。另已完成自实现 byte-level BPE 分词器与首个正式词表（`assets/tokenizer/bpe-32k/`，基于 SkyPile-150B 语料），以及批量编码工具（`src/tok_encode.py`，多进程，支持全核 `--pin`；可从控制台发起 / 停止 / 续编）。控制台为单屏工作台：活跃条（全部运行中作业与进度）/ 数据卡（词表与编码产物）/ 训练区（列表与详情）；发起与管理走抽屉（暗室仪表盘方案）。
 
 ## 结构
 
@@ -36,11 +36,10 @@
 .venv\Scripts\python -m src.tok_train --corpus <语料路径或目录> --vocab-size 32768 --max-chars 10000000 --out assets/tokenizer/bpe-32k
 
 # 批量编码（jsonl → uint16 token ids；多进程并行；默认输出 data/derived/<语料名>-<指纹>/）
-.venv\Scripts\python -m src.tok_encode --input <语料路径或目录> --workers 8
+.venv\Scripts\python -m src.tok_encode --input <语料路径或目录> --workers 20 --pin   # --pin：逐核绑定（全核，避免被调度到 E 核）
 
 # 控制台（本地打开 http://127.0.0.1:8901）
-#   总览：流水线状态 / 活跃作业 / 数据资产 / 磁盘 / 最近训练
-#   数据：数据源登记 / 编码产物（发起 / 停止 / 续编 / 删除）/ 词表
-#   训练：run 详情（曲线 / 采样 / 日志）/ 新建 / 停止 / 强杀 / 重跑 / 删除 / 配置库
+#   单屏工作台：活跃条（全部运行中作业与进度）/ 数据卡（词表与编码产物）/ 训练区（列表与详情）
+#   抽屉：发起训练 / 发起编码 / 数据源管理 / 产物与词表详情
 .venv\Scripts\python -m src.dashboard
 ```
