@@ -83,6 +83,7 @@ export function openLaunch(opts = {}) {
           <button id="d-save" class="btn">保存到配置库</button>
           <button id="d-save-start" class="btn primary">保存并启动</button>
           <button id="d-start" class="btn">直接启动</button>
+          <button id="d-queue" class="btn">加入队列</button>
         </div>
         <pre id="d-preview" class="muted">（尚未校验）</pre>
         <details><summary>intent JSON（自动生成）</summary><pre id="d-json" class="mono"></pre></details>
@@ -149,6 +150,29 @@ async function initLaunchBody(body, opts) {
   body.querySelector("#d-save").addEventListener("click", () => saveConfig(body, false));
   body.querySelector("#d-save-start").addEventListener("click", () => saveConfig(body, true));
   body.querySelector("#d-start").addEventListener("click", () => startDirect(body));
+  body.querySelector("#d-queue").addEventListener("click", () => queueIntent(body));
+}
+
+async function queueIntent(body) {
+  if (launchBusy) return;
+  let intent, options;
+  try {
+    intent = readForm(body);
+    options = startOptions(body);
+  } catch (e) { return toast(e.message, "error"); }
+  launchBusy = true;
+  try {
+    const res = await postJSON("/api/queue", {
+      intent, device: options.device, max_steps: options.max_steps,
+    });
+    toast(`已加入队列：${res.item.name}（空闲时自动启动）`);
+    closeDrawer();
+    onChanged();
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    launchBusy = false;
+  }
 }
 
 function showErr(preview, msg) {

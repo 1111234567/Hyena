@@ -458,6 +458,42 @@ def test_http_delete_tokenizer(server):
     assert err.value.code == 404
 
 
+def test_http_queue(server):
+    base = server["base"]
+    from src.queue import TrainingQueue
+    q = TrainingQueue(server["console_dir"] / "queue.json")
+    q.configure(busy_checker=lambda: False,
+                launcher=lambda i, d, m: server["runs_dir"] / "q-run",
+                status_getter=lambda name: None)
+    DashboardHandler.queue = q
+    try:
+        res = json.loads(_request("POST", base + "/api/queue",
+                                  {"intent": _valid_intent("q1")}).read())
+        assert res["item"]["name"] == "q1"
+        item_id = res["item"]["id"]
+
+        lst = json.loads(_request("GET", base + "/api/queue").read())
+        assert len(lst["items"]) == 1 and lst["busy"] is False
+
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/queue", {"intent": {"name": ""}})
+        assert err.value.code == 400
+
+        st = json.loads(_request("POST", base + f"/api/queue/{item_id}/start").read())
+        assert st["item"]["status"] == "running"
+
+        pump = json.loads(_request("POST", base + "/api/queue/pump").read())
+        assert pump["launched"] is None
+
+        rm = json.loads(_request("POST", base + f"/api/queue/{item_id}/remove").read())
+        assert rm["ok"]
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/queue/nope/remove")
+        assert err.value.code == 404
+    finally:
+        DashboardHandler.queue = None
+
+
 def test_http_derived_verify(server):
     base = server["base"]
     res = json.loads(_request("POST", base + "/api/derived/prod-a/verify").read())

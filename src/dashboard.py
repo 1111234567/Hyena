@@ -29,6 +29,7 @@
     GET /api/compare?runs=a,b,c        → 对比数据（序列 + 指标摘要 + 配置差异）
     GET /api/monitor                   → 资源监视（CPU/内存/每任务 IO 速率/磁盘域）
     GET /api/files?domain=&name=&path= → 文件域列目录（四资产域白名单）
+    GET /api/queue                      → 训练队列（条目 + 繁忙标记）
 
 控制接口：
     POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
@@ -47,6 +48,10 @@
     POST /api/derived/<name>/verify    → 编码产物校验（结构 + token 统计 + 抽样 decode）
     POST /api/files/open               → 资源管理器打开（{domain, name, path?}）
     POST /api/files/delete             → 删除文件（{domain, name, path}；运行中拒绝）
+    POST /api/queue                    → 训练入队（{intent, device?, max_steps?}）
+    POST /api/queue/<id>/remove        → 移除队列条目
+    POST /api/queue/<id>/start         → 立即启动条目（繁忙拒绝）
+    POST /api/queue/pump               → 手动触发一次泵
     DELETE /api/derived/<name>         → 删除编码产物（运行中拒绝）
     DELETE /api/tokenizers/<name>      → 删除词表目录（运行中拒绝）
 """
@@ -67,6 +72,7 @@ from . import activity, console_data, files, jobs
 from .compare import build_comparison
 from .config import ConfigError, config_to_dict, derive
 from .monitor import MonitorSampler
+from .queue import TrainingQueue
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_DIR = PROJECT_ROOT / "webui"
@@ -162,6 +168,19 @@ def read_file_tail(path: Path, max_bytes: int = 16384) -> str:
             return fh.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def queue_run_status(runs_dir: Path, run_name: str | None) -> str | None:
+    """队列用：run 的当前状态词（与 /api/runs 同口径）；未知返回 None。"""
+    if not run_name:
+        return None
+    run_dir = resolve_run_dir(runs_dir, run_name)
+    if run_dir is None:
+        return None
+    snap = activity.snapshot()
+    return classify_status(run_dir, read_metrics(run_dir),
+                           active_job=(snap.get("by_run") or {}).get(run_name),
+                           processes_known=not snap.get("degraded"))
 
 
 def classify_status(run_dir: Path, metrics: list[dict], *,
@@ -399,6 +418,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     tokenizer_dir: Path = PROJECT_ROOT / "assets" / "tokenizer"
     console_dir: Path = PROJECT_ROOT / "console"
     monitor: MonitorSampler | None = None    # 由 serve() 装配（跨请求保持差分状态）
+    queue: TrainingQueue | None = None       # 由 serve() 装配（队列与泵线程）
     server_version = "ModelTrainingConsole/0.6"
 
     # ---- 工具 ----
@@ -509,6 +529,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._get_monitor()
             if parts == ["api", "files"]:
                 return self._get_files(query or {})
+            if parts == ["api", "queue"]:
+                return self._get_queue()
             if parts == ["api", "runs"]:
                 return self._send_json(self._list_runs())
             if parts == ["api", "gpu"]:
@@ -556,6 +578,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_files_open(body)
             if parts == ["api", "files", "delete"]:
                 return self._post_files_delete(body)
+            if parts == ["api", "queue"]:
+                return self._post_queue(body)
+            if len(parts) == 4 and parts[1] == "queue" and parts[3] == "remove":
+                return self._post_queue_remove(parts[2])
+            if len(parts) == 4 and parts[1] == "queue" and parts[3] == "start":
+                return self._post_queue_start(parts[2])
+            if parts == ["api", "queue", "pump"]:
+                return self._post_queue_pump()
             if len(parts) == 4 and parts[1] == "derived" and parts[3] == "stop":
                 return self._post_derived_stop(parts[2])
             if len(parts) == 4 and parts[1] == "derived" and parts[3] == "verify":
@@ -1122,6 +1152,61 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _get_jobs(self) -> None:
         self._send_json(self._all_jobs())
 
+    # ---- 队列 ----
+
+    def _get_queue(self) -> None:
+        q = self.queue
+        if q is None:
+            return self._send_json({"items": [], "busy": False})
+        snap = activity.snapshot()
+        busy = any(j.get("type") == "train" for j in snap.get("jobs") or [])
+        return self._send_json({"items": q.load(), "busy": busy})
+
+    def _post_queue(self, body: dict | None) -> None:
+        """入队：{intent, device?, max_steps?}（入队时校验意图，与发起训练同口径）。"""
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        intent = body.get("intent")
+        if not isinstance(intent, dict):
+            return self._send_json({"error": "intent 必须是 JSON 对象"}, 400)
+        try:
+            derive(intent)
+        except ConfigError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        device = body.get("device", "auto")
+        if device not in ("auto", "cpu", "cuda"):
+            return self._send_json({"error": "device 仅支持 auto / cpu / cuda"}, 400)
+        max_steps = body.get("max_steps")
+        if max_steps is not None and (isinstance(max_steps, bool)
+                                      or not isinstance(max_steps, int) or max_steps < 1):
+            return self._send_json({"error": "max_steps 必须是 >= 1 的整数"}, 400)
+        if self.queue is None:
+            return self._send_json({"error": "队列未初始化"}, 500)
+        item = self.queue.add(intent, device=device, max_steps=max_steps)
+        return self._send_json({"item": item}, 201)
+
+    def _post_queue_remove(self, item_id: str) -> None:
+        if self.queue is None or not self.queue.remove(item_id):
+            return self._send_json({"error": "no such queue item"}, 404)
+        return self._send_json({"ok": True})
+
+    def _post_queue_start(self, item_id: str) -> None:
+        if self.queue is None:
+            return self._send_json({"error": "队列未初始化"}, 500)
+        try:
+            item = self.queue.start_item(item_id)
+        except KeyError:
+            return self._send_json({"error": "no such queue item"}, 404)
+        except (ValueError, RuntimeError) as exc:
+            return self._send_json({"error": str(exc)}, 409)
+        return self._send_json({"item": item}, 201)
+
+    def _post_queue_pump(self) -> None:
+        if self.queue is None:
+            return self._send_json({"error": "队列未初始化"}, 500)
+        launched = self.queue.pump_once()
+        return self._send_json({"launched": launched})
+
     # ---- 日志（精简） ----
 
     def log_message(self, fmt: str, *args) -> None:
@@ -1145,6 +1230,17 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
     DashboardHandler.runs_dir = Path(runs_dir)
     DashboardHandler.configs_dir = Path(configs_dir)
     DashboardHandler.monitor = MonitorSampler(project_root=PROJECT_ROOT)
+    queue = TrainingQueue(PROJECT_ROOT / "console" / "queue.json")
+    queue.configure(
+        busy_checker=lambda: any(j.get("type") == "train"
+                                 for j in activity.snapshot().get("jobs") or []),
+        launcher=lambda intent, device, max_steps: jobs.start_training(
+            intent, runs_dir=DashboardHandler.runs_dir,
+            device=device, max_steps=max_steps),
+        status_getter=lambda name: queue_run_status(DashboardHandler.runs_dir, name),
+    )
+    queue.start()
+    DashboardHandler.queue = queue
     httpd = ThreadingHTTPServer(("127.0.0.1", port), DashboardHandler)
     httpd.daemon_threads = True
     print(f"控制台: http://127.0.0.1:{port}  (runs: {runs_dir} / configs: {configs_dir})")
@@ -1153,6 +1249,7 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
     except KeyboardInterrupt:
         print("\n控制台: 停止")
     finally:
+        queue.stop()
         httpd.server_close()
 
 

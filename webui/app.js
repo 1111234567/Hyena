@@ -10,6 +10,7 @@ import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
 import { initCompareView, openCompare } from "./compare-view.js";
 import { initMonitor, pollMonitor, getLatestMonitor } from "./monitor.js";
 import { initNotify, processSnapshot } from "./notify.js";
+import { initQueueView, renderQueueBar } from "./queue-view.js";
 
 const state = {
   activity: null,
@@ -135,10 +136,11 @@ async function tick() {
   if (ticking) return;
   ticking = true;
   try {
-    const [activity, runs, overview] = await Promise.all([
+    const [activity, runs, overview, queue] = await Promise.all([
       getJSON("/api/activity"),
       getJSON("/api/runs"),
       getJSON("/api/overview"),
+      getJSON("/api/queue").catch(() => null),
     ]);
     state.activity = activity;
     state.runs = runs;
@@ -148,6 +150,7 @@ async function tick() {
 
     renderActivity(activity, runs, getLatestMonitor());
     processSnapshot(activity, runs, state.derived);
+    renderQueueBar(queue);
     renderDataPanel(state.derived, state.tokenizers, state.sources);
     renderStages(overview.stages);
     renderDisk(overview.disk);
@@ -214,6 +217,7 @@ window.addEventListener("hashchange", routeFromHash);
 
 initMonitor();
 initNotify();
+initQueueView({ onChanged: () => tick() });
 
 await tick();
 routeFromHash();
