@@ -1,5 +1,6 @@
 // 训练详情：曲线 / 采样 / 日志 / 配置 + 操作（停止 / 强杀 / 重跑 / 删除）。
 import { getJSON, postJSON, delJSON } from "./api.js";
+import { openLaunch } from "./launch-drawer.js";
 import { $, fmtDur, timeAgo, toast } from "./ui.js";
 import { LineChart } from "./chart.js";
 
@@ -45,6 +46,7 @@ export function initRunDetail(options) {
   $("btn-kill").addEventListener("click", () => { if (current) killRun(current); });
   $("btn-rerun").addEventListener("click", () => { if (current) rerunRun(current); });
   $("btn-delete").addEventListener("click", () => { if (current) deleteRun(current); });
+  $("btn-clone").addEventListener("click", () => cloneRun(current));
   $("btn-resume").addEventListener("click", () => resumeRun(current));
   $("btn-sample-latest").addEventListener("click", () => triggerSample(current, false));
   $("btn-eval-latest").addEventListener("click", () => triggerSample(current, true));
@@ -140,6 +142,7 @@ function renderDetail(name, summary, data) {
     $("btn-kill").hidden = true;
   }
   $("btn-rerun").hidden = running || !(data.intent && Object.keys(data.intent).length);
+  $("btn-clone").hidden = !(data.intent && Object.keys(data.intent).length);
   $("btn-delete").hidden = running;
 
   // 数据来源（配置中的语料与词表）
@@ -404,5 +407,19 @@ async function copyRunPath(name) {
     toast("已复制路径");
   } catch {
     toast(`路径：${path}`);
+  }
+}
+
+async function cloneRun(name) {
+  if (!name) return;
+  try {
+    const intent = await getJSON(`/api/run/${encodeURIComponent(name)}/intent`);
+    if (!intent || !Object.keys(intent).length) {
+      toast("该 run 缺少 intent.json，无法克隆", "error");
+      return;
+    }
+    openLaunch({ prefill: intent, sourceRun: name });
+  } catch (e) {
+    toast(`克隆失败：${e.message}`, "error");
   }
 }

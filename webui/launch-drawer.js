@@ -18,6 +18,36 @@ const BLANK_TEMPLATE = {
   checkpoint: { save_every: -1 },
 };
 
+// 全表单字段规格：path（intent 点路径）/ 控件类型 / 分节 / 宽度。
+const FIELD_SPECS = [
+  { path: "name", label: "名称", type: "text", section: "基本信息", span: 2 },
+  { path: "model.depth", label: "depth（深度）", type: "int", min: 1, section: "模型" },
+  { path: "model.sequence_len", label: "sequence_len（序列长）", type: "int", min: 2, section: "模型" },
+  { path: "model.aspect_ratio", label: "aspect_ratio", type: "int", min: 1, section: "模型" },
+  { path: "model.head_dim", label: "head_dim", type: "int", min: 8, section: "模型" },
+  { path: "model.n_kv_heads", label: "n_kv_heads（空=同头数）", type: "int-or-null", min: 1, section: "模型" },
+  { path: "data.kind", label: "分词种类", type: "select", options: ["byte", "bpe"], section: "数据" },
+  { path: "data.corpus", label: "语料路径", type: "text", section: "数据", span: 2 },
+  { path: "data.val_fraction", label: "val_fraction", type: "float", min: 0, max: 1, section: "数据" },
+  { path: "data.tokenizer_dir", label: "词表目录（kind=bpe 用；空=null）", type: "text-or-null", section: "数据", span: 2 },
+  { path: "train.total_tokens", label: "total_tokens", type: "int", min: 1, section: "训练" },
+  { path: "train.batch_tokens", label: "batch_tokens", type: "int", min: 1, section: "训练" },
+  { path: "train.micro_batch_size", label: "micro_batch_size", type: "int", min: 1, section: "训练" },
+  { path: "train.lr", label: "lr", type: "float", min: 0, section: "训练" },
+  { path: "train.warmup_steps", label: "warmup_steps", type: "int", min: 0, section: "训练" },
+  { path: "train.warmdown_ratio", label: "warmdown_ratio", type: "float", min: 0, max: 1, section: "训练" },
+  { path: "train.final_lr_frac", label: "final_lr_frac", type: "float", min: 0, max: 1, section: "训练" },
+  { path: "train.grad_clip", label: "grad_clip", type: "float", min: 0, section: "训练" },
+  { path: "train.weight_decay", label: "weight_decay", type: "float", min: 0, section: "训练" },
+  { path: "train.log_every", label: "log_every", type: "int", min: 1, section: "训练" },
+  { path: "train.seed", label: "seed", type: "int", min: 0, section: "训练" },
+  { path: "eval.eval_every", label: "eval_every", type: "int", min: 1, section: "评估" },
+  { path: "eval.eval_batches", label: "eval_batches", type: "int", min: 1, section: "评估" },
+  { path: "eval.sample_every", label: "sample_every（-1=不采样）", type: "int", min: -1, section: "评估" },
+  { path: "eval.sample_prompts", label: "sample_prompts（一行一个）", type: "lines", section: "评估", span: 2 },
+  { path: "checkpoint.save_every", label: "save_every（-1=仅结束保存）", type: "int", min: -1, section: "检查点" },
+];
+
 let onStarted = () => {};
 let onChanged = () => {};
 
@@ -32,7 +62,7 @@ export function initLaunchDrawer(options) {
 // 发起训练
 // ---------------------------------------------------------------------------
 
-export function openLaunch() {
+export function openLaunch(opts = {}) {
   openDrawer("新建训练", (body) => {
     body.innerHTML = `
       <div class="f-grid">
@@ -47,7 +77,7 @@ export function openLaunch() {
           </label>
           <label>冒烟步数 <input id="d-max-steps" type="number" min="1" placeholder="完整训练" style="width:110px"></label>
         </div>
-        <textarea id="d-intent" spellcheck="false"></textarea>
+        <div id="d-form"></div>
         <div class="row">
           <button id="d-derive" class="btn">校验预览</button>
           <button id="d-save" class="btn">保存到配置库</button>
@@ -55,14 +85,21 @@ export function openLaunch() {
           <button id="d-start" class="btn">直接启动</button>
         </div>
         <pre id="d-preview" class="muted">（尚未校验）</pre>
+        <details><summary>intent JSON（自动生成）</summary><pre id="d-json" class="mono"></pre></details>
       </div>`;
-    initLaunchBody(body);
+    initLaunchBody(body, opts);
   });
 }
 
-async function initLaunchBody(body) {
-  const ta = body.querySelector("#d-intent");
-  ta.value = JSON.stringify(BLANK_TEMPLATE, null, 2);
+async function initLaunchBody(body, opts) {
+  buildForm(body);
+  fillForm(body, BLANK_TEMPLATE);
+  if (opts && opts.prefill) {
+    fillForm(body, opts.prefill);
+    const nameEl = body.querySelector("#d-f-name");
+    if (nameEl && opts.prefill.name) nameEl.value = `${opts.prefill.name}-copy`;
+    toast(`已载入配置${opts.sourceRun ? `（来自 ${opts.sourceRun}）` : ""}；名称已加 -copy 后缀，请确认`);
+  }
 
   const sel = body.querySelector("#d-template");
   try {
@@ -77,27 +114,36 @@ async function initLaunchBody(body) {
 
   sel.addEventListener("change", async (e) => {
     if (!e.target.value) {
-      ta.value = JSON.stringify(BLANK_TEMPLATE, null, 2);
+      fillForm(body, BLANK_TEMPLATE);
+      updateJsonPreview(body);
       return;
     }
     try {
-      ta.value = JSON.stringify(
-        await getJSON(`/api/configs/${encodeURIComponent(e.target.value)}`), null, 2);
+      fillForm(body, await getJSON(`/api/configs/${encodeURIComponent(e.target.value)}`));
+      updateJsonPreview(body);
     } catch (err) {
       toast(`载入失败：${err.message}`, "error");
     }
   });
 
+  const refresh = () => updateJsonPreview(body);
+  body.querySelector("#d-form").addEventListener("input", refresh);
+  refresh();
+
   const preview = body.querySelector("#d-preview");
   body.querySelector("#d-derive").addEventListener("click", async () => {
     let intent;
-    try { intent = readIntent(body); } catch (err) { return showErr(preview, err.message); }
+    try { intent = readForm(body); } catch (err) { return showErr(preview, err.message); }
     preview.textContent = "校验中…";
     preview.classList.remove("err");
+    clearFieldErrors(body);
     try {
       const res = await postJSON("/api/configs/derive", intent);
       preview.textContent = JSON.stringify(res.derived, null, 2);
-    } catch (err) { showErr(preview, err.message); }
+    } catch (err) {
+      showErr(preview, err.message);
+      highlightFieldError(body, err.message);
+    }
   });
 
   body.querySelector("#d-save").addEventListener("click", () => saveConfig(body, false));
@@ -110,17 +156,36 @@ function showErr(preview, msg) {
   preview.classList.add("err");
 }
 
-function readIntent(body) {
-  let obj;
-  try {
-    obj = JSON.parse(body.querySelector("#d-intent").value);
-  } catch (e) {
-    throw new Error(`JSON 解析失败：${e.message}`);
+function readForm(body) {
+  const intent = {};
+  for (const spec of FIELD_SPECS) {
+    const el = body.querySelector(`#${fieldId(spec)}`);
+    const raw = el ? el.value.trim() : "";
+    let v;
+    if (spec.type === "int" || spec.type === "int-or-null") {
+      if (raw === "") {
+        if (spec.type === "int-or-null") v = null;
+        else throw new Error(`${spec.label} 不能为空`);
+      } else {
+        v = Number(raw);
+        if (!Number.isInteger(v)) throw new Error(`${spec.label} 必须是整数`);
+      }
+    } else if (spec.type === "float") {
+      if (raw === "") throw new Error(`${spec.label} 不能为空`);
+      v = Number(raw);
+      if (!Number.isFinite(v)) throw new Error(`${spec.label} 必须是数字`);
+    } else if (spec.type === "text-or-null") {
+      v = raw === "" ? null : raw;
+    } else if (spec.type === "lines") {
+      v = el.value.split("\n").map((s) => s.trim()).filter(Boolean);
+      if (!v.length) throw new Error(`${spec.label} 不能为空（至少一行）`);
+    } else {
+      if (raw === "") throw new Error(`${spec.label} 不能为空`);
+      v = raw;
+    }
+    setPath(intent, spec.path, v);
   }
-  if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
-    throw new Error("意图必须是 JSON 对象");
-  }
-  return obj;
+  return intent;
 }
 
 function startOptions(body) {
@@ -137,7 +202,7 @@ async function saveConfig(body, start) {
   if (launchBusy) return;
   let intent, options;
   try {
-    intent = readIntent(body);
+    intent = readForm(body);
     if (start) options = startOptions(body);
   } catch (e) { return toast(e.message, "error"); }
   if (!intent.name || typeof intent.name !== "string") {
@@ -166,7 +231,7 @@ async function startDirect(body) {
   if (launchBusy) return;
   let intent, options;
   try {
-    intent = readIntent(body);
+    intent = readForm(body);
     options = startOptions(body);
   } catch (e) { return toast(e.message, "error"); }
   launchBusy = true;
@@ -730,4 +795,125 @@ function renderVerifyResult(grid, box, res) {
     pre.textContent = `decode 抽样预览：\n${res.decode_preview}`;
     block.appendChild(pre);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 表单构建 / 填充 / 定位（全表单化）
+// ---------------------------------------------------------------------------
+
+function fieldId(spec) {
+  return "d-f-" + spec.path.replaceAll(".", "-");
+}
+
+function buildForm(body) {
+  const form = body.querySelector("#d-form");
+  form.innerHTML = "";
+  let section = null;
+  let rowsEl = null;
+  for (const spec of FIELD_SPECS) {
+    if (spec.section !== section) {
+      section = spec.section;
+      const h = document.createElement("h4");
+      h.className = "form-section";
+      h.textContent = section;
+      form.appendChild(h);
+      rowsEl = document.createElement("div");
+      rowsEl.className = "form-rows";
+      form.appendChild(rowsEl);
+    }
+    const label = document.createElement("label");
+    if (spec.span === 2) label.className = "span2";
+    label.append(document.createTextNode(spec.label + " "));
+    let el;
+    if (spec.type === "select") {
+      el = document.createElement("select");
+      for (const o of spec.options) {
+        const op = document.createElement("option");
+        op.value = o;
+        op.textContent = o;
+        el.appendChild(op);
+      }
+    } else if (spec.type === "lines") {
+      el = document.createElement("textarea");
+      el.className = "prompts";
+      el.spellcheck = false;
+    } else if (spec.type === "int" || spec.type === "float" || spec.type === "int-or-null") {
+      el = document.createElement("input");
+      el.type = "number";
+      if (spec.type === "float") el.step = "any";
+      if (spec.min != null) el.min = spec.min;
+      if (spec.max != null) el.max = spec.max;
+    } else {
+      el = document.createElement("input");
+      el.type = "text";
+    }
+    el.id = fieldId(spec);
+    label.appendChild(el);
+    rowsEl.appendChild(label);
+  }
+}
+
+function fillForm(body, intent) {
+  for (const spec of FIELD_SPECS) {
+    const el = body.querySelector(`#${fieldId(spec)}`);
+    if (!el) continue;
+    const v = getPath(intent, spec.path);
+    if (v === undefined || v === null) el.value = "";
+    else if (spec.type === "lines") el.value = (Array.isArray(v) ? v : [v]).join("\n");
+    else el.value = String(v);
+  }
+}
+
+function setPath(obj, path, value) {
+  const parts = path.split(".");
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (typeof cur[parts[i]] !== "object" || cur[parts[i]] === null) cur[parts[i]] = {};
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function getPath(obj, path) {
+  let cur = obj;
+  for (const p of path.split(".")) {
+    if (cur == null || typeof cur !== "object") return undefined;
+    cur = cur[p];
+  }
+  return cur;
+}
+
+function updateJsonPreview(body) {
+  const pre = body.querySelector("#d-json");
+  if (!pre) return;
+  try {
+    pre.textContent = JSON.stringify(readForm(body), null, 2);
+    pre.classList.remove("err");
+  } catch (e) {
+    pre.textContent = `（表单未就绪：${e.message}）`;
+    pre.classList.add("err");
+  }
+}
+
+function clearFieldErrors(body) {
+  for (const el of body.querySelectorAll(".field-err")) el.classList.remove("field-err");
+}
+
+function highlightFieldError(body, msg) {
+  clearFieldErrors(body);
+  const found = [];
+  for (const spec of FIELD_SPECS) {
+    const seg = spec.path.split(".")[0];
+    const leaf = spec.path.split(".").pop();
+    const hit = msg.includes(spec.path)
+      || (msg.startsWith(`${seg}:`) && msg.includes(leaf));
+    if (hit) found.push(spec);
+  }
+  if (!found.length) return;
+  for (const spec of found) {
+    const el = body.querySelector(`#${fieldId(spec)}`);
+    if (el) el.classList.add("field-err");
+  }
+  const first = body.querySelector(`#${fieldId(found[0])}`);
+  if (first && first.scrollIntoView) first.scrollIntoView({ block: "center" });
 }
