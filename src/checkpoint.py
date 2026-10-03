@@ -1,0 +1,166 @@
+"""检查点：原子保存 / 加载（含数据位置与随机状态）。
+
+一个检查点自包含：模型与优化器状态、已完成步数、数据流位置（TokenStream.state()）、
+四源随机状态（python / numpy / torch CPU / torch CUDA）、生效配置快照、分词器指纹。
+续训（train.py --resume）与离线检视（sample.py）都从这里加载。
+
+原子性：先写 <文件名>.tmp，再经 os.replace 改名——写入中途崩溃不会留下半成品；
+残留 .tmp 由命名规则天然忽略（只认 step_*.pt）。
+"""
+from __future__ import annotations
+
+import os
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .config import Config, config_to_dict
+
+CHECKPOINT_VERSION = 1
+CHECKPOINT_KIND = "model-training-checkpoint"
+
+
+def checkpoint_name(step: int) -> str:
+    """检查点文件名（六位零填充；字典序即数字序）。"""
+    return f"step_{step:06d}.pt"
+
+
+# ---------------------------------------------------------------------------
+# 随机状态（python / numpy / torch CPU / torch CUDA 四源）
+# ---------------------------------------------------------------------------
+
+def _encode_numpy_state(state) -> dict:
+    """numpy 状态 → 可安全序列化的形态（ndarray 走 int64 张量中转）。"""
+    name, arr, pos, has_gauss, cached = state
+    return {
+        "name": str(name),
+        "array": torch.from_numpy(np.asarray(arr).astype(np.int64)),
+        "pos": int(pos),
+        "has_gauss": int(has_gauss),
+        "cached_gaussian": float(cached),
+    }
+
+
+def _decode_numpy_state(payload: dict):
+    arr = payload["array"].cpu().numpy().astype(np.uint32)
+    return (payload["name"], arr, payload["pos"], payload["has_gauss"],
+            payload["cached_gaussian"])
+
+
+def capture_rng() -> dict:
+    """采集当前随机状态（CUDA 可用时含全部设备的 torch CUDA 状态）。"""
+    state = {
+        "python": random.getstate(),
+        "numpy": _encode_numpy_state(np.random.get_state()),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng(state: dict) -> None:
+    """把采集的随机状态设回各随机源。"""
+    random.setstate(state["python"])
+    np.random.set_state(_decode_numpy_state(state["numpy"]))
+    torch.set_rng_state(state["torch"].cpu())
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+
+
+# ---------------------------------------------------------------------------
+# 保存 / 加载
+# ---------------------------------------------------------------------------
+
+def save_checkpoint(path: str | Path, *, step: int, model, optimizer,
+                    data_state: dict, cfg: Config, tokenizer) -> None:
+    """原子写出检查点。path 为最终文件路径（如 checkpoints/step_000512.pt）。"""
+    if cfg.model.vocab_size != tokenizer.vocab_size:
+        raise ValueError("cfg.model.vocab_size 与分词器不一致（装配期注入缺失或串线）")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": CHECKPOINT_VERSION,
+        "kind": CHECKPOINT_KIND,
+        "step": int(step),
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "data_state": dict(data_state),
+        "rng": capture_rng(),
+        "config": config_to_dict(cfg),
+        "tokenizer": {
+            "kind": cfg.data.kind,
+            "vocab_size": int(tokenizer.vocab_size),
+            "fingerprint": str(tokenizer.fingerprint),
+        },
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def load_checkpoint(path: str | Path, *, device: str | torch.device = "cpu") -> dict:
+    """加载并校验文件级字段；返回完整负载（张量已映射到 device）。"""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"检查点不存在: {path}")
+    try:
+        payload = torch.load(path, map_location=device, weights_only=True)
+    except Exception as exc:
+        raise ValueError(f"无法加载检查点（文件损坏或不是检查点）: {path}") from exc
+    if not isinstance(payload, dict) or payload.get("kind") != CHECKPOINT_KIND:
+        raise ValueError(f"不是本项目的检查点文件: {path}")
+    if payload.get("version") != CHECKPOINT_VERSION:
+        raise ValueError(
+            f"不支持的检查点版本 {payload.get('version')}"
+            f"（当前支持 {CHECKPOINT_VERSION}）: {path}"
+        )
+    return payload
+
+
+def latest_checkpoint(run_dir: str | Path) -> Path | None:
+    """run_dir/checkpoints 下步数最大的检查点路径；不存在时返回 None。"""
+    ckpt_dir = Path(run_dir) / "checkpoints"
+    if not ckpt_dir.is_dir():
+        return None
+    candidates = sorted(ckpt_dir.glob("step_*.pt"))
+    return candidates[-1] if candidates else None
+
+
+# ---------------------------------------------------------------------------
+# 一致性校验（续训 / 离线检视共用）
+# ---------------------------------------------------------------------------
+
+def _diff(saved, current, prefix: str = "") -> list[str]:
+    diffs: list[str] = []
+    if isinstance(saved, dict) and isinstance(current, dict):
+        for key in sorted(set(saved) | set(current)):
+            path = f"{prefix}{key}"
+            if key not in saved:
+                diffs.append(f"{path}: 仅当前配置存在")
+            elif key not in current:
+                diffs.append(f"{path}: 仅检查点存在")
+            else:
+                diffs.extend(_diff(saved[key], current[key], f"{path}."))
+    elif saved != current:
+        diffs.append(f"{prefix[:-1]}: 检查点 {saved!r} != 当前 {current!r}")
+    return diffs
+
+
+def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> None:
+    """校验检查点与当前配置 / 分词器一致；不一致时抛 ValueError 并列出差异字段。"""
+    if cfg.model.vocab_size is None:
+        raise ValueError("校验前必须先把 tokenizer.vocab_size 注入 cfg.model.vocab_size")
+    diffs = _diff(payload["config"], config_to_dict(cfg))
+    saved_tok = payload["tokenizer"]
+    if saved_tok["vocab_size"] != tokenizer.vocab_size:
+        diffs.append(f"tokenizer.vocab_size: 检查点 {saved_tok['vocab_size']}"
+                     f" != 当前 {tokenizer.vocab_size}")
+    if saved_tok["fingerprint"] != str(tokenizer.fingerprint):
+        diffs.append(f"tokenizer.fingerprint: 检查点 {saved_tok['fingerprint']!r}"
+                     f" != 当前 {str(tokenizer.fingerprint)!r}")
+    if diffs:
+        raise ValueError("检查点与当前配置不一致（不允许续训/检视）：\n  - "
+                         + "\n  - ".join(diffs))
