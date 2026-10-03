@@ -793,3 +793,21 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 @media (max-width: 1100px) {
   #lower3 { grid-template-columns: 1fr; }
 }
+
+
+/* ---------- 批 2：数据集详情 / 校验结果 ---------- */
+
+.detail-box pre {
+  margin: 6px 0 0; padding: 8px;
+  background: rgba(10, 12, 16, 0.7);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font: 11px/1.5 var(--mono);
+  max-height: 160px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word;
+}
+.verify-block pre { max-height: 220px; }
+
+
+/* 按钮字体：不继承表格的 mono 栈（中文 fallback 渲染混叠） */
+.btn { font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }

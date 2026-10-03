@@ -6,7 +6,7 @@ import { initDataPanel, renderDataPanel } from "./data-panel.js";
 import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
 import { initRunDetail, openRunDetail, refreshRunDetail, clearDetail } from "./run-detail.js";
 import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
-         openDerivedDetail, openTokenizerDetail } from "./launch-drawer.js";
+         openDerivedDetail, openTokenizerDetail, openSourceDetail } from "./launch-drawer.js";
 import { initCompareView, openCompare } from "./compare-view.js";
 import { initMonitor, pollMonitor, getLatestMonitor } from "./monitor.js";
 
@@ -143,9 +143,10 @@ async function tick() {
     state.runs = runs;
     state.derived = overview.derived || [];
     state.tokenizers = overview.tokenizers || [];
+    state.sources = overview.sources || [];
 
     renderActivity(activity, runs, getLatestMonitor());
-    renderDataPanel(state.derived, state.tokenizers);
+    renderDataPanel(state.derived, state.tokenizers, state.sources);
     renderStages(overview.stages);
     renderDisk(overview.disk);
     $("degraded-note").hidden = !(activity && activity.degraded);
@@ -194,6 +195,7 @@ initRunDetail({
 
 initDataPanel({
   onOpenDerived: (name) => openDerivedDetail(name),
+  onOpenSource: (name) => openSourceDetail(name),
 });
 
 initLaunchDrawer({

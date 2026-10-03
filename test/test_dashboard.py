@@ -443,6 +443,21 @@ def test_http_files(server, monkeypatch):
     assert res3["ok"] and str(opened[-1]).endswith("f-run")
 
 
+def test_http_delete_tokenizer(server):
+    base = server["base"]
+    tok_dir = server["tokenizer_dir"] / "temp-tok"
+    tok_dir.mkdir()
+    (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    res = json.loads(_request("DELETE", base + "/api/tokenizers/temp-tok").read())
+    assert res["ok"]
+    assert not tok_dir.exists()
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("DELETE", base + "/api/tokenizers/nope")
+    assert err.value.code == 404
+
+
 def test_http_derived_verify(server):
     base = server["base"]
     res = json.loads(_request("POST", base + "/api/derived/prod-a/verify").read())

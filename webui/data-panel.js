@@ -3,14 +3,15 @@ import { $, fmtBytes, fmtCount, timeAgo, fmtEta } from "./ui.js";
 
 const DERIVED_TEXT = { running: "进行中", complete: "完整", partial: "部分", empty: "空" };
 
-let opts = { onOpenDerived: () => {} };
+let opts = { onOpenDerived: () => {}, onOpenSource: () => {} };
 
 export function initDataPanel(options) {
   opts = { ...opts, ...options };
 }
 
-export function renderDataPanel(derived, tokenizers) {
+export function renderDataPanel(derived, tokenizers, sources) {
   renderKpi(derived, tokenizers);
+  renderSources(sources);
   renderDerived(derived);
 }
 
@@ -103,4 +104,29 @@ function buildDerivedRow(d) {
   btn.onclick = () => opts.onOpenDerived(d.name);
   row.append(wrap, badge, btn);
   return row;
+}
+
+function renderSources(sources) {
+  const el = $("sources-list");
+  if (!el) return;
+  el.innerHTML = "";
+  if (!sources || !sources.length) return;      // 无登记源时不占空间
+  for (const s of sources) {
+    const row = document.createElement("div");
+    row.className = "row-item";
+    row.style.cursor = "pointer";
+    const wrap = document.createElement("span");
+    wrap.className = "grow";
+    const b = document.createElement("b");
+    b.textContent = `数据集 · ${s.name}`;
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = s.exists === false
+      ? "（路径不存在）"
+      : `${s.n_files} 文件 · ${fmtBytes(s.total_bytes)}`;
+    wrap.append(b, sub);
+    row.appendChild(wrap);
+    row.onclick = () => opts.onOpenSource(s.name);
+    el.appendChild(row);
+  }
 }

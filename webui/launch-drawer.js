@@ -463,6 +463,36 @@ async function loadDerivedDetail(body, name) {
     actions.appendChild(stop);
   }
 
+  const openBtn = document.createElement("button");
+  openBtn.className = "btn small";
+  openBtn.textContent = "打开文件夹";
+  openBtn.onclick = async () => {
+    try {
+      await postJSON("/api/files/open", { domain: "derived", name });
+    } catch (e) {
+      toast(`打开失败：${e.message}`, "error");
+    }
+  };
+  actions.appendChild(openBtn);
+
+  const verifyBtn = document.createElement("button");
+  verifyBtn.className = "btn small";
+  verifyBtn.textContent = "校验";
+  verifyBtn.onclick = async () => {
+    verifyBtn.disabled = true;
+    verifyBtn.textContent = "校验中…";
+    try {
+      const res = await postJSON(`/api/derived/${encodeURIComponent(name)}/verify`);
+      renderVerifyResult(grid, box, res);
+    } catch (e) {
+      toast(`校验失败：${e.message}`, "error");
+    } finally {
+      verifyBtn.disabled = false;
+      verifyBtn.textContent = "校验";
+    }
+  };
+  actions.appendChild(verifyBtn);
+
   const del = document.createElement("button");
   del.className = "btn danger small";
   del.textContent = "删除";
@@ -511,7 +541,30 @@ export function openTokenizerDetail() {
         const meta = document.createElement("span");
         meta.className = "sub";
         meta.textContent = `${fmtBytes(t.bytes)} · ${timeAgo(t.mtime)}`;
-        row.append(wrap, meta);
+        const openBtn = document.createElement("button");
+        openBtn.className = "btn small";
+        openBtn.textContent = "打开";
+        openBtn.onclick = async () => {
+          try {
+            await postJSON("/api/files/open", { domain: "tokenizers", name: t.name });
+          } catch (e) {
+            toast(`打开失败：${e.message}`, "error");
+          }
+        };
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn danger small";
+        delBtn.textContent = "删除";
+        delBtn.onclick = async () => {
+          if (!confirm(`确认删除词表 ${t.name}？\n\n引用它的产物 / 训练将无法重编或采样；此操作不可恢复。`)) return;
+          try {
+            await delJSON(`/api/tokenizers/${encodeURIComponent(t.name)}`);
+            toast(`已删除词表：${t.name}`);
+            openTokenizerDetail();
+          } catch (e) {
+            toast(`删除失败：${e.message}`, "error");
+          }
+        };
+        row.append(wrap, meta, openBtn, delBtn);
         rows.appendChild(row);
       }
       body.appendChild(rows);
@@ -519,4 +572,162 @@ export function openTokenizerDetail() {
       body.innerHTML = '<div class="empty-hint">加载失败</div>';
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+// 数据集详情（文件清单 / 目录导航 / 打开 / 删除文件）
+// ---------------------------------------------------------------------------
+
+export function openSourceDetail(name) {
+  openDrawer(`数据集 · ${name}`, (body) => {
+    loadSourceDetail(body, name, "");
+  });
+}
+
+async function loadSourceDetail(body, name, rel) {
+  body.innerHTML = '<div class="muted">加载中…</div>';
+  let data;
+  try {
+    data = await getJSON(`/api/files?domain=sources&name=${encodeURIComponent(name)}`
+      + `&path=${encodeURIComponent(rel || "")}`);
+  } catch (e) {
+    body.innerHTML = "";
+    const err = document.createElement("div");
+    err.className = "muted";
+    err.textContent = `加载失败：${e.message}`;
+    body.appendChild(err);
+    return;
+  }
+
+  body.innerHTML = "";
+  const grid = document.createElement("div");
+  grid.className = "f-grid";
+  body.appendChild(grid);
+
+  // 路径与导航
+  const nav = document.createElement("div");
+  nav.className = "row";
+  const up = document.createElement("button");
+  up.className = "btn small";
+  up.textContent = "← 上级";
+  up.disabled = !rel;
+  up.onclick = () => loadSourceDetail(body, name, relParent(rel));
+  const pathEl = document.createElement("span");
+  pathEl.className = "muted mono";
+  pathEl.style.wordBreak = "break-all";
+  pathEl.textContent = rel ? `${name}/${rel}` : `${name}/`;
+  nav.append(up, pathEl);
+  grid.appendChild(nav);
+
+  // 条目表
+  const box = document.createElement("div");
+  box.className = "detail-box";
+  const table = document.createElement("table");
+  const thead = document.createElement("tr");
+  for (const h of ["名称", "大小", "时间", ""]) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    thead.appendChild(th);
+  }
+  table.appendChild(thead);
+  for (const e of data.entries) {
+    const tr = document.createElement("tr");
+    const tdName = document.createElement("td");
+    const link = document.createElement("span");
+    link.className = "mono";
+    link.textContent = e.is_dir ? `${e.name}/` : e.name;
+    if (e.is_dir) {
+      link.style.cursor = "pointer";
+      link.onclick = () => loadSourceDetail(body, name,
+        rel ? `${rel}/${e.name}` : e.name);
+    }
+    tdName.appendChild(link);
+    tr.appendChild(tdName);
+    const tdSize = document.createElement("td");
+    tdSize.textContent = e.is_dir ? "目录" : fmtBytes(e.size);
+    tr.appendChild(tdSize);
+    const tdTime = document.createElement("td");
+    tdTime.textContent = timeAgo(e.mtime);
+    tr.appendChild(tdTime);
+    const tdOps = document.createElement("td");
+    if (!e.is_dir) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn danger small";
+      delBtn.textContent = "删除";
+      delBtn.onclick = async () => {
+        const fileRel = rel ? `${rel}/${e.name}` : e.name;
+        if (!confirm(`确认删除文件？\n\n${e.name}\n大小 ${fmtBytes(e.size)}；此操作不可恢复。`)) return;
+        try {
+          await postJSON("/api/files/delete",
+            { domain: "sources", name, path: fileRel });
+          toast(`已删除：${e.name}`);
+          loadSourceDetail(body, name, rel);
+        } catch (err2) {
+          toast(`删除失败：${err2.message}`, "error");
+        }
+      };
+      tdOps.appendChild(delBtn);
+    }
+    tr.appendChild(tdOps);
+    table.appendChild(tr);
+  }
+  box.appendChild(table);
+  const foot = document.createElement("div");
+  foot.className = "sub";
+  foot.style.marginTop = "6px";
+  foot.textContent = `${data.file_count} 文件 · ${fmtBytes(data.total_size)}`;
+  box.appendChild(foot);
+  grid.appendChild(box);
+
+  // 操作
+  const actions = document.createElement("div");
+  actions.className = "row";
+  const openBtn = document.createElement("button");
+  openBtn.className = "btn small";
+  openBtn.textContent = "打开文件夹";
+  openBtn.onclick = async () => {
+    try {
+      await postJSON("/api/files/open",
+        { domain: "sources", name, path: rel || "" });
+    } catch (e) {
+      toast(`打开失败：${e.message}`, "error");
+    }
+  };
+  actions.appendChild(openBtn);
+  grid.appendChild(actions);
+}
+
+function relParent(rel) {
+  const parts = (rel || "").split("/").filter(Boolean);
+  parts.pop();
+  return parts.join("/");
+}
+
+function renderVerifyResult(grid, box, res) {
+  let block = grid.querySelector(".verify-block");
+  if (!block) {
+    block = document.createElement("div");
+    block.className = "detail-box verify-block";
+    grid.insertBefore(block, box.nextSibling);
+  }
+  block.innerHTML = "";
+  const line = document.createElement("div");
+  line.className = "sub";
+  line.textContent = `校验：${res.ok_files}/${res.files} 文件可读 · `
+    + `${Number(res.tokens).toLocaleString()} token · ${fmtBytes(res.bytes)}`
+    + (res.issues && res.issues.length ? ` · ${res.issues.length} 个问题` : " · 无问题");
+  block.appendChild(line);
+  if (res.issues && res.issues.length) {
+    const iss = document.createElement("div");
+    iss.className = "sub";
+    iss.style.color = "var(--red)";
+    iss.textContent = res.issues.join("；");
+    block.appendChild(iss);
+  }
+  if (res.decode_preview) {
+    const pre = document.createElement("pre");
+    pre.className = "mono";
+    pre.textContent = `decode 抽样预览：\n${res.decode_preview}`;
+    block.appendChild(pre);
+  }
 }

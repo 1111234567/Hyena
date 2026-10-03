@@ -48,6 +48,7 @@
     POST /api/files/open               → 资源管理器打开（{domain, name, path?}）
     POST /api/files/delete             → 删除文件（{domain, name, path}；运行中拒绝）
     DELETE /api/derived/<name>         → 删除编码产物（运行中拒绝）
+    DELETE /api/tokenizers/<name>      → 删除词表目录（运行中拒绝）
 """
 from __future__ import annotations
 
@@ -571,6 +572,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._delete_derived(parts[2])
             if len(parts) == 5 and parts[1] == "run" and parts[3] == "checkpoints":
                 return self._delete_checkpoint(parts[2], parts[4])
+            if len(parts) == 3 and parts[1] == "tokenizers":
+                return self._delete_tokenizer(parts[2])
         self._send_json({"error": "not found"}, 404)
 
     # ---- GET 子路由 ----
@@ -1057,6 +1060,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
             result = jobs.force_kill(d)
         if not result.get("ok"):
             return self._send_json({"ok": False, "error": result.get("error")}, 409)
+        return self._send_json({"ok": True})
+
+    def _delete_tokenizer(self, name: str) -> None:
+        """删除词表目录（运行中拒绝）。"""
+        d = console_data.resolve_child(self.tokenizer_dir, name)
+        if d is None or not d.is_dir():
+            return self._send_json({"error": "no such tokenizer"}, 404)
+        snap = activity.snapshot()
+        if any(j.get("type") == "tok_train" and j.get("name") == name
+               for j in snap.get("jobs") or []):
+            return self._send_json({"error": "该词表训练中，不能删除"}, 409)
+        shutil.rmtree(d)
         return self._send_json({"ok": True})
 
     def _delete_derived(self, name: str) -> None:
