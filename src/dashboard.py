@@ -574,6 +574,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_sample(parts[2], body)
             if len(parts) == 4 and parts[1] == "run" and parts[3] == "generate":
                 return self._post_generate(parts[2], body)
+            if len(parts) == 4 and parts[1] == "run" and parts[3] == "generate_stream":
+                return self._post_generate_stream(parts[2], body)
             if parts == ["api", "sources"]:
                 return self._post_sources(body)
             if parts == ["api", "activity", "stop"]:
@@ -769,6 +771,51 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": str(exc)}, 400)
         return self._send_json({"ok": True, "run": name}, 201)
 
+    def _parse_generate_body(self, body: dict | None):
+        """试跑参数校验（同步 / 流式两个端点共用）。
+
+        校验失败时已发送错误响应并返回 None；成功返回
+        (prompt, max_new_tokens, temperature, top_k, checkpoint)。
+        """
+        if body is None:
+            self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+            return None
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            self._send_json({"error": "prompt 必填（非空字符串）"}, 400)
+            return None
+        mn = body.get("max_new_tokens", 120)
+        if isinstance(mn, bool) or not isinstance(mn, int) or not 1 <= mn <= 2000:
+            self._send_json({"error": "max_new_tokens 必须是 [1, 2000] 的整数"}, 400)
+            return None
+        temp = body.get("temperature", 0.8)
+        if (isinstance(temp, bool) or not isinstance(temp, (int, float))
+                or not 0.0 <= float(temp) <= 5.0):
+            self._send_json({"error": "temperature 必须在 [0, 5] 范围内"}, 400)
+            return None
+        tk = body.get("top_k", 50)
+        if isinstance(tk, bool) or not isinstance(tk, int) or tk < 1:
+            self._send_json({"error": "top_k 必须是 >= 1 的整数"}, 400)
+            return None
+        ck = body.get("checkpoint")
+        if ck is not None and not isinstance(ck, str):
+            self._send_json({"error": "checkpoint 必须是字符串或省略"}, 400)
+            return None
+        return prompt, mn, float(temp), tk, ck
+
+    def _generate_cmd(self, run_dir: Path, prompt: str, mn: int, temp: float,
+                      tk: int, ck: str | None, *, stream: bool) -> list[str]:
+        cmd = [jobs.default_python(PROJECT_ROOT), "-m", "src.generate",
+               "--run-dir", str(run_dir), "--prompt", prompt,
+               "--max-new-tokens", str(mn),
+               "--temperature", str(temp),
+               "--top-k", str(tk)]
+        if ck:
+            cmd += ["--checkpoint", ck]
+        if stream:
+            cmd += ["--stream"]
+        return cmd
+
     def _post_generate(self, name: str, body: dict | None) -> None:
         """简易推理：对提示词续写生成（同步子进程；本机单人工具）。
 
@@ -779,24 +826,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
-        if body is None:
-            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
-        prompt = body.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip():
-            return self._send_json({"error": "prompt 必填（非空字符串）"}, 400)
-        mn = body.get("max_new_tokens", 120)
-        if isinstance(mn, bool) or not isinstance(mn, int) or not 1 <= mn <= 2000:
-            return self._send_json({"error": "max_new_tokens 必须是 [1, 2000] 的整数"}, 400)
-        temp = body.get("temperature", 0.8)
-        if (isinstance(temp, bool) or not isinstance(temp, (int, float))
-                or not 0.0 <= float(temp) <= 5.0):
-            return self._send_json({"error": "temperature 必须在 [0, 5] 范围内"}, 400)
-        tk = body.get("top_k", 50)
-        if isinstance(tk, bool) or not isinstance(tk, int) or tk < 1:
-            return self._send_json({"error": "top_k 必须是 >= 1 的整数"}, 400)
-        ck = body.get("checkpoint")
-        if ck is not None and not isinstance(ck, str):
-            return self._send_json({"error": "checkpoint 必须是字符串或省略"}, 400)
+        args = self._parse_generate_body(body)
+        if args is None:
+            return
+        prompt, mn, temp, tk, ck = args
 
         with _GENERATE_STATE["lock"]:
             if _GENERATE_STATE["busy"]:
@@ -804,13 +837,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     {"error": "已有生成任务在进行，请等它完成"}, 409)
             _GENERATE_STATE["busy"] = True
         try:
-            cmd = [jobs.default_python(PROJECT_ROOT), "-m", "src.generate",
-                   "--run-dir", str(run_dir), "--prompt", prompt,
-                   "--max-new-tokens", str(mn),
-                   "--temperature", str(float(temp)),
-                   "--top-k", str(tk)]
-            if ck:
-                cmd += ["--checkpoint", ck]
+            cmd = self._generate_cmd(run_dir, prompt, mn, temp, tk, ck, stream=False)
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True,
                                       encoding="utf-8", errors="replace",
@@ -835,6 +862,62 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 return self._send_json({"error": "生成结果解析失败"}, 500)
             return self._send_json({"ok": True, **payload})
+        finally:
+            with _GENERATE_STATE["lock"]:
+                _GENERATE_STATE["busy"] = False
+
+    def _post_generate_stream(self, name: str, body: dict | None) -> None:
+        """试跑（流式）：把子进程的 NDJSON 事件逐行转发给客户端。
+
+        HTTP/1.0：不设 Content-Length，响应体写完（连接关闭）即结束。
+        子进程启动失败 / 中途失败时以 error 事件收尾（头已发出，无法改状态码）。
+        """
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        args = self._parse_generate_body(body)
+        if args is None:
+            return
+        prompt, mn, temp, tk, ck = args
+
+        with _GENERATE_STATE["lock"]:
+            if _GENERATE_STATE["busy"]:
+                return self._send_json(
+                    {"error": "已有生成任务在进行，请等它完成"}, 409)
+            _GENERATE_STATE["busy"] = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+            def send_event(obj: dict) -> None:
+                line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                self.wfile.write((line + "\n").encode("utf-8"))
+                self.wfile.flush()
+
+            cmd = self._generate_cmd(run_dir, prompt, mn, temp, tk, ck, stream=True)
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True,
+                                        encoding="utf-8", errors="replace",
+                                        cwd=str(PROJECT_ROOT))
+            except OSError as exc:
+                return send_event({"event": "error",
+                                   "message": f"无法启动生成进程：{exc}"})
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                # 原样转发子进程的事件行（它们本身就是 NDJSON）
+                self.wfile.write((line + "\n").encode("utf-8"))
+                self.wfile.flush()
+            rc = proc.wait(timeout=30)
+            if rc != 0:
+                tail = [ln for ln in proc.stderr.read().strip().splitlines()
+                        if ln.strip()][-3:]
+                send_event({"event": "error",
+                            "message": "生成进程异常退出：" + " / ".join(tail)})
         finally:
             with _GENERATE_STATE["lock"]:
                 _GENERATE_STATE["busy"] = False

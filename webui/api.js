@@ -40,3 +40,29 @@ export async function delJSON(url) {
   if (!r.ok) throw new Error(await errText(r));
   return r.json();
 }
+
+// 流式请求：POST 后逐行读取 NDJSON 响应（每行一个 JSON 对象交 onLine 回调）。
+export async function postStream(url, body, onLine) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  });
+  if (!r.ok) throw new Error(await errText(r));
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (line) onLine(JSON.parse(line));
+    }
+  }
+  const tail = (buf + decoder.decode()).trim();
+  if (tail) onLine(JSON.parse(tail));
+}

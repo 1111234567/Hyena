@@ -51,6 +51,8 @@ def main(argv=None) -> None:
     parser.add_argument("--checkpoint", default=None,
                         help="指定检查点（相对 run 目录或绝对路径）；缺省用步数最大的")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--stream", action="store_true",
+                        help="流式输出：每事件一行 JSON（NDJSON）——start / token / done")
     args = parser.parse_args(argv)
 
     if not 1 <= args.max_new_tokens <= 2000:
@@ -96,6 +98,11 @@ def main(argv=None) -> None:
 
     ids = tokenizer.encode(args.prompt) or [tokenizer.bos_id]
     idx = torch.tensor([ids], dtype=torch.long, device=device)
+
+    if args.stream:
+        _run_stream(model, tokenizer, idx, args, ckpt_path, payload)
+        return
+
     t0 = time.perf_counter()
     with torch.no_grad():
         out = model.generate(idx, max_new_tokens=args.max_new_tokens,
@@ -113,6 +120,39 @@ def main(argv=None) -> None:
     }
     # 结果只以单行 JSON 写 stdout（其他信息一律走 stderr，方便调用方解析）
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+
+
+def _run_stream(model, tokenizer, idx, args, ckpt_path, payload) -> None:
+    """流式输出：start → token* → done（每行一个 JSON 事件）。
+
+    token 事件的 text 为「增量解码」：解码「提示词 + 已生成」全序列后取新增
+    部分——避免单个 token 截断 UTF-8 字符产生乱码的累计。done 事件含完整
+    文本（调用方可用它做最终校正）。
+    """
+    def send(obj) -> None:
+        print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+    send({"event": "start", "checkpoint": ckpt_path.name,
+          "step": int(payload["step"])})
+    prompt_ids = idx[0].tolist()
+    generated: list[int] = []
+    prev_len = 0
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        for token_id in model.generate_iter(idx, args.max_new_tokens,
+                                            temperature=args.temperature,
+                                            top_k=args.top_k):
+            generated.append(token_id)
+            full = tokenizer.decode(prompt_ids + generated)
+            delta = full[prev_len:]
+            prev_len = len(full)
+            if delta:
+                send({"event": "token", "text": delta})
+    elapsed = time.perf_counter() - t0
+    send({"event": "done", "output_tokens": len(generated),
+          "elapsed_s": round(elapsed, 3), "checkpoint": ckpt_path.name,
+          "step": int(payload["step"]),
+          "output": tokenizer.decode(prompt_ids + generated)})
 
 
 if __name__ == "__main__":

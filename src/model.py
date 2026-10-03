@@ -285,9 +285,13 @@ class GPT(nn.Module):
         return logits, None
 
     @torch.no_grad()
-    def generate(self, idx: torch.Tensor, max_new_tokens: int,
-                 temperature: float = 1.0, top_k: int | None = None) -> torch.Tensor:
-        """自回归采样（无 KV 缓存；小模型与采样检查足够用）。"""
+    def generate_iter(self, idx: torch.Tensor, max_new_tokens: int,
+                      temperature: float = 1.0, top_k: int | None = None):
+        """自回归采样的流式版本：每个新 token yield 一次（int，单个 id）。
+
+        与 generate 是同一条采样过程（相同参数下产出相同序列）；供需要逐 token
+        展示的调用方（如控制台试跑的流式输出）使用。
+        """
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -self.cfg.sequence_len:]
             logits, _ = self(idx_cond)
@@ -298,7 +302,21 @@ class GPT(nn.Module):
             probs = F.softmax(logits.float(), dim=-1)
             next_id = torch.multinomial(probs, num_samples=1)
             idx = torch.cat([idx, next_id], dim=1)
-        return idx
+            yield int(next_id.item())
+
+    @torch.no_grad()
+    def generate(self, idx: torch.Tensor, max_new_tokens: int,
+                 temperature: float = 1.0, top_k: int | None = None) -> torch.Tensor:
+        """自回归采样（无 KV 缓存；小模型与采样检查足够用）。
+
+        流式版本见 generate_iter（同一采样过程逐 token 产出）。
+        """
+        new_ids = list(self.generate_iter(idx, max_new_tokens,
+                                          temperature=temperature, top_k=top_k))
+        if not new_ids:
+            return idx
+        add = torch.tensor([new_ids], dtype=idx.dtype, device=idx.device)
+        return torch.cat([idx, add], dim=1)
 
 
 def build_model(model_cfg, compute_dtype: torch.dtype | None = None) -> GPT:

@@ -1,5 +1,5 @@
 // 训练详情：曲线 / 采样 / 日志 / 配置 + 操作（停止 / 强杀 / 重跑 / 删除）。
-import { getJSON, postJSON, delJSON } from "./api.js";
+import { getJSON, postJSON, postStream, delJSON } from "./api.js";
 import { openLaunch } from "./launch-drawer.js";
 import { $, fmtDur, timeAgo, toast, openDrawer } from "./ui.js";
 import { LineChart } from "./chart.js";
@@ -364,19 +364,33 @@ function openGenerate(name) {
       const prompt = $("g-prompt").value.trim();
       if (!prompt) { toast("请输入提示词", "error"); return; }
       const btn = $("g-submit");
+      const out = $("g-out");
       btn.disabled = true;
-      $("g-status").textContent = "生成中…（首次需加载模型，小模型约 10~30 秒）";
-      $("g-out").textContent = "";
+      $("g-status").textContent = "生成中…（首次需加载模型，小模型约 1~5 秒）";
+      out.textContent = "";
+      let text = "";
       try {
-        const res = await postJSON(`/api/run/${encodeURIComponent(name)}/generate`, {
+        await postStream(`/api/run/${encodeURIComponent(name)}/generate_stream`, {
           prompt,
           max_new_tokens: Number($("g-max").value || 120),
           temperature: Number($("g-temp").value || 0.8),
           top_k: Number($("g-topk").value || 50),
+        }, (ev) => {
+          if (ev.event === "start") {
+            $("g-status").textContent =
+              `已加载 ${ev.checkpoint}（step ${ev.step}）—— 生成中…`;
+          } else if (ev.event === "token") {
+            text += ev.text;
+            out.textContent = text;
+            out.scrollTop = out.scrollHeight;   // 跟随最新内容
+          } else if (ev.event === "done") {
+            if (typeof ev.output === "string") out.textContent = ev.output;  // 最终校正
+            $("g-status").textContent =
+              `${ev.output_tokens} token · ${ev.elapsed_s} 秒 · ${ev.checkpoint}（step ${ev.step}）`;
+          } else if (ev.event === "error") {
+            throw new Error(ev.message || "生成失败");
+          }
         });
-        $("g-out").textContent = res.output;
-        $("g-status").textContent =
-          `${res.output_tokens} token · ${res.elapsed_s} 秒 · ${res.checkpoint}（step ${res.step}）`;
       } catch (e) {
         $("g-status").textContent = "";
         toast(`生成失败：${e.message}`, "error");

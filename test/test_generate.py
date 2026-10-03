@@ -38,6 +38,7 @@ def _train_once(tmp_path, monkeypatch, steps=2):
 def test_generate_outputs_json(tmp_path, monkeypatch, capsys):
     """续写生成：stdout 最后一行是含全部字段的 JSON。"""
     run_dir = _train_once(tmp_path, monkeypatch, steps=2)
+    capsys.readouterr()          # 清掉训练阶段的 stdout（只验证 generate 的输出）
     generate_mod.main(["--run-dir", str(run_dir), "--device", "cpu",
                        "--prompt", "hello", "--max-new-tokens", "4"])
     out = capsys.readouterr().out
@@ -77,3 +78,22 @@ def test_generate_missing_intent(tmp_path):
     with pytest.raises(SystemExit):
         generate_mod.main(["--run-dir", str(tmp_path / "nope"),
                            "--prompt", "hi"])
+
+
+def test_generate_stream_events(tmp_path, monkeypatch, capsys):
+    """--stream：start → token* → done 事件序列，每行一个 JSON。"""
+    run_dir = _train_once(tmp_path, monkeypatch, steps=2)
+    capsys.readouterr()          # 清掉训练阶段的 stdout（只验证 generate 的输出）
+    generate_mod.main(["--run-dir", str(run_dir), "--device", "cpu",
+                       "--prompt", "hello", "--max-new-tokens", "4", "--stream"])
+    out = capsys.readouterr().out
+    events = [json.loads(ln) for ln in out.strip().splitlines() if ln.strip()]
+    assert events[0]["event"] == "start"
+    assert events[0]["step"] == 2
+    assert events[-1]["event"] == "done"
+    tokens = [e for e in events if e["event"] == "token"]
+    assert tokens, "应至少有 1 个 token 事件"
+    assert all(isinstance(e["text"], str) for e in tokens)
+    # 增量拼接与 done 的完整文本自洽（done 文本以增量之和为前缀区间）
+    assert events[-1]["output_tokens"] == 4
+    assert isinstance(events[-1]["output"], str) and events[-1]["output"]

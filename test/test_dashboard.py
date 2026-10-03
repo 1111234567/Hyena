@@ -695,6 +695,64 @@ def test_http_generate_ok(server, monkeypatch):
     assert "src.generate" in cmd and "--prompt" in cmd and "你好" in cmd
 
 
+def test_http_generate_stream(server, monkeypatch):
+    """流式端点：把子进程的 NDJSON 事件行原样转发。"""
+    import io
+    import subprocess
+
+    class FakeProc:
+        def __init__(self, lines):
+            self.stdout = io.StringIO("".join(ln + "\n" for ln in lines))
+            self.stderr = io.StringIO("")
+
+        def wait(self, timeout=None):
+            return 0
+
+    lines = [
+        '{"event":"start","checkpoint":"step_000005.pt","step":5}',
+        '{"event":"token","text":"你"}',
+        '{"event":"done","output_tokens":1,"elapsed_s":0.1,'
+        '"checkpoint":"step_000005.pt","step":5,"output":"你好"}',
+    ]
+    captured = {}
+
+    def fake_popen(cmd, **kw):
+        captured["cmd"] = cmd
+        return FakeProc(lines)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    resp = _request("POST", server["base"] + "/api/run/a-run/generate_stream",
+                    {"prompt": "hi", "max_new_tokens": 1})
+    body = resp.read().decode("utf-8")
+    events = [json.loads(ln) for ln in body.strip().splitlines() if ln.strip()]
+    assert [e["event"] for e in events] == ["start", "token", "done"]
+    assert events[-1]["output"] == "你好"
+    assert "--stream" in captured["cmd"]
+
+
+def test_http_generate_stream_process_failure(server, monkeypatch):
+    """子进程中途失败（rc != 0）：以 error 事件收尾。"""
+    import io
+    import subprocess
+
+    class FakeProcFail:
+        def __init__(self):
+            self.stdout = io.StringIO('{"event":"start","checkpoint":"c","step":1}\n')
+            self.stderr = io.StringIO("boom\n")
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: FakeProcFail())
+    resp = _request("POST", server["base"] + "/api/run/a-run/generate_stream",
+                    {"prompt": "hi"})
+    body = resp.read().decode("utf-8")
+    events = [json.loads(ln) for ln in body.strip().splitlines() if ln.strip()]
+    assert events[0]["event"] == "start"
+    assert events[-1]["event"] == "error"
+    assert "boom" in events[-1]["message"]
+
+
 def test_http_generate_validation(server, monkeypatch):
     """试跑端点：参数非法 / run 不存在 / 子进程失败 的拒绝路径。"""
     import subprocess
