@@ -437,6 +437,65 @@ def test_http_compare(server):
     assert err.value.code == 400
 
 
+def test_http_checkpoints_resume_sample(server, monkeypatch):
+    base = server["base"]
+    d = _make_run(server["runs_dir"], "ck-run", exit_reason="stopped")
+    ck = d / "checkpoints"
+    ck.mkdir()
+    (ck / "step_000002.pt").write_bytes(b"a" * 100)
+    (ck / "step_000004.pt").write_bytes(b"b" * 100)
+
+    ckpts = json.loads(_request("GET", base + "/api/run/ck-run/checkpoints").read())
+    assert [c["name"] for c in ckpts] == ["step_000002.pt", "step_000004.pt"]
+    assert ckpts[-1]["step"] == 4
+
+    calls = []
+    monkeypatch.setattr(jobs_mod, "start_resume",
+                        lambda run_dir, **kw: calls.append(("resume", Path(run_dir))))
+    monkeypatch.setattr(jobs_mod, "start_sample",
+                        lambda run_dir, **kw: calls.append(
+                            ("sample", Path(run_dir), kw.get("eval"))))
+
+    res = json.loads(_request("POST", base + "/api/run/ck-run/resume").read())
+    assert res["ok"] and calls[-1][0] == "resume"
+    res2 = json.loads(_request("POST", base + "/api/run/ck-run/sample",
+                               {"eval": True}).read())
+    assert res2["eval"] is True and calls[-1][0] == "sample"
+
+    # 删除检查点 + 非法文件名拒绝
+    res3 = json.loads(_request(
+        "DELETE", base + "/api/run/ck-run/checkpoints/step_000002.pt").read())
+    assert res3["ok"]
+    assert not (ck / "step_000002.pt").exists()
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("DELETE", base + "/api/run/ck-run/checkpoints/evil.exe")
+    assert err.value.code == 400
+
+    # 已跑满（num_steps=4，最新检查点 step=4）→ 409
+    (d / "config.json").write_text(
+        json.dumps({"name": "ck-run", "train": {"num_steps": 4}}), encoding="utf-8")
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/ck-run/resume")
+    assert err.value.code == 409
+
+
+def test_http_resume_while_running_conflict(server, monkeypatch):
+    """运行中的 run 拒绝续训。"""
+    base = server["base"]
+    _make_run(server["runs_dir"], "live", exit_reason="stopped")
+    (server["runs_dir"] / "live" / "checkpoints").mkdir()
+    (server["runs_dir"] / "live" / "checkpoints" / "step_000001.pt").write_bytes(b"x")
+
+    import src.activity as activity_mod
+    monkeypatch.setattr(activity_mod, "snapshot",
+                        lambda **kw: {"jobs": [], "degraded": False, "scanned_at": 0.0,
+                                      "by_run": {"live": {"name": "live"}},
+                                      "by_encode": {}})
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/run/live/resume")
+    assert err.value.code == 409
+
+
 def test_http_encode_start_and_stop(server, monkeypatch, tmp_path):
     base = server["base"]
     calls = []

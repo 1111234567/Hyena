@@ -11,7 +11,8 @@ import pytest
 from src.config import ConfigError
 from src.experiment import STOP_FLAG_NAME
 from src.jobs import (default_python, force_kill, is_process_alive, list_jobs,
-                      request_stop, start_encode, start_training)
+                      request_stop, start_encode, start_resume, start_sample,
+                      start_training)
 
 
 class FakeSpawn:
@@ -224,6 +225,45 @@ def test_start_encode_full_params(tmp_path):
     with pytest.raises(ValueError):
         start_encode(source=src, out_dir=tmp_path / "o3", tokenizer_dir=tok,
                      pin="yes", spawn=FakeSpawn(), project_root=tmp_path)
+
+
+def test_start_resume_and_sample(tmp_path):
+    """续训 / 采样启动：前置校验（intent / 检查点）与命令行拼接。"""
+    run_dir = tmp_path / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "intent.json").write_text("{}", encoding="utf-8")
+
+    # 无检查点 → 报错
+    with pytest.raises(ValueError):
+        start_resume(run_dir, spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_sample(run_dir, spawn=FakeSpawn(), project_root=tmp_path)
+
+    ckpt_dir = run_dir / "checkpoints"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "step_000010.pt").write_bytes(b"x")
+
+    spawn = FakeSpawn()
+    start_resume(run_dir, spawn=spawn, project_root=tmp_path)
+    cmd = spawn.calls[0]["cmd"]
+    assert "src.train" in cmd and "--resume" in cmd
+    assert str(run_dir) in cmd
+    assert spawn.calls[0]["log_path"] == run_dir / "launch.log"
+
+    spawn2 = FakeSpawn()
+    start_sample(run_dir, eval=True, spawn=spawn2, project_root=tmp_path)
+    cmd2 = spawn2.calls[0]["cmd"]
+    assert "src.sample" in cmd2 and "--eval" in cmd2
+    assert spawn2.calls[0]["log_path"] == run_dir / "samples" / "manual.log"
+
+
+def test_start_resume_missing_intent(tmp_path):
+    """无 intent.json 时续训拒绝（即使有检查点）。"""
+    run_dir = tmp_path / "runs" / "no-intent"
+    (run_dir / "checkpoints").mkdir(parents=True)
+    (run_dir / "checkpoints" / "step_000001.pt").write_bytes(b"x")
+    with pytest.raises(ValueError):
+        start_resume(run_dir, spawn=FakeSpawn(), project_root=tmp_path)
 
 
 def test_list_jobs_scan(tmp_path):

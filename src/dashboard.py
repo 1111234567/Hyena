@@ -13,6 +13,8 @@
     GET /api/run/<name>/intent         → 启动意图原文
     GET /api/run/<name>/samples        → 采样文件列表
     GET /api/run/<name>/samples/<file> → 采样文本
+    GET /api/run/<name>/checkpoints    → 检查点列表（名称 / 步数 / 大小）
+    GET /api/run/<name>/manual-log     → 手动采样日志尾部
     GET /api/run/<name>/log            → {"stdout": 尾部, "launch": 尾部}
     GET /api/configs                   → configs/ 列表
     GET /api/configs/<name>            → 意图配置原文
@@ -31,6 +33,9 @@
     POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
     POST /api/run/<name>/stop          → 停止（{"force": true} 时强制终止）
     POST /api/run/<name>/rerun         → 用 intent.json 原文重跑
+    POST /api/run/<name>/resume        → 从最新检查点续训
+    POST /api/run/<name>/sample        → 手动采样 / 评估（{eval?}）
+    DELETE /api/run/<name>/checkpoints/<file> → 删除检查点
     POST /api/configs/derive           → 校验并推导预览（body = 意图本体）
     PUT  /api/configs/<name>           → 保存意图配置（body = 意图本体）
     DELETE /api/run/<name>             → 删除 run（运行中拒绝）
@@ -44,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -119,6 +125,38 @@ def read_metrics(run_dir: Path) -> list[dict]:
         if isinstance(obj, dict):
             out.append(obj)
     return out
+
+
+def list_checkpoints(run_dir: Path) -> list[dict]:
+    """检查点列表（按文件名升序）：文件名 / 步数 / 大小 / 修改时间。"""
+    ckpt_dir = run_dir / "checkpoints"
+    if not ckpt_dir.is_dir():
+        return []
+    out = []
+    for p in sorted(ckpt_dir.glob("step_*.pt")):
+        m = re.match(r"step_(\d+)\.pt$", p.name)
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out.append({"name": p.name,
+                    "step": int(m.group(1)) if m else None,
+                    "size": st.st_size, "mtime": st.st_mtime})
+    return out
+
+
+def read_file_tail(path: Path, max_bytes: int = 16384) -> str:
+    """读文件尾部（手动日志等）；不存在或不可读返回空串。"""
+    if not path.is_file():
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 def classify_status(run_dir: Path, metrics: list[dict], *,
@@ -497,6 +535,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_stop(parts[2], body, body_present)
             if len(parts) == 4 and parts[1] == "run" and parts[3] == "rerun":
                 return self._post_rerun(parts[2])
+            if len(parts) == 4 and parts[1] == "run" and parts[3] == "resume":
+                return self._post_resume(parts[2])
+            if len(parts) == 4 and parts[1] == "run" and parts[3] == "sample":
+                return self._post_sample(parts[2], body)
             if parts == ["api", "sources"]:
                 return self._post_sources(body)
             if parts == ["api", "activity", "stop"]:
@@ -515,6 +557,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._delete_source(parts[2])
             if len(parts) == 3 and parts[1] == "derived":
                 return self._delete_derived(parts[2])
+            if len(parts) == 5 and parts[1] == "run" and parts[3] == "checkpoints":
+                return self._delete_checkpoint(parts[2], parts[4])
         self._send_json({"error": "not found"}, 404)
 
     # ---- GET 子路由 ----
@@ -550,6 +594,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return self._send_json({"error": "no such sample"}, 404)
                 return self._send_text(text)
             return self._send_json(list_samples(run_dir))
+        if sub == "checkpoints":
+            return self._send_json(list_checkpoints(run_dir))
+        if sub == "manual-log":
+            return self._send_text(
+                read_file_tail(run_dir / "samples" / "manual.log") or "（暂无手动采样日志）")
         self._send_json({"error": "not found"}, 404)
 
     # ---- 控制子路由 ----
@@ -643,6 +692,57 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n",
                         encoding="utf-8")
         return self._send_json({"ok": True, "name": name})
+
+    def _post_resume(self, name: str) -> None:
+        """从最新检查点续训：校验（非运行中 / 有检查点 / 未跑满）后起子进程。"""
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        snap = activity.snapshot()
+        if (snap.get("by_run") or {}).get(name) is not None:
+            return self._send_json({"error": "该 run 正在运行中"}, 409)
+        ckpts = list_checkpoints(run_dir)
+        if not ckpts:
+            return self._send_json({"error": "该 run 没有检查点"}, 400)
+        config = _read_json(run_dir / "config.json") or {}
+        num_steps = (config.get("train") or {}).get("num_steps")
+        last = next((c["step"] for c in reversed(ckpts) if c["step"] is not None), None)
+        if isinstance(num_steps, int) and last is not None and last >= num_steps:
+            return self._send_json(
+                {"error": f"已跑满（{last}/{num_steps} 步），无需续训"}, 409)
+        try:
+            jobs.start_resume(run_dir)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json({"ok": True, "run": name}, 201)
+
+    def _post_sample(self, name: str, body: dict | None) -> None:
+        """手动采样 / 评估：起子进程（src.sample；日志 → samples/manual.log）。"""
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        eval_flag = bool((body or {}).get("eval"))
+        try:
+            jobs.start_sample(run_dir, eval=eval_flag)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json({"ok": True, "eval": eval_flag}, 201)
+
+    def _delete_checkpoint(self, name: str, fname: str) -> None:
+        """删除单个检查点（运行中拒绝；文件名形态校验）。"""
+        run_dir = resolve_run_dir(self.runs_dir, name)
+        if run_dir is None:
+            return self._send_json({"error": "no such run"}, 404)
+        snap = activity.snapshot()
+        if (snap.get("by_run") or {}).get(name) is not None:
+            return self._send_json({"error": "运行中不能删除检查点"}, 409)
+        if not re.fullmatch(r"step_\d+\.pt", fname):
+            return self._send_json({"error": "文件名非法"}, 400)
+        path = run_dir / "checkpoints" / fname
+        if not path.is_file():
+            return self._send_json({"error": "no such checkpoint"}, 404)
+        path.unlink()
+        return self._send_json({"ok": True})
 
     def _delete_run(self, name: str) -> None:
         run_dir = resolve_run_dir(self.runs_dir, name)

@@ -310,6 +310,64 @@ def _is_process_alive_windows(pid: int, started_at: float | None) -> bool:
 # 编码作业启动
 # ---------------------------------------------------------------------------
 
+def start_resume(run_dir: str | Path, *, device: str = "auto",
+                 python: str | None = None, project_root: str | Path | None = None,
+                 spawn=None) -> Path:
+    """从最新检查点续训已有 run（游离进程；日志追加至 launch.log）；返回 run 目录。
+
+    前置文件级校验：run 目录含 intent.json 与 checkpoints/step_*.pt；
+    与检查点的一致性校验由训练进程（src.train --resume）执行。
+    """
+    root = Path(project_root) if project_root is not None else PROJECT_ROOT
+    run_dir = Path(run_dir)
+
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError(f"device 仅支持 auto / cpu / cuda，得到 {device!r}")
+    if not (run_dir / "intent.json").is_file():
+        raise ValueError(f"续训需要 intent.json：{run_dir}")
+    if not any((run_dir / "checkpoints").glob("step_*.pt")):
+        raise ValueError(f"续训需要检查点：{run_dir / 'checkpoints'}")
+
+    cmd = [
+        python or default_python(root),
+        "-m", "src.train",
+        "--run-dir", str(run_dir),
+        "--resume",
+        "--device", device,
+    ]
+    (spawn or spawn_detached)(cmd, cwd=str(root), log_path=run_dir / "launch.log")
+    return run_dir
+
+
+def start_sample(run_dir: str | Path, *, eval: bool = False,
+                 python: str | None = None, project_root: str | Path | None = None,
+                 spawn=None) -> Path:
+    """从最新检查点采样（可选评估）游离进程；返回 run 目录。
+
+    采样文件 → samples/step_XXXXXX_manual.txt；进程输出 → samples/manual.log（追加）。
+    """
+    root = Path(project_root) if project_root is not None else PROJECT_ROOT
+    run_dir = Path(run_dir)
+
+    if not (run_dir / "intent.json").is_file():
+        raise ValueError(f"采样需要 intent.json：{run_dir}")
+    if not any((run_dir / "checkpoints").glob("step_*.pt")):
+        raise ValueError(f"采样需要检查点：{run_dir / 'checkpoints'}")
+
+    cmd = [
+        python or default_python(root),
+        "-m", "src.sample",
+        "--run-dir", str(run_dir),
+    ]
+    if eval:
+        cmd += ["--eval"]
+
+    (run_dir / "samples").mkdir(parents=True, exist_ok=True)
+    (spawn or spawn_detached)(cmd, cwd=str(root),
+                              log_path=run_dir / "samples" / "manual.log")
+    return run_dir
+
+
 def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str | Path,
                  limit: int | None = None, workers: int = 8,
                  pin: bool = False, segment_chars: int | None = None,
