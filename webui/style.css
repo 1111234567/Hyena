@@ -778,3 +778,18 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 
 .core-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; }
 .core-cell { height: 16px; border-radius: 3px; display: block; }
+
+
+/* ---------- 批 2：检查点 / 文件区 ---------- */
+
+#lower3 { margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+#lower3 .panel-head h3 { margin: 0; }
+#lower3 .rows .row { padding: 4px 0; }
+
+#manual-log-details { margin-top: 10px; }
+#manual-log-details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+#manual-log-details pre { max-height: 180px; margin-top: 6px; }
+
+@media (max-width: 1100px) {
+  #lower3 { grid-template-columns: 1fr; }
+}

@@ -96,6 +96,29 @@
           <details open><summary>config.json（生效配置）</summary><pre id="config-json" class="mono"></pre></details>
           <details><summary>env.json（环境）</summary><pre id="env-json" class="mono"></pre></details>
         </section>
+
+        <section id="lower3">
+          <div class="panel">
+            <div class="panel-head">
+              <h3>检查点</h3>
+              <span class="grow"></span>
+              <button id="btn-sample-latest" class="btn small" hidden>采样最新</button>
+              <button id="btn-eval-latest" class="btn small" hidden>评估最新</button>
+              <button id="btn-resume" class="btn small primary" hidden>续训</button>
+            </div>
+            <div id="ckpt-list" class="rows"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h3>文件</h3>
+              <span class="grow"></span>
+              <button id="btn-open-run-dir" class="btn small">打开文件夹</button>
+              <button id="btn-copy-run-path" class="btn small">复制路径</button>
+            </div>
+            <div id="run-files" class="rows"></div>
+            <details id="manual-log-details"><summary>手动采样日志</summary><pre id="manual-log" class="mono"></pre></details>
+          </div>
+        </section>
       </section>
 
       <section id="mode-compare" hidden>

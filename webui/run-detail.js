@@ -21,6 +21,7 @@ let samplesFile = null;
 let logTab = "stdout";
 let logs = { stdout: "", launch: "" };
 const pendingStop = new Set();     // 已发送停止请求、等待生效的 run 名
+let lastFilesPath = null;          // 最近一次详情加载的 run 目录路径（复制路径用）
 
 export function initRunDetail(options) {
   opts = { ...opts, ...options };
@@ -44,6 +45,11 @@ export function initRunDetail(options) {
   $("btn-kill").addEventListener("click", () => { if (current) killRun(current); });
   $("btn-rerun").addEventListener("click", () => { if (current) rerunRun(current); });
   $("btn-delete").addEventListener("click", () => { if (current) deleteRun(current); });
+  $("btn-resume").addEventListener("click", () => resumeRun(current));
+  $("btn-sample-latest").addEventListener("click", () => triggerSample(current, false));
+  $("btn-eval-latest").addEventListener("click", () => triggerSample(current, true));
+  $("btn-open-run-dir").addEventListener("click", () => openRunDir(current));
+  $("btn-copy-run-path").addEventListener("click", () => copyRunPath(current));
 
   window.addEventListener("resize", () => {
     for (const c of Object.values(charts)) c.render();
@@ -82,15 +88,19 @@ export function clearDetail() {
 
 async function fetchDetail(name) {
   const enc = encodeURIComponent(name);
-  const [metrics, config, env, samples, log, intent] = await Promise.all([
-    getJSON(`/api/run/${enc}/metrics`),
-    getJSON(`/api/run/${enc}/config`),
-    getJSON(`/api/run/${enc}/env`),
-    getJSON(`/api/run/${enc}/samples`),
-    getJSON(`/api/run/${enc}/log`),
-    getJSON(`/api/run/${enc}/intent`),
-  ]);
-  return { metrics, config, env, samples, log, intent };
+  const [metrics, config, env, samples, log, intent, checkpoints, files, manualLog] =
+    await Promise.all([
+      getJSON(`/api/run/${enc}/metrics`),
+      getJSON(`/api/run/${enc}/config`),
+      getJSON(`/api/run/${enc}/env`),
+      getJSON(`/api/run/${enc}/samples`),
+      getJSON(`/api/run/${enc}/log`),
+      getJSON(`/api/run/${enc}/intent`),
+      getJSON(`/api/run/${enc}/checkpoints`).catch(() => []),
+      getJSON(`/api/files?domain=runs&name=${enc}`).catch(() => null),
+      fetch(`/api/run/${enc}/manual-log`).then((r) => r.text()).catch(() => ""),
+    ]);
+  return { metrics, config, env, samples, log, intent, checkpoints, files, manualLog };
 }
 
 function renderDetail(name, summary, data) {
@@ -180,6 +190,11 @@ function renderDetail(name, summary, data) {
     ? JSON.stringify(data.config, null, 2) : "（无）";
   $("env-json").textContent = data.env && Object.keys(data.env).length
     ? JSON.stringify(data.env, null, 2) : "（无）";
+
+  // 检查点 / 文件 / 手动日志
+  renderCheckpoints(name, data.checkpoints || [], running, data.config);
+  renderFiles(data.files);
+  $("manual-log").textContent = data.manualLog || "（暂无手动采样日志）";
 }
 
 // ---------------------------------------------------------------------------
@@ -261,5 +276,133 @@ export async function deleteRun(name) {
   } catch (e) {
     toast(`删除失败：${e.message}`, "error");
     return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 检查点 / 文件 / 手动采样
+// ---------------------------------------------------------------------------
+
+function fmtSize(n) {
+  if (n == null) return "—";
+  if (n >= 1024 ** 2) return (n / 1024 ** 2).toFixed(1) + " MB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+  return n + " B";
+}
+
+function renderCheckpoints(name, ckpts, running, config) {
+  const box = $("ckpt-list");
+  box.innerHTML = "";
+  const numSteps = config && config.train ? config.train.num_steps : null;
+  const last = ckpts.length ? ckpts[ckpts.length - 1] : null;
+
+  if (!ckpts.length) {
+    const div = document.createElement("div");
+    div.className = "muted";
+    div.textContent = "（无检查点）";
+    box.appendChild(div);
+  } else {
+    for (const c of ckpts) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const info = document.createElement("span");
+      info.className = "grow mono";
+      info.textContent = `${c.name} · step ${c.step != null ? c.step : "?"}`
+        + ` · ${fmtSize(c.size)} · ${timeAgo(c.mtime)}`;
+      row.appendChild(info);
+      const del = document.createElement("button");
+      del.className = "btn small danger";
+      del.textContent = "删除";
+      del.disabled = running;
+      del.onclick = () => deleteCheckpoint(name, c);
+      row.appendChild(del);
+      box.appendChild(row);
+    }
+  }
+
+  $("btn-sample-latest").hidden = !last;
+  $("btn-eval-latest").hidden = !last;
+  const canResume = !running && !!last && last.step != null
+    && Number.isInteger(numSteps) && last.step < numSteps;
+  $("btn-resume").hidden = !canResume;
+}
+
+function renderFiles(files) {
+  const box = $("run-files");
+  box.innerHTML = "";
+  lastFilesPath = files && files.path ? files.path : null;
+  if (!files || !files.entries || !files.entries.length) {
+    const div = document.createElement("div");
+    div.className = "muted";
+    div.textContent = "（无文件）";
+    box.appendChild(div);
+    return;
+  }
+  for (const e of files.entries) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const nm = document.createElement("span");
+    nm.className = "grow mono";
+    nm.textContent = e.is_dir ? `${e.name}/` : e.name;
+    row.appendChild(nm);
+    const sz = document.createElement("span");
+    sz.className = "muted";
+    sz.textContent = e.is_dir ? "目录" : fmtSize(e.size);
+    row.appendChild(sz);
+    box.appendChild(row);
+  }
+}
+
+async function deleteCheckpoint(runName, ckpt) {
+  if (!confirm(`删除检查点 ${ckpt.name}？\n\n大小 ${fmtSize(ckpt.size)}；此操作不可恢复。`)) return;
+  try {
+    await delJSON(`/api/run/${encodeURIComponent(runName)}/checkpoints/`
+      + encodeURIComponent(ckpt.name));
+    toast(`已删除：${ckpt.name}`);
+    refreshRunDetail(runName, null);
+  } catch (e) {
+    toast(`删除失败：${e.message}`, "error");
+  }
+}
+
+async function resumeRun(name) {
+  if (!name) return;
+  if (!confirm(`从最新检查点续训 ${name}？\n\n将运行至配置的总步数。`)) return;
+  try {
+    await postJSON(`/api/run/${encodeURIComponent(name)}/resume`);
+    toast(`已启动续训：${name}`);
+    opts.onChanged();
+  } catch (e) {
+    toast(`续训失败：${e.message}`, "error");
+  }
+}
+
+async function triggerSample(name, evalFlag) {
+  if (!name) return;
+  try {
+    await postJSON(`/api/run/${encodeURIComponent(name)}/sample`, { eval: evalFlag });
+    toast(evalFlag ? "已启动评估（结果稍后出现在采样列表）"
+                   : "已启动采样（结果稍后出现在采样列表）");
+  } catch (e) {
+    toast(`启动失败：${e.message}`, "error");
+  }
+}
+
+async function openRunDir(name) {
+  if (!name) return;
+  try {
+    await postJSON("/api/files/open", { domain: "runs", name });
+  } catch (e) {
+    toast(`打开失败：${e.message}`, "error");
+  }
+}
+
+async function copyRunPath(name) {
+  const path = lastFilesPath || name;
+  try {
+    await navigator.clipboard.writeText(path);
+    toast("已复制路径");
+  } catch {
+    toast(`路径：${path}`);
   }
 }
