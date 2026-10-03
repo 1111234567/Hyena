@@ -113,3 +113,26 @@ def test_disk_domains_and_cache(tmp_path, monkeypatch):
     (d / "y.npy").write_bytes(b"z" * 100)
     r2 = sampler.sample([])
     assert r2["disk"]["domains"]["derived"] == 1000
+
+
+def test_sample_thread_safety(tmp_path, monkeypatch):
+    """并发采样（控制台多线程请求）：锁串行化，不异常。"""
+    import threading
+
+    monkeypatch.setattr(monitor_mod, "_read_process_io", lambda pid: (pid, pid))
+    sampler = MonitorSampler(project_root=tmp_path)
+    errors = []
+
+    def worker():
+        try:
+            for _ in range(10):
+                sampler.sample([{"type": "encode", "name": "t", "pids": [1]}])
+        except Exception as exc:      # noqa: BLE001（测试收集任何异常）
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors

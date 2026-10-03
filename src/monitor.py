@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -172,6 +173,7 @@ class MonitorSampler:
         self.project_root = Path(project_root) if project_root is not None else None
         self.disk_ttl_s = disk_ttl_s
         self.min_window_s = min_window_s
+        self._lock = threading.Lock()    # 控制台多线程并发请求：采样状态串行化
         self._cpu_prev: list[tuple[int, int, int]] | None = None
         self._cpu_at = 0.0
         self._cpu_last: dict | None = None
@@ -180,18 +182,19 @@ class MonitorSampler:
 
     def sample(self, tasks: list[dict], *,
                data_source_paths: list[Path] | None = None) -> dict:
-        """采集一次快照。
+        """采集一次快照（线程安全：控制台多线程并发请求下采样状态串行化）。
 
         tasks：活跃作业 [{type, name, pids: [int]}]（进程集合由调用方从活动快照提取）。
         """
-        now = time.time()
-        return {
-            "ts": now,
-            "cpu": self._sample_cpu(now),
-            "memory": _read_memory(),
-            "tasks": self._sample_tasks(tasks, now),
-            "disk": self._sample_disk(now, data_source_paths or []),
-        }
+        with self._lock:
+            now = time.time()
+            return {
+                "ts": now,
+                "cpu": self._sample_cpu(now),
+                "memory": _read_memory(),
+                "tasks": self._sample_tasks(tasks, now),
+                "disk": self._sample_disk(now, data_source_paths or []),
+            }
 
     # ---- CPU（两次采样的核时间差分） ----
 
