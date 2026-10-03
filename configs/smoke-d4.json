@@ -23,7 +23,8 @@
     "grad_clip": 1.0,
     "weight_decay": 0.1,
     "log_every": 20,
-    "seed": 0
+    "seed": 0,
+    "compute": "bf16"
   },
   "eval": {
     "eval_every": 100,

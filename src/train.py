@@ -19,13 +19,13 @@ import torch
 
 from .checkpoint import (assert_matches, checkpoint_name, latest_checkpoint,
                          load_checkpoint, restore_rng, save_checkpoint)
-from .common import Timer, pick_compute_dtype, pick_device, seed_all
+from .common import Timer, pick_compute_dtype, pick_device, seed_all, supports_fp8
 from .config import Config, config_to_dict, load_config
 from .dataloader import BestFitPacker, TokenStream, take_eval_batches
 from .dataset import prepare_corpus
 from .evaluate import evaluate_bpb, sample_and_save
 from .experiment import RunLogger, plan_run_dir
-from .model import build_model
+from .model import build_model, enable_matmul_fp8
 from .optim import build_optimizer, lr_multiplier, set_lr
 from .tokenizer import load_tokenizer
 
@@ -78,6 +78,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     # ---- 模型与优化器 ----
     model = build_model(cfg.model, compute_dtype=compute_dtype).to(device)
+    if cfg.train.compute == "fp8":
+        if not supports_fp8(device):
+            raise RuntimeError(
+                f"配置要求 FP8 训练（train.compute=fp8），但设备不支持：{device}"
+                "（需要 CUDA 且算力 >= 8.9）"
+            )
+        enable_matmul_fp8(model)
     optimizer = build_optimizer(model, cfg.train)
 
     total_steps = cfg.train.num_steps if max_steps is None else min(cfg.train.num_steps, max_steps)
@@ -104,7 +111,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         run.log_line(f"从检查点恢复：{ckpt_path.name}（已完成 {start_step} 步）")
         run.log_metrics({"event": "resume", "step": start_step, "checkpoint": ckpt_path.name})
 
-    run.log_line(f"配置 {cfg.name} | 设备 {device} | 计算精度 {compute_dtype}")
+    precision_note = "（矩阵乘 FP8 实验）" if cfg.train.compute == "fp8" else ""
+    run.log_line(f"配置 {cfg.name} | 设备 {device} | 计算精度 {compute_dtype}{precision_note}")
     run.log_line(f"模型参数 {model.num_params():,}（推导基准 {model.num_scaling_params():,}）")
     run.log_line(f"数据 train {data['train_tokens']:,} / val {data['val_tokens']:,} token")
     run.log_line(f"训练 {total_steps} 步 × {cfg.train.batch_tokens} token"

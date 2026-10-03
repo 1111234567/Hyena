@@ -17,8 +17,10 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .common import pick_compute_dtype, pick_device
+from .fp8 import fp8_linear
 
 
 @dataclass
@@ -48,9 +50,17 @@ class RMSNorm(nn.Module):
 
 
 class Linear(nn.Linear):
-    """前向时把权重转到输入 dtype（权重保持 fp32 供优化器使用）。"""
+    """前向时把权重转到输入 dtype（权重保持 fp32 供优化器使用）。
+
+    use_fp8 为实验开关（默认关）：开时矩阵乘走 8 位精度（见 fp8 模块），
+    由 enable_matmul_fp8() 在装配期设置。
+    """
+
+    use_fp8 = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_fp8:
+            return fp8_linear(x, self.weight)
         return F.linear(x, self.weight.to(dtype=x.dtype))
 
 
@@ -71,6 +81,20 @@ def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch
     x1, x2 = x[..., 0], x[..., 1]
     out = torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
     return out.flatten(-2)
+
+
+def _causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """因果注意力：CUDA 上固定使用内存高效内核（mem_efficient）。
+
+    Windows 版 PyTorch（官方轮子）未编译 flash attention，默认内核选择在此
+    环境下落到费显存的路径（2048 序列、单批 8 行时峰值 10GB，超出 8GB 显存
+    红线、触发系统换页——2026-10-03 实测）。显式绑定 mem_efficient：同场景
+    峰值 5.4GB、速度快一倍以上。CPU 没有该内核，走默认路径（供测试使用）。
+    """
+    if q.is_cuda:
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    return F.scaled_dot_product_attention(q, k, v, is_causal=True)
 
 
 class CausalSelfAttention(nn.Module):
@@ -100,7 +124,7 @@ class CausalSelfAttention(nn.Module):
             rep = self.n_head // self.n_head_kv
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        y = _causal_attention(q, k, v)
         y = y.transpose(1, 2).contiguous().view(B, T, -1)
         return self.wo(y)
 
@@ -130,11 +154,90 @@ class Block(nn.Module):
         return x
 
 
+# ---------------------------------------------------------------------------
+# 输出层损失（分块实现）
+# ---------------------------------------------------------------------------
+
+LOSS_CHUNK_POSITIONS = 2048   # 分块损失的单块位置数（峰值显存 ≈ 块级；可调）
+
+
+class _ChunkedLinearCrossEntropy(torch.autograd.Function):
+    """「线性输出层 + 交叉熵损失」的分块实现（训练路径）。
+
+    动机：直接做法是一次物化全量「输出分数」（[位置数, 词表] 的矩阵——例如
+    8192 个位置 × 32768 个词，bf16 约 512 MB，再做 fp32 精度转换合计约
+    1.5 GB），且整个矩阵要保留到反向传播。这部分显存只与批大小有关、与模型
+    大小无关，是训练显存的主要占用之一（实测：4 层与 8 层模型总占用几乎相同）。
+
+    本实现把「位置」维切成小块，逐块做线性层 → 交叉熵 → 求和；反向时逐块
+    重算输出分数（线性层计算便宜——用重算换掉大矩阵的保存）。峰值显存从
+    「全量」降到「单块」。
+
+    数学上与直接做法等价：交叉熵的 softmax 在每个位置对词表独立计算，分块
+    只改变位置的遍历与求和顺序，不改变任何位置的数值。
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor,
+                chunk_size: int, use_fp8: bool):
+        # x: [N, C]（计算精度）；weight: [V, C]（fp32 参数）；targets: [N]（int64）
+        N = x.shape[0]
+        w = weight if use_fp8 else weight.to(dtype=x.dtype)
+        total = torch.zeros((), dtype=torch.float32, device=x.device)
+        for start in range(0, N, chunk_size):
+            xc = x[start:start + chunk_size]
+            tc = targets[start:start + chunk_size]
+            # 块级输出分数（use_fp8 时走 FP8 矩阵乘）
+            logits_c = fp8_linear(xc, w) if use_fp8 else F.linear(xc, w)
+            total = total + F.cross_entropy(logits_c.float(), tc, reduction="sum")
+        ctx.save_for_backward(x, weight, targets)
+        ctx.chunk_size = int(chunk_size)
+        ctx.use_fp8 = bool(use_fp8)
+        return total / N                                        # 全部位置平均
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight, targets = ctx.saved_tensors
+        N = x.shape[0]
+        # 梯度矩阵乘固定用计算精度（bf16）；重算输出分数保持与前向相同的路径
+        w16 = weight.to(dtype=x.dtype)
+        grad_x = torch.empty_like(x)
+        grad_weight = torch.zeros_like(weight)
+        scale = grad_out / N
+        for start in range(0, N, ctx.chunk_size):
+            xc = x[start:start + ctx.chunk_size]
+            tc = targets[start:start + ctx.chunk_size]
+            logits_c = (fp8_linear(xc, weight) if ctx.use_fp8
+                        else F.linear(xc, w16)).float()         # 逐块重算
+            probs = torch.softmax(logits_c, dim=-1)
+            probs[torch.arange(tc.shape[0], device=x.device), tc] -= 1.0
+            dlogits = (probs * scale).to(w16.dtype)
+            grad_x[start:start + ctx.chunk_size] = dlogits @ w16
+            grad_weight += (dlogits.t() @ xc).float()
+        return grad_x, grad_weight, None, None, None
+
+
+def chunked_cross_entropy(x: torch.Tensor, weight: torch.Tensor,
+                          targets: torch.Tensor,
+                          chunk_size: int = LOSS_CHUNK_POSITIONS,
+                          use_fp8: bool = False) -> torch.Tensor:
+    """分块的「线性 + 交叉熵」损失。
+
+    等价于 F.cross_entropy(F.linear(x, weight).float(), targets)，
+    但输出分数按块计算、不物化全量（峰值显存降为块级）。
+    use_fp8=True 时输出分数的矩阵乘走 8 位精度（梯度矩阵乘仍用计算精度）。
+    """
+    return _ChunkedLinearCrossEntropy.apply(
+        x, weight, targets, int(chunk_size), bool(use_fp8)
+    )
+
+
 class GPT(nn.Module):
     def __init__(self, cfg: GPTConfig, compute_dtype: torch.dtype | None = None):
         super().__init__()
         self.cfg = cfg
         self.compute_dtype = compute_dtype if compute_dtype is not None else pick_compute_dtype(pick_device("auto"))
+        self.matmul_fp8 = False        # 由 enable_matmul_fp8() 在装配期打开（实验开关）
         self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
         self.norm_f = RMSNorm()
@@ -170,13 +273,16 @@ class GPT(nn.Module):
         for blk in self.blocks:
             x = blk(x, self.cos, self.sin)
         x = self.norm_f(x)
-        logits = self.lm_head(x)
-        loss = None
         if targets is not None:
-            loss = F.cross_entropy(
-                logits.float().reshape(-1, logits.size(-1)), targets.reshape(-1)
+            # 训练路径：分块损失（输出分数不物化全量——见 _ChunkedLinearCrossEntropy）
+            loss = chunked_cross_entropy(
+                x.reshape(-1, x.size(-1)), self.lm_head.weight, targets.reshape(-1),
+                use_fp8=self.matmul_fp8,
             )
-        return logits, loss
+            return None, loss
+        # 推理 / 评估路径：返回全量输出分数
+        logits = self.lm_head(x)
+        return logits, None
 
     @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens: int,
@@ -211,3 +317,26 @@ def build_model(model_cfg, compute_dtype: torch.dtype | None = None) -> GPT:
     model = GPT(cfg, compute_dtype=compute_dtype)
     model.init_weights()
     return model
+
+
+def enable_matmul_fp8(model: nn.Module) -> None:
+    """把模型内的线性层与输出损失切换为 8 位矩阵乘（训练实验开关）。
+
+    切换后：线性层的矩阵乘（含输出层的分块损失）以 FP8 计算；嵌入、归一化、
+    旋转位置编码、注意力分数、softmax、损失归约等保持计算精度。权重与优化器
+    状态保持 fp32（检查点与断点续训不受影响）。
+
+    FP8 硬件要求线性层的输入/输出维度为 16 的倍数；不合规时立即报错
+    （装配期校验，不把问题留到矩阵乘时刻）。
+    """
+    bad = [name for name, m in model.named_modules()
+           if isinstance(m, Linear)
+           and (m.in_features % 16 != 0 or m.out_features % 16 != 0)]
+    if bad:
+        raise ValueError(
+            f"FP8 矩阵乘要求线性层维度为 16 的倍数；不合规层：{bad}"
+        )
+    for m in model.modules():
+        if isinstance(m, Linear):
+            m.use_fp8 = True
+    model.matmul_fp8 = True

@@ -19,17 +19,25 @@ SAMPLE_TOP_K = 50
 
 @torch.no_grad()
 def evaluate_bpb(model, batches, token_bytes: torch.Tensor) -> float:
-    """在给定批次上计算 bpb。token_bytes 为每个 token id 的字节数张量（已就位）。"""
+    """在给定批次上计算 bpb。token_bytes 为每个 token id 的字节数张量（已就位）。
+
+    前向按「行」分块（行间相互独立）：单行前向的输出分数矩阵（[序列长, 词表]）
+    远小于整批，评估的显存峰值随之从「整批」降到「单行」。bpb 是全部位置的
+    总量之比，与分块方式无关——评估结果不变，但不再为一次评估把显存池撑大
+    （2026-10-03 实测：整批前向的峰值会把训练显存池从约 3.7GB 扩到约 7.3GB）。
+    """
     model.eval()
     total_loss = torch.zeros((), device=token_bytes.device)
     total_bytes = torch.zeros((), device=token_bytes.device)
     for x, y in batches:
-        logits, _ = model(x)
-        loss_tok = F.cross_entropy(
-            logits.float().reshape(-1, logits.size(-1)), y.reshape(-1), reduction="none"
-        )
-        total_loss += loss_tok.sum()
-        total_bytes += token_bytes[y.reshape(-1)].sum()
+        for i in range(x.size(0)):
+            logits, _ = model(x[i:i + 1])                   # 行级前向
+            loss_tok = F.cross_entropy(
+                logits.float().reshape(-1, logits.size(-1)),
+                y[i:i + 1].reshape(-1), reduction="none",
+            )
+            total_loss += loss_tok.sum()
+            total_bytes += token_bytes[y[i:i + 1].reshape(-1)].sum()
     model.train()
     return float(total_loss / (math.log(2.0) * total_bytes))
 

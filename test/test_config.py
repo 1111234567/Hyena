@@ -17,7 +17,7 @@ def _intent() -> dict:
         "train": {"total_tokens": 65536, "batch_tokens": 8192, "micro_batch_size": 4,
                   "lr": 0.003, "warmup_steps": 2, "warmdown_ratio": 0.5,
                   "final_lr_frac": 0.05, "grad_clip": 1.0, "weight_decay": 0.1,
-                  "log_every": 2, "seed": 0},
+                  "log_every": 2, "seed": 0, "compute": "bf16"},
         "eval": {"eval_every": 5, "eval_batches": 2, "sample_every": 10,
                  "sample_prompts": ["a"]},
         "checkpoint": {"save_every": -1},

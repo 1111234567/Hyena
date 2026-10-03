@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from src.common import seed_all
 from src.config import ModelConfig
-from src.model import GPTConfig, build_model
+from src.model import GPTConfig, build_model, chunked_cross_entropy
 
 
 def _model_cfg() -> ModelConfig:
@@ -22,10 +23,14 @@ def _build():
 def test_forward_shapes():
     m = _build()
     x = torch.randint(0, 257, (2, 32))
+    # 训练路径（传 targets）：输出分数不物化，返回 (None, loss)
     logits, loss = m(x, x)
+    assert logits is None
+    assert loss.ndim == 0 and torch.isfinite(loss)
+    # 推理 / 评估路径（不传 targets）：返回全量输出分数
+    logits, loss = m(x)
     assert logits.shape == (2, 32, 257)
-    assert loss.ndim == 0
-    assert torch.isfinite(loss)
+    assert loss is None
 
 
 def test_no_target_returns_none_loss():
@@ -54,8 +59,7 @@ def test_gqa_forward():
     cfg.n_head_kv = 1                      # n_head=2 → 两组查询共享一组 KV
     m = build_model(cfg, compute_dtype=torch.float32)
     x = torch.randint(0, 257, (2, 16))
-    logits, loss = m(x, x)
-    assert logits.shape == (2, 16, 257)
+    _, loss = m(x, x)
     assert torch.isfinite(loss)
 
 
@@ -76,3 +80,55 @@ def test_gptconfig_validation():
     with pytest.raises(ValueError):
         GPTConfig(sequence_len=8, vocab_size=10, n_layer=1, n_head=2, n_head_kv=2,
                   n_embd=128, head_dim=32)      # n_embd/n_head != head_dim
+
+
+def test_chunked_loss_matches_full():
+    """分块损失与全量实现的对拍：损失值 + 全部参数梯度。"""
+    torch.manual_seed(0)
+    m = _build()
+    x = torch.randint(0, 257, (2, 24))
+    targets = torch.randint(0, 257, (2, 24))
+
+    def _zero():
+        for p in m.parameters():
+            p.grad = None
+
+    def _full_loss():
+        hn = m.wte(x)
+        for blk in m.blocks:
+            hn = blk(hn, m.cos, m.sin)
+        hn = m.norm_f(hn)
+        logits = m.lm_head(hn)
+        return F.cross_entropy(logits.float().reshape(-1, logits.size(-1)),
+                               targets.reshape(-1))
+
+    _zero()
+    _, loss_new = m(x, targets)
+    loss_new.backward()
+    grads_new = {n: p.grad.detach().clone() for n, p in m.named_parameters()}
+
+    _zero()
+    loss_full = _full_loss()
+    loss_full.backward()
+    grads_full = {n: p.grad.detach().clone() for n, p in m.named_parameters()}
+
+    assert torch.allclose(loss_new, loss_full, atol=1e-6, rtol=1e-6)
+    for name, g in grads_new.items():
+        assert torch.allclose(g, grads_full[name], atol=1e-5, rtol=1e-5), name
+
+
+def test_chunked_loss_chunk_boundary():
+    """分块大小不整除位置数：与全量一致（覆盖尾块）。"""
+    torch.manual_seed(1)
+    m = _build()
+    x = torch.randint(0, 257, (3, 21))          # 共 63 个位置
+    hn = m.wte(x)
+    for blk in m.blocks:
+        hn = blk(hn, m.cos, m.sin)
+    hn = m.norm_f(hn)
+    w = m.lm_head.weight
+    flat, t = hn.reshape(-1, hn.size(-1)), x.reshape(-1)
+    full = F.cross_entropy(F.linear(flat, w).float(), t)
+    for cs in (7, 13, 64, 200):
+        got = chunked_cross_entropy(flat, w, t, chunk_size=cs)
+        assert torch.allclose(got, full, atol=1e-5, rtol=1e-5), f"chunk={cs}"

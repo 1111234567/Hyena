@@ -34,6 +34,14 @@ def pick_compute_dtype(device: torch.device) -> torch.dtype:
     return torch.float32
 
 
+def supports_fp8(device: torch.device) -> bool:
+    """设备是否支持硬件 FP8 矩阵乘（CUDA 且算力 >= 8.9——Ada 代起）。"""
+    if device.type != "cuda":
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return (major, minor) >= (8, 9)
+
+
 def seed_all(seed: int) -> None:
     """设置全部随机源（python / numpy / torch）。"""
     random.seed(seed)

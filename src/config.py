@@ -57,6 +57,7 @@ class TrainConfig:
     weight_decay: float         # 矩阵参数组的权重衰减
     log_every: int
     seed: int
+    compute: str                # 矩阵乘计算精度（"bf16" | "fp8"——fp8 为实验路径）
     # 推导
     num_steps: int              # = total_tokens // batch_tokens
     rows_per_batch: int         # = batch_tokens // sequence_len
@@ -196,7 +197,7 @@ def derive(intent: dict) -> Config:
     t = _get(intent, "train", dict, "根")
     _no_extra(t, {"total_tokens", "batch_tokens", "micro_batch_size", "lr",
                   "warmup_steps", "warmdown_ratio", "final_lr_frac",
-                  "grad_clip", "weight_decay", "log_every", "seed"}, "train")
+                  "grad_clip", "weight_decay", "log_every", "seed", "compute"}, "train")
     total_tokens = _get(t, "total_tokens", int, "train")
     batch_tokens = _get(t, "batch_tokens", int, "train")
     micro_batch_size = _get(t, "micro_batch_size", int, "train")
@@ -208,6 +209,9 @@ def derive(intent: dict) -> Config:
     weight_decay = _get(t, "weight_decay", float, "train")
     log_every = _get(t, "log_every", int, "train")
     seed = _get(t, "seed", int, "train")
+    compute = _get(t, "compute", str, "train")
+    _check(compute in {"bf16", "fp8"},
+           f"compute 仅支持 bf16 或 fp8，得到 {compute}", "train")
     _check(lr > 0.0, "lr 必须 > 0", "train")
     _check(0.0 < warmdown_ratio <= 1.0, "warmdown_ratio 必须在 (0, 1] 范围内", "train")
     _check(0.0 < final_lr_frac <= 1.0, "final_lr_frac 必须在 (0, 1] 范围内", "train")
@@ -258,8 +262,8 @@ def derive(intent: dict) -> Config:
             micro_batch_size=micro_batch_size, lr=lr, warmup_steps=warmup_steps,
             warmdown_ratio=warmdown_ratio, final_lr_frac=final_lr_frac,
             grad_clip=grad_clip, weight_decay=weight_decay, log_every=log_every,
-            seed=seed, num_steps=num_steps, rows_per_batch=rows_per_batch,
-            grad_accum_steps=grad_accum_steps,
+            seed=seed, compute=compute, num_steps=num_steps,
+            rows_per_batch=rows_per_batch, grad_accum_steps=grad_accum_steps,
         ),
         eval=EvalConfig(
             eval_every=eval_every, eval_batches=eval_batches,

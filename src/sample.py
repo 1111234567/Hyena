@@ -18,12 +18,12 @@ from pathlib import Path
 import torch
 
 from .checkpoint import assert_matches, latest_checkpoint, load_checkpoint, restore_rng
-from .common import pick_compute_dtype, pick_device
+from .common import pick_compute_dtype, pick_device, supports_fp8
 from .config import load_config
 from .dataloader import TokenStream, take_eval_batches
 from .dataset import prepare_corpus
 from .evaluate import evaluate_bpb, sample_and_save
-from .model import build_model
+from .model import build_model, enable_matmul_fp8
 from .tokenizer import load_tokenizer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +83,12 @@ def main(argv=None) -> None:
     assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
 
     model = build_model(cfg.model, compute_dtype=compute_dtype).to(device)
+    if cfg.train.compute == "fp8":
+        if not supports_fp8(device):
+            raise SystemExit(
+                f"该 run 为 FP8 实验路径，但设备不支持：{device}（需要 CUDA 算力 >= 8.9）"
+            )
+        enable_matmul_fp8(model)
     model.load_state_dict(payload["model"])
     restore_rng(payload["rng"])
 
