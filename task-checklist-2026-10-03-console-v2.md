@@ -31,7 +31,7 @@
 ## 收尾
 
 - [x] CHANGELOG v0.8.0 / pyproject / model-training.md / console-design §11 实施记录
-- [ ] MEMORY.md / decisions 同步（session-flush 中）
+- [x] MEMORY.md / decisions 同步（2026-10-03 核实补全：MEMORY 活跃项目表 + Open Loops 已含 v0.9.1 与 44 集收官；decisions 17 条齐全）
 - [x] git 提交（a87ef38 / 8c2d862 / 279bdab）
 
 ## 遗留
