@@ -4,7 +4,7 @@
 用法：
     python -m src.tok_encode --input <语料路径或目录> --out <输出目录> [--workers 8] \
         [--tokenizer assets/tokenizer/bpe-32k] [--limit-files N] [--overwrite] \
-        [--segment-chars 25000000]
+        [--segment-chars 25000000] [--pin]
 
 语义：
 - 输入 .jsonl：逐行解析 {"text": ...}（一行 = 一篇文档）；
@@ -12,6 +12,8 @@
 - 每个输入文件产出 <stem>.npy（uint16 数组）；已存在时默认跳过（重跑续算），--overwrite 强制重算；
 - 并行：文件级分发到进程池；每个 worker 独立加载分词器；文件内部按「段」清空编码
   缓存（--segment-chars），文件之间也清空。
+- --pin：worker 进程逐个绑定专属逻辑核（Windows）——避免系统把 worker 集中调度到
+  E 核；建议 --workers = 逻辑核数，均匀铺满 P 核超线程与 E 核。
 - 输出：占位 header + 段级追加写 + 文件完成时回填（npy uint16）——写入内存与
   文件大小解耦。
 
@@ -53,6 +55,28 @@ def _get_tokenizer(tok_dir: str):
         _TOK = load_tokenizer("bpe", tok_dir)
         _TOK_DIR = tok_dir
     return _TOK
+
+
+def _pin_to_core(core: int) -> bool:
+    """把当前进程绑定到指定逻辑核。"""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+    kernel32.SetProcessAffinityMask.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    mask = 1 << core
+    return bool(kernel32.SetProcessAffinityMask(kernel32.GetCurrentProcess(), mask))
+
+
+def _init_worker() -> None:
+    """worker 初始化：按进程序号把 worker 绑定到专属逻辑核（超出核数时循环复用）。"""
+    from multiprocessing import current_process
+
+    ident = current_process()._identity
+    wid = (ident[0] - 1) if ident else 0
+    _pin_to_core(wid % (os.cpu_count() or 1))
 
 
 def _patch_npy_header(path: Path, n_tokens: int) -> None:
@@ -168,6 +192,9 @@ def main(argv=None) -> None:
                         help="输出已存在时强制重算")
     parser.add_argument("--segment-chars", type=int, default=SEGMENT_CHARS,
                         help="块缓存段长（字符）：每段清一次缓存，0 表示不清")
+    parser.add_argument("--pin", action="store_true",
+                        help="将 worker 逐个绑定专属逻辑核（避免被集中调度到 E 核；"
+                             "建议 --workers = 逻辑核数）")
     args = parser.parse_args(argv)
 
     tok_dir = Path(args.tokenizer)
@@ -195,7 +222,8 @@ def main(argv=None) -> None:
     workers = max(1, min(args.workers, len(inputs)))
     print(f"输入 {len(inputs)} 个文件 | 输出 {out_dir}", flush=True)
     print(f"并行 {workers} 进程 | 词表 {tok_dir.name} | "
-          f"段长 {args.segment_chars:,} 字符", flush=True)
+          f"段长 {args.segment_chars:,} 字符" + (" | 逐核绑定" if args.pin else ""),
+          flush=True)
 
     jobs = [(str(src), str(out_dir / (src.stem + ".npy"))) for src in inputs]
 
@@ -206,7 +234,8 @@ def main(argv=None) -> None:
     total_chars = 0
     total_bytes = 0
 
-    with ProcessPoolExecutor(max_workers=workers) as ex:
+    ex_kwargs = {"initializer": _init_worker} if args.pin else {}
+    with ProcessPoolExecutor(max_workers=workers, **ex_kwargs) as ex:
         futs = {ex.submit(encode_file, src, out, str(tok_dir), args.overwrite,
                           segment_chars=args.segment_chars): src
                 for src, out in jobs}
