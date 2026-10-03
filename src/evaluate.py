@@ -37,8 +37,9 @@ def evaluate_bpb(model, batches, token_bytes: torch.Tensor) -> float:
 @torch.no_grad()
 def sample_and_save(model, tokenizer, prompts: list[str], device: torch.device,
                     samples_dir: Path, step: int,
-                    max_new_tokens: int = SAMPLE_MAX_NEW_TOKENS) -> Path:
-    """用固定提示集合采样并把结果写入 samples 目录。"""
+                    max_new_tokens: int = SAMPLE_MAX_NEW_TOKENS,
+                    suffix: str = "") -> Path:
+    """用固定提示集合采样并把结果写入 samples 目录（suffix 用于区分手动检视）。"""
     model.eval()
     lines = []
     for i, prompt in enumerate(prompts):
@@ -52,7 +53,7 @@ def sample_and_save(model, tokenizer, prompts: list[str], device: torch.device,
         lines.append(f"### prompt {i}: {prompt!r}\n{text}\n")
     samples_dir = Path(samples_dir)
     samples_dir.mkdir(parents=True, exist_ok=True)
-    path = samples_dir / f"step_{step:06d}.txt"
+    path = samples_dir / f"step_{step:06d}{suffix}.txt"
     path.write_text("\n".join(lines), encoding="utf-8")
     model.train()
     return path
