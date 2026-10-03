@@ -9,7 +9,7 @@ const BLANK_TEMPLATE = {
   train: {
     total_tokens: 8388608, batch_tokens: 8192, micro_batch_size: 8, lr: 0.003,
     warmup_steps: 20, warmdown_ratio: 0.5, final_lr_frac: 0.05, grad_clip: 1.0,
-    weight_decay: 0.1, log_every: 20, seed: 0,
+    weight_decay: 0.1, log_every: 20, seed: 0, compute: "bf16",
   },
   eval: {
     eval_every: 100, eval_batches: 5, sample_every: 200,
@@ -41,6 +41,7 @@ const FIELD_SPECS = [
   { path: "train.weight_decay", label: "weight_decay", type: "float", min: 0, section: "训练" },
   { path: "train.log_every", label: "log_every", type: "int", min: 1, section: "训练" },
   { path: "train.seed", label: "seed", type: "int", min: 0, section: "训练" },
+  { path: "train.compute", label: "compute（计算精度）", type: "select", options: ["bf16", "fp8"], section: "训练" },
   { path: "eval.eval_every", label: "eval_every", type: "int", min: 1, section: "评估" },
   { path: "eval.eval_batches", label: "eval_batches", type: "int", min: 1, section: "评估" },
   { path: "eval.sample_every", label: "sample_every（-1=不采样）", type: "int", min: -1, section: "评估" },
@@ -276,6 +277,47 @@ async function startDirect(body) {
 // ---------------------------------------------------------------------------
 // 发起编码
 // ---------------------------------------------------------------------------
+
+export function openTokTrainDrawer() {
+  openDrawer("训练新词表", (body) => {
+    body.innerHTML = `
+      <div class="f-grid">
+        <div class="row">
+          <label>词表名 <input id="t-name" type="text" value="bpe-32k-v2" style="width:220px"></label>
+          <label>词表大小 <input id="t-vocab" type="number" min="1024" value="32768" style="width:110px"></label>
+        </div>
+        <div class="row">
+          <label style="flex:1">语料（目录或文件）<input id="t-corpus" type="text" placeholder="例如：F:\\数据集\\... 或 data/derived/...（jsonl 目录或文本文件）" style="width:100%"></label>
+        </div>
+        <div class="row">
+          <label>最多使用字符数 <input id="t-maxchars" type="number" min="1" placeholder="默认 5000 万" style="width:160px"></label>
+        </div>
+        <div class="row muted" style="font-size:12px;line-height:1.7">
+          词表训练为单次长跑（分钟级），不支持续算；训练期间该词表尚未可用。
+        </div>
+        <div class="row">
+          <button id="t-submit" class="btn primary">启动</button>
+        </div>
+      </div>`;
+    body.querySelector("#t-submit").addEventListener("click", async () => {
+      const payload = {
+        name: body.querySelector("#t-name").value.trim(),
+        corpus: body.querySelector("#t-corpus").value.trim(),
+        vocab_size: Number(body.querySelector("#t-vocab").value.trim() || "32768"),
+      };
+      const mc = body.querySelector("#t-maxchars").value.trim();
+      if (mc) payload.max_chars = Number(mc);
+      try {
+        const res = await postJSON("/api/tok_train", payload);
+        toast(`已启动词表训练：${res.name}`);
+        closeDrawer();
+        onChanged();
+      } catch (e) {
+        toast(`启动失败：${e.message}`, "error");
+      }
+    });
+  });
+}
 
 export function openEncodeDrawer() {
   openDrawer("发起编码", (body) => {
@@ -603,7 +645,7 @@ async function loadDerivedDetail(body, name) {
 // 词表详情
 // ---------------------------------------------------------------------------
 
-export function openTokenizerDetail() {
+export function openTokenizerDetail(name) {
   openDrawer("词表", (body) => {
     body.innerHTML = '<div class="muted">加载中…</div>';
     getJSON("/api/tokenizers").then((toks) => {
@@ -614,7 +656,10 @@ export function openTokenizerDetail() {
       }
       const rows = document.createElement("div");
       rows.className = "rows";
-      for (const t of toks) {
+      const ordered = name
+        ? [...toks].sort((a, b) => (b.name === name) - (a.name === name))
+        : toks;
+      for (const t of ordered) {
         const row = document.createElement("div");
         row.className = "row-item";
         const wrap = document.createElement("span");

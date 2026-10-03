@@ -460,6 +460,62 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
     return out_dir
 
 
+def start_tok_train(*, corpus: str | Path, out_dir: str | Path,
+                    vocab_size: int = 32768, max_chars: int | None = None,
+                    python: str | None = None, project_root: str | Path | None = None,
+                    spawn=None) -> Path:
+    """启动词表训练作业（游离进程）；返回词表输出目录。
+
+    - corpus：语料（jsonl 目录 / 单个 jsonl 或文本文件）；
+    - out_dir：词表输出目录（不存在则创建；已存在则报错——词表训练不支持续算）；
+    - vocab_size：词表大小；max_chars：最多使用的字符数（None = tok_train 默认）；
+    - 词表目录内写 job.json（pid / argv / 参数快照）与 launch.log。
+    """
+    root = Path(project_root) if project_root is not None else PROJECT_ROOT
+    corpus = Path(corpus)
+    if not corpus.exists():
+        raise ValueError(f"语料不存在：{corpus}")
+    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 1:
+        raise ValueError("vocab_size 必须是 >= 1 的整数")
+    if max_chars is not None:
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+            raise ValueError("max_chars 必须是 >= 1 的整数（或省略）")
+
+    out_dir = Path(out_dir)
+    if out_dir.exists():
+        raise ValueError(f"词表目录已存在：{out_dir}（换一个名字，或先删除旧目录）")
+    out_dir.mkdir(parents=True)
+
+    cmd = [
+        python or default_python(root),
+        "-m", "src.tok_train",
+        "--corpus", str(corpus),
+        "--vocab-size", str(vocab_size),
+        "--out", str(out_dir),
+    ]
+    if max_chars is not None:
+        cmd += ["--max-chars", str(max_chars)]
+
+    proc = (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
+    pid = getattr(proc, "pid", None)
+
+    info = {
+        "type": "tok_train",
+        "pid": pid,
+        "argv": cmd,
+        "started_at": time.time(),
+        "params": {
+            "corpus": str(corpus),
+            "vocab_size": vocab_size,
+            "max_chars": max_chars,
+            "out": str(out_dir),
+        },
+    }
+    (out_dir / "job.json").write_text(
+        json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out_dir
+
+
 # ---------------------------------------------------------------------------
 # 作业聚合扫描
 # ---------------------------------------------------------------------------

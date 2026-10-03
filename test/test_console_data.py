@@ -86,7 +86,7 @@ def test_scan_derived_statuses(tmp_path):
     out = {r["name"]: r for r in cd.scan_derived(data)}
     assert out["prod-a"]["count"] == 2 and out["prod-a"]["tokens"] == 300
     assert out["prod-a"]["status"] == "complete"
-    assert out["prod-b"]["status"] == "partial"      # 无目标数：有产出归部分
+    assert out["prod-b"]["status"] == "ready"        # 无目标数记录：完整性未知，标「就绪」
     assert out["void"]["status"] == "empty"
 
     out2 = {r["name"]: r for r in cd.scan_derived(data, jobs_list=[{

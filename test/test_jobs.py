@@ -12,7 +12,7 @@ from src.config import ConfigError
 from src.experiment import STOP_FLAG_NAME
 from src.jobs import (default_python, force_kill, is_process_alive, list_jobs,
                       request_stop, start_encode, start_resume, start_sample,
-                      start_training)
+                      start_tok_train, start_training)
 
 
 class FakeSpawn:
@@ -36,7 +36,7 @@ def _intent(name="t", **over):
         "train": {"total_tokens": 512, "batch_tokens": 128, "micro_batch_size": 2,
                   "lr": 0.003, "warmup_steps": 1, "warmdown_ratio": 0.5,
                   "final_lr_frac": 0.5, "grad_clip": 1.0, "weight_decay": 0.0,
-                  "log_every": 1, "seed": 0},
+                  "log_every": 1, "seed": 0, "compute": "bf16"},
         "eval": {"eval_every": 2, "eval_batches": 1, "sample_every": -1,
                  "sample_prompts": ["hi"]},
         "checkpoint": {"save_every": -1},
@@ -195,6 +195,51 @@ def test_start_encode_validation(tmp_path):
     with pytest.raises(ValueError):
         start_encode(source=empty, out_dir=tmp_path / "o5", tokenizer_dir=tok,
                      spawn=FakeSpawn(), project_root=tmp_path)
+
+
+def test_start_tok_train_creates_job_and_spawns(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.jsonl").write_text("{}\n", encoding="utf-8")
+
+    spawn = FakeSpawn()
+    out = start_tok_train(corpus=corpus, out_dir=tmp_path / "tok-out",
+                          vocab_size=16384, max_chars=1_000_000,
+                          spawn=spawn, project_root=tmp_path)
+    assert out.is_dir()
+
+    info = json.loads((out / "job.json").read_text(encoding="utf-8"))
+    assert info["type"] == "tok_train"
+    assert info["params"]["vocab_size"] == 16384
+    assert info["params"]["max_chars"] == 1_000_000
+
+    cmd = spawn.calls[0]["cmd"]
+    assert "src.tok_train" in cmd
+    assert "--vocab-size" in cmd and "16384" in cmd
+    assert "--max-chars" in cmd and "1000000" in cmd
+    assert str(out) in cmd
+    assert spawn.calls[0]["log_path"] == out / "launch.log"
+
+
+def test_start_tok_train_validation(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.jsonl").write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=tmp_path / "nope", out_dir=tmp_path / "o1",
+                        spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=corpus, out_dir=tmp_path / "o2",
+                        vocab_size=0, spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=corpus, out_dir=tmp_path / "o3",
+                        max_chars=0, spawn=FakeSpawn(), project_root=tmp_path)
+    existing = tmp_path / "o4"
+    existing.mkdir()
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=corpus, out_dir=existing,
+                        spawn=FakeSpawn(), project_root=tmp_path)
 
 
 def test_start_encode_full_params(tmp_path):

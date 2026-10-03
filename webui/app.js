@@ -1,12 +1,13 @@
-// 控制台入口：装配、轮询、主区模式（列表 / 详情）。
+// 控制台入口：装配、轮询、工作流程导航（数据 → 词表 → 预训练 → 后训练）。
 import { getJSON } from "./api.js";
 import { $, initDrawer } from "./ui.js";
 import { initActivityBar, renderActivity } from "./activity-bar.js";
-import { initDataPanel, renderDataPanel } from "./data-panel.js";
+import { initDataPanel, renderDataView, renderVocabView } from "./data-panel.js";
 import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
 import { initRunDetail, openRunDetail, refreshRunDetail, clearDetail } from "./run-detail.js";
 import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
-         openDerivedDetail, openTokenizerDetail, openSourceDetail } from "./launch-drawer.js";
+         openDerivedDetail, openTokenizerDetail, openSourceDetail,
+         openTokTrainDrawer } from "./launch-drawer.js";
 import { initCompareView, openCompare } from "./compare-view.js";
 import { initMonitor, pollMonitor, getLatestMonitor } from "./monitor.js";
 import { initNotify, processSnapshot } from "./notify.js";
@@ -17,13 +18,25 @@ const state = {
   runs: [],
   derived: [],
   tokenizers: [],
-  mode: "list",
+  sources: [],
+  view: "view-train",
+  mode: "list",       // view-train 内部：list | detail | compare
   current: null,
 };
 
+const VIEWS = ["view-data", "view-vocab", "view-train", "view-post"];
+
 // ---------------------------------------------------------------------------
-// 视图切换（主区两模式；无页面导航）
+// 视图切换（左侧工作流程导航；view-train 内部再分三模式）
 // ---------------------------------------------------------------------------
+
+function showView(view) {
+  state.view = view;
+  for (const v of VIEWS) $(v).hidden = v !== view;
+  for (const b of document.querySelectorAll("#side-nav .nav-item[data-view]")) {
+    b.classList.toggle("active", b.dataset.view === view);
+  }
+}
 
 function showList() {
   state.mode = "list";
@@ -58,47 +71,40 @@ function showCompare(names) {
 }
 
 function routeFromHash() {
-  const m = location.hash.match(/^#\/run\/(.+)$/);
+  const h = location.hash;
+  const m = h.match(/^#\/run\/(.+)$/);
   if (m) {
+    showView("view-train");
     showDetail(decodeURIComponent(m[1]));
     return;
   }
-  const c = location.hash.match(/^#\/compare\/(.+)$/);
+  const c = h.match(/^#\/compare\/(.+)$/);
   if (c) {
-    const names = c[1].split(",").map(decodeURIComponent).filter(Boolean);
-    showCompare(names);
+    showView("view-train");
+    showCompare(c[1].split(",").map(decodeURIComponent).filter(Boolean));
     return;
   }
+  if (h === "#/data") { showView("view-data"); return; }
+  if (h === "#/vocab") { showView("view-vocab"); return; }
+  if (h === "#/post") { showView("view-post"); return; }
+  showView("view-train");
   showList();
+}
+
+function initSideNav() {
+  const nav = $("side-nav");
+  nav.addEventListener("click", (e) => {
+    const item = e.target.closest(".nav-item[data-view]");
+    if (!item) return;
+    const target = "#/" + item.dataset.view.replace("view-", "");
+    if (location.hash === target) routeFromHash();
+    else location.hash = target;
+  });
 }
 
 // ---------------------------------------------------------------------------
 // 顶栏
 // ---------------------------------------------------------------------------
-
-const STAGE_SHORT = { bpe: "词表", pretrain: "预训练", post: "后训练" };
-
-function renderStages(stages) {
-  const box = $("stages");
-  box.innerHTML = "";
-  (stages || []).forEach((s, i) => {
-    if (i > 0) {
-      const a = document.createElement("span");
-      a.className = "stage-arrow";
-      a.textContent = "→";
-      box.appendChild(a);
-    }
-    const el = document.createElement("span");
-    el.className = "stage";
-    el.title = `${s.label}：${s.summary || ""}`;
-    const dot = document.createElement("i");
-    dot.className = `st-dot ${s.status}`;
-    const label = document.createElement("span");
-    label.textContent = STAGE_SHORT[s.key] || s.label;
-    el.append(dot, label);
-    box.appendChild(el);
-  });
-}
 
 function renderDisk(disk) {
   const el = $("topbar-disk");
@@ -126,6 +132,19 @@ function updateGpu(gpu) {
   el.textContent = `GPU ${g.util}% · ${(g.mem_used / 1024).toFixed(1)}/${(g.mem_total / 1024).toFixed(0)}G · ${g.temp}°C`;
 }
 
+function renderNavSubs() {
+  const jobs = (state.activity && state.activity.jobs) || [];
+  const tokRunning = jobs.some((j) => j.type === "tok_train");
+  $("nav-data-sub").textContent =
+    `${state.sources.length} 个数据集 · ${state.derived.length} 个编码产物`;
+  $("nav-vocab-sub").textContent = tokRunning
+    ? `${state.tokenizers.length} 个词表 · 训练中`
+    : `${state.tokenizers.length} 个词表`;
+  const running = state.runs.filter((r) => r.status === "running").length;
+  $("nav-train-sub").textContent =
+    `${running} 个进行中 · ${state.runs.length} 条记录`;
+}
+
 // ---------------------------------------------------------------------------
 // 轮询
 // ---------------------------------------------------------------------------
@@ -151,15 +170,16 @@ async function tick() {
     renderActivity(activity, runs, getLatestMonitor());
     processSnapshot(activity, runs, state.derived);
     renderQueueBar(queue);
-    renderDataPanel(state.derived, state.tokenizers, state.sources);
-    renderStages(overview.stages);
+    renderNavSubs();
+    renderDataView(state.derived, state.sources);
+    renderVocabView(state.tokenizers);
     renderDisk(overview.disk);
     $("degraded-note").hidden = !(activity && activity.degraded);
 
     if (state.mode === "detail" && state.current) {
       renderRunsPanel(runs, state.current);
       refreshRunDetail(state.current, runs);
-    } else {
+    } else if (state.mode === "list") {
       renderRunsPanel(runs, null);
     }
 
@@ -175,6 +195,7 @@ async function tick() {
 // ---------------------------------------------------------------------------
 
 initDrawer();
+initSideNav();
 
 initActivityBar({
   onOpenRun: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
@@ -187,6 +208,7 @@ initRunsPanel({
   onCompare: (names) => {
     location.hash = `#/compare/${names.map(encodeURIComponent).join(",")}`;
   },
+  onChanged: () => tick(),
 });
 
 initCompareView({
@@ -201,6 +223,7 @@ initRunDetail({
 initDataPanel({
   onOpenDerived: (name) => openDerivedDetail(name),
   onOpenSource: (name) => openSourceDetail(name),
+  onOpenTokenizer: (name) => openTokenizerDetail(name),
 });
 
 initLaunchDrawer({
@@ -211,7 +234,7 @@ initLaunchDrawer({
 $("btn-new-run").addEventListener("click", () => openLaunch());
 $("btn-encode").addEventListener("click", () => openEncodeDrawer());
 $("btn-data-manage").addEventListener("click", () => openDataManage());
-$("tok-summary").addEventListener("click", () => openTokenizerDetail());
+$("btn-tok-train").addEventListener("click", () => openTokTrainDrawer());
 
 window.addEventListener("hashchange", routeFromHash);
 

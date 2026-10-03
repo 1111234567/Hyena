@@ -145,6 +145,46 @@ def parse_job(cmd: str) -> dict | None:
 # 进程分组与主进程选择
 # ---------------------------------------------------------------------------
 
+_RUN_DIRS_CACHE: dict = {"t": 0.0, "dirs": None}
+
+
+def _list_run_dirs(runs_dir: Path, ttl: float = 30.0) -> list[Path]:
+    """runs 目录的子目录列表（ttl 秒缓存；供无 --run-dir 的命令行训练反查）。"""
+    now = time.time()
+    if _RUN_DIRS_CACHE["dirs"] is not None and now - _RUN_DIRS_CACHE["t"] < ttl:
+        return _RUN_DIRS_CACHE["dirs"]
+    try:
+        dirs = [d for d in runs_dir.iterdir() if d.is_dir()]
+    except OSError:
+        dirs = []
+    _RUN_DIRS_CACHE.update(t=now, dirs=dirs)
+    return dirs
+
+
+def _find_run_dir_by_pids(runs_dir: Path, pid_created: dict[int, float]) -> Path | None:
+    """按进程 pid + 创建时间在 runs/*/job.json 中反查 run 目录。
+
+    训练进程启动时会把自身 pid 与 started_at 写入 run 目录的 job.json；
+    命令行未带 --run-dir（如终端 / 脚本直接启动）时用此关联。
+    Windows 的 pid 会被循环复用，仅凭 pid 会把旧 run 的 job.json 误匹配到
+    新进程上（实测：旧 run 记录的 pid 被新训练复用）——因此必须加上
+    「进程创建时间 ≈ job.json 记录的启动时间」的时间窗校验。
+    """
+    if not pid_created:
+        return None
+    for d in _list_run_dirs(runs_dir):
+        rec = _read_json(d / "job.json")
+        if not isinstance(rec, dict):
+            continue
+        created = pid_created.get(rec.get("pid"))
+        started = rec.get("started_at")
+        if created is None or not isinstance(started, (int, float)):
+            continue
+        if abs(created - started) < 120.0:
+            return d
+    return None
+
+
 def _norm_dir(p) -> str | None:
     """目录归一键（绝对路径 + 大小写归一）；非字符串返回 None。"""
     if not isinstance(p, str) or not p:
@@ -339,12 +379,14 @@ def _compute_progress(job: dict, dir_path: Path | None, info: dict,
 # 主入口
 # ---------------------------------------------------------------------------
 
-def snapshot(*, ttl: float = 10.0) -> dict:
+def snapshot(*, ttl: float = 10.0, runs_dir: str | Path | None = None) -> dict:
     """活跃作业快照。
 
     返回 {"jobs": [...], "degraded": bool, "scanned_at": float}。
     degraded=True 表示进程表不可用（此时无活跃作业输出；文件侧状态仍由
     runs / derived 接口独立给出）。
+    runs_dir 提供时：命令行未带 --run-dir 的训练作业按进程 pid 在
+    runs/*/job.json 中反查真实 run 目录（补全名字与进度，并重判 external）。
     """
     procs = scan_processes(ttl)
     now = time.time()
@@ -372,6 +414,11 @@ def snapshot(*, ttl: float = 10.0) -> dict:
         dir_path = None
         if isinstance(info.get("dir"), str) and info["dir"]:
             dir_path = Path(info["dir"])
+        elif jtype == "train" and runs_dir is not None:
+            dir_path = _find_run_dir_by_pids(
+                Path(runs_dir),
+                {p["pid"]: p["created"] for p in group
+                 if isinstance(p.get("created"), (int, float))})
 
         record = None
         if dir_path is not None:

@@ -10,7 +10,6 @@
   <header id="topbar">
     <div id="brand">model-training <span class="muted">控制台</span></div>
     <div id="topbar-right">
-      <div id="stages" class="stages"></div>
       <div id="topbar-disk" class="muted"></div>
       <div id="topbar-res" class="muted" title="点击查看资源详情"></div>
       <span id="degraded-note" class="muted" hidden title="进程扫描不可用：仅显示文件证据">进程扫描不可用</span>
@@ -27,122 +26,191 @@
   </section>
 
   <div id="workbench">
-    <aside id="data-panel">
-      <div class="panel-head">
-        <h3>数据</h3>
-        <button id="btn-data-manage" class="btn small">管理</button>
+    <nav id="side-nav">
+      <div class="nav-title">工作流程</div>
+      <button class="nav-item" data-view="view-data">
+        <span class="nav-idx">1</span>
+        <span class="nav-main">
+          <span class="nav-name">数据准备</span>
+          <span class="nav-sub" id="nav-data-sub">—</span>
+        </span>
+      </button>
+      <button class="nav-item" data-view="view-vocab">
+        <span class="nav-idx">2</span>
+        <span class="nav-main">
+          <span class="nav-name">词表</span>
+          <span class="nav-sub" id="nav-vocab-sub">—</span>
+        </span>
+      </button>
+      <button class="nav-item" data-view="view-train">
+        <span class="nav-idx">3</span>
+        <span class="nav-main">
+          <span class="nav-name">预训练</span>
+          <span class="nav-sub" id="nav-train-sub">—</span>
+        </span>
+      </button>
+      <button class="nav-item disabled" disabled>
+        <span class="nav-idx">4</span>
+        <span class="nav-main">
+          <span class="nav-name">后训练</span>
+          <span class="nav-sub">尚未开放（微调 / 对齐）</span>
+        </span>
+      </button>
+      <div class="nav-hint">
+        这四个步骤构成完整的模型生产流程：数据 → 词表 → 预训练 → 后训练。<br>
+        点击每一步查看和操作对应的内容。
       </div>
-      <div id="tok-summary" class="tok-summary"></div>
-      <div id="sources-list" class="rows"></div>
-      <div id="derived-list" class="rows"></div>
-      <div class="panel-foot">
-        <button id="btn-encode" class="btn small primary">＋ 发起编码</button>
-      </div>
-    </aside>
+    </nav>
 
     <main id="main-panel">
-      <section id="mode-list">
-        <div class="panel-head">
-          <div class="tabs" id="run-filter">
-            <button class="tab active" data-filter="all">全部</button>
-            <button class="tab" data-filter="running">运行中</button>
-            <button class="tab" data-filter="finished">已结束</button>
-          </div>
-          <button id="btn-compare" class="btn small" hidden>对比 →</button>
-          <button id="btn-new-run" class="btn small primary">＋ 新建训练</button>
+
+      <!-- ① 数据准备 -->
+      <section class="view" id="view-data" hidden>
+        <h1 class="view-title">数据准备</h1>
+        <p class="view-desc">把原始文本转成模型能读的数字（词元）。先在下面登记数据，再用「开始编码」把它转成训练素材。</p>
+        <h2 class="section-head">原始数据（数据集）</h2>
+        <div id="sources-cards" class="card-grid"></div>
+        <h2 class="section-head">编码产物（模型实际读的训练素材）</h2>
+        <div id="derived-cards" class="card-grid"></div>
+        <div class="view-foot">
+          <button id="btn-data-manage" class="btn">＋ 登记新数据</button>
+          <button id="btn-encode" class="btn primary">＋ 开始编码</button>
         </div>
-        <ul id="runs-list"></ul>
       </section>
 
-      <section id="mode-detail" hidden>
-        <div id="detail-head">
-          <button id="btn-back" class="btn small">← 返回</button>
-          <div class="grow">
-            <h2 id="run-name"></h2>
-            <div id="run-meta" class="muted"></div>
-          </div>
-          <span id="run-status" class="badge"></span>
-          <button id="btn-stop" class="btn small danger" hidden>停止</button>
-          <button id="btn-kill" class="btn small danger" hidden>强制终止</button>
-          <button id="btn-rerun" class="btn small" hidden>重跑</button>
-          <button id="btn-clone" class="btn small" hidden>克隆</button>
-          <button id="btn-delete" class="btn small danger" hidden>删除</button>
+      <!-- ② 词表 -->
+      <section class="view" id="view-vocab" hidden>
+        <h1 class="view-title">词表</h1>
+        <p class="view-desc">词表决定了模型认识「字」的方式：哪些字 / 词被当作一个单位。通常训练一次、长期复用；编码与训练都依赖它。</p>
+        <h2 class="section-head">现有词表</h2>
+        <div id="vocab-cards" class="card-grid"></div>
+        <div class="view-foot">
+          <button id="btn-tok-train" class="btn primary">＋ 训练新词表</button>
         </div>
+      </section>
 
-        <div id="run-source" class="sub" hidden></div>
+      <!-- ③ 预训练 -->
+      <section class="view" id="view-train" hidden>
 
-        <section id="charts">
-          <div class="chart-card"><h3>训练 loss</h3><canvas id="chart-loss"></canvas></div>
-          <div class="chart-card"><h3>验证 bpb</h3><canvas id="chart-bpb"></canvas></div>
-          <div class="chart-card"><h3>学习率 lr</h3><canvas id="chart-lr"></canvas></div>
-          <div class="chart-card"><h3>吞吐 tok/s</h3><canvas id="chart-tps"></canvas></div>
+        <section id="mode-list">
+          <h1 class="view-title">预训练</h1>
+          <p class="view-desc">用训练素材让模型学会语言。下面可以发起训练、查看进度、管理每次训练的产出（检查点、样本、日志）。</p>
+          <div class="list-head">
+            <div class="tabs" id="run-filter">
+              <button class="tab active" data-filter="all">全部</button>
+              <button class="tab" data-filter="running">运行中</button>
+              <button class="tab" data-filter="finished">已结束</button>
+            </div>
+            <button id="btn-compare" class="btn small" hidden>对比 →</button>
+            <button id="btn-new-run" class="btn small primary">＋ 新建训练</button>
+          </div>
+          <ul id="runs-list"></ul>
+          <details id="test-fold" hidden>
+            <summary id="test-fold-summary">测试记录</summary>
+            <ul id="tests-list"></ul>
+            <div class="fold-actions">
+              <button id="btn-clear-tests" class="btn small danger">清空全部测试记录</button>
+            </div>
+          </details>
         </section>
 
-        <section id="lower">
-          <div class="panel">
-            <h3>采样输出</h3>
-            <select id="samples-select"></select>
-            <pre id="sample-text" class="mono"></pre>
+        <section id="mode-detail" hidden>
+          <div id="detail-head">
+            <button id="btn-back" class="btn small">← 返回</button>
+            <div class="grow">
+              <h2 id="run-name"></h2>
+              <div id="run-meta" class="muted"></div>
+            </div>
+            <span id="run-status" class="badge"></span>
+            <button id="btn-stop" class="btn small danger" hidden>停止</button>
+            <button id="btn-kill" class="btn small danger" hidden>强制终止</button>
+            <button id="btn-rerun" class="btn small" hidden>重跑</button>
+            <button id="btn-clone" class="btn small" hidden>克隆</button>
+            <button id="btn-delete" class="btn small danger" hidden>删除</button>
           </div>
-          <div class="panel">
-            <div class="panel-head">
-              <h3>日志</h3>
-              <div class="tabs">
-                <button id="log-tab-stdout" class="tab active">stdout.log</button>
-                <button id="log-tab-launch" class="tab">launch.log</button>
+
+          <div id="run-source" class="sub" hidden></div>
+
+          <section id="charts">
+            <div class="chart-card"><h3>训练 loss</h3><canvas id="chart-loss"></canvas></div>
+            <div class="chart-card"><h3>验证 bpb</h3><canvas id="chart-bpb"></canvas></div>
+            <div class="chart-card"><h3>学习率 lr</h3><canvas id="chart-lr"></canvas></div>
+            <div class="chart-card"><h3>吞吐 tok/s</h3><canvas id="chart-tps"></canvas></div>
+          </section>
+
+          <section id="lower">
+            <div class="panel">
+              <h3>采样输出</h3>
+              <select id="samples-select"></select>
+              <pre id="sample-text" class="mono"></pre>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <h3>日志</h3>
+                <div class="tabs">
+                  <button id="log-tab-stdout" class="tab active">stdout.log</button>
+                  <button id="log-tab-launch" class="tab">launch.log</button>
+                </div>
               </div>
+              <pre id="log-text" class="mono"></pre>
             </div>
-            <pre id="log-text" class="mono"></pre>
-          </div>
+          </section>
+
+          <section id="lower2">
+            <details open><summary>config.json（生效配置）</summary><pre id="config-json" class="mono"></pre></details>
+            <details><summary>env.json（环境）</summary><pre id="env-json" class="mono"></pre></details>
+          </section>
+
+          <section id="lower3">
+            <div class="panel">
+              <div class="panel-head">
+                <h3>检查点</h3>
+                <span class="grow"></span>
+                <button id="btn-sample-latest" class="btn small" hidden>采样最新</button>
+                <button id="btn-eval-latest" class="btn small" hidden>评估最新</button>
+                <button id="btn-resume" class="btn small primary" hidden>续训</button>
+              </div>
+              <div id="ckpt-list" class="rows"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <h3>文件</h3>
+                <span class="grow"></span>
+                <button id="btn-open-run-dir" class="btn small">打开文件夹</button>
+                <button id="btn-copy-run-path" class="btn small">复制路径</button>
+              </div>
+              <div id="run-files" class="rows"></div>
+              <details id="manual-log-details"><summary>手动采样日志</summary><pre id="manual-log" class="mono"></pre></details>
+            </div>
+          </section>
         </section>
 
-        <section id="lower2">
-          <details open><summary>config.json（生效配置）</summary><pre id="config-json" class="mono"></pre></details>
-          <details><summary>env.json（环境）</summary><pre id="env-json" class="mono"></pre></details>
-        </section>
-
-        <section id="lower3">
-          <div class="panel">
-            <div class="panel-head">
-              <h3>检查点</h3>
-              <span class="grow"></span>
-              <button id="btn-sample-latest" class="btn small" hidden>采样最新</button>
-              <button id="btn-eval-latest" class="btn small" hidden>评估最新</button>
-              <button id="btn-resume" class="btn small primary" hidden>续训</button>
+        <section id="mode-compare" hidden>
+          <div id="compare-head">
+            <button id="compare-back" class="btn small">← 返回</button>
+            <div class="grow"><h2 id="compare-title">对比</h2></div>
+            <div class="tabs" id="compare-metric">
+              <button class="tab active" data-metric="loss">loss</button>
+              <button class="tab" data-metric="bpb">bpb</button>
             </div>
-            <div id="ckpt-list" class="rows"></div>
           </div>
-          <div class="panel">
-            <div class="panel-head">
-              <h3>文件</h3>
-              <span class="grow"></span>
-              <button id="btn-open-run-dir" class="btn small">打开文件夹</button>
-              <button id="btn-copy-run-path" class="btn small">复制路径</button>
-            </div>
-            <div id="run-files" class="rows"></div>
-            <details id="manual-log-details"><summary>手动采样日志</summary><pre id="manual-log" class="mono"></pre></details>
-          </div>
+          <section id="compare-chart-card" class="chart-card">
+            <h3 id="compare-chart-title">训练 loss</h3>
+            <canvas id="compare-chart"></canvas>
+          </section>
+          <section id="compare-tables">
+            <div class="panel"><h3>指标表</h3><div id="compare-table"></div></div>
+            <div class="panel"><h3>配置差异（仅不同字段）</h3><div id="compare-diff"></div></div>
+          </section>
         </section>
       </section>
 
-      <section id="mode-compare" hidden>
-        <div id="compare-head">
-          <button id="compare-back" class="btn small">← 返回</button>
-          <div class="grow"><h2 id="compare-title">对比</h2></div>
-          <div class="tabs" id="compare-metric">
-            <button class="tab active" data-metric="loss">loss</button>
-            <button class="tab" data-metric="bpb">bpb</button>
-          </div>
-        </div>
-        <section id="compare-chart-card" class="chart-card">
-          <h3 id="compare-chart-title">训练 loss</h3>
-          <canvas id="compare-chart"></canvas>
-        </section>
-        <section id="compare-tables">
-          <div class="panel"><h3>指标表</h3><div id="compare-table"></div></div>
-          <div class="panel"><h3>配置差异（仅不同字段）</h3><div id="compare-diff"></div></div>
-        </section>
+      <!-- ④ 后训练（占位） -->
+      <section class="view" id="view-post" hidden>
+        <h1 class="view-title">后训练（尚未开放）</h1>
+        <p class="view-desc">在预训练之后进一步提升模型能力：指令微调、对话对齐等。计划在预训练流程跑通后开发。</p>
       </section>
+
     </main>
   </div>
 

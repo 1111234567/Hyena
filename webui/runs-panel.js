@@ -1,12 +1,17 @@
-// 训练列表：状态过滤 + 行渲染 + 打开详情。
-import { $, timeAgo, fmtCount, fmtEta, fmtDur } from "./ui.js";
+// 训练记录：正式列表 + 测试折叠（类型徽章 / 状态过滤 / 批量清理）。
+import { delJSON } from "./api.js";
+import { $, timeAgo, fmtCount, fmtEta, fmtDur, toast } from "./ui.js";
 
 const STATUS_TEXT = {
   running: "运行中", done: "已完成", stopped: "已停止",
   error: "出错", ended: "已结束", empty: "空",
 };
 
-let opts = { onOpen: () => {}, onCompare: () => {} };
+// 测试记录判定：冒烟 / 性能测试 / 验证类前缀（默认折叠，不占主列表）。
+const TEST_RE = /^(smoke|bench|verify|toy)[-_]/i;
+const isTest = (r) => TEST_RE.test(r.name);
+
+let opts = { onOpen: () => {}, onCompare: () => {}, onChanged: () => {} };
 let filter = "all";
 let lastRuns = [];
 let lastName = null;
@@ -31,25 +36,42 @@ export function initRunsPanel(options) {
       if (names.length >= 2) opts.onCompare(names);
     });
   }
+  const clear = $("btn-clear-tests");
+  if (clear) clear.addEventListener("click", () => clearTests());
 }
 
 export function renderRunsPanel(runs, currentName) {
   lastRuns = runs;
   lastName = currentName;
   updateCompareBtn();
+
+  const shown = runs.filter(applyFilter);
+  const main = shown.filter((r) => !isTest(r));
+  const tests = shown.filter(isTest);
+
   const list = $("runs-list");
   list.innerHTML = "";
-  const shown = runs.filter(applyFilter);
-  if (!shown.length) {
+  if (!main.length) {
     const li = document.createElement("li");
     li.className = "muted";
     li.style.cursor = "default";
     li.textContent = "（无匹配的训练）";
     list.appendChild(li);
-    return;
   }
-  for (const r of shown) {
-    list.appendChild(buildRow(r, r.name === currentName));
+  for (const r of main) {
+    list.appendChild(buildRow(r, r.name === currentName, false));
+  }
+
+  const fold = $("test-fold");
+  const testsList = $("tests-list");
+  testsList.innerHTML = "";
+  fold.hidden = !tests.length;
+  if (tests.length) {
+    $("test-fold-summary").textContent =
+      `测试记录（${tests.length} 条）—— 快速验证流程用的短训练，默认折叠`;
+    for (const r of tests) {
+      testsList.appendChild(buildRow(r, r.name === currentName, true));
+    }
   }
 }
 
@@ -59,7 +81,7 @@ function applyFilter(r) {
   return true;
 }
 
-function buildRow(r, active) {
+function buildRow(r, active, test) {
   const li = document.createElement("li");
   if (active) li.classList.add("active");
   if (r.status === "running") li.classList.add("run-running");
@@ -81,7 +103,10 @@ function buildRow(r, active) {
   dot.className = `dot ${r.status}`;
   const nm = document.createElement("span");
   nm.textContent = r.name;
-  title.append(cb, dot, nm);
+  const badge = document.createElement("span");
+  badge.className = "badge";
+  badge.textContent = test ? "测试" : "预训练";
+  title.append(cb, dot, nm, badge);
 
   const sub = document.createElement("div");
   sub.className = "run-sub";
@@ -131,4 +156,28 @@ function runSubText(r) {
 function updateCompareBtn() {
   const btn = $("btn-compare");
   if (btn) btn.hidden = checked.size < 2;
+}
+
+async function clearTests() {
+  const tests = lastRuns.filter(isTest);
+  const running = tests.filter((r) => r.status === "running");
+  const targets = tests.filter((r) => r.status !== "running");
+  if (!targets.length) {
+    toast("没有可清除的测试记录（运行中的已保留）");
+    return;
+  }
+  const note = running.length ? `\n\n运行中的 ${running.length} 条已保留。` : "";
+  if (!confirm(`确认删除全部 ${targets.length} 条测试记录？${note}\n\n此操作不可恢复。`)) return;
+  let ok = 0;
+  let fail = 0;
+  for (const r of targets) {
+    try {
+      await delJSON(`/api/run/${encodeURIComponent(r.name)}`);
+      ok += 1;
+    } catch {
+      fail += 1;
+    }
+  }
+  toast(`已删除 ${ok} 条测试记录${fail ? `；${fail} 条失败` : ""}`);
+  opts.onChanged();
 }

@@ -879,3 +879,79 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
   display: inline-block;
 }
 .queue-bar:hover { border-color: rgba(76, 194, 255, 0.5); color: var(--text); }
+
+
+/* ---------------------------------------------------------------------------
+   工作流程导航 + 视图（2026-10-04 重构：流程导航形态）
+   --------------------------------------------------------------------------- */
+
+#side-nav {
+  width: 240px; flex: none; padding: 16px 12px;
+  border-right: 1px solid var(--border);
+  background: rgba(21, 24, 31, 0.5);
+  overflow-y: auto;
+}
+.nav-title { font-size: 12px; color: var(--muted); padding: 0 10px 10px; letter-spacing: 1px; }
+.nav-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 11px 12px; margin-bottom: 4px;
+  background: none; border: 1px solid transparent; border-radius: 10px;
+  color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.nav-item:hover { background: rgba(255, 255, 255, 0.04); }
+.nav-item.active { background: rgba(76, 194, 255, 0.08); border-color: rgba(76, 194, 255, 0.35); }
+.nav-item.disabled { opacity: 0.45; cursor: default; }
+.nav-idx {
+  width: 22px; height: 22px; border-radius: 50%; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; border: 1px solid var(--border); color: var(--muted);
+}
+.nav-item.active .nav-idx { color: var(--accent); border-color: var(--accent); }
+.nav-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.nav-name { font-size: 14px; }
+.nav-sub { font-size: 11.5px; color: var(--muted); }
+.nav-hint {
+  margin-top: 18px; padding: 12px 10px; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--muted); line-height: 1.7;
+}
+
+.view-title { font-size: 20px; font-weight: 600; margin: 2px 0 0; }
+.view-desc { color: var(--muted); margin: 6px 0 18px; font-size: 13.5px; line-height: 1.7; }
+.section-head {
+  font-size: 13.5px; color: var(--muted); margin: 24px 0 10px;
+  display: flex; align-items: center; gap: 10px;
+}
+.section-head::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.asset-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+}
+.asset-card .ac-name { font-size: 14.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.asset-card .ac-meta { color: var(--muted); font-size: 12.5px; line-height: 1.6; word-break: break-all; }
+.asset-card .ac-acts { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+.asset-card .row-progress { margin-top: 6px; }
+.asset-add {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 4px; min-height: 110px; border-style: dashed; color: var(--muted);
+  cursor: pointer; font: inherit; text-align: center;
+  background: none; border: 1px dashed var(--border); border-radius: 10px;
+}
+.asset-add:hover { color: var(--text); border-color: var(--muted); }
+.asset-add small { font-size: 12px; }
+.view-foot { margin-top: 22px; display: flex; gap: 10px; }
+.list-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+
+#test-fold { margin-top: 14px; }
+#test-fold > summary {
+  cursor: pointer; color: var(--muted); font-size: 12.5px;
+  padding: 8px 2px; list-style: none;
+}
+#test-fold > summary::-webkit-details-marker { display: none; }
+#test-fold > summary::before { content: "\25B8 "; }
+#test-fold[open] > summary::before { content: "\25BE "; }
+#tests-list { list-style: none; margin: 0; padding: 0; }
+#tests-list > li { opacity: 0.75; }
+.fold-actions { margin-top: 10px; }
+.run-check { opacity: 0.35; }
+li:hover .run-check { opacity: 1; }

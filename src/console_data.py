@@ -229,10 +229,12 @@ def scan_derived(data_dir: Path, jobs_list: list[dict] | None = None,
                     total = t
         if alive:
             status = "running"
-        elif total is not None and st["count"] >= total:
-            status = "complete"
+        elif total is not None:
+            status = "complete" if st["count"] >= total else "partial"
         elif st["count"] > 0:
-            status = "partial"
+            # 有产物、无目标分片数记录（如命令行发起的编码）——完整性无法判定，
+            # 不误标「部分」；以中性状态「ready（就绪）」呈现
+            status = "ready"
         else:
             status = "empty"
         out.append({

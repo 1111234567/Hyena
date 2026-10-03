@@ -75,7 +75,7 @@ def _valid_intent(name="t"):
         "train": {"total_tokens": 512, "batch_tokens": 128, "micro_batch_size": 2,
                   "lr": 0.003, "warmup_steps": 1, "warmdown_ratio": 0.5,
                   "final_lr_frac": 0.5, "grad_clip": 1.0, "weight_decay": 0.0,
-                  "log_every": 1, "seed": 0},
+                  "log_every": 1, "seed": 0, "compute": "bf16"},
         "eval": {"eval_every": 2, "eval_batches": 1, "sample_every": -1,
                  "sample_prompts": ["hi"]},
         "checkpoint": {"save_every": -1},

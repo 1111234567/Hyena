@@ -1,132 +1,206 @@
-// 数据卡：词表摘要 + 编码产物列表（含进行中进度）。
-import { $, fmtBytes, fmtCount, timeAgo, fmtEta } from "./ui.js";
+// 数据准备视图 + 词表视图：资产卡片（数据集 / 编码产物 / 词表）与操作。
+import { postJSON } from "./api.js";
+import { $, fmtBytes, fmtCount, timeAgo, fmtEta, toast } from "./ui.js";
 
-const DERIVED_TEXT = { running: "进行中", complete: "完整", partial: "部分", empty: "空" };
+const DERIVED_TEXT = { running: "进行中", complete: "完整", partial: "部分",
+                       ready: "就绪", empty: "空" };
 
-let opts = { onOpenDerived: () => {}, onOpenSource: () => {} };
+let opts = { onOpenDerived: () => {}, onOpenSource: () => {}, onOpenTokenizer: () => {} };
 
 export function initDataPanel(options) {
   opts = { ...opts, ...options };
 }
 
-export function renderDataPanel(derived, tokenizers, sources) {
-  renderKpi(derived, tokenizers);
-  renderSources(sources);
-  renderDerived(derived);
+// ---------------------------------------------------------------------------
+// 数据准备视图
+// ---------------------------------------------------------------------------
+
+export function renderDataView(derived, sources) {
+  renderSources(sources || []);
+  renderDerived(derived || []);
 }
 
-function renderKpi(derived, toks) {
-  const el = $("tok-summary");
-  el.innerHTML = "";
-  const nTokens = (derived || []).reduce((s, d) => s + (Number(d.tokens) || 0), 0);
-  const nDone = (derived || []).reduce((s, d) => s + (Number(d.count) || 0), 0);
-  const nTotal = (derived || []).reduce((s, d) => s + (Number(d.total) || 0), 0);
-  const kpi = document.createElement("div");
-  kpi.className = "kpi-row";
-  kpi.appendChild(buildKpi(fmtCount(nTokens), "token"));
-  kpi.appendChild(buildKpi(nTotal ? `${nDone}/${nTotal}` : String(nDone), "分片"));
-  const t0 = toks && toks.length ? toks[0] : null;
-  kpi.appendChild(buildKpi(t0 && t0.vocab_size
-    ? `${Math.round(t0.vocab_size / 1024)}k` : "—", "词表"));
-  el.appendChild(kpi);
-  if (t0) {
-    const line = document.createElement("div");
-    line.className = "tok-line";
-    line.textContent = `${t0.name} · vocab ${t0.vocab_size} · ${t0.n_merges} merges`;
-    el.appendChild(line);
+function renderSources(sources) {
+  const box = $("sources-cards");
+  box.innerHTML = "";
+  if (!sources.length) {
+    const hint = document.createElement("div");
+    hint.className = "asset-card";
+    hint.innerHTML = '<div class="ac-meta">（暂无登记的数据集——点下方「登记新数据」）</div>';
+    box.appendChild(hint);
+    return;
   }
-}
+  for (const s of sources) {
+    const card = document.createElement("div");
+    card.className = "asset-card";
 
-function buildKpi(num, label) {
-  const box = document.createElement("div");
-  box.className = "kpi";
-  const n = document.createElement("span");
-  n.className = "kpi-num";
-  n.textContent = num;
-  const l = document.createElement("span");
-  l.className = "kpi-label";
-  l.textContent = label;
-  box.append(n, l);
-  return box;
+    const name = document.createElement("div");
+    name.className = "ac-name";
+    const b = document.createElement("b");
+    b.textContent = s.name;
+    name.appendChild(b);
+    if (s.exists === false) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.style.color = "var(--red)";
+      badge.textContent = "路径不存在";
+      name.appendChild(badge);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "ac-meta";
+    meta.textContent = s.exists === false
+      ? s.path
+      : `${s.n_files} 个文件 · ${fmtBytes(s.total_bytes)}\n${s.path}`;
+    meta.style.whiteSpace = "pre-line";
+
+    const acts = document.createElement("div");
+    acts.className = "ac-acts";
+    const detail = document.createElement("button");
+    detail.className = "btn small";
+    detail.textContent = "详情";
+    detail.onclick = () => opts.onOpenSource(s.name);
+    acts.appendChild(detail);
+
+    card.append(name, meta, acts);
+    box.appendChild(card);
+  }
 }
 
 function renderDerived(ds) {
-  const el = $("derived-list");
-  el.innerHTML = "";
-  if (!ds || !ds.length) {
-    el.innerHTML = '<div class="empty-hint">（暂无编码产物）</div>';
+  const box = $("derived-cards");
+  box.innerHTML = "";
+  if (!ds.length) {
+    const hint = document.createElement("div");
+    hint.className = "asset-card";
+    hint.innerHTML = '<div class="ac-meta">（暂无编码产物——点下方「开始编码」）</div>';
+    box.appendChild(hint);
     return;
   }
   for (const d of ds) {
-    el.appendChild(buildDerivedRow(d));
+    box.appendChild(buildDerivedCard(d));
   }
 }
 
-function buildDerivedRow(d) {
-  const row = document.createElement("div");
-  row.className = "row-item";
+function buildDerivedCard(d) {
+  const card = document.createElement("div");
+  card.className = "asset-card";
 
+  const name = document.createElement("div");
+  name.className = "ac-name";
+  const b = document.createElement("b");
+  b.textContent = d.name;
   const badge = document.createElement("span");
   badge.className = `badge ${d.status}`;
   badge.textContent = DERIVED_TEXT[d.status] || d.status;
+  name.append(b, badge);
 
-  const wrap = document.createElement("span");
-  wrap.className = "grow";
-  const b = document.createElement("b");
-  b.textContent = d.name;
-  const sub = document.createElement("div");
-  sub.className = "sub";
-  const parts = [];
-  parts.push(d.total ? `${d.count}/${d.total} 分片` : `${d.count} 分片`);
-  parts.push(`${fmtCount(d.tokens)} token`, fmtBytes(d.bytes), timeAgo(d.mtime));
-  sub.textContent = parts.join(" · ");
-  wrap.append(b, sub);
+  const meta = document.createElement("div");
+  meta.className = "ac-meta";
+  const parts = [d.total ? `${d.count}/${d.total} 分片` : `${d.count} 分片`,
+                 `${fmtCount(d.tokens)} token`, fmtBytes(d.bytes), timeAgo(d.mtime)];
+  meta.textContent = parts.join(" · ");
 
+  const acts = document.createElement("div");
+  acts.className = "ac-acts";
+  const verify = document.createElement("button");
+  verify.className = "btn small";
+  verify.textContent = "校验";
+  verify.onclick = () => verifyDerived(d.name, verify);
+  const detail = document.createElement("button");
+  detail.className = "btn small";
+  detail.textContent = "详情";
+  detail.onclick = () => opts.onOpenDerived(d.name);
+  acts.append(verify, detail);
+
+  card.append(name, meta);
   if (d.status === "running" && d.total) {
     const bar = document.createElement("div");
     bar.className = "row-progress";
     const i = document.createElement("i");
     i.style.width = `${Math.round((d.count / d.total) * 100)}%`;
     bar.appendChild(i);
-    wrap.appendChild(bar);
+    card.appendChild(bar);
     const eta = fmtEta(d.eta_seconds);
     if (eta) {
       const e = document.createElement("div");
-      e.className = "sub";
+      e.className = "ac-meta";
       e.textContent = eta;
-      wrap.appendChild(e);
+      card.appendChild(e);
     }
   }
-
-  const btn = document.createElement("button");
-  btn.className = "btn small";
-  btn.textContent = "详情";
-  btn.onclick = () => opts.onOpenDerived(d.name);
-  row.append(wrap, badge, btn);
-  return row;
+  card.appendChild(acts);
+  return card;
 }
 
-function renderSources(sources) {
-  const el = $("sources-list");
-  if (!el) return;
-  el.innerHTML = "";
-  if (!sources || !sources.length) return;      // 无登记源时不占空间
-  for (const s of sources) {
-    const row = document.createElement("div");
-    row.className = "row-item";
-    row.style.cursor = "pointer";
-    const wrap = document.createElement("span");
-    wrap.className = "grow";
-    const b = document.createElement("b");
-    b.textContent = `数据集 · ${s.name}`;
-    const sub = document.createElement("div");
-    sub.className = "sub";
-    sub.textContent = s.exists === false
-      ? "（路径不存在）"
-      : `${s.n_files} 文件 · ${fmtBytes(s.total_bytes)}`;
-    wrap.append(b, sub);
-    row.appendChild(wrap);
-    row.onclick = () => opts.onOpenSource(s.name);
-    el.appendChild(row);
+async function verifyDerived(name, btn) {
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "校验中…";
+  try {
+    const res = await postJSON(`/api/derived/${encodeURIComponent(name)}/verify`);
+    const issues = (res.issues || []).length;
+    const head = `${res.ok_files}/${res.files} 分片可读 · ${fmtCount(res.tokens)} token`;
+    toast(issues ? `${head}；问题 ${issues} 项（见详情）` : `${head} · 完整`);
+  } catch (e) {
+    toast(`校验失败：${e.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 词表视图
+// ---------------------------------------------------------------------------
+
+export function renderVocabView(tokenizers) {
+  const box = $("vocab-cards");
+  if (!box) return;
+  box.innerHTML = "";
+  const toks = tokenizers || [];
+  if (!toks.length) {
+    const hint = document.createElement("div");
+    hint.className = "asset-card";
+    hint.innerHTML = '<div class="ac-meta">（暂无词表——点下方「训练新词表」）</div>';
+    box.appendChild(hint);
+    return;
+  }
+  toks.forEach((t, i) => {
+    const card = document.createElement("div");
+    card.className = "asset-card";
+
+    const name = document.createElement("div");
+    name.className = "ac-name";
+    const b = document.createElement("b");
+    b.textContent = t.name;
+    name.appendChild(b);
+    if (i === 0) {
+      const badge = document.createElement("span");
+      badge.className = "badge g";
+      badge.textContent = "最新";
+      name.appendChild(badge);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "ac-meta";
+    const parts = [];
+    if (t.vocab_size) parts.push(`${(t.vocab_size / 10000).toFixed(2)} 万词`);
+    if (t.n_merges) parts.push(`${t.n_merges} merges`);
+    if (t.bytes) parts.push(fmtBytes(t.bytes));
+    if (t.fingerprint) parts.push(t.fingerprint);
+    if (t.mtime) parts.push(timeAgo(t.mtime));
+    meta.textContent = parts.join(" · ");
+
+    const acts = document.createElement("div");
+    acts.className = "ac-acts";
+    const detail = document.createElement("button");
+    detail.className = "btn small";
+    detail.textContent = "详情";
+    detail.onclick = () => opts.onOpenTokenizer(t.name);
+    acts.appendChild(detail);
+
+    card.append(name, meta, acts);
+    box.appendChild(card);
+  });
 }

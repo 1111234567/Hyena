@@ -574,6 +574,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_activity_stop(body)
             if parts == ["api", "encode"]:
                 return self._post_encode(body)
+            if parts == ["api", "tok_train"]:
+                return self._post_tok_train(body)
             if parts == ["api", "files", "open"]:
                 return self._post_files_open(body)
             if parts == ["api", "files", "delete"]:
@@ -931,6 +933,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "no such derived"}, 404)
         self._send_json(detail)
 
+    def _post_tok_train(self, body: dict | None) -> None:
+        """启动词表训练：{name, corpus, vocab_size?, max_chars?}。
+
+        name 为词表目录名（assets/tokenizer/<name>）；corpus 为语料路径
+        （相对项目根或绝对路径）。词表训练为单次长跑（不支持续算）。
+        """
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        name = str(body.get("name") or "").strip()
+        if not name:
+            return self._send_json({"error": "name 必填"}, 400)
+        corpus = str(body.get("corpus") or "").strip()
+        if not corpus:
+            return self._send_json({"error": "corpus 必填"}, 400)
+        corpus_path = Path(corpus)
+        if not corpus_path.is_absolute():
+            corpus_path = PROJECT_ROOT / corpus_path
+        out_dir = console_data.resolve_new_child(self.tokenizer_dir, name)
+        if out_dir is None:
+            return self._send_json({"error": f"词表目录名非法：{name!r}"}, 400)
+        try:
+            out = jobs.start_tok_train(corpus=corpus_path, out_dir=out_dir,
+                                       vocab_size=body.get("vocab_size", 32768),
+                                       max_chars=body.get("max_chars"))
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json({"name": out.name, "dir": str(out)}, 201)
+
     def _post_encode(self, body: dict | None) -> None:
         """发起编码作业：{source, tokenizer, limit?, workers?, out?, pin?,
         segment_chars?, overwrite?}。"""
@@ -1128,7 +1158,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._send_json({"ok": True})
 
     def _get_activity(self) -> None:
-        self._send_json(activity.snapshot())
+        self._send_json(activity.snapshot(runs_dir=self.runs_dir))
 
     def _post_activity_stop(self, body: dict | None) -> None:
         """停止进程发现的作业（编码 / 词表训练；训练走 /api/run/<name>/stop）。"""
@@ -1138,7 +1168,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         name = str(body.get("name") or "")
         if jtype not in ("train", "encode", "tok_train") or not name:
             return self._send_json({"error": "需要 type 与 name 字段"}, 400)
-        snap = activity.snapshot()
+        snap = activity.snapshot(runs_dir=self.runs_dir)
         act = next((j for j in snap["jobs"]
                     if j["type"] == jtype and j["name"] == name), None)
         if act is None:
