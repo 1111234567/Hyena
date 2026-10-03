@@ -2,6 +2,13 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.13.0 — 2026-10-03
+
+- **通知中心**（console-design §13.5 批 3）：状态转移检测（前端对比前后快照）——训练 `running→done/error` 通知（stopped/ended 静默）、编码作业消失按产物状态通知（用户主动停止不误报）；顶栏铃铛 + 未读计数 + 通知抽屉（localStorage 历史上限 50）；系统通知可选开关（Notification API，窗口不在前台时弹出；默认关）。
+- **配置编辑器全表单化**（§13.5 批 3）：发起训练从裸 JSON 改为 26 字段分节表单（基本信息 / 模型 / 数据 / 训练 / 评估 / 检查点；类型感知控件与空值语义；自动生成 JSON 预览）；校验错误字段级定位（高亮 + 滚动）；run「克隆」——从 intent.json 预填（name 自动加 -copy 后缀）。
+- **训练作业队列**（§13.5 批 3）：`src/queue.py`（queue.json 持久化；泵 = 控制台守护线程 30 秒检查——空闲时自动启动队头、running 条目终态记录；控制台关闭时队列暂停）；API（GET/POST /api/queue + remove/start/pump）；前端——发起抽屉「加入队列」、活跃条队列摘要条、队列管理抽屉（立即启动 / 移除）。
+- **验证**：170 测试全绿；浏览器端到端（通知真实链路〔训练完成 toast + 铃铛；用户停止不误报〕；全表单〔校验预览 + depth=0 错误定位实测〕；克隆预填；队列真实链路〔入队 2 个 → 全部自动衔接跑完 done〕）。
+
 ## v0.12.0 — 2026-10-03
 
 - **训练闭环**（console-design §13.5 批 2）：检查点管理界面（`GET /api/run/<name>/checkpoints` 列表 + `DELETE .../checkpoints/<file>` 删除〔运行中拒绝〕）；`POST /api/run/<name>/resume` 从最新检查点续训（前置校验：非运行中 / 有检查点 / 未跑满）；`POST /api/run/<name>/sample` 手动采样 / 评估（子进程；日志 → samples/manual.log，`GET .../manual-log` 读取）；run 详情新增检查点区与文件区。
