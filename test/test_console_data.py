@@ -193,3 +193,27 @@ def test_stages_overview():
     by2 = {s["key"]: s for s in stages2}
     assert by2["bpe"]["status"] == "empty"
     assert by2["pretrain"]["status"] == "empty"
+
+
+def test_resolve_derived_tokenizer(tmp_path):
+    """产物词表解析：job.json 优先；回退目录名尾部与词表指纹匹配。"""
+    tok_dir = tmp_path / "tokenizers"
+    sub = tok_dir / "bpe-32k"
+    sub.mkdir(parents=True)
+    (sub / "tokenizer.json").write_text(
+        json.dumps({"vocab_size": 257, "merges": [[0, 1], [2, 3]]}), encoding="utf-8")
+    fp = cd._fingerprint_from_tokenizer_json(sub / "tokenizer.json")
+    assert fp and fp.startswith("bpe-257-")
+
+    d = tmp_path / "derived" / f"corpus-{fp}"
+    d.mkdir(parents=True)
+    assert cd.resolve_derived_tokenizer(d, tok_dir) == sub
+
+    d2 = tmp_path / "derived" / "corpus-other"
+    d2.mkdir(parents=True)
+    assert cd.resolve_derived_tokenizer(d2, tok_dir) is None
+    assert cd.resolve_derived_tokenizer(d2, None) is None
+
+    (d2 / "job.json").write_text(
+        json.dumps({"params": {"tokenizer": str(sub)}}), encoding="utf-8")
+    assert cd.resolve_derived_tokenizer(d2, tok_dir) == sub

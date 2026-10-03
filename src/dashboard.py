@@ -28,6 +28,7 @@
     GET /api/jobs                      → 作业聚合列表（含 alive 标记）
     GET /api/compare?runs=a,b,c        → 对比数据（序列 + 指标摘要 + 配置差异）
     GET /api/monitor                   → 资源监视（CPU/内存/每任务 IO 速率/磁盘域）
+    GET /api/files?domain=&name=&path= → 文件域列目录（四资产域白名单）
 
 控制接口：
     POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
@@ -43,6 +44,9 @@
     DELETE /api/sources/<name>         → 移除登记（不碰文件）
     POST /api/encode                   → 发起编码作业（{source, tokenizer, limit?, workers?, out?, pin?, segment_chars?, overwrite?}）
     POST /api/derived/<name>/stop      → 停止编码作业（强杀，pid 校验）
+    POST /api/derived/<name>/verify    → 编码产物校验（结构 + token 统计 + 抽样 decode）
+    POST /api/files/open               → 资源管理器打开（{domain, name, path?}）
+    POST /api/files/delete             → 删除文件（{domain, name, path}；运行中拒绝）
     DELETE /api/derived/<name>         → 删除编码产物（运行中拒绝）
 """
 from __future__ import annotations
@@ -58,7 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
-from . import activity, console_data, jobs
+from . import activity, console_data, files, jobs
 from .compare import build_comparison
 from .config import ConfigError, config_to_dict, derive
 from .monitor import MonitorSampler
@@ -502,6 +506,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._get_compare(query or {})
             if parts == ["api", "monitor"]:
                 return self._get_monitor()
+            if parts == ["api", "files"]:
+                return self._get_files(query or {})
             if parts == ["api", "runs"]:
                 return self._send_json(self._list_runs())
             if parts == ["api", "gpu"]:
@@ -545,8 +551,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_activity_stop(body)
             if parts == ["api", "encode"]:
                 return self._post_encode(body)
+            if parts == ["api", "files", "open"]:
+                return self._post_files_open(body)
+            if parts == ["api", "files", "delete"]:
+                return self._post_files_delete(body)
             if len(parts) == 4 and parts[1] == "derived" and parts[3] == "stop":
                 return self._post_derived_stop(parts[2])
+            if len(parts) == 4 and parts[1] == "derived" and parts[3] == "verify":
+                return self._post_derived_verify(parts[2])
         elif method == "PUT":
             if len(parts) == 3 and parts[1] == "configs":
                 return self._put_config(parts[2], body)
@@ -935,6 +947,102 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             return self._send_json({"error": str(exc)}, 400)
         return self._send_json({"out": out.name, "dir": str(out)}, 201)
+
+    def _domain_base(self, domain: str, name: str) -> Path | None:
+        """四资产域 + 条目名 → 基目录（白名单）；未知域或条目不存在返回 None。"""
+        if domain == "derived":
+            return console_data.resolve_child(self.data_dir / "derived", name)
+        if domain == "runs":
+            return resolve_run_dir(self.runs_dir, name)
+        if domain == "tokenizers":
+            return console_data.resolve_child(self.tokenizer_dir, name)
+        if domain == "sources":
+            src = next((s for s in console_data.load_sources(self.console_dir)
+                        if s.get("name") == name), None)
+            if src is None:
+                return None
+            path = Path(str(src.get("path") or ""))
+            return path if path.is_dir() else None
+        return None
+
+    def _get_files(self, query: dict) -> None:
+        """文件域列目录：?domain=&name=&path=。"""
+        domain = (query.get("domain") or [""])[0]
+        name = (query.get("name") or [""])[0]
+        rel = (query.get("path") or [""])[0]
+        if not files.is_valid_domain(domain):
+            return self._send_json({"error": f"未知文件域：{domain!r}"}, 400)
+        base = self._domain_base(domain, name)
+        if base is None:
+            return self._send_json({"error": f"条目不存在：{name!r}"}, 404)
+        result = files.list_dir(base, rel)
+        if result is None:
+            return self._send_json({"error": "目录不存在或路径非法"}, 404)
+        result["domain"] = domain
+        result["name"] = name
+        return self._send_json(result)
+
+    def _resolve_file_target(self, body: dict | None):
+        """解析 files 请求的（base, target）；失败返回（None, None, 错误文本）。"""
+        if body is None:
+            return None, None, "请求体必须是 JSON 对象"
+        domain = str(body.get("domain") or "")
+        name = str(body.get("name") or "")
+        rel = str(body.get("path") or "")
+        if not files.is_valid_domain(domain):
+            return None, None, f"未知文件域：{domain!r}"
+        base = self._domain_base(domain, name)
+        if base is None:
+            return None, None, f"条目不存在：{name!r}"
+        target = files.resolve_in_base(base, rel)
+        if target is None:
+            return None, None, "路径非法"
+        return base, target, None
+
+    def _post_files_open(self, body: dict | None) -> None:
+        base, target, err = self._resolve_file_target(body)
+        if err is not None:
+            return self._send_json({"error": err}, 400)
+        if not target.exists():
+            return self._send_json({"error": "路径不存在"}, 404)
+        files.open_in_explorer(target)
+        return self._send_json({"ok": True})
+
+    def _post_files_delete(self, body: dict | None) -> None:
+        base, target, err = self._resolve_file_target(body)
+        if err is not None:
+            return self._send_json({"error": err}, 400)
+        domain = str((body or {}).get("domain") or "")
+        name = str((body or {}).get("name") or "")
+        rel = str((body or {}).get("path") or "")
+        snap = activity.snapshot()
+        active = snap.get("jobs") or []
+        if domain == "runs" and (snap.get("by_run") or {}).get(name) is not None:
+            return self._send_json({"error": "该 run 运行中，不能删除"}, 409)
+        if domain == "derived" and (snap.get("by_encode") or {}).get(name) is not None:
+            return self._send_json({"error": "该产物编码中，不能删除"}, 409)
+        if domain == "tokenizers" and any(
+                j.get("type") == "tok_train" and j.get("name") == name for j in active):
+            return self._send_json({"error": "该词表训练中，不能删除"}, 409)
+        if domain == "sources" and any(
+                j.get("type") == "encode"
+                and str((j.get("params") or {}).get("source") or "").lower().startswith(
+                    str(base).lower())
+                for j in active):
+            return self._send_json({"error": "有编码作业正在使用该数据源，不能删除"}, 409)
+        try:
+            files.delete_file(base, rel)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json({"ok": True})
+
+    def _post_derived_verify(self, name: str) -> None:
+        """编码产物校验：结构 + token 总量 + 抽样 decode 预览。"""
+        d = console_data.resolve_child(self.data_dir / "derived", name)
+        if d is None:
+            return self._send_json({"error": "no such derived"}, 404)
+        return self._send_json(
+            console_data.verify_derived(d, tokenizer_dir=self.tokenizer_dir))
 
     def _post_derived_stop(self, name: str) -> None:
         d = console_data.resolve_child(self.data_dir / "derived", name)

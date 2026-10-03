@@ -404,6 +404,58 @@ def test_http_sources_crud(server, tmp_path):
     assert err.value.code == 404
 
 
+def test_http_files(server, monkeypatch):
+    base = server["base"]
+    _make_run(server["runs_dir"], "f-run")
+
+    res = json.loads(_request("GET", base + "/api/files?domain=runs&name=f-run").read())
+    names = [e["name"] for e in res["entries"]]
+    assert "metrics.jsonl" in names
+    assert res["path"]
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/files?domain=evil&name=x")
+    assert err.value.code == 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/files?domain=runs&name=nope")
+    assert err.value.code == 404
+
+    # 删除文件（runs 域）
+    (server["runs_dir"] / "f-run" / "tmp.txt").write_text("x", encoding="utf-8")
+    res2 = json.loads(_request("POST", base + "/api/files/delete",
+                               {"domain": "runs", "name": "f-run",
+                                "path": "tmp.txt"}).read())
+    assert res2["ok"]
+    assert not (server["runs_dir"] / "f-run" / "tmp.txt").exists()
+
+    # 目录删除拒绝
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/files/delete",
+                 {"domain": "runs", "name": "f-run", "path": "samples"})
+    assert err.value.code == 400
+
+    # 打开：monkeypatch 防真实 explorer
+    opened = []
+    import src.files as files_mod
+    monkeypatch.setattr(files_mod, "open_in_explorer", lambda p: opened.append(p))
+    res3 = json.loads(_request("POST", base + "/api/files/open",
+                               {"domain": "runs", "name": "f-run"}).read())
+    assert res3["ok"] and str(opened[-1]).endswith("f-run")
+
+
+def test_http_derived_verify(server):
+    base = server["base"]
+    res = json.loads(_request("POST", base + "/api/derived/prod-a/verify").read())
+    assert res["files"] == 1
+    assert res["tokens"] == 7          # fixture: np.zeros(7, dtype=uint16)
+    assert res["issues"] == []
+    assert res["decode_preview"]       # 无 job.json 时为说明文本
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/derived/nope/verify")
+    assert err.value.code == 404
+
+
 def test_http_monitor(server):
     base = server["base"]
     res = json.loads(_request("GET", base + "/api/monitor").read())

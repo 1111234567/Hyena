@@ -400,3 +400,92 @@ def stages_overview(*, tokenizers: list[dict], derived: list[dict],
         {"key": "post", "label": "后训练",
          "status": "planned", "summary": "未开始（预留）"},
     ]
+
+
+def _fingerprint_from_tokenizer_json(path: Path) -> str | None:
+    """从 tokenizer.json 计算词表指纹（与 bpe.BPETokenizer 的口径一致）。"""
+    payload = _read_json_file(path)
+    if not isinstance(payload, dict):
+        return None
+    merges = payload.get("merges")
+    vocab = payload.get("vocab_size")
+    if not isinstance(merges, list) or isinstance(vocab, bool) or not isinstance(vocab, int):
+        return None
+    try:
+        blob = json.dumps(merges, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return f"bpe-{vocab}-{hashlib.md5(blob).hexdigest()[:8]}"
+
+
+def resolve_derived_tokenizer(d: Path, tokenizer_dir: Path | None) -> Path | None:
+    """产物对应词表目录：优先 job.json 记录；回退目录名尾部与词表指纹匹配。"""
+    record = _read_json_file(d / "job.json") or {}
+    raw = (record.get("params") or {}).get("tokenizer")
+    if isinstance(raw, str) and Path(raw).is_dir():
+        return Path(raw)
+    if tokenizer_dir is None or not Path(tokenizer_dir).is_dir():
+        return None
+    for sub in sorted(Path(tokenizer_dir).iterdir()):
+        if not sub.is_dir():
+            continue
+        fp = _fingerprint_from_tokenizer_json(sub / "tokenizer.json")
+        if fp and d.name.endswith(fp):
+            return sub
+    return None
+
+
+def verify_derived(d: Path, *, tokenizer_dir: Path | None = None,
+                   decode_tokens: int = 240) -> dict:
+    """编码产物校验：结构完整性 + token 总量 + 抽样 decode 预览。
+
+    decode 使用产物 job.json 记录的词表（params.tokenizer）；不可用时跳过预览。
+    """
+    npy_files = sorted(d.glob("*.npy"))
+    issues: list[str] = []
+    total_tokens = 0
+    total_bytes = 0
+    ok_files = 0
+    first_ids = None
+    for p in npy_files:
+        try:
+            arr = np.load(p, mmap_mode="r")
+        except Exception as exc:          # noqa: BLE001（坏文件的异常形态不定）
+            issues.append(f"{p.name}: 无法读取（{exc}）")
+            continue
+        if arr.ndim != 1:
+            issues.append(f"{p.name}: 形状非一维 {arr.shape}")
+            continue
+        if arr.dtype != np.uint16:
+            issues.append(f"{p.name}: dtype {arr.dtype}（预期 uint16）")
+        total_tokens += int(arr.shape[0])
+        try:
+            total_bytes += p.stat().st_size
+        except OSError:
+            pass
+        ok_files += 1
+        if first_ids is None and arr.shape[0]:
+            first_ids = np.asarray(arr[:decode_tokens], dtype=np.int64).tolist()
+
+    decode_preview = None
+    if first_ids is not None:
+        tok_path = resolve_derived_tokenizer(d, tokenizer_dir)
+        if tok_path is None:
+            decode_preview = "（未找到词表记录，跳过 decode 预览）"
+        else:
+            try:
+                from .tokenizer import load_tokenizer
+                tokenizer = load_tokenizer("bpe", tok_path)
+                decode_preview = tokenizer.decode(first_ids)
+            except Exception as exc:      # noqa: BLE001
+                decode_preview = f"（decode 失败：{exc}）"
+
+    return {
+        "dir": str(d),
+        "files": len(npy_files),
+        "ok_files": ok_files,
+        "tokens": total_tokens,
+        "bytes": total_bytes,
+        "issues": issues,
+        "decode_preview": decode_preview,
+    }
