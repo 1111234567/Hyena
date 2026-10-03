@@ -9,6 +9,7 @@ import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
          openDerivedDetail, openTokenizerDetail, openSourceDetail } from "./launch-drawer.js";
 import { initCompareView, openCompare } from "./compare-view.js";
 import { initMonitor, pollMonitor, getLatestMonitor } from "./monitor.js";
+import { initNotify, processSnapshot } from "./notify.js";
 
 const state = {
   activity: null,
@@ -146,6 +147,7 @@ async function tick() {
     state.sources = overview.sources || [];
 
     renderActivity(activity, runs, getLatestMonitor());
+    processSnapshot(activity, runs, state.derived);
     renderDataPanel(state.derived, state.tokenizers, state.sources);
     renderStages(overview.stages);
     renderDisk(overview.disk);
@@ -211,6 +213,7 @@ $("tok-summary").addEventListener("click", () => openTokenizerDetail());
 window.addEventListener("hashchange", routeFromHash);
 
 initMonitor();
+initNotify();
 
 await tick();
 routeFromHash();

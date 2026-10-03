@@ -811,3 +811,38 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 
 /* 按钮字体：不继承表格的 mono 栈（中文 fallback 渲染混叠） */
 .btn { font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+
+
+/* ---------- 批 3：通知中心 ---------- */
+
+.bell {
+  position: relative;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 15px;
+  line-height: 1;
+  padding: 5px 7px;
+  cursor: pointer;
+  color: var(--text);
+}
+.bell:hover { border-color: var(--border); background: var(--panel-2); }
+.bell-count {
+  position: absolute; top: -2px; right: -4px;
+  background: var(--red); color: #fff;
+  border-radius: 8px; padding: 0 4px;
+  font-size: 10px; line-height: 14px; min-width: 14px; text-align: center;
+  font-family: var(--mono);
+}
+
+.notify-list { display: flex; flex-direction: column; gap: 8px; }
+.notify-item {
+  border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: 8px; padding: 8px 10px;
+  background: rgba(10, 12, 16, 0.5);
+}
+.notify-item.ok { border-left-color: #3ddc97; }
+.notify-item.error { border-left-color: var(--red); }
+.notify-title { font-weight: 600; font-size: 13px; }
+.notify-body { font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+.notify-time { font-size: 11px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }

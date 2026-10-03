@@ -1,6 +1,7 @@
 // 活跃条：正在运行的作业（训练 / 编码 / 词表）+ 空闲摘要。
 import { postJSON } from "./api.js";
 import { $, fmtCount, fmtEta, fmtRateHour, toast } from "./ui.js";
+import { markStopped } from "./notify.js";
 
 const TYPE_TEXT = { train: "训练", encode: "编码", tok_train: "词表" };
 
@@ -141,6 +142,7 @@ async function stopJob(j) {
       await postJSON(`/api/run/${encodeURIComponent(j.name)}/stop`);
     } else {
       await postJSON("/api/activity/stop", { type: j.type, name: j.name });
+      markStopped(j.type, j.name);
     }
     toast(`已发送停止请求：${j.name}`);
     opts.onChanged();
