@@ -813,7 +813,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return activity.snapshot()
 
     def _get_compare(self, query: dict) -> None:
-        """对比数据（console-design §6）：?runs=a,b,c。"""
+        """对比数据：?runs=a,b,c。"""
         raw = (query.get("runs") or [""])[0]
         names: list[str] = []
         for name in raw.split(","):

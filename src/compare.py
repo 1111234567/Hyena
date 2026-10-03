@@ -1,6 +1,6 @@
 """对比数据组装：多 run 的指标序列、摘要与配置差异（纯函数，IO 由调用方提供）。
 
-数据契约见 console-design §6：
+数据契约（见主文档「控制台」节的对比段）：
 - series：{loss: [{name, points: [[step, value]]}], bpb: [...]}（按步数值直接绘制，不重采样）；
 - runs：每项含 name / 摘要（终值、步数、时长、吞吐、参数量、数据源与词表）/ config；
 - diff：配置字段级差异（嵌套展平为 model.depth 形态；仅列不同项）。
