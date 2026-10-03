@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import src.jobs as jobs_mod
+from src.monitor import MonitorSampler
 from src.dashboard import (DashboardHandler, classify_status, list_configs,
                            list_runs, list_samples, read_gpu_status, read_log_tail,
                            read_metrics, read_sample_text, resolve_config_path,
@@ -193,6 +194,7 @@ def server(tmp_path):
     DashboardHandler.data_dir = data_dir
     DashboardHandler.tokenizer_dir = tokenizer_dir
     DashboardHandler.console_dir = console_dir
+    DashboardHandler.monitor = MonitorSampler(project_root=tmp_path)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
     httpd.daemon_threads = True
     port = httpd.server_address[1]
@@ -400,6 +402,16 @@ def test_http_sources_crud(server, tmp_path):
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("DELETE", base + "/api/sources/demo")
     assert err.value.code == 404
+
+
+def test_http_monitor(server):
+    base = server["base"]
+    res = json.loads(_request("GET", base + "/api/monitor").read())
+    assert "cpu" in res
+    assert isinstance(res["memory"], dict)
+    assert isinstance(res["tasks"], list)
+    assert "domains" in res["disk"]
+    assert "drives" in res["disk"]
 
 
 def test_http_compare(server):

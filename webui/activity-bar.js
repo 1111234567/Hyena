@@ -10,20 +10,23 @@ export function initActivityBar(options) {
   opts = { ...opts, ...options };
 }
 
-export function renderActivity(activity, runs) {
+export function renderActivity(activity, runs, monitor) {
   const box = $("activity-jobs");
   const idle = $("activity-idle");
   const jobs = (activity && activity.jobs) || [];
+  const monitorTasks = (monitor && monitor.tasks) || [];
   box.innerHTML = "";
   if (!jobs.length) {
     idle.hidden = false;
     idle.textContent = "当前空闲" + recentText(runs);
+    renderSummary(jobs, monitorTasks);
     return;
   }
   idle.hidden = true;
   for (const j of jobs) {
-    box.appendChild(buildRow(j));
+    box.appendChild(buildRow(j, monitorTasks));
   }
+  renderSummary(jobs, monitorTasks);
 }
 
 function recentText(runs) {
@@ -36,7 +39,7 @@ function fmt3(v) {
   return Number(v).toFixed(3);
 }
 
-function buildRow(j) {
+function buildRow(j, monitorTasks) {
   const row = document.createElement("div");
   row.className = "activity-row";
 
@@ -87,6 +90,13 @@ function buildRow(j) {
     const r = fmtRateHour(j.rate);
     if (r) parts.push(`${r} 片/时`);
   }
+  if (j.type === "encode" && monitorTasks.length) {
+    const io = monitorTasks.find((t) => t.type === "encode" && t.name === j.name);
+    if (io && (io.read_mb_s != null || io.write_mb_s != null)) {
+      const mb = (io.read_mb_s || 0) + (io.write_mb_s || 0);
+      parts.push(`${mb.toFixed(1)} MB/s`);
+    }
+  }
   if (j.workers) parts.push(`${j.workers} 并行`);
   const eta = fmtEta(j.eta_seconds);
   if (eta) parts.push(eta);
@@ -136,5 +146,42 @@ async function stopJob(j) {
     opts.onChanged();
   } catch (e) {
     toast(`停止失败：${e.message}`, "error");
+  }
+}
+
+function renderSummary(jobs, monitorTasks) {
+  const el = $("activity-summary");
+  if (!el) return;
+  const parts = [];
+  const enc = jobs.filter((j) => j.type === "encode");
+  if (enc.length) {
+    let sum = 0;
+    let has = false;
+    for (const j of enc) {
+      const io = monitorTasks.find((t) => t.type === "encode" && t.name === j.name);
+      if (io && io.read_mb_s != null) {
+        sum += io.read_mb_s + (io.write_mb_s || 0);
+        has = true;
+      }
+    }
+    if (has) parts.push(`编码合计 ${sum.toFixed(1)} MB/s`);
+  }
+  const trains = jobs.filter((j) => j.type === "train");
+  if (trains.length) {
+    let sum = 0;
+    let has = false;
+    for (const j of trains) {
+      if (j.metrics && j.metrics.tok_per_sec != null) {
+        sum += j.metrics.tok_per_sec;
+        has = true;
+      }
+    }
+    if (has) parts.push(`训练合计 ${fmtCount(Math.round(sum))} tok/s`);
+  }
+  if (parts.length) {
+    el.hidden = false;
+    el.textContent = parts.join(" · ");
+  } else {
+    el.hidden = true;
   }
 }

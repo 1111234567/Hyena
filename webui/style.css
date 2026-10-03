@@ -754,3 +754,27 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 .compare-table td { font-family: var(--mono); }
 
 .run-check { accent-color: #4cc2ff; margin-right: 2px; }
+
+
+/* ---------- 资源监视 ---------- */
+
+#topbar-res { cursor: pointer; }
+#topbar-res:hover { color: var(--text); }
+
+#activity-summary { margin-top: 2px; }
+
+.mon-section { margin-bottom: 16px; }
+.mon-section h4 { margin: 0 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; }
+
+.mem-bar {
+  height: 10px; border-radius: 5px; overflow: hidden; margin-bottom: 6px;
+  background: var(--panel-2);
+}
+.mem-bar i {
+  display: block; height: 100%; border-radius: 5px;
+  background: linear-gradient(90deg, #4cc2ff, #7b61ff);
+  transition: width 0.4s ease;
+}
+
+.core-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; }
+.core-cell { height: 16px; border-radius: 3px; display: block; }

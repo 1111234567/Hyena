@@ -393,6 +393,7 @@ def snapshot(*, ttl: float = 10.0) -> dict:
             "root_pid": root["pid"],
             "started_at": main.get("created") or root.get("created"),
             "workers": _descendant_count(procs, main["pid"]),
+            "pids": sorted(in_group),
             "external": external,
             "params": {k: v for k, v in info.items() if k not in ("type", "dir")},
         }

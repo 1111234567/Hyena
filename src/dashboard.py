@@ -25,6 +25,7 @@
     GET /api/tokenizers                → 词表列表（含指纹）
     GET /api/jobs                      → 作业聚合列表（含 alive 标记）
     GET /api/compare?runs=a,b,c        → 对比数据（序列 + 指标摘要 + 配置差异）
+    GET /api/monitor                   → 资源监视（CPU/内存/每任务 IO 速率/磁盘域）
 
 控制接口：
     POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
@@ -54,6 +55,7 @@ from urllib.parse import parse_qs, unquote
 from . import activity, console_data, jobs
 from .compare import build_comparison
 from .config import ConfigError, config_to_dict, derive
+from .monitor import MonitorSampler
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_DIR = PROJECT_ROOT / "webui"
@@ -353,6 +355,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     data_dir: Path = PROJECT_ROOT / "data"
     tokenizer_dir: Path = PROJECT_ROOT / "assets" / "tokenizer"
     console_dir: Path = PROJECT_ROOT / "console"
+    monitor: MonitorSampler | None = None    # 由 serve() 装配（跨请求保持差分状态）
     server_version = "ModelTrainingConsole/0.6"
 
     # ---- 工具 ----
@@ -459,6 +462,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._get_activity()
             if parts == ["api", "compare"]:
                 return self._get_compare(query or {})
+            if parts == ["api", "monitor"]:
+                return self._get_monitor()
             if parts == ["api", "runs"]:
                 return self._send_json(self._list_runs())
             if parts == ["api", "gpu"]:
@@ -693,6 +698,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             })
         return self._send_json(build_comparison(entries))
 
+    def _get_monitor(self) -> None:
+        """资源监视：CPU / 内存 / 每任务 IO 速率 / 磁盘域（请求驱动惰性采样）。"""
+        snap = self._snapshot()
+        tasks = [{"type": j.get("type"), "name": j.get("name"),
+                  "pids": j.get("pids") or []} for j in snap.get("jobs") or []]
+        source_paths = []
+        for s in console_data.load_sources(self.console_dir):
+            raw = s.get("path")
+            if raw:
+                source_paths.append(Path(raw))
+        return self._send_json(
+            self.monitor.sample(tasks, data_source_paths=source_paths))
+
     def _list_runs(self) -> list[dict]:
         snap = activity.snapshot()
         return list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {},
@@ -903,6 +921,7 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
         raise SystemExit(f"端口 {port} 已被占用（控制台可能已在运行）；如需另起请换 --port")
     DashboardHandler.runs_dir = Path(runs_dir)
     DashboardHandler.configs_dir = Path(configs_dir)
+    DashboardHandler.monitor = MonitorSampler(project_root=PROJECT_ROOT)
     httpd = ThreadingHTTPServer(("127.0.0.1", port), DashboardHandler)
     httpd.daemon_threads = True
     print(f"控制台: http://127.0.0.1:{port}  (runs: {runs_dir} / configs: {configs_dir})")
