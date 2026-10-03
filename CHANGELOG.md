@@ -2,6 +2,14 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.10.0 — 2026-10-03
+
+- **检查点**（`src/checkpoint.py` 新）：原子保存 / 加载（写 `.tmp` 后 `os.replace`）；负载自包含——模型与优化器状态、已完成步数、数据流位置、四源随机状态（python / numpy / torch CPU / torch CUDA）、生效配置快照、分词器指纹；加载校验 kind / version；`assert_matches` 一致性校验（配置或分词器不一致时列出全部差异字段并拒绝操作）。
+- **训练循环接线**（`src/train.py`）：三个保存时机——周期（`checkpoint.save_every > 0`）、收尾（正常完成 / 停止 / 异常均尽力保存，失败不影响退出）、恢复；新增 `--resume`（需 `--run-dir`；与 `--config` 互斥——意图从 run 目录的 intent.json 读取）；恢复后从已完成步数继续，metrics 追加 `resume` 事件；配置不一致立即报错（零兜底）。
+- **采样入口**（`src/sample.py` 新，薄入口）：`python -m src.sample --run-dir <目录> [--checkpoint <文件>] [--prompts ...] [--eval]`——从检查点采样写入 `samples/step_XXXXXX_manual.txt`（manual 后缀与自动样本区分，不覆盖）；`--eval` 计算验证集 bpb；metrics 仅追加带 `manual` 标记的事件；只读（不写检查点、不改训练记录）。
+- **`evaluate.sample_and_save`** 增加 `suffix` 参数（手动 / 自动样本命名区分；默认行为不变）。
+- **验收**：位级等价黄金测试（中断续跑与连续跑第 4~6 步 loss 逐位一致 + 最终检查点模型 / 优化器状态全等）；停止链路保存检查点（步数 = 实际完成）；周期保存到点；bpb 手算对照 3 例（均匀 / 偏置 / 多字节加权）；真实验收（smoke-d4）：85 步中断 → 检查点 → 续训跑完 1024 步（metrics 无缺口、loss 轨迹连续、最终 val bpb 0.0072）→ 手动采样 / 评估正常。测试 111 → 132 全绿。
+
 ## v0.9.1 — 2026-10-03
 
 - **编码全核支持（`--pin`）**（`src/tok_encode.py`）：worker 进程逐个绑定专属逻辑核（Windows）——修复系统把 worker 集中调度到 E 核的问题（实测 8 worker 全落 E 核、P 核闲置）；配合 `--workers` = 逻辑核数均匀铺满 P 核超线程与 E 核。实测（i5-14600KF / 20 worker）：20 核全忙、合计吞吐 9 → 21 MB/s（约 2.3×）。

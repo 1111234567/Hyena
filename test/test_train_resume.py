@@ -182,6 +182,20 @@ def test_resume_after_completion_rejected(tmp_path, monkeypatch):
         train_mod.main(["--run-dir", str(run_dir), "--device", "cpu", "--resume"])
 
 
+def test_periodic_checkpoints(tmp_path, monkeypatch):
+    """save_every>0：周期保存到点写检查点；收尾不重复保存同一步。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent_path = _write_intent(tmp_path, corpus, checkpoint={"save_every": 2})
+
+    run_dir = tmp_path / "runs" / "periodic"
+    train_mod.main(["--config", str(intent_path), "--run-dir", str(run_dir),
+                    "--device", "cpu"])
+
+    names = sorted(p.name for p in (run_dir / "checkpoints").glob("step_*.pt"))
+    assert names == ["step_000002.pt", "step_000004.pt", "step_000006.pt"]
+
+
 def test_resume_config_conflict(tmp_path):
     """--resume 与 --config 互斥；--resume 缺 --run-dir 报错（argparse 退出码 2）。"""
     with pytest.raises(SystemExit):

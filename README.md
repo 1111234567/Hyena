@@ -4,7 +4,7 @@
 
 ## 状态
 
-基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、测试与控制台；测试全绿（111 项），冒烟训练通过（产物见 `runs/`）。另已完成自实现 byte-level BPE 分词器与首个正式词表（`assets/tokenizer/bpe-32k/`，基于 SkyPile-150B 语料），以及批量编码工具（`src/tok_encode.py`，多进程，支持全核 `--pin`；可从控制台发起 / 停止 / 续编）。控制台为单屏工作台：活跃条（全部运行中作业与进度）/ 数据卡（词表与编码产物）/ 训练区（列表与详情）；发起与管理走抽屉（暗室仪表盘方案）。
+基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、检查点与续训、采样入口、测试与控制台；测试全绿（132 项），冒烟训练通过（产物见 `runs/`）。另已完成自实现 byte-level BPE 分词器与首个正式词表（`assets/tokenizer/bpe-32k/`，基于 SkyPile-150B 语料），以及批量编码工具（`src/tok_encode.py`，多进程，支持全核 `--pin`；可从控制台发起 / 停止 / 续编）。控制台为单屏工作台：活跃条（全部运行中作业与进度）/ 数据卡（词表与编码产物）/ 训练区（列表与详情）；发起与管理走抽屉（暗室仪表盘方案）。
 
 ## 结构
 
@@ -31,6 +31,12 @@
 
 # 训练（冒烟配置；产物写到 runs/）
 .venv\Scripts\python -m src.train --config configs/smoke-d4.json
+
+# 续训（从 run 目录最新检查点继续；意图从 run 目录的 intent.json 读取）
+.venv\Scripts\python -m src.train --run-dir runs\<name> --resume
+
+# 从检查点采样 / 评估（离线检视；缺省用最新检查点与配置内提示词）
+.venv\Scripts\python -m src.sample --run-dir runs\<name> [--checkpoint <文件>] [--prompts "..."] [--eval]
 
 # 训练 BPE 词表（例：SkyPile 分片、10M 字符；产物写到 assets/tokenizer/）
 .venv\Scripts\python -m src.tok_train --corpus <语料路径或目录> --vocab-size 32768 --max-chars 10000000 --out assets/tokenizer/bpe-32k
