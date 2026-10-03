@@ -21,7 +21,7 @@ from .checkpoint import (assert_matches, checkpoint_name, latest_checkpoint,
                          load_checkpoint, restore_rng, save_checkpoint)
 from .common import Timer, pick_compute_dtype, pick_device, seed_all
 from .config import Config, config_to_dict, load_config
-from .dataloader import TokenStream, take_eval_batches
+from .dataloader import BestFitPacker, TokenStream, take_eval_batches
 from .dataset import prepare_corpus
 from .evaluate import evaluate_bpb, sample_and_save
 from .experiment import RunLogger, plan_run_dir
@@ -61,8 +61,19 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     tokenizer = load_tokenizer(cfg.data.kind, tok_dir)
     cfg.model.vocab_size = tokenizer.vocab_size          # 装配期注入
     data = prepare_corpus(cfg.data, tokenizer, root)
-    train_stream = TokenStream(data["train_path"], cfg.model.sequence_len, device)
-    val_stream = TokenStream(data["val_path"], cfg.model.sequence_len, device)
+    if data["kind"] == "encoded":
+        corpus = data["corpus"]
+        train_stream = BestFitPacker(corpus, 0, data["val_start_doc"],
+                                     cfg.model.sequence_len, device)
+    else:
+        train_stream = TokenStream(data["train_path"], cfg.model.sequence_len, device)
+    if data["kind"] == "encoded":
+        val_stream = BestFitPacker(data["corpus"], data["val_start_doc"], data["total_docs"],
+                                   cfg.model.sequence_len, device)
+        run.log_line(f"语料 {data['corpus'].derived_dir.name} | 文档 {data['total_docs']:,} 篇 | "
+                     f"val 起点 #{data['val_start_doc']:,}")
+    else:
+        val_stream = TokenStream(data["val_path"], cfg.model.sequence_len, device)
     token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32, device=device)
 
     # ---- 模型与优化器 ----
