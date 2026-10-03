@@ -196,6 +196,36 @@ def test_start_encode_validation(tmp_path):
                      spawn=FakeSpawn(), project_root=tmp_path)
 
 
+def test_start_encode_full_params(tmp_path):
+    """全参数透传：pin / segment_chars / overwrite → 命令行与 job.json。"""
+    src = tmp_path / "corpus"
+    src.mkdir()
+    (src / "a.jsonl").write_text("{}\n", encoding="utf-8")
+    tok = tmp_path / "tok"
+    tok.mkdir()
+    (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    spawn = FakeSpawn()
+    out = start_encode(source=src, out_dir=tmp_path / "out", tokenizer_dir=tok,
+                       workers=20, pin=True, segment_chars=5000000, overwrite=True,
+                       spawn=spawn, project_root=tmp_path)
+    cmd = spawn.calls[0]["cmd"]
+    assert "--pin" in cmd
+    assert "--segment-chars" in cmd and "5000000" in cmd
+    assert "--overwrite" in cmd
+    info = json.loads((out / "job.json").read_text(encoding="utf-8"))
+    assert info["params"]["pin"] is True
+    assert info["params"]["segment_chars"] == 5000000
+    assert info["params"]["overwrite"] is True
+
+    with pytest.raises(ValueError):
+        start_encode(source=src, out_dir=tmp_path / "o2", tokenizer_dir=tok,
+                     segment_chars=0, spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_encode(source=src, out_dir=tmp_path / "o3", tokenizer_dir=tok,
+                     pin="yes", spawn=FakeSpawn(), project_root=tmp_path)
+
+
 def test_list_jobs_scan(tmp_path):
     run1 = tmp_path / "runs" / "run-1"
     run1.mkdir(parents=True)

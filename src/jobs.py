@@ -312,6 +312,8 @@ def _is_process_alive_windows(pid: int, started_at: float | None) -> bool:
 
 def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str | Path,
                  limit: int | None = None, workers: int = 8,
+                 pin: bool = False, segment_chars: int | None = None,
+                 overwrite: bool = False,
                  python: str | None = None, project_root: str | Path | None = None,
                  spawn=None) -> Path:
     """启动编码作业（游离进程）；返回产物目录。
@@ -319,6 +321,8 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
     - source：数据源（jsonl 目录或单文件）；out_dir：产物目录（不存在则创建，
       已存在则续编：tok_encode 自动跳过已完成分片）；
     - limit：只处理前 N 个文件（None = 全部）；workers：并行进程数；
+    - pin：逐核绑定（Windows；建议 workers = 逻辑核数）；segment_chars：缓存段级
+      清理的段长（缺省由 tok_encode 取默认值）；overwrite：覆盖已有分片；
     - 产物目录内写 job.json（pid / argv / 参数快照〔含目标分片数〕）与 launch.log。
     """
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
@@ -332,6 +336,14 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
             raise ValueError("limit 必须是 >= 1 的整数（或省略）")
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise ValueError("workers 必须是 >= 1 的整数")
+    if not isinstance(pin, bool):
+        raise ValueError("pin 必须是布尔值")
+    if not isinstance(overwrite, bool):
+        raise ValueError("overwrite 必须是布尔值")
+    if segment_chars is not None:
+        if (isinstance(segment_chars, bool) or not isinstance(segment_chars, int)
+                or segment_chars < 1):
+            raise ValueError("segment_chars 必须是 >= 1 的整数（或省略）")
 
     if source.is_dir():
         total = len(list(source.glob("*.jsonl")))
@@ -358,6 +370,12 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
     ]
     if limit is not None:
         cmd += ["--limit-files", str(limit)]
+    if pin:
+        cmd += ["--pin"]
+    if segment_chars is not None:
+        cmd += ["--segment-chars", str(segment_chars)]
+    if overwrite:
+        cmd += ["--overwrite"]
 
     proc = (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
     pid = getattr(proc, "pid", None)
@@ -373,6 +391,9 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
             "tokenizer": str(tokenizer_dir),
             "limit": limit,
             "workers": workers,
+            "pin": pin,
+            "segment_chars": segment_chars,
+            "overwrite": overwrite,
             "total": total,
         },
     }

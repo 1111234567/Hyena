@@ -630,6 +630,7 @@ select, input[type="number"], input[type="text"] {
   transition: border-color 0.15s ease;
 }
 
+input[type="checkbox"] { accent-color: #4cc2ff; }
 select:hover, input:hover { border-color: #303748; }
 select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76, 194, 255, 0.55); }
 

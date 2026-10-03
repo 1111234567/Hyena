@@ -732,7 +732,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(detail)
 
     def _post_encode(self, body: dict | None) -> None:
-        """发起编码作业：{source, tokenizer, limit?, workers?, out?}。"""
+        """发起编码作业：{source, tokenizer, limit?, workers?, out?, pin?,
+        segment_chars?, overwrite?}。"""
         if body is None:
             return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
         src_name = str(body.get("source") or "")
@@ -750,6 +751,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
         out_dir = console_data.resolve_new_child(self.data_dir / "derived", out_name)
         if out_dir is None:
             return self._send_json({"error": f"输出目录名非法：{out_name!r}"}, 400)
+        pin = body.get("pin", False)
+        overwrite = body.get("overwrite", False)
+        segment_chars = body.get("segment_chars")
+        if not isinstance(pin, bool) or not isinstance(overwrite, bool):
+            return self._send_json({"error": "pin / overwrite 必须是布尔值"}, 400)
+        if segment_chars is not None and (
+                isinstance(segment_chars, bool) or not isinstance(segment_chars, int)
+                or segment_chars < 100000):
+            return self._send_json(
+                {"error": "segment_chars 必须是 >= 100000 的整数（或省略）"}, 400)
         snap = activity.snapshot()
         if any(j["type"] == "encode" and j.get("name") == out_name
                for j in snap["jobs"]):
@@ -764,7 +775,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             out = jobs.start_encode(source=source["path"], out_dir=out_dir,
                                     tokenizer_dir=tok_dir, limit=body.get("limit"),
-                                    workers=body.get("workers", 8))
+                                    workers=body.get("workers", 8), pin=pin,
+                                    segment_chars=segment_chars, overwrite=overwrite)
         except ValueError as exc:
             return self._send_json({"error": str(exc)}, 400)
         return self._send_json({"out": out.name, "dir": str(out)}, 201)

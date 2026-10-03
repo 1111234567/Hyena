@@ -422,6 +422,21 @@ def test_http_encode_start_and_stop(server, monkeypatch, tmp_path):
     assert res["out"].startswith("demo-")
     assert calls[-1]["limit"] is None
 
+    # 全参数透传（pin / segment_chars / overwrite）
+    res2 = json.loads(_request("POST", base + "/api/encode",
+                               {"source": "demo", "tokenizer": "tiny", "pin": True,
+                                "segment_chars": 2000000, "overwrite": True}).read())
+    assert res2["out"].startswith("demo-")
+    assert calls[-1]["pin"] is True
+    assert calls[-1]["segment_chars"] == 2000000
+    assert calls[-1]["overwrite"] is True
+
+    # segment_chars 低于下限 → 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/encode",
+                 {"source": "demo", "tokenizer": "tiny", "segment_chars": 100})
+    assert err.value.code == 400
+
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("POST", base + "/api/encode", {"source": "nope", "tokenizer": "tiny"})
     assert err.value.code == 404

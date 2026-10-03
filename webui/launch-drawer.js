@@ -197,8 +197,15 @@ export function openEncodeDrawer() {
           <label>词表 <select id="e-tokenizer"></select></label>
         </div>
         <div class="row">
-          <label>范围 <input id="e-limit" type="number" min="1" placeholder="全部分片" style="width:130px"></label>
-          <label>并行 <input id="e-workers" type="number" min="1" value="8" style="width:80px"></label>
+          <label>范围 <input id="e-limit" type="number" min="1" placeholder="全部分片" style="width:120px"></label>
+          <label>并行 <input id="e-workers" type="number" min="1" value="8" style="width:70px"></label>
+          <label>段长 <input id="e-seg" type="number" min="100000" placeholder="默认 2500 万" style="width:130px"></label>
+        </div>
+        <div class="row">
+          <label class="chk"><input id="e-pin" type="checkbox"> 逐核绑定（--pin，建议并行数 = 逻辑核数 20）</label>
+        </div>
+        <div class="row">
+          <label class="chk"><input id="e-overwrite" type="checkbox"> 覆盖已有分片（--overwrite，已存在分片将重算）</label>
         </div>
         <div class="row">
           <label>输出名 <input id="e-out" type="text" placeholder="默认：源名-词表指纹" style="width:320px"></label>
@@ -241,6 +248,10 @@ async function fillEncodeBody(body) {
     if (limit) payload.limit = Number(limit);
     const workers = body.querySelector("#e-workers").value.trim();
     if (workers) payload.workers = Number(workers);
+    if (body.querySelector("#e-pin").checked) payload.pin = true;
+    const seg = body.querySelector("#e-seg").value.trim();
+    if (seg) payload.segment_chars = Number(seg);
+    if (body.querySelector("#e-overwrite").checked) payload.overwrite = true;
     const out = body.querySelector("#e-out").value.trim();
     if (out) payload.out = out;
     if (!payload.source || !payload.tokenizer) {
