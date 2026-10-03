@@ -2,6 +2,13 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.11.0 — 2026-10-03
+
+- **对比视图**（console-design §6 / §13.4）：`GET /api/compare?runs=a,b,c`（序列 loss / bpb + 指标摘要 + 配置差异）——新增模块 `src/compare.py`（纯函数：序列提取 / 摘要 / 嵌套配置展平 diff）；前端训练列表勾选（≥2 出现「对比 →」）+ 对比模式（多序列叠加曲线与图例、指标表、配置差异表）+ hash 深链 `#/compare/`；`chart.js` 扩展多序列模式（保留单序列 API）。
+- **编码全参数**（§13.5 批 1）：`jobs.start_encode` / `POST /api/encode` / 编码表单扩展——`--pin`（逐核绑定）、`--segment-chars`（段长）、`--overwrite`（覆盖）+ 现有 limit / workers / out；job.json 参数快照同步。
+- **资源监视器**（§13.3）：新增模块 `src/monitor.py`（Win32 ctypes 采样：CPU 每核利用率〔NtQuerySystemInformation〕/ 内存〔GlobalMemoryStatusEx〕/ 每任务 IO 速率〔GetProcessIoCounters × 进程集合差分〕/ 磁盘四域大小与余量）；`GET /api/monitor` 请求驱动惰性采样（无客户端零采样；采样状态加锁——多线程请求竞态修复）；前端 `monitor.js`——顶栏资源区（CPU / 内存，2 秒独立轮询）+ 详细抽屉（每核热条 / 每作业 IO / 磁盘域）；活跃条编码行显示 MB/s + 汇总行（编码合计 MB/s / 训练合计 tok/s；单位不混合）。
+- **验证**：148 测试全绿；浏览器端到端（对比双 run 曲线 / 表 / diff、bpb 切换；编码全参数发起（launch.log 与 job.json 全参数核对）；资源区 / 抽屉 / 每核热条；多任务并行（训练+编码）逐行速度与分类合计；停止链路（编码树杀 / 训练优雅停 + 收尾检查点））。
+
 ## v0.10.0 — 2026-10-03
 
 - **检查点**（`src/checkpoint.py` 新）：原子保存 / 加载（写 `.tmp` 后 `os.replace`）；负载自包含——模型与优化器状态、已完成步数、数据流位置、四源随机状态（python / numpy / torch CPU / torch CUDA）、生效配置快照、分词器指纹；加载校验 kind / version；`assert_matches` 一致性校验（配置或分词器不一致时列出全部差异字段并拒绝操作）。

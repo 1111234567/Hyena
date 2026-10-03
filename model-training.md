@@ -64,6 +64,8 @@ python -m src.train --config configs/<配置名>.json
 | `src/train.py` | 训练循环与命令行入口（停止协议、终态事件） | `python -m src.train` |
 | `src/sample.py` | 从检查点采样 / 评估（薄入口） | `python -m src.sample` |
 | `src/activity.py` | 作业活性：进程快照 + 命令行解析 + 三源合并（进度 / 速率 / 预计完成） | `snapshot()` |
+| `src/compare.py` | 对比数据组装（序列 / 摘要 / 配置差异；纯函数） | `build_comparison()` |
+| `src/monitor.py` | 资源监视采样（CPU / 内存 / 进程 IO / 磁盘；Win32 ctypes） | `MonitorSampler.sample()` |
 | `src/dashboard.py` | 控制台后端：单屏工作台（活跃条 / 数据 / 训练 + 控制 + 配置库） | `python -m src.dashboard` |
 | `src/console_data.py` | 控制台数据域：数据源登记 / 编码产物 / 词表 / 磁盘 / 阶段推导 | `scan_derived()` / `stages_overview()` |
 | `src/jobs.py` | 作业控制：游离启动 / 停止 / 强杀（进程树）；训练 + 编码 | `start_training()` / `start_encode()` |
@@ -122,6 +124,8 @@ python -m src.train --config configs/<配置名>.json
 | `test/test_activity.py` | 命令行解析、进程分组、进度取证、快照合并 |
 | `test/test_dashboard.py` | 状态分类、数据读取、路径安全、HTTP 冒烟（读取 + 控制 + 数据域 + activity） |
 | `test/test_console_data.py` | 数据源登记、产物扫描与状态、词表指纹一致性、磁盘、路径安全、阶段推导 |
+| `test/test_compare.py` | 对比组装（序列 / 摘要 / 配置差异——纯函数） |
+| `test/test_monitor.py` | 资源采样（CPU / IO 差分、磁盘域与缓存、并发安全） |
 | `test/test_evaluate.py` | bpb 与手算对照 |
 | `test/test_bpe.py` | BPE 训练 / 编解码往返（fuzz）/ 存储 / 字节表 / 分块无损 |
 | `test/test_tok_encode.py` | 批量编码（BOS 拼接语义 / 跳过逻辑 / 端到端小语料） |
@@ -129,8 +133,8 @@ python -m src.train --config configs/<配置名>.json
 ## 现状
 
 - **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；BPE 分词器与首个正式词表已完成（`assets/tokenizer/bpe-32k/`：SkyPile-150B 10M 字符 / 32768 词表 / 32511 merges / 训练 685s / held-out 压缩率 4.67 字节/token）；训练控制台已上线（监控 → 读写控制）；检查点 / 续训（`--resume`）与采样入口（`src/sample.py`）已落地（含 bpb 对照测试——期 3 完成）。
-- **验证**：pytest 全绿（132 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）；控制台端到端实测通过（新建 / 启动 / 停止 / 强杀 / 重跑 / 删除 / 双实例防呆；控制台 v0.7.0 实测：发起编码 / 停止（进程树清除）/ 续编（跳过已完成）/ 删除 / 数据源登记）；编码提速对拍通过（114 样本逐位一致）与压测通过（8 分片 × 85MB / 8 worker：10.08 MB/s）；段级清理改造对拍通过（15.8MB 语料新旧逐位一致，含短段长多次清理场景）；续训验收通过（位级等价：中断续跑与连续跑 loss 逐位一致 + 检查点全等；真实链路：85 步中断 → 续训跑完 1024 步、metrics 无缺口）。
-- **控制台（v0.8.0，单屏工作台）**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——顶栏（阶段指示 + 磁盘 + GPU）+ 活跃条（全部运行中作业：进度 / 速率 / 预计完成 / 停止；进程事实层，与发起方式无关）+ 数据卡（词表与产物状态、进行中进度、发起编码、数据源管理）+ 训练区（列表与过滤；详情：4 曲线 / 采样 / 日志 / 配置 / 数据来源）；发起与管理走抽屉；hash 深链 `#/run/<name>`。对比视图属期 2。视觉（v0.9.0 已实施）：暗室仪表盘风格——背景光斑 / 玻璃卡片 / KPI 大字 / 渐变进度 / 图表渐变与发光（见 `console-design.md` §12）。
+- **验证**：pytest 全绿（148 项）；冒烟训练通过（全量 1024 步：loss 5.55 → 0.005、val bpb → 0.007、约 18 万 tok/s；产物见 `runs/smoke-d4-*`）；控制台端到端实测通过（新建 / 启动 / 停止 / 强杀 / 重跑 / 删除 / 双实例防呆；控制台 v0.7.0 实测：发起编码 / 停止（进程树清除）/ 续编（跳过已完成）/ 删除 / 数据源登记）；编码提速对拍通过（114 样本逐位一致）与压测通过（8 分片 × 85MB / 8 worker：10.08 MB/s）；段级清理改造对拍通过（15.8MB 语料新旧逐位一致，含短段长多次清理场景）；续训验收通过（位级等价：中断续跑与连续跑 loss 逐位一致 + 检查点全等；真实链路：85 步中断 → 续训跑完 1024 步、metrics 无缺口）；控制台 §13 批 1 验收通过（对比视图 / 编码全参数 / 资源监视器——浏览器端到端 + 多任务并行实测）。
+- **控制台（v0.11.0，单屏工作台）**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——顶栏（阶段指示 + 磁盘 + 资源区〔CPU / 内存，点击展开资源监视抽屉〕+ GPU）+ 活跃条（全部运行中作业：进度 / 速率 / 预计完成 / 停止；编码行含实时 IO 速率；汇总行分类合计；进程事实层，与发起方式无关）+ 数据卡（词表与产物状态、进行中进度、发起编码、数据源管理）+ 训练区（列表与过滤；详情：4 曲线 / 采样 / 日志 / 配置 / 数据来源）；发起与管理走抽屉；对比模式（列表勾选 ≥2 → 叠加曲线 / 指标表 / 配置差异，`#/compare/` 深链）；hash 深链 `#/run/<name>`。视觉（v0.9.0 已实施）：暗室仪表盘风格——背景光斑 / 玻璃卡片 / KPI 大字 / 渐变进度 / 图表渐变与发光（见 `console-design.md` §12）。
 - **批量编码**：`python -m src.tok_encode`——jsonl → uint16 npy（多进程文件级并行；每文档 [BOS] + tokens 拼接；已存在时跳过）。输出采用「占位 header + 段级追加写 + 回填」，编码缓存按段清理（`--segment-chars`，默认 2500 万字符）——内存与文件大小解耦。可从控制台发起 / 停止 / 续编（作业记录与参数快照存产物目录 job.json）。`--pin` 将 worker 逐个绑定专属逻辑核（Windows；避免被系统集中调度到 E 核，建议 `--workers` = 逻辑核数）。实测（8 分片 × 85MB / 8 worker）：总吞吐 10.08 MB/s；大文件（1.2GB 级）单 worker 约 0.68 MB/s（8 worker 并行同步推进，首分片约 31 分钟）；全核（20 worker / `--pin`）：合计 21 MB/s（2026-10-03）。
 - **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
 - **命令**：见 `README.md`。
