@@ -43,6 +43,7 @@
             <button class="tab" data-filter="running">运行中</button>
             <button class="tab" data-filter="finished">已结束</button>
           </div>
+          <button id="btn-compare" class="btn small" hidden>对比 →</button>
           <button id="btn-new-run" class="btn small primary">＋ 新建训练</button>
         </div>
         <ul id="runs-list"></ul>
@@ -92,6 +93,25 @@
         <section id="lower2">
           <details open><summary>config.json（生效配置）</summary><pre id="config-json" class="mono"></pre></details>
           <details><summary>env.json（环境）</summary><pre id="env-json" class="mono"></pre></details>
+        </section>
+      </section>
+
+      <section id="mode-compare" hidden>
+        <div id="compare-head">
+          <button id="compare-back" class="btn small">← 返回</button>
+          <div class="grow"><h2 id="compare-title">对比</h2></div>
+          <div class="tabs" id="compare-metric">
+            <button class="tab active" data-metric="loss">loss</button>
+            <button class="tab" data-metric="bpb">bpb</button>
+          </div>
+        </div>
+        <section id="compare-chart-card" class="chart-card">
+          <h3 id="compare-chart-title">训练 loss</h3>
+          <canvas id="compare-chart"></canvas>
+        </section>
+        <section id="compare-tables">
+          <div class="panel"><h3>指标表</h3><div id="compare-table"></div></div>
+          <div class="panel"><h3>配置差异（仅不同字段）</h3><div id="compare-diff"></div></div>
         </section>
       </section>
     </main>

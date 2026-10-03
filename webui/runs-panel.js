@@ -6,10 +6,11 @@ const STATUS_TEXT = {
   error: "出错", ended: "已结束", empty: "空",
 };
 
-let opts = { onOpen: () => {} };
+let opts = { onOpen: () => {}, onCompare: () => {} };
 let filter = "all";
 let lastRuns = [];
 let lastName = null;
+const checked = new Set();
 
 export function initRunsPanel(options) {
   opts = { ...opts, ...options };
@@ -23,11 +24,19 @@ export function initRunsPanel(options) {
     }
     renderRunsPanel(lastRuns, lastName);
   });
+  const cmp = $("btn-compare");
+  if (cmp) {
+    cmp.addEventListener("click", () => {
+      const names = lastRuns.filter((r) => checked.has(r.name)).map((r) => r.name);
+      if (names.length >= 2) opts.onCompare(names);
+    });
+  }
 }
 
 export function renderRunsPanel(runs, currentName) {
   lastRuns = runs;
   lastName = currentName;
+  updateCompareBtn();
   const list = $("runs-list");
   list.innerHTML = "";
   const shown = runs.filter(applyFilter);
@@ -57,11 +66,22 @@ function buildRow(r, active) {
 
   const title = document.createElement("div");
   title.className = "run-title";
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.className = "run-check";
+  cb.title = "勾选以对比（≥2 个）";
+  cb.checked = checked.has(r.name);
+  cb.addEventListener("click", (e) => e.stopPropagation());
+  cb.addEventListener("change", () => {
+    if (cb.checked) checked.add(r.name);
+    else checked.delete(r.name);
+    updateCompareBtn();
+  });
   const dot = document.createElement("span");
   dot.className = `dot ${r.status}`;
   const nm = document.createElement("span");
   nm.textContent = r.name;
-  title.append(dot, nm);
+  title.append(cb, dot, nm);
 
   const sub = document.createElement("div");
   sub.className = "run-sub";
@@ -106,4 +126,9 @@ function runSubText(r) {
   }
   parts.push(timeAgo(r.mtime));
   return parts.join(" · ");
+}
+
+function updateCompareBtn() {
+  const btn = $("btn-compare");
+  if (btn) btn.hidden = checked.size < 2;
 }

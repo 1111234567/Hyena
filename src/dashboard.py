@@ -24,6 +24,7 @@
     GET /api/derived/<name>            → 产物详情（分片清单 + 潜在引用）
     GET /api/tokenizers                → 词表列表（含指纹）
     GET /api/jobs                      → 作业聚合列表（含 alive 标记）
+    GET /api/compare?runs=a,b,c        → 对比数据（序列 + 指标摘要 + 配置差异）
 
 控制接口：
     POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
@@ -34,7 +35,7 @@
     DELETE /api/run/<name>             → 删除 run（运行中拒绝）
     POST /api/sources                  → 登记数据源（{name, path}）
     DELETE /api/sources/<name>         → 移除登记（不碰文件）
-    POST /api/encode                   → 发起编码作业（{source, tokenizer, limit?, workers?, out?}）
+    POST /api/encode                   → 发起编码作业（{source, tokenizer, limit?, workers?, out?, pin?, segment_chars?, overwrite?}）
     POST /api/derived/<name>/stop      → 停止编码作业（强杀，pid 校验）
     DELETE /api/derived/<name>         → 删除编码产物（运行中拒绝）
 """
@@ -48,9 +49,10 @@ import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from . import activity, console_data, jobs
+from .compare import build_comparison
 from .config import ConfigError, config_to_dict, derive
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -397,9 +399,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # ---- HTTP 方法 ----
 
     def do_GET(self) -> None:  # noqa: N802（BaseHTTPRequestHandler 约定命名）
-        path = unquote(self.path.split("?", 1)[0])
+        raw = self.path.split("?", 1)
+        path = unquote(raw[0])
+        query = parse_qs(raw[1]) if len(raw) > 1 else {}
         try:
-            self._route("GET", path, None, False)
+            self._route("GET", path, None, False, query=query)
         except Exception as exc:  # 服务端兜底：不让异常打断连接
             self._send_json({"error": str(exc)}, 500)
 
@@ -429,11 +433,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # ---- 路由 ----
 
     def _route(self, method: str, path: str, body: dict | None,
-               body_present: bool) -> None:
+               body_present: bool, query: dict | None = None) -> None:
         if method == "GET" and path == "/":
             return self._send_file(WEBUI_DIR / "index.html")
         if path.startswith("/api/"):
-            return self._route_api(method, path, body, body_present)
+            return self._route_api(method, path, body, body_present, query=query or {})
         if method == "GET":
             return self._serve_static(path)
         self._send_json({"error": "not found"}, 404)
@@ -448,11 +452,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_file(target)
 
     def _route_api(self, method: str, path: str, body: dict | None,
-                   body_present: bool) -> None:
+                   body_present: bool, *, query: dict | None = None) -> None:
         parts = [p for p in path.split("/") if p]        # ["api", ...]
         if method == "GET":
             if parts == ["api", "activity"]:
                 return self._get_activity()
+            if parts == ["api", "compare"]:
+                return self._get_compare(query or {})
             if parts == ["api", "runs"]:
                 return self._send_json(self._list_runs())
             if parts == ["api", "gpu"]:
@@ -655,6 +661,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _snapshot(self) -> dict:
         """进程事实层快照（活跃作业；进程扫描 10 秒节流）。"""
         return activity.snapshot()
+
+    def _get_compare(self, query: dict) -> None:
+        """对比数据（console-design §6）：?runs=a,b,c。"""
+        raw = (query.get("runs") or [""])[0]
+        names: list[str] = []
+        for name in raw.split(","):
+            name = name.strip()
+            if name and name not in names:
+                names.append(name)
+        if not names:
+            return self._send_json({"error": "缺少 runs 参数（?runs=a,b,c）"}, 400)
+        entries = []
+        for name in names:
+            run_dir = resolve_run_dir(self.runs_dir, name)
+            if run_dir is None:
+                return self._send_json({"error": f"no such run: {name}"}, 404)
+            stdout_head = ""
+            log_path = run_dir / "stdout.log"
+            if log_path.is_file():
+                try:
+                    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        stdout_head = fh.read(8192)
+                except OSError:
+                    stdout_head = ""
+            entries.append({
+                "name": name,
+                "metrics": read_metrics(run_dir),
+                "config": _read_json(run_dir / "config.json"),
+                "stdout_head": stdout_head,
+            })
+        return self._send_json(build_comparison(entries))
 
     def _list_runs(self) -> list[dict]:
         snap = activity.snapshot()

@@ -7,6 +7,7 @@ import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
 import { initRunDetail, openRunDetail, refreshRunDetail, clearDetail } from "./run-detail.js";
 import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
          openDerivedDetail, openTokenizerDetail } from "./launch-drawer.js";
+import { initCompareView, openCompare } from "./compare-view.js";
 
 const state = {
   activity: null,
@@ -26,6 +27,7 @@ function showList() {
   state.current = null;
   $("mode-list").hidden = false;
   $("mode-detail").hidden = true;
+  $("mode-compare").hidden = true;
   clearDetail();
   renderRunsPanel(state.runs, null);
 }
@@ -35,17 +37,36 @@ function showDetail(name) {
   state.current = name;
   $("mode-list").hidden = true;
   $("mode-detail").hidden = false;
+  $("mode-compare").hidden = true;
   renderRunsPanel(state.runs, name);
   openRunDetail(name, state.runs);
+}
+
+function showCompare(names) {
+  if (names.length < 2) return showList();
+  state.mode = "compare";
+  state.current = null;
+  $("mode-list").hidden = true;
+  $("mode-detail").hidden = true;
+  $("mode-compare").hidden = false;
+  clearDetail();
+  renderRunsPanel(state.runs, null);
+  openCompare(names);
 }
 
 function routeFromHash() {
   const m = location.hash.match(/^#\/run\/(.+)$/);
   if (m) {
     showDetail(decodeURIComponent(m[1]));
-  } else {
-    showList();
+    return;
   }
+  const c = location.hash.match(/^#\/compare\/(.+)$/);
+  if (c) {
+    const names = c[1].split(",").map(decodeURIComponent).filter(Boolean);
+    showCompare(names);
+    return;
+  }
+  showList();
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +177,13 @@ initActivityBar({
 
 initRunsPanel({
   onOpen: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
+  onCompare: (names) => {
+    location.hash = `#/compare/${names.map(encodeURIComponent).join(",")}`;
+  },
+});
+
+initCompareView({
+  onClose: () => showList(),
 });
 
 initRunDetail({

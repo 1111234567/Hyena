@@ -402,6 +402,29 @@ def test_http_sources_crud(server, tmp_path):
     assert err.value.code == 404
 
 
+def test_http_compare(server):
+    base = server["base"]
+    runs_dir = server["runs_dir"]
+    _make_run(runs_dir, "b-run", exit_reason="done")
+    (runs_dir / "a-run" / "stdout.log").write_text(
+        "[00:00:00] 配置 x | 设备 cpu\n[00:00:00] 模型参数 1,234,567（推导基准 1）\n",
+        encoding="utf-8")
+
+    res = json.loads(_request("GET", base + "/api/compare?runs=a-run,b-run").read())
+    assert [r["name"] for r in res["runs"]] == ["a-run", "b-run"]
+    assert res["runs"][0]["summary"]["params"] == 1234567
+    assert [s["name"] for s in res["series"]["loss"]] == ["a-run", "b-run"]
+    assert res["series"]["loss"][0]["points"]
+    assert isinstance(res["diff"], list)
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/compare?runs=a-run,nope")
+    assert err.value.code == 404
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/compare")
+    assert err.value.code == 400
+
+
 def test_http_encode_start_and_stop(server, monkeypatch, tmp_path):
     base = server["base"]
     calls = []

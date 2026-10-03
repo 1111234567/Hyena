@@ -731,3 +731,26 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
   #charts, #lower { grid-template-columns: 1fr; }
   .a-bar { width: 120px; }
 }
+
+
+/* ---------- 对比视图 ---------- */
+
+#compare-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+#compare-head .grow { flex: 1; min-width: 0; }
+#compare-head h2 { margin: 0; font-size: 16px; }
+
+#compare-chart-card { margin-bottom: 12px; }
+#mode-compare #compare-chart { width: 100%; height: 380px; display: block; }
+
+#compare-tables { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+#compare-tables .panel { overflow-x: auto; }
+
+.compare-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.compare-table th, .compare-table td {
+  text-align: left; padding: 5px 8px;
+  border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.compare-table th { color: var(--muted); font-weight: 500; }
+.compare-table td { font-family: var(--mono); }
+
+.run-check { accent-color: #4cc2ff; margin-right: 2px; }
