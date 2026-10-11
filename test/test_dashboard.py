@@ -574,12 +574,18 @@ def test_http_checkpoints_resume_sample(server, monkeypatch):
         _request("DELETE", base + "/api/run/ck-run/checkpoints/evil.exe")
     assert err.value.code == 400
 
-    # 已跑满（num_steps=4，最新检查点 step=4）→ 409
-    (d / "config.json").write_text(
-        json.dumps({"name": "ck-run", "train": {"num_steps": 4}}), encoding="utf-8")
+    # 已跑满（intent num_steps=4，最新检查点 step=4）→ 409
+    intent = _valid_intent("ck-run")
+    (d / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("POST", base + "/api/run/ck-run/resume")
     assert err.value.code == 409
+
+    # 计划延长（intent total 512 → 1024，num_steps 4 → 8）→ 放行
+    intent["train"]["total_tokens"] = 1024
+    (d / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
+    res4 = json.loads(_request("POST", base + "/api/run/ck-run/resume").read())
+    assert res4["ok"] and calls[-1][0] == "resume"
 
 
 def test_http_resume_while_running_conflict(server, monkeypatch):

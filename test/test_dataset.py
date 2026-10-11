@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from src.config import DataConfig
-from src.dataset import EncodedCorpus, prepare_corpus
+from src.dataset import prepare_corpus
 from src.tokenizer import ByteTokenizer
 
 BOS = 256  # ByteTokenizer 的 BOS
@@ -42,7 +42,7 @@ def test_encoded_prepare_and_val_cut(tmp_path):
     assert data["kind"] == "encoded"
     assert data["total_docs"] == 30
     assert data["total_tokens"] == 180
-    assert data["val_start_doc"] == 21          # 尾部 9 篇（30-9）
+    assert data["val_start"] == (2, 6)          # 尾部 9 篇（全局文档序 21 的起点）
     assert data["val_tokens"] == 54
     assert data["train_tokens"] == 126
     # 索引缓存与 BOS 数组就位
@@ -60,24 +60,22 @@ def test_encoded_val_cut_uneven(tmp_path):
     root = _write_encoded_dir(tmp_path, "toy-byte-v1", [[2, 5, 1, 3]])
     tok = ByteTokenizer()
     data = prepare_corpus(_cfg(root, 0.4), tok, tmp_path)
-    assert data["val_start_doc"] == 2
+    assert data["val_start"] == (0, 9)
     assert data["val_tokens"] == 6
     assert data["train_tokens"] == 9
 
 
-def test_encoded_locate_and_read(tmp_path):
-    """EncodedCorpus 的跨文件定位与文档读取。"""
+def test_encoded_val_start_across_files(tmp_path):
+    """val 切点的跨文件定位：切点落在文档起点（文件序 + 文件内偏移）。"""
     root = _write_encoded_dir(tmp_path, "toy-byte-v1", [[5] * 10, [5] * 10, [5] * 10])
     tok = ByteTokenizer()
     data = prepare_corpus(_cfg(root), tok, tmp_path)
-    corpus: EncodedCorpus = data["corpus"]
-    assert corpus.locate(0) == (0, 0)
-    assert corpus.locate(9) == (0, 9)
-    assert corpus.locate(10) == (1, 0)
-    assert corpus.locate(29) == (2, 9)
-    doc = corpus.read_doc(1, 0)
-    assert doc[0] == BOS and len(doc) == 6
-    assert corpus.doc_len(2, 9) == 6
+    assert data["val_start"] == (2, 6)      # 全局文档序 21 → 文件 2 的第 1 篇（偏移 6）
+    assert len(data["files"]) == 3
+    assert data["total_docs"] == 30
+    # 索引材料就位（每文件 BOS 位置表）
+    idx = root / "doc_index"
+    assert (idx / "f2.bos.npy").is_file()
 
 
 def test_encoded_fingerprint_mismatch(tmp_path):
@@ -118,5 +116,5 @@ def test_encoded_index_reused(tmp_path):
     tok = ByteTokenizer()
     a = prepare_corpus(_cfg(root), tok, tmp_path)
     b = prepare_corpus(_cfg(root), tok, tmp_path)
-    assert a["val_start_doc"] == b["val_start_doc"]
+    assert a["val_start"] == b["val_start"]
     assert a["total_tokens"] == b["total_tokens"]

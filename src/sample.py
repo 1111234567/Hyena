@@ -103,7 +103,11 @@ def main(argv=None) -> None:
 
     if args.eval:
         data = prepare_corpus(cfg.data, tokenizer, PROJECT_ROOT)
-        val_stream = TokenStream(data["val_path"], cfg.model.sequence_len, device)
+        if data["kind"] == "encoded":
+            val_stream = TokenStream(data["files"], cfg.model.sequence_len, device,
+                                     start=data["val_start"])
+        else:
+            val_stream = TokenStream([data["val_path"]], cfg.model.sequence_len, device)
         batches = take_eval_batches(val_stream, cfg.eval.eval_batches,
                                     cfg.train.micro_batch_size)
         token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32,

@@ -38,10 +38,15 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
     return torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
 
 
-def lr_multiplier(step: int, cfg: TrainConfig) -> float:
-    """第 step 步（0 起）的学习率倍率（乘在每组 base_lr 上）。"""
+def lr_multiplier(step: int, cfg: TrainConfig, start_frac: float = 0.0) -> float:
+    """第 step 步（0 起）的学习率倍率（乘在每组 base_lr 上）。
+
+    start_frac：warmup 的起始倍率（默认 0——从零预热；训练延长的接管段传入
+    旧段终点倍率，使新旧段落衔接连续）。
+    """
     if step < cfg.warmup_steps:
-        return (step + 1) / max(cfg.warmup_steps, 1)
+        t = (step + 1) / max(cfg.warmup_steps, 1)
+        return start_frac + (1.0 - start_frac) * t
 
     warmdown_steps = int(round(cfg.num_steps * cfg.warmdown_ratio))
     warmdown_start = cfg.num_steps - warmdown_steps

@@ -13,6 +13,7 @@ import argparse
 import json
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -21,7 +22,7 @@ from .checkpoint import (assert_matches, checkpoint_name, latest_checkpoint,
                          load_checkpoint, restore_rng, save_checkpoint)
 from .common import Timer, pick_compute_dtype, pick_device, seed_all, supports_fp8
 from .config import Config, config_to_dict, load_config
-from .dataloader import BestFitPacker, TokenStream, take_eval_batches
+from .dataloader import TokenStream, take_eval_batches
 from .dataset import prepare_corpus
 from .evaluate import evaluate_bpb, sample_and_save
 from .experiment import RunLogger, plan_run_dir
@@ -62,18 +63,17 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     cfg.model.vocab_size = tokenizer.vocab_size          # 装配期注入
     data = prepare_corpus(cfg.data, tokenizer, root)
     if data["kind"] == "encoded":
-        corpus = data["corpus"]
-        train_stream = BestFitPacker(corpus, 0, data["val_start_doc"],
-                                     cfg.model.sequence_len, device)
+        files = data["files"]
+        train_stream = TokenStream(files, cfg.model.sequence_len, device,
+                                   stop=data["val_start"])
+        val_stream = TokenStream(files, cfg.model.sequence_len, device,
+                                 start=data["val_start"])
+        run.log_line(f"语料 {data['derived_dir'].name} | 文件 {len(files)} 个 | "
+                     f"文档 {data['total_docs']:,} 篇 | "
+                     f"val 起点 {data['val_start'][0]}:{data['val_start'][1]}")
     else:
-        train_stream = TokenStream(data["train_path"], cfg.model.sequence_len, device)
-    if data["kind"] == "encoded":
-        val_stream = BestFitPacker(data["corpus"], data["val_start_doc"], data["total_docs"],
-                                   cfg.model.sequence_len, device)
-        run.log_line(f"语料 {data['corpus'].derived_dir.name} | 文档 {data['total_docs']:,} 篇 | "
-                     f"val 起点 #{data['val_start_doc']:,}")
-    else:
-        val_stream = TokenStream(data["val_path"], cfg.model.sequence_len, device)
+        train_stream = TokenStream([data["train_path"]], cfg.model.sequence_len, device)
+        val_stream = TokenStream([data["val_path"]], cfg.model.sequence_len, device)
     token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32, device=device)
 
     # ---- 模型与优化器 ----
@@ -93,23 +93,37 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     # ---- 续训：从检查点恢复全部状态 ----
     start_step = 0
+    plan_diffs: list[str] = []
     if resume:
         ckpt_path = latest_checkpoint(run.run_dir)
         if ckpt_path is None:
             raise FileNotFoundError(
                 f"续训需要检查点，但 {run.run_dir / 'checkpoints'} 下没有 step_*.pt")
         payload = load_checkpoint(ckpt_path, device=device)
-        assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
+        plan_diffs = assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
         start_step = int(payload["step"])
         if start_step >= total_steps:
             raise ValueError(
                 f"检查点已完成 {start_step} 步，达到目标 {total_steps} 步，无需续训")
         model.load_state_dict(payload["model"])
         optimizer.load_state_dict(payload["optimizer"])
-        train_stream.load_state(payload["data_state"])
+        # ---- 数据位置续点 ----
+        old_state = payload.get("data_state") or {}
+        if old_state.get("kind") == "stream-position":
+            train_stream.load_state(old_state)          # 同代：精确恢复（含语料前缀校验）
+        else:
+            # 旧代位置记录（文档水位线）已废弃：按「已训 token 数」恒等式续点——
+            # 每步推进 = 行数 × 行长（行 = sequence_len + 1 个连续 token）。
+            pos = start_step * cfg.train.rows_per_batch * (cfg.model.sequence_len + 1)
+            train_stream.seek(pos)
+            run.log_line(f"旧代数据位置记录已废弃：按已训 {start_step} 步续点（流位置 {pos:,}）")
         restore_rng(payload["rng"])
         run.log_line(f"从检查点恢复：{ckpt_path.name}（已完成 {start_step} 步）")
+        if plan_diffs:
+            run.log_line("训练计划已变更（延长）：" + "；".join(plan_diffs))
         run.log_metrics({"event": "resume", "step": start_step, "checkpoint": ckpt_path.name})
+        if plan_diffs:
+            run.log_metrics({"event": "extend", "step": start_step, "diffs": plan_diffs})
 
     precision_note = "（矩阵乘 FP8 实验）" if cfg.train.compute == "fp8" else ""
     run.log_line(f"配置 {cfg.name} | 设备 {device} | 计算精度 {compute_dtype}{precision_note}")
@@ -117,6 +131,23 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     run.log_line(f"数据 train {data['train_tokens']:,} / val {data['val_tokens']:,} token")
     run.log_line(f"训练 {total_steps} 步 × {cfg.train.batch_tokens} token"
                  f"（micro {micro} × 累积 {accum}）")
+
+    # 学习率取用函数：默认原曲线原坐标；计划延长时切换为「接管段」——
+    # 段坐标（自 start_step 起）+ 起点倍率接管，与旧段终点连续衔接。
+    if plan_diffs:
+        snap_train = replace(
+            cfg.train, num_steps=int(payload["config"]["train"]["num_steps"]))
+        start_frac = lr_multiplier(max(start_step - 1, 0), snap_train)
+        seg_train = replace(cfg.train, num_steps=cfg.train.num_steps - start_step)
+        run.log_line(f"[lr] 延长接管段：段长 {seg_train.num_steps} 步，"
+                     f"起点倍率 {start_frac:.3f}（自检查点末步连续接入）")
+
+        def lr_at(step: int) -> float:
+            return lr_multiplier(step - start_step, seg_train,
+                                 start_frac=start_frac)
+    else:
+        def lr_at(step: int) -> float:
+            return lr_multiplier(step, cfg.train)
 
     timer = Timer(device)
 
@@ -150,7 +181,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     stopped = False
     try:
         for step in range(start_step, total_steps):
-            set_lr(optimizer, lr_multiplier(step, cfg.train))
+            set_lr(optimizer, lr_at(step))
             optimizer.zero_grad(set_to_none=True)
             timer.start()
             loss_acc = torch.zeros((), device=device)

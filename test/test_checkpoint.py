@@ -172,3 +172,25 @@ def test_assert_matches_fills_legacy_defaults(tmp_path):
     loaded["config"]["train"]["depth"] = 99      # 真实差异仍报错
     with pytest.raises(ValueError, match="depth"):
         assert_matches(loaded, cfg=cfg, tokenizer=tok)
+
+
+def test_assert_matches_plan_fields_allowed(tmp_path):
+    """计划字段（total/num_steps）差异：返回差异列表、不报错（延长训练场景）；
+    计划字段之外的真实差异（如 lr）仍被拒绝。"""
+    cfg, tok, model, opt = _make_state()
+    path = tmp_path / "step_000001.pt"
+    save_checkpoint(path, step=1, model=model, optimizer=opt,
+                    data_state={"pos": 0, "epoch": 0}, cfg=cfg, tokenizer=tok)
+    loaded = load_checkpoint(path)
+
+    cfg2 = _make_cfg()
+    cfg2.model.vocab_size = tok.vocab_size
+    cfg2.train.total_tokens = 16384          # 计划延长
+    cfg2.train.num_steps = 16384 // 256
+    plan = assert_matches(loaded, cfg=cfg2, tokenizer=tok)
+    assert any("total_tokens" in d for d in plan)
+    assert any("num_steps" in d for d in plan)
+
+    cfg2.train.lr = 0.02                    # 非计划字段差异仍报错
+    with pytest.raises(ValueError, match="lr"):
+        assert_matches(loaded, cfg=cfg2, tokenizer=tok)

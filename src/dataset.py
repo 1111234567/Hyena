@@ -11,7 +11,7 @@ encoded 路径（多文档，正式数据管线）：
     - 文档索引的构建与缓存（<目录>/doc_index/：meta.json + 每文件 BOS 位置 .bos.npy）——
       首次扫描全部约数分钟，之后直接复用；分片被改动（size/mtime 变化）时自动重建；
     - 验证集划分：从语料尾部按文档边界回数（切点落在文档起点，不截断文档）。
-    训练侧由 dataloader.BestFitPacker 从文档索引出发做 BOS 对齐 best-fit 打包。
+    训练侧由 dataloader.TokenStream 把全部分片视为一条文档流、顺序切窗（零丢弃）。
 """
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def _prepare_raw_corpus(data_cfg: DataConfig, tokenizer, project_root: Path) -> 
 # ---------------------------------------------------------------------------
 
 class EncodedCorpus:
-    """已编码语料：文件清单、文档索引与文档读取。
+    """已编码语料：文件清单、文档索引与文档定位。
 
     全局文档序：全部文档按文件名字典序依次编号（0 .. total_docs-1）。
     """
@@ -102,7 +102,6 @@ class EncodedCorpus:
             [[0], np.cumsum(np.array(self.file_docs, dtype=np.int64))]
         )
         self._bos_cache: dict[int, np.ndarray] = {}
-        self._mm_cache: dict[int, np.ndarray] = {}
 
     @property
     def total_docs(self) -> int:
@@ -112,14 +111,15 @@ class EncodedCorpus:
     def total_tokens(self) -> int:
         return int(sum(self.file_tokens))
 
-    # ---- 定位与读取 ----
+    # ---- 定位 ----
 
-    def locate(self, global_doc: int) -> tuple[int, int]:
-        """全局文档序 → (文件序, 文件内文档序)。"""
+    def doc_start(self, global_doc: int) -> tuple[int, int]:
+        """全局文档序 → (文件序, 文件内起始偏移)。"""
         if not 0 <= global_doc < self.total_docs:
             raise IndexError(f"文档序越界: {global_doc}（共 {self.total_docs}）")
         f = int(np.searchsorted(self.doc_prefix, global_doc, side="right")) - 1
-        return f, global_doc - int(self.doc_prefix[f])
+        d = global_doc - int(self.doc_prefix[f])
+        return f, int(self.bos(f)[d])
 
     def bos(self, file_idx: int) -> np.ndarray:
         """文件内全部 BOS 位置数组（int64；首次访问时从索引加载）。"""
@@ -128,32 +128,6 @@ class EncodedCorpus:
             cached = np.load(self.index_dir / (self.files[file_idx].stem + ".bos.npy"))
             self._bos_cache[file_idx] = cached
         return cached
-
-    def _mm(self, file_idx: int) -> np.ndarray:
-        arr = self._mm_cache.get(file_idx)
-        if arr is None:
-            arr = np.load(self.files[file_idx], mmap_mode="r")
-            self._mm_cache[file_idx] = arr
-        return arr
-
-    def doc_span(self, file_idx: int, doc_idx: int) -> tuple[int, int]:
-        """文档在文件内的 [start, end) token 区间。"""
-        bos = self.bos(file_idx)
-        start = int(bos[doc_idx])
-        if doc_idx + 1 < len(bos):
-            end = int(bos[doc_idx + 1])
-        else:
-            end = self.file_tokens[file_idx]
-        return start, end
-
-    def doc_len(self, file_idx: int, doc_idx: int) -> int:
-        start, end = self.doc_span(file_idx, doc_idx)
-        return end - start
-
-    def read_doc(self, file_idx: int, doc_idx: int) -> np.ndarray:
-        """读取文档 token（含起始 BOS；int64 数组）。"""
-        start, end = self.doc_span(file_idx, doc_idx)
-        return np.asarray(self._mm(file_idx)[start:end], dtype=np.int64)
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +247,7 @@ def compute_val_cut(corpus: EncodedCorpus, val_fraction: float) -> tuple[int, in
 # ---------------------------------------------------------------------------
 
 def _prepare_encoded_corpus(data_cfg: DataConfig, tokenizer, project_root: Path) -> dict:
-    """已编码产物目录：校验 → 文档索引 → val 切点。"""
+    """已编码产物目录：校验 → 文档索引 → val 切点（文档边界）→ 数据流描述。"""
     corpus_path = Path(data_cfg.corpus)
     if not corpus_path.is_absolute():
         corpus_path = project_root / corpus_path
@@ -307,8 +281,8 @@ def _prepare_encoded_corpus(data_cfg: DataConfig, tokenizer, project_root: Path)
     val_start_doc, val_tokens = compute_val_cut(corpus, data_cfg.val_fraction)
     return {
         "kind": "encoded",
-        "corpus": corpus,
-        "val_start_doc": val_start_doc,
+        "files": list(corpus.files),
+        "val_start": corpus.doc_start(val_start_doc),
         "val_tokens": val_tokens,
         "train_tokens": corpus.total_tokens - val_tokens,
         "total_tokens": corpus.total_tokens,
@@ -321,7 +295,7 @@ def prepare_corpus(data_cfg: DataConfig, tokenizer, project_root: Path) -> dict:
     """语料准备入口：按 corpus 形态分派（文件 → raw 编码；目录 → 产物装载）。
 
     返回形态：raw 为 {"kind": "raw", "train_path", "val_path", ...}；
-    encoded 为 {"kind": "encoded", "corpus": EncodedCorpus, "val_start_doc", ...}。
+    encoded 为 {"kind": "encoded", "files", "val_start", ...}（val_start 为 (文件序, 偏移) 端点）。
     """
     corpus_path = Path(data_cfg.corpus)
     if not corpus_path.is_absolute():

@@ -1,166 +1,186 @@
-"""批次流：打包与恢复。
+"""数据流：多文件顺序窗口流（文档流模型）。
 
-两个实现，同一协议（next_batch / state / load_state / reset / epoch）：
+语料的物理形态是「带 BOS 的文档流」（编码产物：每个 .npy 为 [BOS]+文档 顺序拼接）。
+装载与消费不再做「文档打包」，而是把一组分片视为一条长流（跨文件自然拼接），
+从流上按序切窗：
 
-- TokenStream：顺序窗口流（raw 单文档语料）。训练流视为一条长序列，
-  依次切成 (sequence_len + 1) 长的行，每批取 n 行；到尾部回绕并累计 epoch。
-
-- BestFitPacker：BOS 对齐 best-fit 打包（encoded 多文档语料）。
-  每行从文档开头（BOS）起装：优先选「能完整放入剩余空间的最大文档」，
-  放不下时裁剪最短文档精确填满（行利用率 100%，无填充）。
-  约 35% 的 token 因裁剪被丢弃，换取的是每行都能从 BOS 起看到完整文档上下文。
-
-BestFitPacker 恢复语义（水位线）：
-  状态 {"cursor": w, "epoch": e}，w 为「最小未消费文档序」——
-  [0, w) 全部已消费（恢复时不重复）；w 以上的重复允许发生（重放，范围上界
-  约等于缓冲容量），保证全部文档最终被消费（不漏）。
+- 每个 token 恰好被消费一次（零丢弃——仅区间末端不足一行的残段例外）；
+- 行 = row_len（sequence_len + 1）个连续 token；x = 行[:-1]，y = 行[1:]；
+- 区间 [start, stop)：训练流止于 val 切点、验证流起于 val 切点；
+- 位置状态 = 流位置（线性索引）+ epoch + 语料前缀指纹：
+  状态 → 恢复逐位一致（无重放、无遗漏）；语料前缀（已消费区涉及的分片）
+  发生变化时恢复显式报错（防位置错配）；语料追加（在前缀之外新增分片）
+  不影响已有位置的恢复。
+- 读到区间末端不足一行时回绕到区间起点（epoch += 1；每轮至多丢弃
+  row_len - 1 个末端 token）。
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import numpy as np
 import torch
 
 
-# ---------------------------------------------------------------------------
-# 顺序窗口流（raw 单文档）
-# ---------------------------------------------------------------------------
-
 class TokenStream:
-    """从单个 .npy 分片产出 (x, y) 批次；y 为 x 右移一位（下一 token 预测）。"""
+    """多文件顺序窗口流。
 
-    def __init__(self, path: Path, sequence_len: int, device: torch.device):
-        self.data = np.load(path, mmap_mode="r")
+    files：分片路径序列（单个路径也接受）；start/stop 为 (文件序, 文件内偏移)
+    的区间端点（缺省 = 整条流）。
+    """
+
+    def __init__(self, files, sequence_len: int, device, *, start=None, stop=None):
+        if isinstance(files, (str, Path)):
+            files = [files]
+        self.files = [Path(f) for f in files]
+        if not self.files:
+            raise ValueError("TokenStream 至少需要一个分片文件")
         self.row_len = sequence_len + 1
         self.device = device
-        if len(self.data) < self.row_len:
-            raise ValueError(f"分片过短（{len(self.data)} token < 行长 {self.row_len}）: {path}")
-        self.pos = 0
+        self._lengths = [int(np.load(f, mmap_mode="r").shape[0]) for f in self.files]
+        self._sizes = [int(f.stat().st_size) for f in self.files]
+        self._prefix = np.concatenate(
+            [[0], np.cumsum(np.array(self._lengths, dtype=np.int64))]
+        )
+        self._total = int(self._prefix[-1])
+        self._start = self._linear(start) if start is not None else 0
+        self._stop = self._linear(stop) if stop is not None else self._total
+        if not (0 <= self._start <= self._stop <= self._total):
+            raise ValueError(
+                f"区间非法：[{self._start}, {self._stop})（流长 {self._total}）"
+            )
+        if self._stop - self._start < self.row_len:
+            raise ValueError(
+                f"区间过短：{self._stop - self._start} < 行长 {self.row_len}"
+            )
+        self._pos = self._start
         self.epoch = 0
+        self._fi: int | None = None
+        self._mm_cache: dict[int, np.ndarray] = {}
 
-    def reset(self) -> None:
-        self.pos = 0
-        self.epoch = 0
+    # ---- 位置换算 ----
+
+    def _linear(self, file_pos) -> int:
+        """(文件序, 文件内偏移) → 线性位置。"""
+        fi, off = file_pos
+        if not 0 <= fi < len(self.files):
+            raise ValueError(f"文件序越界：{fi}")
+        if not 0 <= off <= self._lengths[fi]:
+            raise ValueError(
+                f"文件内偏移越界：{off}（文件 {fi} 长 {self._lengths[fi]}）"
+            )
+        return int(self._prefix[fi]) + int(off)
+
+    def _file_of(self, g: int) -> int:
+        """线性位置 g 所在的分片序。"""
+        if self._fi is not None and self._prefix[self._fi] <= g < self._prefix[self._fi + 1]:
+            return self._fi
+        fi = int(np.searchsorted(self._prefix, g, side="right")) - 1
+        self._fi = fi
+        return fi
+
+    def _mm(self, fi: int) -> np.ndarray:
+        arr = self._mm_cache.get(fi)
+        if arr is None:
+            arr = np.load(self.files[fi], mmap_mode="r")
+            self._mm_cache[fi] = arr
+        return arr
+
+    # ---- 读取 ----
+
+    def _read_row(self) -> np.ndarray:
+        """读一行（row_len 个连续 token，跨文件拼接）；末端不足一行时回绕。"""
+        if self._pos + self.row_len > self._stop:
+            self._pos = self._start
+            self._fi = None
+            self.epoch += 1
+        row = np.empty(self.row_len, dtype=np.int64)
+        filled = 0
+        while filled < self.row_len:
+            fi = self._file_of(self._pos)
+            off = self._pos - int(self._prefix[fi])
+            arr = self._mm(fi)
+            take = min(len(arr) - off, self.row_len - filled)
+            row[filled:filled + take] = arr[off:off + take]
+            filled += take
+            self._pos += take
+        return row
+
+    # ---- 对外协议 ----
+
+    @property
+    def pos(self) -> int:
+        """当前线性流位置（下一个待读 token）。"""
+        return self._pos
+
+    def seek(self, pos: int) -> None:
+        """设定流位置（线性索引；供按已训 token 数续点等场景使用）。"""
+        if not 0 <= pos <= self._stop:
+            raise ValueError(f"位置越界：{pos}（可用区间 [0, {self._stop}]）")
+        self._pos = int(pos)
+        self._fi = None
 
     def next_batch(self, n_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         """取一批 [n_rows, sequence_len] 的 (x, y)。"""
         rows = np.empty((n_rows, self.row_len), dtype=np.int64)
         for i in range(n_rows):
-            if self.pos + self.row_len > len(self.data):
-                self.pos = 0
-                self.epoch += 1
-            rows[i] = self.data[self.pos: self.pos + self.row_len]
-            self.pos += self.row_len
+            rows[i] = self._read_row()
         block = torch.from_numpy(rows)
         x = block[:, :-1].contiguous().to(self.device)
         y = block[:, 1:].contiguous().to(self.device)
         return x, y
 
     def state(self) -> dict:
-        return {"pos": self.pos, "epoch": self.epoch}
+        """位置状态（精确）：pos + epoch + 语料前缀指纹（已消费区涉及的分片）。"""
+        k = 0 if self._pos == 0 else self._file_of(self._pos - 1) + 1
+        return {
+            "kind": "stream-position",
+            "pos": int(self._pos),
+            "epoch": int(self.epoch),
+            "prefix_files": int(k),
+            "prefix_hash": self._prefix_hash(k),
+        }
+
+    def _prefix_hash(self, k: int) -> str:
+        """前 k 个分片的 (name, size) 指纹。"""
+        h = hashlib.sha256()
+        for i in range(k):
+            h.update(f"{self.files[i].name}:{self._sizes[i]}\n".encode("utf-8"))
+        return h.hexdigest()
 
     def load_state(self, s: dict) -> None:
-        self.pos = int(s["pos"])
-        self.epoch = int(s["epoch"])
-
-
-# ---------------------------------------------------------------------------
-# BOS 对齐 best-fit 打包（encoded 多文档）
-# ---------------------------------------------------------------------------
-
-class BestFitPacker:
-    """BOS 对齐 best-fit 打包器（文档区间 [doc_begin, doc_end)，全局文档序）。"""
-
-    def __init__(self, corpus, doc_begin: int, doc_end: int,
-                 sequence_len: int, device: torch.device, buffer_size: int = 1000) -> None:
-        self.corpus = corpus
-        self.doc_begin = int(doc_begin)
-        self.doc_end = int(doc_end)
-        if not (0 <= self.doc_begin < self.doc_end <= corpus.total_docs):
+        """恢复位置状态；语料前缀变化或格式不符时显式报错。"""
+        if not isinstance(s, dict) or s.get("kind") != "stream-position":
+            raise ValueError("无法恢复：位置记录不是流位置格式（旧代记录已废弃）")
+        k = int(s.get("prefix_files", 0))
+        if not 0 <= k <= len(self.files):
+            raise ValueError(f"位置记录的前缀分片数越界：{k}")
+        if self._prefix_hash(k) != s.get("prefix_hash"):
             raise ValueError(
-                f"文档区间非法: [{doc_begin}, {doc_end})（共 {corpus.total_docs}）"
+                f"无法恢复：语料前缀（前 {k} 个分片）已发生变化——位置语义失效"
             )
-        self.row_len = sequence_len + 1
-        self.device = device
-        self.buffer_size = int(buffer_size)
-        self.epoch = 0
-        self._read_cursor = self.doc_begin           # 下一个待读入缓冲的全局文档序
-        self._buffer: list[tuple[int, int, int, int]] = []  # (全局序, 文件, 文档, 长度)
-
-    # ---- 内部：缓冲维护与选择 ----
-
-    def _choose(self, remaining: int) -> tuple[np.ndarray, bool]:
-        """为剩余空间选择文档并读取 token；返回 (tokens（已按需截断）, 是否裁剪)。"""
-        # 补充缓冲（至容量上限或源耗尽）
-        while len(self._buffer) < self.buffer_size and self._read_cursor < self.doc_end:
-            g = self._read_cursor
-            f, d = self.corpus.locate(g)
-            self._buffer.append((g, f, d, self.corpus.doc_len(f, d)))
-            self._read_cursor += 1
-        lens = np.fromiter((t[3] for t in self._buffer), dtype=np.int64,
-                           count=len(self._buffer))
-        mask = lens <= remaining
-        if mask.any():
-            # 优先：能完整放入的最大文档
-            j = int(np.argmax(np.where(mask, lens, -1)))
-            item = self._buffer.pop(j)
-            return self.corpus.read_doc(item[1], item[2]), False
-        # 没有能放下的：裁剪最短文档精确填满（剩余部分丢弃——该文档已消费）
-        j = int(np.argmin(lens))
-        item = self._buffer.pop(j)
-        return self.corpus.read_doc(item[1], item[2])[:remaining], True
-
-    def _refill_if_exhausted(self) -> None:
-        """源与缓冲均耗尽时回绕到区间开头（epoch += 1）。"""
-        if self._buffer or self._read_cursor < self.doc_end:
-            return
-        self._read_cursor = self.doc_begin
-        self.epoch += 1
-
-    # ---- 对外协议 ----
-
-    def next_batch(self, n_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """取一批 [n_rows, sequence_len] 的 (x, y)。"""
-        rows = np.zeros((n_rows, self.row_len), dtype=np.int64)
-        for i in range(n_rows):
-            pos = 0
-            while pos < self.row_len:
-                remaining = self.row_len - pos
-                self._refill_if_exhausted()
-                tokens, _cropped = self._choose(remaining)
-                take = min(len(tokens), remaining)
-                rows[i, pos: pos + take] = tokens[:take]
-                pos += take
-        block = torch.from_numpy(rows)
-        x = block[:, :-1].contiguous().to(self.device)
-        y = block[:, 1:].contiguous().to(self.device)
-        return x, y
-
-    def state(self) -> dict:
-        """水位线：最小未消费文档序（缓冲为空时即读取游标）。"""
-        w = min((t[0] for t in self._buffer), default=self._read_cursor)
-        return {"cursor": int(w), "epoch": int(self.epoch)}
-
-    def load_state(self, s: dict) -> None:
-        """恢复：从水位线重新读取（缓冲重建；w 以上已消费部分允许重放）。"""
-        self._read_cursor = int(s["cursor"])
-        self.epoch = int(s["epoch"])
-        self._buffer = []
+        pos = int(s["pos"])
+        if not 0 <= pos <= self._stop:
+            raise ValueError(f"位置越界：{pos}（可用区间 [0, {self._stop}]）")
+        self._pos = pos
+        self.epoch = int(s.get("epoch", 0))
+        self._fi = None
 
     def reset(self) -> None:
-        """回到文档区间开头（供验证流生成固定评估批次）。"""
-        self._read_cursor = self.doc_begin
-        self._buffer = []
+        """回到区间起点（供验证流生成固定评估批次）。"""
+        self._pos = self._start
         self.epoch = 0
+        self._fi = None
 
 
 # ---------------------------------------------------------------------------
 # 评估批次
 # ---------------------------------------------------------------------------
 
-def take_eval_batches(stream, n_batches: int, rows_per_batch: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """从流开头顺序取 n 个批次（固定评估集）。
+def take_eval_batches(stream, n_batches: int,
+                      rows_per_batch: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """从流区间开头顺序取 n 个批次（固定评估集）。
 
     会改变该流的内部位置；请由验证专用的流实例调用。
     """

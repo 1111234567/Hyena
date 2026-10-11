@@ -165,8 +165,21 @@ def _diff(saved, current, prefix: str = "") -> list[str]:
     return diffs
 
 
-def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> None:
-    """校验检查点与当前配置 / 分词器一致；不一致时抛 ValueError 并列出差异字段。"""
+# 「计划字段」：训练预算相关——延长训练时允许演化（差异不作为不一致拒绝，由调用方
+# 记录）；其余任何差异（模型 / 数据 / 优化超参 / 分词器等）仍严格拒绝。
+_PLAN_FIELDS = {"train.total_tokens", "train.num_steps"}
+
+
+def _diff_field(line: str) -> str:
+    """diff 行 → 字段路径（行格式：<路径>: <说明>）。"""
+    return line.split(":", 1)[0].strip()
+
+
+def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> list[str]:
+    """校验检查点与当前配置 / 分词器一致；返回「计划字段差异」列表（可能为空）。
+
+    结构性差异（非计划字段）仍抛 ValueError 并列出差异字段。
+    """
     if cfg.model.vocab_size is None:
         raise ValueError("校验前必须先把 tokenizer.vocab_size 注入 cfg.model.vocab_size")
     diffs = _diff(_filled_saved_config(payload["config"]), config_to_dict(cfg))
@@ -177,6 +190,9 @@ def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> None:
     if saved_tok["fingerprint"] != str(tokenizer.fingerprint):
         diffs.append(f"tokenizer.fingerprint: 检查点 {saved_tok['fingerprint']!r}"
                      f" != 当前 {str(tokenizer.fingerprint)!r}")
-    if diffs:
+    plan = [d for d in diffs if _diff_field(d) in _PLAN_FIELDS]
+    hard = [d for d in diffs if _diff_field(d) not in _PLAN_FIELDS]
+    if hard:
         raise ValueError("检查点与当前配置不一致（不允许续训/检视）：\n  - "
-                         + "\n  - ".join(diffs))
+                         + "\n  - ".join(hard))
+    return plan

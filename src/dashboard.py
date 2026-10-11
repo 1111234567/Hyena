@@ -759,8 +759,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         ckpts = list_checkpoints(run_dir)
         if not ckpts:
             return self._send_json({"error": "该 run 没有检查点"}, 400)
-        config = _read_json(run_dir / "config.json") or {}
-        num_steps = (config.get("train") or {}).get("num_steps")
+        # 计划步数以 run 的意图（intent.json）为准：训练计划可演化（延长），
+        # 由意图文件驱动推导；不可读时回退到配置快照。
+        num_steps = None
+        try:
+            num_steps = derive(_read_json(run_dir / "intent.json")).train.num_steps
+        except Exception:
+            config = _read_json(run_dir / "config.json") or {}
+            num_steps = (config.get("train") or {}).get("num_steps")
         last = next((c["step"] for c in reversed(ckpts) if c["step"] is not None), None)
         if isinstance(num_steps, int) and last is not None and last >= num_steps:
             return self._send_json(

@@ -196,6 +196,48 @@ def test_periodic_checkpoints(tmp_path, monkeypatch):
     assert names == ["step_000002.pt", "step_000004.pt", "step_000006.pt"]
 
 
+def test_resume_extended_new_segment(tmp_path, monkeypatch):
+    """延长训练：修改 total（计划延长）→ resume 追加接管段；
+    数据按恒等式续点（含旧代位置记录分支）；学习率自检查点末步连续接入。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent_path = _write_intent(
+        tmp_path, corpus,
+        train={"warmup_steps": 2, "warmdown_ratio": 1.0, "final_lr_frac": 0.1})
+    run_dir = tmp_path / "runs" / "ext"
+    train_mod.main(["--config", str(intent_path), "--run-dir", str(run_dir),
+                    "--device", "cpu", "--max-steps", "3"])
+
+    # 模拟旧代检查点（旧格式数据位置记录）：resume 应走「恒等式续点」分支
+    ck = run_dir / "checkpoints" / "step_000003.pt"
+    payload = torch.load(ck, weights_only=True)
+    payload["data_state"] = {"cursor": 0, "epoch": 0}
+    torch.save(payload, ck)
+
+    saved = json.loads((run_dir / "intent.json").read_text(encoding="utf-8"))
+    saved["train"]["total_tokens"] = 3072     # 6 → 12 步
+    (run_dir / "intent.json").write_text(json.dumps(saved), encoding="utf-8")
+    train_mod.main(["--run-dir", str(run_dir), "--device", "cpu", "--resume"])
+
+    metrics = _read_metrics(run_dir)
+    steps = [m for m in metrics if m.get("event") == "step"]
+    assert len(steps) == 12
+    exits = [m for m in metrics if m.get("event") == "exit"]
+    assert exits and exits[-1]["reason"] == "done"
+    extends = [m for m in metrics if m.get("event") == "extend"]
+    assert extends and extends[0]["step"] == 3
+
+    # 学习率：旧段第 3 步（坐标 2）倍率 1-(2/5)*0.9=0.64；
+    # 接管段第 1 步（段坐标 0）= 0.64 + 0.36*(1/2) = 0.82（连续升接，非跳变）
+    assert steps[2]["lr"] == pytest.approx(0.003 * 0.64)
+    assert steps[3]["lr"] == pytest.approx(0.003 * 0.82)
+
+    # 数据恒等式：12 步后位置 = 12 × 8 行 × 33 行长 = 3168
+    final_ckpt = torch.load(run_dir / "checkpoints" / "step_000012.pt",
+                            weights_only=True)
+    assert final_ckpt["data_state"]["pos"] == 12 * 8 * 33
+
+
 def test_resume_config_conflict(tmp_path):
     """--resume 与 --config 互斥；--resume 缺 --run-dir 报错（argparse 退出码 2）。"""
     with pytest.raises(SystemExit):
