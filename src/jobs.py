@@ -306,6 +306,36 @@ def _is_process_alive_windows(pid: int, started_at: float | None) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def run_process_alive(run_dir: str | Path) -> bool:
+    """run 目录的 job.json 记录的进程是否存活（~毫秒级；不扫进程表）。
+
+    job.json 由训练进程自身写入（启动阶段）；无记录 / pid 非法 → False。
+    创建时间校验由 is_process_alive 承担（防 pid 复用）。
+    """
+    info = read_job_info(run_dir)
+    pid = info.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    started = info.get("started_at")
+    started_ok = isinstance(started, (int, float)) and not isinstance(started, bool)
+    return is_process_alive(pid, started if started_ok else None)
+
+
+def any_active_training(runs_dir: str | Path) -> bool:
+    """runs 目录下是否有存活的训练进程（逐个 run 的 job.json pid 存活检查）。
+
+    覆盖一切经 src.train 启动的训练（训练进程自写 job.json）；
+    成本为目录遍历 + 微量 ctypes 调用，不依赖进程表扫描。
+    """
+    base = Path(runs_dir)
+    if not base.is_dir():
+        return False
+    for d in base.iterdir():
+        if d.is_dir() and run_process_alive(d):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # 编码作业启动
 # ---------------------------------------------------------------------------

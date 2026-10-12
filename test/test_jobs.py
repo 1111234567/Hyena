@@ -10,9 +10,10 @@ import pytest
 
 from src.config import ConfigError
 from src.experiment import STOP_FLAG_NAME
-from src.jobs import (default_python, force_kill, is_process_alive, list_jobs,
-                      request_stop, start_encode, start_resume, start_sample,
-                      start_tok_train, start_training)
+from src.jobs import (any_active_training, default_python, force_kill,
+                      is_process_alive, list_jobs, request_stop, run_process_alive,
+                      start_encode, start_resume, start_sample, start_tok_train,
+                      start_training)
 
 
 class FakeSpawn:
@@ -140,6 +141,29 @@ def test_is_process_alive_zombie_handle():
     finally:
         p.poll()
         p.wait(timeout=5)
+
+
+def test_any_active_training(tmp_path, monkeypatch):
+    """runs 目录存活训练扫描：job.json pid 存活 → True；否则 False。"""
+    import src.jobs as jobs_mod
+
+    runs = tmp_path / "runs"
+    d = runs / "t1"
+    d.mkdir(parents=True)
+    (d / "job.json").write_text(json.dumps({"pid": 4321, "started_at": 0.0}),
+                                encoding="utf-8")
+    assert any_active_training(runs) is False              # 假 pid → 不活
+    assert run_process_alive(d) is False
+
+    monkeypatch.setattr(jobs_mod, "is_process_alive",
+                        lambda pid, started=None: True)
+    assert any_active_training(runs) is True               # 存活（patch）
+    assert run_process_alive(d) is True
+
+    empty = runs / "t2"                                    # 无 job.json → False
+    empty.mkdir()
+    assert run_process_alive(empty) is False
+    assert any_active_training(tmp_path / "nope") is False  # 目录不存在
 
 
 def test_start_encode_creates_job_and_spawns(tmp_path):

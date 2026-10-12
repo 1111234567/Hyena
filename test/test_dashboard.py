@@ -16,7 +16,8 @@ import pytest
 import src.jobs as jobs_mod
 from src.monitor import MonitorSampler
 from src.dashboard import (DashboardHandler, classify_status, list_configs,
-                           list_runs, list_samples, read_gpu_status, read_log_tail,
+                           list_runs, list_samples, queue_run_status,
+                           read_gpu_status, read_log_tail,
                            read_metrics, read_sample_text, resolve_config_path,
                            resolve_run_dir, summarize_run)
 
@@ -154,6 +155,30 @@ def test_classify_generations(tmp_path):
     stamp = time.time() - 3600
     os.utime(d / "metrics.jsonl", (stamp, stamp))
     assert _status(d) == "ended"
+
+
+def test_queue_run_status(tmp_path, monkeypatch):
+    """队列状态判定：pid 存活 → running；否则终态事件 / 活动时间兜底（不扫进程表）。"""
+    import src.jobs as jobs_mod
+
+    runs = tmp_path
+    d = _make_run(runs, "q-run")
+    # ① pid 存活 → running
+    monkeypatch.setattr(jobs_mod, "run_process_alive", lambda run_dir: True)
+    assert queue_run_status(runs, "q-run") == "running"
+    # ② 不活 + 无终态 + 新鲜 → running（文件兜底）
+    monkeypatch.setattr(jobs_mod, "run_process_alive", lambda run_dir: False)
+    assert queue_run_status(runs, "q-run") == "running"
+    # ③ 陈旧 → ended
+    stamp = time.time() - 3600
+    for f in ("metrics.jsonl", "job.json"):
+        os.utime(d / f, (stamp, stamp))
+    assert queue_run_status(runs, "q-run") == "ended"
+    # ④ 有终态事件 → done
+    _make_run(runs, "q2-run", exit_reason="done")
+    assert queue_run_status(runs, "q2-run") == "done"
+    # ⑤ 未知 run → None
+    assert queue_run_status(runs, "nope") is None
 
 
 def test_summarize_run(tmp_path):
@@ -756,17 +781,13 @@ def test_http_checkpoints_resume_sample(server, monkeypatch):
 
 
 def test_http_resume_while_running_conflict(server, monkeypatch):
-    """运行中的 run 拒绝续训。"""
+    """运行中的 run 拒绝续训（存活判定经 job.json pid——测试 mock 为存活）。"""
     base = server["base"]
     _make_run(server["runs_dir"], "live", exit_reason="stopped")
     (server["runs_dir"] / "live" / "checkpoints").mkdir()
     (server["runs_dir"] / "live" / "checkpoints" / "step_000001.pt").write_bytes(b"x")
 
-    import src.activity as activity_mod
-    monkeypatch.setattr(activity_mod, "snapshot",
-                        lambda **kw: {"jobs": [], "degraded": False, "scanned_at": 0.0,
-                                      "by_run": {"live": {"name": "live"}},
-                                      "by_encode": {}})
+    monkeypatch.setattr(jobs_mod, "run_process_alive", lambda run_dir: True)
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("POST", base + "/api/run/live/resume")
     assert err.value.code == 409

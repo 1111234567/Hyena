@@ -174,17 +174,64 @@ def read_file_tail(path: Path, max_bytes: int = 16384) -> str:
         return ""
 
 
+def terminal_status(metrics: list[dict]) -> str | None:
+    """metrics 的代际扫描 → 终态词（done / stopped / error / ended）或 None。
+
+    run 目录可含多代（续训写 resume 事件、计划演化写 extend）——从尾部找第一条
+    exit / resume / extend：exit → 该代终结；resume / extend → 新代开始且未终结
+    （返回 None）。step / eval / ckpt / sample 等非代际事件跳过（手动采样可能写在
+    exit 之后，不改变终态）。
+    """
+    for m in reversed(metrics):
+        ev = m.get("event")
+        if ev == "exit":
+            reason = m.get("reason")
+            return reason if reason in ("done", "stopped", "error") else "ended"
+        if ev in ("resume", "extend"):
+            return None
+    return None
+
+
 def queue_run_status(runs_dir: Path, run_name: str | None) -> str | None:
-    """队列用：run 的当前状态词（与 /api/runs 同口径）；未知返回 None。"""
+    """队列用：run 的当前状态词（job.json pid 存活 + 终态事件；不扫进程表）。
+
+    - pid 存活（job.json，~毫秒级）→ running；
+    - 无存活进程：有终态事件 → done / stopped / error / ended；
+    - 无终态事件 → 步数达标补判 done；否则活动时间兜底（新鲜→running / 陈旧→ended）。
+    """
     if not run_name:
         return None
     run_dir = resolve_run_dir(runs_dir, run_name)
     if run_dir is None:
         return None
-    snap = activity.snapshot()
-    return classify_status(run_dir, read_metrics(run_dir),
-                           active_job=(snap.get("by_run") or {}).get(run_name),
-                           processes_known=not snap.get("degraded"))
+    if jobs.run_process_alive(run_dir):
+        return "running"
+    metrics = read_metrics(run_dir)
+    st = terminal_status(metrics)
+    if st is not None:
+        return st
+    has_trace = any(p.is_file() for p in
+                    (run_dir / "metrics.jsonl", run_dir / "job.json",
+                     run_dir / "intent.json"))
+    if not has_trace:
+        return "empty"
+    total = target_steps(run_dir)
+    last = last_step_no(metrics)
+    if isinstance(total, int) and isinstance(last, int) and last >= total:
+        return "done"
+    if (time.time() - _latest_mtime(run_dir)) < LIVE_WINDOW_S:
+        return "running"
+    return "ended"
+
+
+def run_terminal_status(runs_dir: Path, run_name: str | None) -> str | None:
+    """run 的终态词（仅读文件；无终态记录 / 不可读 → None）——供队列退出事件用。"""
+    if not run_name:
+        return None
+    run_dir = resolve_run_dir(runs_dir, run_name)
+    if run_dir is None:
+        return None
+    return terminal_status(read_metrics(run_dir))
 
 
 def classify_status(run_dir: Path, metrics: list[dict], *,
@@ -200,17 +247,9 @@ def classify_status(run_dir: Path, metrics: list[dict], *,
     """
     if active_job is not None:
         return "running"
-    # 代际标记扫描：run 目录可含多代（续训写 resume 事件、计划演化写 extend）——
-    # 从尾部找第一条 exit / resume / extend：exit → 该代终结；resume / extend
-    # → 新代开始且未终结（落到活动时间判定）。step / eval / ckpt / sample 等
-    # 非代际事件跳过（手动采样可能写在 exit 之后，不改变终态）。
-    for m in reversed(metrics):
-        ev = m.get("event")
-        if ev == "exit":
-            reason = m.get("reason")
-            return reason if reason in ("done", "stopped", "error") else "ended"
-        if ev in ("resume", "extend"):
-            break
+    st = terminal_status(metrics)
+    if st is not None:
+        return st
     has_trace = any(p.is_file() for p in
                     (run_dir / "metrics.jsonl", run_dir / "job.json",
                      run_dir / "intent.json"))
@@ -795,8 +834,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
-        snap = activity.snapshot()
-        if (snap.get("by_run") or {}).get(name) is not None:
+        if queue_run_status(self.runs_dir, name) == "running":
             return self._send_json({"error": "该 run 正在运行中"}, 409)
         ckpts = list_checkpoints(run_dir)
         if not ckpts:
@@ -996,11 +1034,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
-        snap = activity.snapshot()
-        act = (snap.get("by_run") or {}).get(name)
-        status = classify_status(run_dir, read_metrics(run_dir), active_job=act,
-                                 processes_known=not snap.get("degraded"))
-        if status == "running":
+        if queue_run_status(self.runs_dir, name) == "running":
             return self._send_json({"error": "运行中的 run 不能删除（请先停止）"}, 409)
         shutil.rmtree(run_dir)
         return self._send_json({"ok": True})
@@ -1470,24 +1504,39 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
     queue = TrainingQueue(PROJECT_ROOT / "console" / "queue.json")
 
     def launch_task(item: dict):
-        """按任务类型分派启动（train → 新 run；resume → 目标 run 续训）。"""
+        """按任务类型分派启动（train → 新 run；resume → 目标 run 续训）。
+
+        经 spawn 注入点捕获进程句柄（Popen）——队列据此挂退出事件，
+        进程结束瞬间衔接下一个任务。句柄缺失时（异常路径）返回 None。
+        """
+        holder: dict = {}
+
+        def _spawn(cmd, *, cwd, log_path):
+            proc = jobs.spawn_detached(cmd, cwd=cwd, log_path=log_path)
+            holder["proc"] = proc
+            return proc
+
         if (item.get("kind") or "train") == "resume":
             run_dir = resolve_run_dir(DashboardHandler.runs_dir,
                                       str(item.get("run") or ""))
             if run_dir is None:
                 raise ValueError(f"run 不存在：{item.get('run')!r}")
-            return jobs.start_resume(run_dir,
-                                     device=item.get("device") or "auto")
-        return jobs.start_training(item.get("intent") or {},
-                                   runs_dir=DashboardHandler.runs_dir,
-                                   device=item.get("device") or "auto",
-                                   max_steps=item.get("max_steps"))
+            run_dir = jobs.start_resume(run_dir,
+                                        device=item.get("device") or "auto",
+                                        spawn=_spawn)
+        else:
+            run_dir = jobs.start_training(item.get("intent") or {},
+                                          runs_dir=DashboardHandler.runs_dir,
+                                          device=item.get("device") or "auto",
+                                          max_steps=item.get("max_steps"),
+                                          spawn=_spawn)
+        return run_dir, holder.get("proc")
 
     queue.configure(
-        busy_checker=lambda: any(j.get("type") == "train"
-                                 for j in activity.snapshot().get("jobs") or []),
+        busy_checker=lambda: jobs.any_active_training(DashboardHandler.runs_dir),
         launcher=launch_task,
         status_getter=lambda name: queue_run_status(DashboardHandler.runs_dir, name),
+        terminal_getter=lambda name: run_terminal_status(DashboardHandler.runs_dir, name),
     )
     queue.start()
     DashboardHandler.queue = queue

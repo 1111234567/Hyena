@@ -35,16 +35,21 @@ class TrainingQueue:
         self._busy_checker = None
         self._launcher = None
         self._status_getter = None
+        self._terminal_getter = None
 
     # ---- 装配（组合根注入依赖） ----
 
-    def configure(self, *, busy_checker, launcher, status_getter) -> None:
+    def configure(self, *, busy_checker, launcher, status_getter,
+                  terminal_getter=None) -> None:
         """busy_checker() -> bool（有活跃训练作业）；
-        launcher(item) -> run 目录（按条目 kind 分派启动——train / resume）；
-        status_getter(run_name) -> str | None（run 当前状态词，与 /api/runs 同口径）。"""
+        launcher(item) -> run 目录，或 (run 目录, 进程句柄)（按条目 kind 分派启动——
+        train / resume；句柄用于退出事件——实现 wait() 即可，如 Popen）；
+        status_getter(run_name) -> str | None（run 当前状态词，与 /api/runs 同口径）；
+        terminal_getter(run_name) -> str | None（终态词——仅读文件，供退出事件用）。"""
         self._busy_checker = busy_checker
         self._launcher = launcher
         self._status_getter = status_getter
+        self._terminal_getter = terminal_getter
 
     def start(self) -> None:
         """启动泵线程（幂等）。"""
@@ -152,7 +157,14 @@ class TrainingQueue:
 
     def pump_once(self) -> dict | None:
         """一次泵：记录 running 条目结局（终态 / 失联）；无进行中条目且无外部训练时
-        启动队头。返回本次启动的条目（或 None）。"""
+        启动队头。返回本次启动的条目（或 None）。
+
+        本方法兼顾两条驱动：事件路径（进程退出→_settle_task→pump_once）与
+        兜底轮询（继承条目 / 外部训练 / 失联）；启动了的条目带进程句柄时，
+        自动挂等待线程（退出瞬间再次 pump→衔接）。
+        """
+        pending_watch: list = []
+        launched = None
         with self._lock:
             if self._busy_checker is None or self._launcher is None:
                 return None
@@ -179,15 +191,17 @@ class TrainingQueue:
 
             # 2) 无进行中条目且无外部训练 → 启动队头
             has_running = any(i.get("status") == "running" for i in items)
-            launched = None
             if not has_running and not self._busy_checker():
                 nxt = next((i for i in items if i.get("status") == "queued"), None)
                 if nxt is not None:
                     try:
-                        nxt["run"] = self._launch(nxt)
+                        run_name, waitable = self._launch(nxt)
+                        nxt["run"] = run_name
                         nxt["status"] = "running"
                         nxt["started_at"] = time.time()
                         launched = dict(nxt)
+                        if waitable is not None:
+                            pending_watch.append((nxt["id"], waitable))
                     except Exception as exc:      # noqa: BLE001（启动失败标 failed）
                         nxt["status"] = "failed"
                         nxt["error"] = str(exc)
@@ -195,8 +209,40 @@ class TrainingQueue:
 
             if changed:
                 self._save_unlocked(items)
-            return launched
+        for item_id, waitable in pending_watch:
+            self._start_watcher(item_id, waitable)
+        return launched
 
-    def _launch(self, item: dict) -> str:
-        run_dir = self._launcher(item)
-        return getattr(run_dir, "name", None) or Path(str(run_dir)).name
+    def _start_watcher(self, item_id: str, waitable) -> None:
+        """为已启动条目挂进程退出等待（事件路径）；wait 返回→标终态→衔接。"""
+        def _watch() -> None:
+            try:
+                waitable.wait()
+            except Exception:      # noqa: BLE001（无法可靠等待→留给兜底轮询）
+                return
+            self._settle_task(item_id)
+        threading.Thread(target=_watch, name=f"task-watch-{item_id}",
+                         daemon=True).start()
+
+    def _settle_task(self, item_id: str) -> None:
+        """退出事件：标终态（仅读文件）→ 泵一次衔接下一任务；幂等。"""
+        with self._lock:
+            items = self._load_unlocked()
+            it = next((i for i in items if i.get("id") == item_id), None)
+            if it is None or it.get("status") != "running":
+                return
+            st = self._terminal_getter(it.get("run")) if self._terminal_getter else None
+            it["status"] = _TERMINAL.get(st, "stopped")
+            it["ended_at"] = time.time()
+            self._save_unlocked(items)
+        self.pump_once()
+
+    def _launch(self, item: dict) -> tuple[str, object | None]:
+        """执行启动；launcher 可返回 run 目录（无句柄）或 (run 目录, 进程句柄)。"""
+        result = self._launcher(item)
+        if isinstance(result, tuple):
+            run_dir, waitable = result
+        else:
+            run_dir, waitable = result, None
+        run_name = getattr(run_dir, "name", None) or Path(str(run_dir)).name
+        return run_name, waitable

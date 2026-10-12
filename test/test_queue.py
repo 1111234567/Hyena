@@ -1,7 +1,9 @@
-"""训练队列测试：入队/移除/重排/泵（stub 依赖）/终态记录/持久化/失败标记。"""
+"""训练队列测试：入队/移除/重排/泵（stub 依赖）/终态记录/事件衔接/持久化/失败标记。"""
 from __future__ import annotations
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -207,6 +209,67 @@ def test_pump_marks_lost_run_failed(tmp_path):
     assert by["a"]["status"] == "failed" and by["a"]["error"]
     assert by["b"]["status"] == "running"
     assert starts == ["a", "b"]
+
+
+def test_watch_settles_on_exit(tmp_path):
+    """等待句柄（模拟进程句柄）返回 → 条目标终态并自动衔接下一个。"""
+    evs = {}
+
+    def launcher(item):
+        e = threading.Event()
+        evs[item["name"]] = e
+        return tmp_path / "runs" / item["name"], e
+
+    q = _mk(tmp_path, busy=lambda: False, status=lambda name: "running",
+            launcher=launcher)
+    q.add(kind="train", name="a", intent={"name": "a"})
+    launched = q.pump_once()
+    assert launched["name"] == "a" and launched["status"] == "running"
+    q.add(kind="train", name="b", intent={"name": "b"})
+
+    evs["a"].set()                             # 模拟 a 的进程退出
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        by = {i["name"]: i for i in q.load()}
+        if by["a"]["status"] != "running" and by["b"]["status"] == "running":
+            break
+        time.sleep(0.02)
+    by = {i["name"]: i for i in q.load()}
+    assert by["a"]["status"] == "stopped"      # 无 terminal_getter → stopped
+    assert by["b"]["status"] == "running"      # 事件后自动衔接
+
+
+def test_settle_idempotent(tmp_path):
+    """事件与兜底竞态：已标终态的条目再次 settle 为 no-op。"""
+    ev = threading.Event()
+    q = _mk(tmp_path, busy=lambda: False, status=lambda name: "running",
+            launcher=lambda item: (tmp_path / "runs" / item["name"], ev))
+    a = q.add(kind="train", name="a", intent={"name": "a"})
+    q.pump_once()
+    q._settle_task(a["id"])                    # 手动先标（模拟兜底先到）
+    q._settle_task(a["id"])                    # 再标 → no-op
+    assert q.load()[0]["status"] == "stopped"
+    ev.set()                                   # 事件后到 → 不再变更
+    time.sleep(0.15)
+    assert q.load()[0]["status"] == "stopped"
+
+
+def test_terminal_getter_used_on_settle(tmp_path):
+    """事件 settle 经 terminal_getter 归类（done / failed）。"""
+    ev = threading.Event()
+    q = _mk(tmp_path, busy=lambda: False, status=lambda name: "running",
+            launcher=lambda item: (tmp_path / "runs" / item["name"], ev))
+    q.configure(busy_checker=lambda: False,
+                launcher=lambda item: (tmp_path / "runs" / item["name"], ev),
+                status_getter=lambda name: "running",
+                terminal_getter=lambda name: "done")
+    a = q.add(kind="train", name="a", intent={"name": "a"})
+    q.pump_once()
+    ev.set()
+    deadline = time.time() + 5.0
+    while time.time() < deadline and q.load()[0]["status"] == "running":
+        time.sleep(0.02)
+    assert q.load()[0]["status"] == "done"
 
 
 def test_pump_without_configure(tmp_path):
