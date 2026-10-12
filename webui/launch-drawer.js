@@ -82,9 +82,8 @@ export function openLaunch(opts = {}) {
         <div class="row">
           <button id="d-derive" class="btn">校验预览</button>
           <button id="d-save" class="btn">保存到配置库</button>
-          <button id="d-save-start" class="btn primary">保存并启动</button>
-          <button id="d-start" class="btn">直接启动</button>
-          <button id="d-queue" class="btn">加入队列</button>
+          <button id="d-save-start" class="btn primary">保存并发起</button>
+          <button id="d-start" class="btn">发起</button>
         </div>
         <pre id="d-preview" class="muted">（尚未校验）</pre>
         <details><summary>intent JSON（自动生成）</summary><pre id="d-json" class="mono"></pre></details>
@@ -148,32 +147,9 @@ async function initLaunchBody(body, opts) {
     }
   });
 
-  body.querySelector("#d-save").addEventListener("click", () => saveConfig(body, false));
-  body.querySelector("#d-save-start").addEventListener("click", () => saveConfig(body, true));
-  body.querySelector("#d-start").addEventListener("click", () => startDirect(body));
-  body.querySelector("#d-queue").addEventListener("click", () => queueIntent(body));
-}
-
-async function queueIntent(body) {
-  if (launchBusy) return;
-  let intent, options;
-  try {
-    intent = readForm(body);
-    options = startOptions(body);
-  } catch (e) { return toast(e.message, "error"); }
-  launchBusy = true;
-  try {
-    const res = await postJSON("/api/queue", {
-      intent, device: options.device, max_steps: options.max_steps,
-    });
-    toast(`已加入队列：${res.item.name}（空闲时自动启动）`);
-    closeDrawer();
-    onChanged();
-  } catch (e) {
-    toast(e.message, "error");
-  } finally {
-    launchBusy = false;
-  }
+  body.querySelector("#d-save").addEventListener("click", () => saveConfig(body));
+  body.querySelector("#d-save-start").addEventListener("click", () => submit(body, true));
+  body.querySelector("#d-start").addEventListener("click", () => submit(body, false));
 }
 
 function showErr(preview, msg) {
@@ -223,12 +199,11 @@ function startOptions(body) {
   return { device, max_steps: maxSteps };
 }
 
-async function saveConfig(body, start) {
+async function saveConfig(body) {
   if (launchBusy) return;
-  let intent, options;
+  let intent;
   try {
     intent = readForm(body);
-    if (start) options = startOptions(body);
   } catch (e) { return toast(e.message, "error"); }
   if (!intent.name || typeof intent.name !== "string") {
     return toast("意图必须包含 name 字段", "error");
@@ -237,14 +212,6 @@ async function saveConfig(body, start) {
   try {
     await putJSON(`/api/configs/${encodeURIComponent(intent.name)}`, intent);
     toast(`已保存：configs/${intent.name}.json`);
-    if (start) {
-      const res = await postJSON("/api/jobs", {
-        config: intent.name, device: options.device, max_steps: options.max_steps,
-      });
-      toast(`已启动：${res.run}`);
-      closeDrawer();
-      onStarted(res.run);
-    }
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -252,21 +219,39 @@ async function saveConfig(body, start) {
   }
 }
 
-async function startDirect(body) {
+// 唯一的发起入口：提交训练（空闲立即启动；忙则排队）
+async function submit(body, save) {
   if (launchBusy) return;
   let intent, options;
   try {
     intent = readForm(body);
     options = startOptions(body);
   } catch (e) { return toast(e.message, "error"); }
+  if (save && (!intent.name || typeof intent.name !== "string")) {
+    return toast("意图必须包含 name 字段", "error");
+  }
   launchBusy = true;
   try {
+    if (save) {
+      await putJSON(`/api/configs/${encodeURIComponent(intent.name)}`, intent);
+      toast(`已保存：configs/${intent.name}.json`);
+    }
     const res = await postJSON("/api/jobs", {
       intent, device: options.device, max_steps: options.max_steps,
     });
-    toast(`已启动：${res.run}`);
-    closeDrawer();
-    onStarted(res.run);
+    const item = res.item || {};
+    if (item.status === "running") {
+      toast(`已发起：${item.run}`);
+      closeDrawer();
+      onStarted(item.run);
+    } else if (item.status === "failed") {
+      toast(`发起失败：${item.error || "未知错误"}`, "error");
+      onChanged();
+    } else {
+      toast("已排队：当前有训练在运行，空闲时自动开始");
+      closeDrawer();
+      onChanged();
+    }
   } catch (e) {
     toast(e.message, "error");
   } finally {

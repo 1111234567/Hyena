@@ -32,7 +32,7 @@
     GET /api/queue                      → 训练队列（条目 + 繁忙标记）
 
 控制接口：
-    POST /api/jobs                     → 启动训练（{config|intent, device?, max_steps?}）
+    POST /api/jobs                     → 提交训练（{config|intent, device?, max_steps?}；空闲立即启动，忙则排队）
     POST /api/run/<name>/stop          → 停止（{"force": true} 时强制终止）
     POST /api/run/<name>/rerun         → 用 intent.json 原文重跑
     POST /api/run/<name>/resume        → 从最新检查点续训
@@ -48,7 +48,6 @@
     POST /api/derived/<name>/verify    → 编码产物校验（结构 + token 统计 + 抽样 decode）
     POST /api/files/open               → 资源管理器打开（{domain, name, path?}）
     POST /api/files/delete             → 删除文件（{domain, name, path}；运行中拒绝）
-    POST /api/queue                    → 训练入队（{intent, device?, max_steps?}）
     POST /api/queue/<id>/remove        → 移除队列条目
     POST /api/queue/<id>/start         → 立即启动条目（繁忙拒绝）
     POST /api/queue/pump               → 手动触发一次泵
@@ -587,8 +586,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_files_open(body)
             if parts == ["api", "files", "delete"]:
                 return self._post_files_delete(body)
-            if parts == ["api", "queue"]:
-                return self._post_queue(body)
             if len(parts) == 4 and parts[1] == "queue" and parts[3] == "remove":
                 return self._post_queue_remove(parts[2])
             if len(parts) == 4 and parts[1] == "queue" and parts[3] == "start":
@@ -658,6 +655,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # ---- 控制子路由 ----
 
     def _post_jobs(self, body: dict | None) -> None:
+        """提交训练：{config|intent, device?, max_steps?}（唯一的发起入口）。
+
+        提交 = 入队 + 立即尝试启动（空闲时当场启动；忙则排队、空闲自动衔接）；
+        返回的 item 为提交条目最新状态（running → 已启动；queued → 已排队）。
+        """
         if body is None:
             return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
         try:
@@ -675,17 +677,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 return self._send_json({"error": "需要 config 或 intent 字段"}, 400)
             try:
-                run_dir = jobs.start_training(
-                    intent, runs_dir=self.runs_dir,
-                    device=str(body.get("device", "auto")),
-                    max_steps=body.get("max_steps"))
+                derive(intent)
             except ConfigError as exc:
                 return self._send_json({"error": str(exc)}, 400)
-            except ValueError as exc:
-                return self._send_json({"error": str(exc)}, 400)
-            return self._send_json({"run": run_dir.name}, 201)
+            device = str(body.get("device", "auto"))
+            if device not in ("auto", "cpu", "cuda"):
+                return self._send_json({"error": "device 仅支持 auto / cpu / cuda"}, 400)
+            max_steps = body.get("max_steps")
+            if max_steps is not None and (isinstance(max_steps, bool)
+                                          or not isinstance(max_steps, int) or max_steps < 1):
+                return self._send_json({"error": "max_steps 必须是 >= 1 的整数"}, 400)
+            if self.queue is None:
+                return self._send_json({"error": "队列未初始化"}, 500)
+            item = self.queue.add(intent, device=device, max_steps=max_steps)
+            self.queue.pump_once()
+            item = next((i for i in self.queue.load() if i.get("id") == item["id"]),
+                        item)
+            return self._send_json({"item": item}, 201)
         except OSError as exc:
-            return self._send_json({"error": f"启动失败：{exc}"}, 500)
+            return self._send_json({"error": f"提交失败：{exc}"}, 500)
 
     def _post_stop(self, name: str, body: dict | None, body_present: bool) -> None:
         run_dir = resolve_run_dir(self.runs_dir, name)
@@ -1355,29 +1365,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         snap = activity.snapshot()
         busy = any(j.get("type") == "train" for j in snap.get("jobs") or [])
         return self._send_json({"items": q.load(), "busy": busy})
-
-    def _post_queue(self, body: dict | None) -> None:
-        """入队：{intent, device?, max_steps?}（入队时校验意图，与发起训练同口径）。"""
-        if body is None:
-            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
-        intent = body.get("intent")
-        if not isinstance(intent, dict):
-            return self._send_json({"error": "intent 必须是 JSON 对象"}, 400)
-        try:
-            derive(intent)
-        except ConfigError as exc:
-            return self._send_json({"error": str(exc)}, 400)
-        device = body.get("device", "auto")
-        if device not in ("auto", "cpu", "cuda"):
-            return self._send_json({"error": "device 仅支持 auto / cpu / cuda"}, 400)
-        max_steps = body.get("max_steps")
-        if max_steps is not None and (isinstance(max_steps, bool)
-                                      or not isinstance(max_steps, int) or max_steps < 1):
-            return self._send_json({"error": "max_steps 必须是 >= 1 的整数"}, 400)
-        if self.queue is None:
-            return self._send_json({"error": "队列未初始化"}, 500)
-        item = self.queue.add(intent, device=device, max_steps=max_steps)
-        return self._send_json({"item": item}, 201)
 
     def _post_queue_remove(self, item_id: str) -> None:
         if self.queue is None or not self.queue.remove(item_id):

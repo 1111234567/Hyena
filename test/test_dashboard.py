@@ -285,31 +285,57 @@ def test_http_configs(server):
     assert err.value.code == 400
 
 
-def test_http_jobs_start(server, monkeypatch):
+def test_http_jobs_submit_idle(server):
+    """提交（空闲）：入队 + 立即启动——条目 running、run 已产生。"""
     base = server["base"]
-    calls = []
+    from src.queue import TrainingQueue
+    q = TrainingQueue(server["console_dir"] / "queue.json")
+    q.configure(busy_checker=lambda: False,
+                launcher=lambda i, d, m: server["runs_dir"] / "q-run",
+                status_getter=lambda name: None)
+    DashboardHandler.queue = q
+    try:
+        res = json.loads(_request("POST", base + "/api/jobs",
+                                  {"intent": _valid_intent("t"), "device": "cpu",
+                                   "max_steps": 3}).read())
+        assert res["item"]["status"] == "running"
+        assert res["item"]["run"] == "q-run"
 
-    def fake_start(intent, **kw):
-        calls.append({"intent": intent, **kw})
-        d = server["runs_dir"] / "fake-run"
-        d.mkdir(exist_ok=True)
-        return d
+        res = json.loads(_request("POST", base + "/api/jobs", {"config": "smoke"}).read())
+        assert res["item"]["name"] == "smoke"
 
-    monkeypatch.setattr(jobs_mod, "start_training", fake_start)
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/jobs", {"config": "nope"})
+        assert err.value.code == 404
 
-    res = json.loads(_request("POST", base + "/api/jobs",
-                              {"intent": _valid_intent("t"), "device": "cpu",
-                               "max_steps": 3}).read())
-    assert res["run"] == "fake-run"
-    assert calls[-1]["device"] == "cpu" and calls[-1]["max_steps"] == 3
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/jobs",
+                     {"intent": _valid_intent("x"), "device": "tpu"})
+        assert err.value.code == 400
+    finally:
+        DashboardHandler.queue = None
 
-    res = json.loads(_request("POST", base + "/api/jobs", {"config": "smoke"}).read())
-    assert res["run"] == "fake-run"
-    assert calls[-1]["intent"]["name"] == "smoke"
 
-    with pytest.raises(urllib.error.HTTPError) as err:
-        _request("POST", base + "/api/jobs", {"config": "nope"})
-    assert err.value.code == 404
+def test_http_jobs_submit_busy(server):
+    """提交（忙）：只排队——条目 queued；忙时「立即启动」被拒绝。"""
+    base = server["base"]
+    from src.queue import TrainingQueue
+    q = TrainingQueue(server["console_dir"] / "queue2.json")
+    q.configure(busy_checker=lambda: True,
+                launcher=lambda i, d, m: server["runs_dir"] / "q-run",
+                status_getter=lambda name: None)
+    DashboardHandler.queue = q
+    try:
+        res = json.loads(_request("POST", base + "/api/jobs",
+                                  {"intent": _valid_intent("t")}).read())
+        assert res["item"]["status"] == "queued"
+        assert res["item"].get("run") is None
+
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + f"/api/queue/{res['item']['id']}/start")
+        assert err.value.code == 409
+    finally:
+        DashboardHandler.queue = None
 
 
 def test_http_jobs_bad_intent(server):
@@ -478,19 +504,18 @@ def test_http_queue(server):
                 status_getter=lambda name: None)
     DashboardHandler.queue = q
     try:
-        res = json.loads(_request("POST", base + "/api/queue",
+        # 提交（空闲）→ 立即启动；条目进入队列视图
+        res = json.loads(_request("POST", base + "/api/jobs",
                                   {"intent": _valid_intent("q1")}).read())
-        assert res["item"]["name"] == "q1"
+        assert res["item"]["status"] == "running"
         item_id = res["item"]["id"]
 
         lst = json.loads(_request("GET", base + "/api/queue").read())
         assert len(lst["items"]) == 1 and lst["busy"] is False
 
-        with pytest.raises(urllib.error.HTTPError) as err:
-            _request("POST", base + "/api/queue", {"intent": {"name": ""}})
-        assert err.value.code == 400
-
-        st = json.loads(_request("POST", base + f"/api/queue/{item_id}/start").read())
+        # 「立即启动」管理动作（手动放一条 queued 条目后经 HTTP 启动）
+        item = q.add(_valid_intent("q2"))
+        st = json.loads(_request("POST", base + f"/api/queue/{item['id']}/start").read())
         assert st["item"]["status"] == "running"
 
         pump = json.loads(_request("POST", base + "/api/queue/pump").read())
