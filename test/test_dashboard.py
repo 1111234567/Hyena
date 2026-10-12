@@ -105,6 +105,17 @@ def test_classify_status(tmp_path):
     assert _status(empty) == "empty"
 
 
+def test_classify_startup_window(tmp_path):
+    """启动空窗：metrics / job 未写出（仅 intent）——按统一活动时间判 running。"""
+    d = tmp_path / "startup-r"
+    d.mkdir()
+    (d / "intent.json").write_text("{}", encoding="utf-8")
+    assert _status(d) == "running"        # 目录 mtime 新鲜（刚创建）
+    stamp = time.time() - 3600
+    os.utime(d, (stamp, stamp))
+    assert _status(d) == "ended"          # 空壳旧目录
+
+
 def test_summarize_run(tmp_path):
     d = _make_run(tmp_path, "a-run", steps=5, exit_reason="done")
     s = summarize_run(d)

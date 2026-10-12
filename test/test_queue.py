@@ -123,6 +123,36 @@ def test_launch_failure_marks_failed(tmp_path):
     assert "模拟启动失败" in item["error"]
 
 
+def test_pump_running_item_blocks_next(tmp_path):
+    """有 running 条目（未到终态）时，即使 busy 报告空闲也不启动队头。"""
+    starts = []
+    q = _mk(tmp_path, busy=lambda: False, status=lambda name: "running",
+            launcher=lambda i, d, m: starts.append(i["name"]) or tmp_path / i["name"])
+    a = q.add({"name": "a"})
+    q.start_item(a["id"])
+    q.add({"name": "b"})
+    assert q.pump_once() is None
+    assert starts == ["a"]
+    by = {i["name"]: i for i in q.load()}
+    assert by["a"]["status"] == "running" and by["b"]["status"] == "queued"
+
+
+def test_pump_marks_lost_run_failed(tmp_path):
+    """running 条目的 run 失联（status 返回 None）→ 记 failed；随后同轮可衔接。"""
+    starts = []
+    q = _mk(tmp_path, busy=lambda: False, status=lambda name: None,
+            launcher=lambda i, d, m: starts.append(i["name"]) or tmp_path / i["name"])
+    a = q.add({"name": "a"})
+    q.start_item(a["id"])
+    q.add({"name": "b"})
+    launched = q.pump_once()
+    assert launched["name"] == "b"
+    by = {i["name"]: i for i in q.load()}
+    assert by["a"]["status"] == "failed" and by["a"]["error"]
+    assert by["b"]["status"] == "running"
+    assert starts == ["a", "b"]
+
+
 def test_pump_without_configure(tmp_path):
     q = TrainingQueue(tmp_path / "q.json")
     assert q.pump_once() is None

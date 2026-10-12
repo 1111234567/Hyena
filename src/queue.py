@@ -137,26 +137,36 @@ class TrainingQueue:
             return dict(item)
 
     def pump_once(self) -> dict | None:
-        """一次泵：记录 running 条目终态；空闲时启动队头。返回本次启动的条目（或 None）。"""
+        """一次泵：记录 running 条目结局（终态 / 失联）；无进行中条目且无外部训练时
+        启动队头。返回本次启动的条目（或 None）。"""
         with self._lock:
             if self._busy_checker is None or self._launcher is None:
                 return None
             items = self._load_unlocked()
             changed = False
 
-            # 1) running 条目的 run 到达终态 → 记录结果（不依赖其它训练是否在跑）
+            # 1) running 条目的结局判定 → 记录结果（不依赖其它训练是否在跑）
             for it in items:
                 if it.get("status") != "running":
                     continue
-                st = self._status_getter(it.get("run")) if self._status_getter else None
+                if self._status_getter is None:
+                    continue
+                st = self._status_getter(it.get("run"))
                 if st in _TERMINAL:
                     it["status"] = _TERMINAL[st]
                     it["ended_at"] = time.time()
                     changed = True
+                elif st is None:
+                    # run 失联（目录不存在）——不会再推进，记 failed
+                    it["status"] = "failed"
+                    it["error"] = "run 目录失联"
+                    it["ended_at"] = time.time()
+                    changed = True
 
-            # 2) 空闲 → 启动队头
+            # 2) 无进行中条目且无外部训练 → 启动队头
+            has_running = any(i.get("status") == "running" for i in items)
             launched = None
-            if not self._busy_checker():
+            if not has_running and not self._busy_checker():
                 nxt = next((i for i in items if i.get("status") == "queued"), None)
                 if nxt is not None:
                     try:

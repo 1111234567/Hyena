@@ -194,8 +194,9 @@ def classify_status(run_dir: Path, metrics: list[dict], *,
 
     - 进程在（active_job）→ running；
     - 有终态事件（exit）→ 按 reason 归类；
-    - 无终态事件：进程确知结束 → 步数达目标补判 done，否则 ended；
-      进程表不可用（降级）→ 心跳新鲜度兜底。
+    - 无终态事件：步数达目标补判 done；否则按活动时间判 running / ended。
+      活动时间取统一定义（_latest_mtime）——启动空窗期（metrics / job 尚未
+      写出）取目录 mtime 判 running；进程表不可用（降级）时同一口径。
     """
     if active_job is not None:
         return "running"
@@ -208,17 +209,15 @@ def classify_status(run_dir: Path, metrics: list[dict], *,
                      run_dir / "intent.json"))
     if not has_trace:
         return "empty"
-    mtimes = [p.stat().st_mtime for p in
-              (run_dir / "metrics.jsonl", run_dir / "job.json") if p.is_file()]
+    last_activity = _latest_mtime(run_dir)
     if not processes_known:
-        if not mtimes:
-            mtimes = [(run_dir / "intent.json").stat().st_mtime]
-        return "running" if (time.time() - max(mtimes)) < LIVE_WINDOW_S else "ended"
+        return ("running" if (time.time() - last_activity) < LIVE_WINDOW_S
+                else "ended")
     total = target_steps(run_dir)
     last = last_step_no(metrics)
     if isinstance(total, int) and isinstance(last, int) and last >= total:
         return "done"
-    if mtimes and (time.time() - max(mtimes)) < LIVE_WINDOW_S:
+    if (time.time() - last_activity) < LIVE_WINDOW_S:
         return "running"
     return "ended"
 
