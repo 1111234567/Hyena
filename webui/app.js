@@ -11,7 +11,7 @@ import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
 import { initCompareView, openCompare } from "./compare-view.js";
 import { initMonitor, pollMonitor, getLatestMonitor } from "./monitor.js";
 import { initNotify, processSnapshot } from "./notify.js";
-import { initQueueView, renderQueueBar } from "./queue-view.js";
+import { initQueuePanel, renderQueuePanel } from "./queue-panel.js";
 
 const state = {
   activity: null,
@@ -169,7 +169,7 @@ async function tick() {
 
     renderActivity(activity, runs, getLatestMonitor());
     processSnapshot(activity, runs, state.derived);
-    renderQueueBar(queue);
+    renderQueuePanel(queue);
     renderNavSubs();
     renderDataView(state.derived, state.sources);
     renderVocabView(state.tokenizers);
@@ -240,7 +240,7 @@ window.addEventListener("hashchange", routeFromHash);
 
 initMonitor();
 initNotify();
-initQueueView({ onChanged: () => tick() });
+initQueuePanel({ onAddTask: () => openLaunch() });
 
 await tick();
 routeFromHash();

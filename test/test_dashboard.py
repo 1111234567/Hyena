@@ -116,6 +116,46 @@ def test_classify_startup_window(tmp_path):
     assert _status(d) == "ended"          # 空壳旧目录
 
 
+def test_classify_generations(tmp_path):
+    """代际扫描：exit 终结；resume / extend 开新代（进行中）；非代际事件跳过。"""
+    d = tmp_path / "gen-r"
+    d.mkdir()
+    (d / "intent.json").write_text("{}", encoding="utf-8")
+
+    def write(lines):
+        (d / "metrics.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    # [exit, resume] → 新代开始且未终结 → running（活动时间新鲜）
+    write([{"event": "exit", "reason": "done"},
+           {"event": "resume", "step": 4, "checkpoint": "step_000004.pt"}])
+    assert _status(d) == "running"
+
+    # [exit, sample]（手动采样写在 exit 后）→ 仍为终态 done
+    write([{"event": "exit", "reason": "done"},
+           {"event": "sample", "step": 4, "file": "x.txt", "manual": True}])
+    assert _status(d) == "done"
+
+    # [exit, resume, step, exit(stopped)] → 新代已终结
+    write([{"event": "exit", "reason": "done"},
+           {"event": "resume", "step": 4},
+           {"event": "step", "step": 5, "loss": 1.0, "dt_s": 1.0},
+           {"event": "exit", "reason": "stopped"}])
+    assert _status(d) == "stopped"
+
+    # [exit, extend] → 新代开始（未终结）→ running
+    write([{"event": "exit", "reason": "done"},
+           {"event": "extend", "step": 4, "diffs": ["train.total_tokens"]}])
+    assert _status(d) == "running"
+
+    # [exit, resume] 但文件陈旧（新代无活动证据）→ ended
+    write([{"event": "exit", "reason": "done"},
+           {"event": "resume", "step": 4}])
+    stamp = time.time() - 3600
+    os.utime(d / "metrics.jsonl", (stamp, stamp))
+    assert _status(d) == "ended"
+
+
 def test_summarize_run(tmp_path):
     d = _make_run(tmp_path, "a-run", steps=5, exit_reason="done")
     s = summarize_run(d)
@@ -291,8 +331,8 @@ def test_http_jobs_submit_idle(server):
     from src.queue import TrainingQueue
     q = TrainingQueue(server["console_dir"] / "queue.json")
     q.configure(busy_checker=lambda: False,
-                launcher=lambda i, d, m: server["runs_dir"] / "q-run",
-                status_getter=lambda name: None)
+                launcher=lambda item: server["runs_dir"] / "q-run",
+                status_getter=lambda name: "running")
     DashboardHandler.queue = q
     try:
         res = json.loads(_request("POST", base + "/api/jobs",
@@ -322,7 +362,7 @@ def test_http_jobs_submit_busy(server):
     from src.queue import TrainingQueue
     q = TrainingQueue(server["console_dir"] / "queue2.json")
     q.configure(busy_checker=lambda: True,
-                launcher=lambda i, d, m: server["runs_dir"] / "q-run",
+                launcher=lambda item: server["runs_dir"] / "q-run",
                 status_getter=lambda name: None)
     DashboardHandler.queue = q
     try:
@@ -331,9 +371,10 @@ def test_http_jobs_submit_busy(server):
         assert res["item"]["status"] == "queued"
         assert res["item"].get("run") is None
 
+        # 旧「立即启动」端点已删除（拖拽排序取代）——路径不存在
         with pytest.raises(urllib.error.HTTPError) as err:
             _request("POST", base + f"/api/queue/{res['item']['id']}/start")
-        assert err.value.code == 409
+        assert err.value.code == 404
     finally:
         DashboardHandler.queue = None
 
@@ -368,6 +409,60 @@ def test_http_rerun_requires_intent(server):
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("POST", base + "/api/run/a-run/rerun")
     assert err.value.code == 400                        # 无 intent.json
+
+
+def test_http_rerun_submit(server):
+    """重跑走统一提交路径：空闲 → 立即启动；忙 → 排队。"""
+    base = server["base"]
+    d = _make_run(server["runs_dir"], "old-run", exit_reason="done")
+    (d / "intent.json").write_text(json.dumps(_valid_intent("old-run")),
+                                    encoding="utf-8")
+    from src.queue import TrainingQueue
+
+    q = TrainingQueue(server["console_dir"] / "queue3.json")
+    q.configure(busy_checker=lambda: False,
+                launcher=lambda item: server["runs_dir"] / "q-run",
+                status_getter=lambda name: None)
+    DashboardHandler.queue = q
+    try:
+        res = json.loads(_request("POST", base + "/api/run/old-run/rerun").read())
+        assert res["item"]["status"] == "running"
+        assert res["item"]["kind"] == "train"
+        assert res["item"]["intent"]["name"] == "old-run"
+    finally:
+        DashboardHandler.queue = None
+
+    q2 = TrainingQueue(server["console_dir"] / "queue4.json")
+    q2.configure(busy_checker=lambda: True,
+                 launcher=lambda item: server["runs_dir"] / "q-run",
+                 status_getter=lambda name: None)
+    DashboardHandler.queue = q2
+    try:
+        res = json.loads(_request("POST", base + "/api/run/old-run/rerun").read())
+        assert res["item"]["status"] == "queued"
+    finally:
+        DashboardHandler.queue = None
+
+
+def test_http_resume_candidates(server):
+    """可续训列表：有检查点且未跑满才出现。"""
+    base = server["base"]
+    d = _make_run(server["runs_dir"], "ck-run", exit_reason="stopped")
+    ck = d / "checkpoints"
+    ck.mkdir()
+    (ck / "step_000002.pt").write_bytes(b"a" * 100)
+    intent = _valid_intent("ck-run")
+    (d / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
+
+    res = json.loads(_request("GET", base + "/api/resume-candidates").read())
+    item = next((i for i in res["items"] if i["name"] == "ck-run"), None)
+    assert item is not None
+    assert item["last_step"] == 2 and item["total_steps"] == 4
+
+    # 跑满的不出现
+    (ck / "step_000004.pt").write_bytes(b"b" * 100)
+    res2 = json.loads(_request("GET", base + "/api/resume-candidates").read())
+    assert "ck-run" not in [i["name"] for i in res2["items"]]
 
 
 def test_http_delete(server):
@@ -500,8 +595,8 @@ def test_http_queue(server):
     from src.queue import TrainingQueue
     q = TrainingQueue(server["console_dir"] / "queue.json")
     q.configure(busy_checker=lambda: False,
-                launcher=lambda i, d, m: server["runs_dir"] / "q-run",
-                status_getter=lambda name: None)
+                launcher=lambda item: server["runs_dir"] / "q-run",
+                status_getter=lambda name: "running")
     DashboardHandler.queue = q
     try:
         # 提交（空闲）→ 立即启动；条目进入队列视图
@@ -513,11 +608,24 @@ def test_http_queue(server):
         lst = json.loads(_request("GET", base + "/api/queue").read())
         assert len(lst["items"]) == 1 and lst["busy"] is False
 
-        # 「立即启动」管理动作（手动放一条 queued 条目后经 HTTP 启动）
-        item = q.add(_valid_intent("q2"))
-        st = json.loads(_request("POST", base + f"/api/queue/{item['id']}/start").read())
-        assert st["item"]["status"] == "running"
+        # 手动添加两个等待条目 + 重排 API
+        extra = q.add(kind="train", name="q2", intent=_valid_intent("q2"))
+        q3 = q.add(kind="train", name="q3", intent=_valid_intent("q3"))
+        rr = json.loads(_request("POST", base + "/api/queue/reorder",
+                                 {"ids": [q3["id"], extra["id"]]}).read())
+        assert rr["ok"] is True
+        queued = [i["name"] for i in q.load() if i["status"] == "queued"]
+        assert queued == ["q3", "q2"]
 
+        # 空 ids → 400；集合不匹配 → 409
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/queue/reorder", {"ids": []})
+        assert err.value.code == 400
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/queue/reorder", {"ids": ["ghost"]})
+        assert err.value.code == 409
+
+        # 有 running 条目 → 泵不启动新队头
         pump = json.loads(_request("POST", base + "/api/queue/pump").read())
         assert pump["launched"] is None
 
@@ -595,33 +703,56 @@ def test_http_checkpoints_resume_sample(server, monkeypatch):
                         lambda run_dir, **kw: calls.append(
                             ("sample", Path(run_dir), kw.get("eval"))))
 
-    res = json.loads(_request("POST", base + "/api/run/ck-run/resume").read())
-    assert res["ok"] and calls[-1][0] == "resume"
-    res2 = json.loads(_request("POST", base + "/api/run/ck-run/sample",
-                               {"eval": True}).read())
-    assert res2["eval"] is True and calls[-1][0] == "sample"
+    from src.queue import TrainingQueue
+    q = TrainingQueue(server["console_dir"] / "queue.json")
+    q.configure(busy_checker=lambda: False,
+                launcher=lambda item: jobs_mod.start_resume(
+                    server["runs_dir"] / item["run"]) or server["runs_dir"] / item["run"],
+                status_getter=lambda name: None)
+    DashboardHandler.queue = q
+    try:
+        # 续训提交 → 队列启动（launcher 调 start_resume）
+        res = json.loads(_request("POST", base + "/api/run/ck-run/resume").read())
+        assert res["item"]["status"] == "running"
+        assert res["item"]["kind"] == "resume"
+        assert calls[-1][0] == "resume"
 
-    # 删除检查点 + 非法文件名拒绝
-    res3 = json.loads(_request(
-        "DELETE", base + "/api/run/ck-run/checkpoints/step_000002.pt").read())
-    assert res3["ok"]
-    assert not (ck / "step_000002.pt").exists()
-    with pytest.raises(urllib.error.HTTPError) as err:
-        _request("DELETE", base + "/api/run/ck-run/checkpoints/evil.exe")
-    assert err.value.code == 400
+        # 重复提交 → 该 run 的续训任务已在队列中 → 409
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/run/ck-run/resume")
+        assert err.value.code == 409
 
-    # 已跑满（intent num_steps=4，最新检查点 step=4）→ 409
-    intent = _valid_intent("ck-run")
-    (d / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
-    with pytest.raises(urllib.error.HTTPError) as err:
-        _request("POST", base + "/api/run/ck-run/resume")
-    assert err.value.code == 409
+        # 清队列（模拟消化）后继续验证其余检查点端点
+        for it in q.load():
+            q.remove(it["id"])
 
-    # 计划延长（intent total 512 → 1024，num_steps 4 → 8）→ 放行
-    intent["train"]["total_tokens"] = 1024
-    (d / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
-    res4 = json.loads(_request("POST", base + "/api/run/ck-run/resume").read())
-    assert res4["ok"] and calls[-1][0] == "resume"
+        res2 = json.loads(_request("POST", base + "/api/run/ck-run/sample",
+                                   {"eval": True}).read())
+        assert res2["eval"] is True and calls[-1][0] == "sample"
+
+        # 删除检查点 + 非法文件名拒绝
+        res3 = json.loads(_request(
+            "DELETE", base + "/api/run/ck-run/checkpoints/step_000002.pt").read())
+        assert res3["ok"]
+        assert not (ck / "step_000002.pt").exists()
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("DELETE", base + "/api/run/ck-run/checkpoints/evil.exe")
+        assert err.value.code == 400
+
+        # 已跑满（intent num_steps=4，最新检查点 step=4）→ 409
+        intent = _valid_intent("ck-run")
+        (d / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", base + "/api/run/ck-run/resume")
+        assert err.value.code == 409
+
+        # 计划延长（intent total 512 → 1024，num_steps 4 → 8）→ 放行
+        intent["train"]["total_tokens"] = 1024
+        (d / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
+        res4 = json.loads(_request("POST", base + "/api/run/ck-run/resume").read())
+        assert res4["item"]["status"] == "running"
+    finally:
+        DashboardHandler.queue = None
 
 
 def test_http_resume_while_running_conflict(server, monkeypatch):

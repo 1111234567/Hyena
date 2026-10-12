@@ -64,30 +64,51 @@ export function initLaunchDrawer(options) {
 // ---------------------------------------------------------------------------
 
 export function openLaunch(opts = {}) {
-  openDrawer("新建训练", (body) => {
+  openDrawer("添加任务", (body) => {
     body.innerHTML = `
-      <div class="f-grid">
-        <div class="row">
-          <label>载入：<select id="d-template"><option value="">（空白模板）</option></select></label>
-          <label>设备
-            <select id="d-device">
-              <option value="auto">auto</option>
-              <option value="cuda">cuda</option>
-              <option value="cpu">cpu</option>
-            </select>
-          </label>
-          <label>冒烟步数 <input id="d-max-steps" type="number" min="1" placeholder="完整训练" style="width:110px"></label>
+      <div class="tabs" id="task-tabs">
+        <button class="tab active" data-tab="new">新建训练</button>
+        <button class="tab" data-tab="resume">续训</button>
+      </div>
+      <div id="task-tab-new">
+        <div class="f-grid">
+          <div class="row">
+            <label>载入：<select id="d-template"><option value="">（空白模板）</option></select></label>
+            <label>设备
+              <select id="d-device">
+                <option value="auto">auto</option>
+                <option value="cuda">cuda</option>
+                <option value="cpu">cpu</option>
+              </select>
+            </label>
+            <label>冒烟步数 <input id="d-max-steps" type="number" min="1" placeholder="完整训练" style="width:110px"></label>
+          </div>
+          <div id="d-form"></div>
+          <div class="row">
+            <button id="d-derive" class="btn">校验预览</button>
+            <button id="d-save" class="btn">保存到配置库</button>
+            <button id="d-save-start" class="btn primary">保存并加入队列</button>
+            <button id="d-start" class="btn">加入队列</button>
+          </div>
+          <pre id="d-preview" class="muted">（尚未校验）</pre>
+          <details><summary>intent JSON（自动生成）</summary><pre id="d-json" class="mono"></pre></details>
         </div>
-        <div id="d-form"></div>
-        <div class="row">
-          <button id="d-derive" class="btn">校验预览</button>
-          <button id="d-save" class="btn">保存到配置库</button>
-          <button id="d-save-start" class="btn primary">保存并发起</button>
-          <button id="d-start" class="btn">发起</button>
-        </div>
-        <pre id="d-preview" class="muted">（尚未校验）</pre>
-        <details><summary>intent JSON（自动生成）</summary><pre id="d-json" class="mono"></pre></details>
-      </div>`;
+      </div>
+      <div id="task-tab-resume" hidden></div>`;
+    const tabs = body.querySelector("#task-tabs");
+    tabs.addEventListener("click", (e) => {
+      const t = e.target.closest(".tab");
+      if (!t) return;
+      for (const b of tabs.querySelectorAll(".tab")) b.classList.toggle("active", b === t);
+      const isNew = t.dataset.tab === "new";
+      body.querySelector("#task-tab-new").hidden = !isNew;
+      const rb = body.querySelector("#task-tab-resume");
+      rb.hidden = isNew;
+      if (!isNew && !rb.dataset.loaded) {
+        rb.dataset.loaded = "1";
+        renderResumeTab(rb);
+      }
+    });
     initLaunchBody(body, opts);
   });
 }
@@ -105,22 +126,39 @@ async function initLaunchBody(body, opts) {
   const sel = body.querySelector("#d-template");
   try {
     const configs = await getJSON("/api/configs");
+    const ogConfigs = document.createElement("optgroup");
+    ogConfigs.label = "配置库";
     for (const c of configs) {
       const o = document.createElement("option");
       o.value = c.name;
       o.textContent = c.name;
-      sel.appendChild(o);
+      ogConfigs.appendChild(o);
     }
+    sel.appendChild(ogConfigs);
+    const runs = await getJSON("/api/runs");
+    const ogRuns = document.createElement("optgroup");
+    ogRuns.label = "从 run 载入（重跑 / 克隆）";
+    for (const r of runs) {
+      const o = document.createElement("option");
+      o.value = `run:${r.name}`;
+      o.textContent = r.name;
+      ogRuns.appendChild(o);
+    }
+    sel.appendChild(ogRuns);
   } catch { /* 服务未就绪时仍可编辑 */ }
 
   sel.addEventListener("change", async (e) => {
-    if (!e.target.value) {
+    const v = e.target.value;
+    if (!v) {
       fillForm(body, BLANK_TEMPLATE);
       updateJsonPreview(body);
       return;
     }
     try {
-      fillForm(body, await getJSON(`/api/configs/${encodeURIComponent(e.target.value)}`));
+      const data = v.startsWith("run:")
+        ? await getJSON(`/api/run/${encodeURIComponent(v.slice(4))}/intent`)
+        : await getJSON(`/api/configs/${encodeURIComponent(v)}`);
+      fillForm(body, data);
       updateJsonPreview(body);
     } catch (err) {
       toast(`载入失败：${err.message}`, "error");
@@ -245,10 +283,10 @@ async function submit(body, save) {
       closeDrawer();
       onStarted(item.run);
     } else if (item.status === "failed") {
-      toast(`发起失败：${item.error || "未知错误"}`, "error");
+      toast(`提交失败：${item.error || "未知错误"}`, "error");
       onChanged();
     } else {
-      toast("已排队：当前有训练在运行，空闲时自动开始");
+      toast("已加入队列：当前有训练在运行，空闲时自动开始");
       closeDrawer();
       onChanged();
     }
@@ -257,6 +295,84 @@ async function submit(body, save) {
   } finally {
     launchBusy = false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 续训（统一入口的第二个来源）
+// ---------------------------------------------------------------------------
+
+async function renderResumeTab(box) {
+  box.innerHTML = '<div class="muted" style="padding:8px 0">加载中…</div>';
+  let data;
+  try {
+    data = await getJSON("/api/resume-candidates");
+  } catch (e) {
+    box.innerHTML = "";
+    const err = document.createElement("div");
+    err.className = "muted";
+    err.textContent = `加载失败：${e.message}`;
+    box.appendChild(err);
+    return;
+  }
+  box.innerHTML = "";
+  const grid = document.createElement("div");
+  grid.className = "f-grid";
+  box.appendChild(grid);
+  const hint = document.createElement("div");
+  hint.className = "sub";
+  hint.textContent = "选择要接着训练的 run（从最新检查点继续，运行至计划总步数）。";
+  grid.appendChild(hint);
+  if (!data.items.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "（没有可续训的 run——需要已有检查点且未跑满）";
+    grid.appendChild(empty);
+    return;
+  }
+  const list = document.createElement("div");
+  list.className = "rows";
+  for (const it of data.items) {
+    const row = document.createElement("div");
+    row.className = "row-item";
+    const wrap = document.createElement("span");
+    wrap.className = "grow";
+    const b = document.createElement("b");
+    b.textContent = it.name;
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    const parts = [`${it.last_step ?? "—"}/${it.total_steps ?? "—"} 步`,
+                   `检查点 ${it.checkpoints} 个`, timeAgo(it.mtime)];
+    sub.textContent = parts.join(" · ");
+    wrap.append(b, sub);
+    const btn = document.createElement("button");
+    btn.className = "btn small primary";
+    btn.textContent = "加入队列";
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        const res = await postJSON(`/api/run/${encodeURIComponent(it.name)}/resume`);
+        const item = res.item || {};
+        if (item.status === "running") {
+          toast(`已续训：${it.name}`);
+          closeDrawer();
+          onStarted(it.name);
+        } else if (item.status === "queued") {
+          toast("已加入队列：当前有训练在运行，空闲时自动开始");
+          closeDrawer();
+          onChanged();
+        } else {
+          toast(`提交失败：${item.error || "未知错误"}`, "error");
+          btn.disabled = false;
+        }
+      } catch (e) {
+        toast(`续训失败：${e.message}`, "error");
+        btn.disabled = false;
+      }
+    };
+    row.append(wrap, btn);
+    list.appendChild(row);
+  }
+  grid.appendChild(list);
 }
 
 // ---------------------------------------------------------------------------

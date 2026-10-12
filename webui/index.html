@@ -22,7 +22,6 @@
     <div id="activity-jobs"></div>
     <div id="activity-idle" class="activity-idle muted" hidden>当前空闲</div>
     <div id="activity-summary" class="activity-idle muted" hidden></div>
-    <div id="queue-bar" class="queue-bar muted" hidden></div>
   </section>
 
   <div id="workbench">
@@ -124,7 +123,6 @@
             <span id="run-status" class="badge"></span>
             <button id="btn-stop" class="btn small danger" hidden>停止</button>
             <button id="btn-kill" class="btn small danger" hidden>强制终止</button>
-            <button id="btn-rerun" class="btn small" hidden>重跑</button>
             <button id="btn-clone" class="btn small" hidden>克隆</button>
             <button id="btn-delete" class="btn small danger" hidden>删除</button>
           </div>
@@ -167,9 +165,8 @@
                 <h3>检查点</h3>
                 <span class="grow"></span>
                 <button id="btn-generate" class="btn small primary" hidden>试跑</button>
-              <button id="btn-sample-latest" class="btn small" hidden>采样最新</button>
+                <button id="btn-sample-latest" class="btn small" hidden>采样最新</button>
                 <button id="btn-eval-latest" class="btn small" hidden>评估最新</button>
-                <button id="btn-resume" class="btn small primary" hidden>续训</button>
               </div>
               <div id="ckpt-list" class="rows"></div>
             </div>
@@ -213,6 +210,18 @@
       </section>
 
     </main>
+
+    <aside id="queue-panel">
+      <div class="qp-head">
+        <span class="qp-title">队列</span>
+        <button id="btn-queue-add" class="btn small primary">＋ 添加任务</button>
+      </div>
+      <div id="qp-list" class="qp-list"></div>
+      <div id="qp-dropzone" class="qp-dropzone">
+        <span class="qp-dropzone-icon">🗑</span>
+        <span>拖到此处删除</span>
+      </div>
+    </aside>
   </div>
 
   <div id="drawer-mask" hidden></div>

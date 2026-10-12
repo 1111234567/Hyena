@@ -44,10 +44,8 @@ export function initRunDetail(options) {
     }
   });
   $("btn-kill").addEventListener("click", () => { if (current) killRun(current); });
-  $("btn-rerun").addEventListener("click", () => { if (current) rerunRun(current); });
   $("btn-delete").addEventListener("click", () => { if (current) deleteRun(current); });
   $("btn-clone").addEventListener("click", () => cloneRun(current));
-  $("btn-resume").addEventListener("click", () => resumeRun(current));
   $("btn-sample-latest").addEventListener("click", () => triggerSample(current, false));
   $("btn-eval-latest").addEventListener("click", () => triggerSample(current, true));
   $("btn-generate").addEventListener("click", () => { if (current) openGenerate(current); });
@@ -142,7 +140,6 @@ function renderDetail(name, summary, data) {
     btnStop.hidden = true;
     $("btn-kill").hidden = true;
   }
-  $("btn-rerun").hidden = running || !(data.intent && Object.keys(data.intent).length);
   $("btn-clone").hidden = !(data.intent && Object.keys(data.intent).length);
   $("btn-delete").hidden = running;
 
@@ -256,19 +253,6 @@ export async function killRun(name) {
   }
 }
 
-export async function rerunRun(name) {
-  try {
-    const res = await postJSON(`/api/run/${encodeURIComponent(name)}/rerun`);
-    toast(`已重跑，新 run：${res.run}`);
-    opts.onChanged();
-    location.hash = `#/run/${encodeURIComponent(res.run)}`;
-    return true;
-  } catch (e) {
-    toast(`重跑失败：${e.message}`, "error");
-    return false;
-  }
-}
-
 export async function deleteRun(name) {
   if (!confirm(`确认删除 ${name}？\n\n该 run 目录（含采样与检查点）将被永久删除。`)) return false;
   try {
@@ -297,7 +281,6 @@ function fmtSize(n) {
 function renderCheckpoints(name, ckpts, running, config) {
   const box = $("ckpt-list");
   box.innerHTML = "";
-  const numSteps = config && config.train ? config.train.num_steps : null;
   const last = ckpts.length ? ckpts[ckpts.length - 1] : null;
 
   if (!ckpts.length) {
@@ -327,9 +310,6 @@ function renderCheckpoints(name, ckpts, running, config) {
   $("btn-sample-latest").hidden = !last;
   $("btn-eval-latest").hidden = !last;
   $("btn-generate").hidden = !last;
-  const canResume = !running && !!last && last.step != null
-    && Number.isInteger(numSteps) && last.step < numSteps;
-  $("btn-resume").hidden = !canResume;
 }
 
 function openGenerate(name) {
@@ -436,18 +416,6 @@ async function deleteCheckpoint(runName, ckpt) {
     refreshRunDetail(runName, null);
   } catch (e) {
     toast(`删除失败：${e.message}`, "error");
-  }
-}
-
-async function resumeRun(name) {
-  if (!name) return;
-  if (!confirm(`从最新检查点续训 ${name}？\n\n将运行至配置的总步数。`)) return;
-  try {
-    await postJSON(`/api/run/${encodeURIComponent(name)}/resume`);
-    toast(`已启动续训：${name}`);
-    opts.onChanged();
-  } catch (e) {
-    toast(`续训失败：${e.message}`, "error");
   }
 }
 

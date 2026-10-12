@@ -30,6 +30,7 @@
     GET /api/monitor                   → 资源监视（CPU/内存/每任务 IO 速率/磁盘域）
     GET /api/files?domain=&name=&path= → 文件域列目录（四资产域白名单）
     GET /api/queue                      → 训练队列（条目 + 繁忙标记）
+    GET /api/resume-candidates         → 可续训 run 列表（有检查点 / 未跑满 / 非运行中）
 
 控制接口：
     POST /api/jobs                     → 提交训练（{config|intent, device?, max_steps?}；空闲立即启动，忙则排队）
@@ -49,7 +50,7 @@
     POST /api/files/open               → 资源管理器打开（{domain, name, path?}）
     POST /api/files/delete             → 删除文件（{domain, name, path}；运行中拒绝）
     POST /api/queue/<id>/remove        → 移除队列条目
-    POST /api/queue/<id>/start         → 立即启动条目（繁忙拒绝）
+    POST /api/queue/reorder            → 队列重排（{ids}——等待条目的新顺序）
     POST /api/queue/pump               → 手动触发一次泵
     DELETE /api/derived/<name>         → 删除编码产物（运行中拒绝）
     DELETE /api/tokenizers/<name>      → 删除词表目录（运行中拒绝）
@@ -199,10 +200,17 @@ def classify_status(run_dir: Path, metrics: list[dict], *,
     """
     if active_job is not None:
         return "running"
+    # 代际标记扫描：run 目录可含多代（续训写 resume 事件、计划演化写 extend）——
+    # 从尾部找第一条 exit / resume / extend：exit → 该代终结；resume / extend
+    # → 新代开始且未终结（落到活动时间判定）。step / eval / ckpt / sample 等
+    # 非代际事件跳过（手动采样可能写在 exit 之后，不改变终态）。
     for m in reversed(metrics):
-        if m.get("event") == "exit":
+        ev = m.get("event")
+        if ev == "exit":
             reason = m.get("reason")
             return reason if reason in ("done", "stopped", "error") else "ended"
+        if ev in ("resume", "extend"):
+            break
     has_trace = any(p.is_file() for p in
                     (run_dir / "metrics.jsonl", run_dir / "job.json",
                      run_dir / "intent.json"))
@@ -239,6 +247,17 @@ def target_steps(run_dir: Path) -> int | None:
         if isinstance(t, dict) and isinstance(t.get("num_steps"), int):
             return t["num_steps"]
     return None
+
+
+def resume_target_steps(run_dir: Path) -> int | None:
+    """续训目标步数：以 intent.json 推导为准（训练计划可演化——延长）；
+    不可读时回退配置快照。"""
+    try:
+        return derive(_read_json(run_dir / "intent.json")).train.num_steps
+    except Exception:      # noqa: BLE001（intent 不可读 / 缺字段时退回快照）
+        config = _read_json(run_dir / "config.json") or {}
+        t = (config.get("train") or {}).get("num_steps")
+        return t if isinstance(t, int) else None
 
 
 def last_step_no(metrics: list[dict]) -> int | None:
@@ -533,6 +552,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._get_files(query or {})
             if parts == ["api", "queue"]:
                 return self._get_queue()
+            if parts == ["api", "resume-candidates"]:
+                return self._get_resume_candidates()
             if parts == ["api", "runs"]:
                 return self._send_json(self._list_runs())
             if parts == ["api", "gpu"]:
@@ -588,8 +609,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_files_delete(body)
             if len(parts) == 4 and parts[1] == "queue" and parts[3] == "remove":
                 return self._post_queue_remove(parts[2])
-            if len(parts) == 4 and parts[1] == "queue" and parts[3] == "start":
-                return self._post_queue_start(parts[2])
+            if parts == ["api", "queue", "reorder"]:
+                return self._post_queue_reorder(body)
             if parts == ["api", "queue", "pump"]:
                 return self._post_queue_pump()
             if len(parts) == 4 and parts[1] == "derived" and parts[3] == "stop":
@@ -687,15 +708,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if max_steps is not None and (isinstance(max_steps, bool)
                                           or not isinstance(max_steps, int) or max_steps < 1):
                 return self._send_json({"error": "max_steps 必须是 >= 1 的整数"}, 400)
-            if self.queue is None:
-                return self._send_json({"error": "队列未初始化"}, 500)
-            item = self.queue.add(intent, device=device, max_steps=max_steps)
-            self.queue.pump_once()
-            item = next((i for i in self.queue.load() if i.get("id") == item["id"]),
-                        item)
-            return self._send_json({"item": item}, 201)
+            return self._submit({"kind": "train",
+                                 "name": str(intent.get("name") or "unnamed"),
+                                 "intent": intent, "device": device,
+                                 "max_steps": max_steps})
         except OSError as exc:
             return self._send_json({"error": f"提交失败：{exc}"}, 500)
+
+    def _submit(self, task: dict) -> None:
+        """提交训练任务（唯一路径）：入队 + 立即尝试启动；返回条目最新状态。
+
+        空闲 → 当场启动（item.status="running"）；忙 → 排队（"queued"）；
+        启动失败 → "failed"（item.error 含原因）。
+        """
+        if self.queue is None:
+            return self._send_json({"error": "队列未初始化"}, 500)
+        item = self.queue.add(**task)
+        self.queue.pump_once()
+        item = next((i for i in self.queue.load() if i.get("id") == item["id"]),
+                    item)
+        return self._send_json({"item": item}, 201)
 
     def _post_stop(self, name: str, body: dict | None, body_present: bool) -> None:
         run_dir = resolve_run_dir(self.runs_dir, name)
@@ -719,6 +751,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._send_json({"ok": True, "mode": "graceful"})
 
     def _post_rerun(self, name: str) -> None:
+        """重跑：以该 run 的 intent.json 为内容提交一个训练任务（同一队列路径）。"""
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
@@ -726,12 +759,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if intent is None:
             return self._send_json({"error": "该 run 没有 intent.json（无法重跑）"}, 400)
         try:
-            new_dir = jobs.start_training(intent, runs_dir=self.runs_dir)
+            derive(intent)
         except ConfigError as exc:
             return self._send_json({"error": str(exc)}, 400)
-        except ValueError as exc:
-            return self._send_json({"error": str(exc)}, 400)
-        return self._send_json({"run": new_dir.name}, 201)
+        return self._submit({"kind": "train",
+                             "name": str(intent.get("name") or "unnamed"),
+                             "intent": intent})
 
     def _post_derive(self, body: dict | None) -> None:
         if body is None:
@@ -758,7 +791,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._send_json({"ok": True, "name": name})
 
     def _post_resume(self, name: str) -> None:
-        """从最新检查点续训：校验（非运行中 / 有检查点 / 未跑满）后起子进程。"""
+        """续训：校验（非运行中 / 有检查点 / 未跑满 / 无重复在队）后提交续训任务。"""
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
@@ -768,23 +801,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         ckpts = list_checkpoints(run_dir)
         if not ckpts:
             return self._send_json({"error": "该 run 没有检查点"}, 400)
-        # 计划步数以 run 的意图（intent.json）为准：训练计划可演化（延长），
-        # 由意图文件驱动推导；不可读时回退到配置快照。
-        num_steps = None
-        try:
-            num_steps = derive(_read_json(run_dir / "intent.json")).train.num_steps
-        except Exception:
-            config = _read_json(run_dir / "config.json") or {}
-            num_steps = (config.get("train") or {}).get("num_steps")
+        num_steps = resume_target_steps(run_dir)
         last = next((c["step"] for c in reversed(ckpts) if c["step"] is not None), None)
         if isinstance(num_steps, int) and last is not None and last >= num_steps:
             return self._send_json(
                 {"error": f"已跑满（{last}/{num_steps} 步），无需续训"}, 409)
-        try:
-            jobs.start_resume(run_dir)
-        except ValueError as exc:
-            return self._send_json({"error": str(exc)}, 400)
-        return self._send_json({"ok": True, "run": name}, 201)
+        if self.queue is not None and any(
+                i.get("kind") == "resume" and i.get("run") == name
+                and i.get("status") in ("queued", "running")
+                for i in self.queue.load()):
+            return self._send_json({"error": "该 run 的续训任务已在队列中"}, 409)
+        return self._submit({"kind": "resume", "name": name, "run": name})
 
     def _parse_generate_body(self, body: dict | None):
         """试跑参数校验（同步 / 流式两个端点共用）。
@@ -1366,21 +1393,50 @@ class DashboardHandler(BaseHTTPRequestHandler):
         busy = any(j.get("type") == "train" for j in snap.get("jobs") or [])
         return self._send_json({"items": q.load(), "busy": busy})
 
+    def _get_resume_candidates(self) -> None:
+        """可续训 run 列表：有检查点、未跑满、非运行中（供统一入口「续训」选择）。"""
+        snap = activity.snapshot()
+        running = snap.get("by_run") or {}
+        out = []
+        if self.runs_dir.is_dir():
+            for d in self.runs_dir.iterdir():
+                if not d.is_dir() or d.name in running:
+                    continue
+                ckpts = list_checkpoints(d)
+                if not ckpts:
+                    continue
+                last = next((c["step"] for c in reversed(ckpts)
+                             if c["step"] is not None), None)
+                num_steps = resume_target_steps(d)
+                if (isinstance(num_steps, int) and last is not None
+                        and last >= num_steps):
+                    continue
+                out.append({"name": d.name, "last_step": last,
+                            "total_steps": num_steps,
+                            "checkpoints": len(ckpts),
+                            "mtime": _latest_mtime(d)})
+        out.sort(key=lambda x: x["mtime"] or 0, reverse=True)
+        return self._send_json({"items": out})
+
     def _post_queue_remove(self, item_id: str) -> None:
         if self.queue is None or not self.queue.remove(item_id):
             return self._send_json({"error": "no such queue item"}, 404)
         return self._send_json({"ok": True})
 
-    def _post_queue_start(self, item_id: str) -> None:
+    def _post_queue_reorder(self, body: dict | None) -> None:
+        """队列重排：{ids: [...]}——ids 为等待条目的完整新顺序。"""
         if self.queue is None:
             return self._send_json({"error": "队列未初始化"}, 500)
+        ids = (body or {}).get("ids")
+        if (not isinstance(ids, list) or not ids
+                or not all(isinstance(x, str) for x in ids)):
+            return self._send_json({"error": "ids 必须是非空字符串数组"}, 400)
         try:
-            item = self.queue.start_item(item_id)
-        except KeyError:
-            return self._send_json({"error": "no such queue item"}, 404)
-        except (ValueError, RuntimeError) as exc:
+            self.queue.reorder(ids)
+        except ValueError as exc:
             return self._send_json({"error": str(exc)}, 409)
-        return self._send_json({"item": item}, 201)
+        self.queue.pump_once()
+        return self._send_json({"ok": True})
 
     def _post_queue_pump(self) -> None:
         if self.queue is None:
@@ -1412,12 +1468,25 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
     DashboardHandler.configs_dir = Path(configs_dir)
     DashboardHandler.monitor = MonitorSampler(project_root=PROJECT_ROOT)
     queue = TrainingQueue(PROJECT_ROOT / "console" / "queue.json")
+
+    def launch_task(item: dict):
+        """按任务类型分派启动（train → 新 run；resume → 目标 run 续训）。"""
+        if (item.get("kind") or "train") == "resume":
+            run_dir = resolve_run_dir(DashboardHandler.runs_dir,
+                                      str(item.get("run") or ""))
+            if run_dir is None:
+                raise ValueError(f"run 不存在：{item.get('run')!r}")
+            return jobs.start_resume(run_dir,
+                                     device=item.get("device") or "auto")
+        return jobs.start_training(item.get("intent") or {},
+                                   runs_dir=DashboardHandler.runs_dir,
+                                   device=item.get("device") or "auto",
+                                   max_steps=item.get("max_steps"))
+
     queue.configure(
         busy_checker=lambda: any(j.get("type") == "train"
                                  for j in activity.snapshot().get("jobs") or []),
-        launcher=lambda intent, device, max_steps: jobs.start_training(
-            intent, runs_dir=DashboardHandler.runs_dir,
-            device=device, max_steps=max_steps),
+        launcher=launch_task,
         status_getter=lambda name: queue_run_status(DashboardHandler.runs_dir, name),
     )
     queue.start()

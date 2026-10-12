@@ -217,7 +217,7 @@ body::after {
 #workbench {
   flex: 1;
   display: grid;
-  grid-template-columns: 344px minmax(0, 1fr);
+  grid-template-columns: 344px minmax(0, 1fr) 300px;
   min-height: 0;
 }
 
@@ -741,6 +741,7 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 
 @media (max-width: 1100px) {
   #workbench { grid-template-columns: 290px minmax(0, 1fr); }
+  #queue-panel { display: none; }
   #charts, #lower { grid-template-columns: 1fr; }
   .a-bar { width: 120px; }
 }
@@ -880,18 +881,111 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 .field-err { border-color: var(--red) !important; box-shadow: 0 0 0 2px rgba(255, 107, 107, 0.18); }
 
 
-/* ---------- 批 3：训练队列 ---------- */
+/* ---------- 队列栏（右侧面板：卡片 + 拖拽排序 + 拖拽删除） ---------- */
 
-.queue-bar {
-  margin: 2px 0 0;
-  padding: 4px 10px;
-  font-size: 12px;
-  cursor: pointer;
-  border-radius: 7px;
-  border: 1px dashed var(--border);
-  display: inline-block;
+#queue-panel {
+  border-left: 1px solid var(--border);
+  background: rgba(17, 20, 26, 0.55);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 14px 14px 12px;
+  gap: 10px;
 }
-.queue-bar:hover { border-color: rgba(76, 194, 255, 0.5); color: var(--text); }
+
+.qp-head { display: flex; align-items: center; gap: 8px; }
+.qp-title { font-weight: 600; font-size: 14px; flex: 1; }
+
+.qp-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 2px;
+}
+
+.qp-empty { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 0; }
+
+.qp-card {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 9px 11px;
+  user-select: none;
+  touch-action: none;
+}
+.qp-card .qp-name {
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.qp-card .qp-sub { color: var(--muted); font-size: 11px; margin-top: 3px; }
+.qp-kind {
+  font-size: 10px;
+  font-weight: 400;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 6px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.qp-kind.resume { color: var(--purple); border-color: rgba(199, 146, 234, 0.5); }
+.qp-card.running { border-color: rgba(61, 220, 151, 0.4); cursor: default; }
+.qp-card.queued { cursor: grab; }
+.qp-card.finished { opacity: 0.55; cursor: grab; }
+.qp-card.dragging {
+  position: fixed;
+  z-index: 60;
+  pointer-events: none;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+  transform: rotate(1deg);
+  opacity: 0.92;
+}
+.qp-placeholder {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+}
+.qp-insert-line {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(76, 194, 255, 0.7);
+  margin: -2px 0;
+}
+
+/* 红色渐变删除区：拖动时浮现于栏底；拖入高亮，松手即删 */
+.qp-dropzone {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 76px;
+  border-radius: 12px;
+  border: 1px dashed rgba(255, 107, 107, 0.55);
+  background: linear-gradient(180deg, rgba(255, 107, 107, 0.02) 0%, rgba(255, 107, 107, 0.22) 100%);
+  color: rgba(255, 138, 138, 0.9);
+  font-size: 12px;
+  letter-spacing: 1px;
+}
+.qp-dropzone.visible { display: flex; animation: qp-zone-in 0.16s ease; }
+.qp-dropzone.active {
+  background: linear-gradient(180deg, rgba(255, 107, 107, 0.22) 0%, rgba(255, 107, 107, 0.5) 100%);
+  border-color: var(--red);
+  color: #ffd9d9;
+  box-shadow: 0 0 24px rgba(255, 107, 107, 0.35);
+}
+.qp-dropzone-icon { font-size: 20px; }
+@keyframes qp-zone-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
 
 
 /* ---------------------------------------------------------------------------

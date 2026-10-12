@@ -1,8 +1,10 @@
-"""训练作业队列：排队与自动衔接。
+"""训练队列：统一的任务调度面。
 
 队列存 console/queue.json（跨重启存活）；条目状态：queued / running / done /
-failed / stopped。「泵」由控制台守护线程驱动（每 30 秒一次）：空闲时启动队头；
-running 条目对应的 run 到达终态时记录结果。繁忙判定与启动函数由调用方注入
+failed / stopped。任务两种形态（kind）：「train」跑一个新 run（payload 为
+intent 与 device / max_steps）；「resume」继续一个已有 run（payload 为 run
+名）。「泵」由控制台守护线程驱动（每 30 秒一次）：空闲时启动队头；running
+条目对应的 run 到达终态时记录结果。繁忙判定与启动函数由调用方注入
 （dashboard 在装配时 configure）——模块自身不依赖 activity / jobs。
 
 边界：控制台进程关闭时队列停摆（本机自用工具，控制台开着是常态）。
@@ -38,7 +40,7 @@ class TrainingQueue:
 
     def configure(self, *, busy_checker, launcher, status_getter) -> None:
         """busy_checker() -> bool（有活跃训练作业）；
-        launcher(intent, device, max_steps) -> run 目录（启动训练）；
+        launcher(item) -> run 目录（按条目 kind 分派启动——train / resume）；
         status_getter(run_name) -> str | None（run 当前状态词，与 /api/runs 同口径）。"""
         self._busy_checker = busy_checker
         self._launcher = launcher
@@ -92,15 +94,27 @@ class TrainingQueue:
 
     # ---- 操作 ----
 
-    def add(self, intent: dict, *, device: str = "auto",
+    def add(self, *, kind: str, name: str, intent: dict | None = None,
+            run: str | None = None, device: str = "auto",
             max_steps: int | None = None) -> dict:
-        """入队（intent 应在调用侧先校验）；返回条目。"""
+        """入队一个训练任务（payload 应在调用侧先校验）；返回条目。
+
+        kind="train"：intent 必填（新训练 / 重跑）；kind="resume"：run 必填（续训目标）。
+        """
+        if kind not in ("train", "resume"):
+            raise ValueError(f"未知任务类型：{kind!r}")
+        if kind == "train" and not isinstance(intent, dict):
+            raise ValueError("train 任务需要 intent")
+        if kind == "resume" and not run:
+            raise ValueError("resume 任务需要 run 名")
         with self._lock:
             items = self._load_unlocked()
             item = {
                 "id": uuid.uuid4().hex[:8],
-                "name": str(intent.get("name") or "unnamed"),
-                "intent": intent,
+                "kind": kind,
+                "name": str(name),
+                "intent": intent if kind == "train" else None,
+                "run": run,          # train：启动后填产出名；resume：提交时即目标名
                 "device": device,
                 "max_steps": max_steps,
                 "status": "queued",
@@ -119,22 +133,22 @@ class TrainingQueue:
             self._save_unlocked(kept)
             return True
 
-    def start_item(self, item_id: str) -> dict:
-        """立即启动某条目（需无活跃训练）；失败抛 KeyError / ValueError / RuntimeError。"""
+    def reorder(self, ids: list[str]) -> None:
+        """按给定顺序重排等待中的条目（ids = 其完整新顺序）。
+
+        集合不一致时抛 ValueError（并发的状态漂移——调用方刷新后重试）；
+        其它状态的条目位置不变——调度顺序只由 queued 的相对顺序决定。
+        """
         with self._lock:
             items = self._load_unlocked()
-            item = next((i for i in items if i.get("id") == item_id), None)
-            if item is None:
-                raise KeyError(item_id)
-            if item.get("status") != "queued":
-                raise ValueError(f"条目状态为 {item.get('status')}，无法启动")
-            if self._busy_checker is not None and self._busy_checker():
-                raise RuntimeError("已有训练在运行，暂不能立即启动")
-            item["run"] = self._launch(item)
-            item["status"] = "running"
-            item["started_at"] = time.time()
-            self._save_unlocked(items)
-            return dict(item)
+            queued = [i for i in items if i.get("status") == "queued"]
+            if sorted(i["id"] for i in queued) != sorted(ids):
+                raise ValueError("队列已变化，请刷新后重试")
+            by_id = {i["id"]: i for i in queued}
+            it = iter(by_id[i] for i in ids)
+            rebuilt = [next(it) if i.get("status") == "queued" else i
+                       for i in items]
+            self._save_unlocked(rebuilt)
 
     def pump_once(self) -> dict | None:
         """一次泵：记录 running 条目结局（终态 / 失联）；无进行中条目且无外部训练时
@@ -184,7 +198,5 @@ class TrainingQueue:
             return launched
 
     def _launch(self, item: dict) -> str:
-        run_dir = self._launcher(item.get("intent") or {},
-                                 item.get("device") or "auto",
-                                 item.get("max_steps"))
+        run_dir = self._launcher(item)
         return getattr(run_dir, "name", None) or Path(str(run_dir)).name
