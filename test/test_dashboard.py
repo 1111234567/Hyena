@@ -87,6 +87,22 @@ def _valid_intent(name="t"):
 # 纯函数
 # ---------------------------------------------------------------------------
 
+class _BlockWaiter:
+    """永久阻塞的假等待器（测试用；不产生循环活动）。"""
+
+    def wait(self):
+        threading.Event().wait()
+
+
+def _wait_for(cond, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def test_read_metrics_tolerates_bad_lines(tmp_path):
     d = _make_run(tmp_path, "a-run")
     metrics = read_metrics(d)
@@ -355,9 +371,10 @@ def test_http_jobs_submit_idle(server):
     base = server["base"]
     from src.queue import TrainingQueue
     q = TrainingQueue(server["console_dir"] / "queue.json")
-    q.configure(busy_checker=lambda: False,
+    q.configure(active_getter=lambda: [],
                 launcher=lambda item: server["runs_dir"] / "q-run",
-                status_getter=lambda name: "running")
+                status_getter=lambda name: "running",
+                waiter_factory=lambda pid, started_at: _BlockWaiter())
     DashboardHandler.queue = q
     try:
         res = json.loads(_request("POST", base + "/api/jobs",
@@ -386,9 +403,10 @@ def test_http_jobs_submit_busy(server):
     base = server["base"]
     from src.queue import TrainingQueue
     q = TrainingQueue(server["console_dir"] / "queue2.json")
-    q.configure(busy_checker=lambda: True,
+    q.configure(active_getter=lambda: [{"name": "ext", "pid": 1, "started_at": 0}],
                 launcher=lambda item: server["runs_dir"] / "q-run",
-                status_getter=lambda name: None)
+                status_getter=lambda name: "running",
+                waiter_factory=lambda pid, started_at: _BlockWaiter())
     DashboardHandler.queue = q
     try:
         res = json.loads(_request("POST", base + "/api/jobs",
@@ -445,9 +463,10 @@ def test_http_rerun_submit(server):
     from src.queue import TrainingQueue
 
     q = TrainingQueue(server["console_dir"] / "queue3.json")
-    q.configure(busy_checker=lambda: False,
+    q.configure(active_getter=lambda: [],
                 launcher=lambda item: server["runs_dir"] / "q-run",
-                status_getter=lambda name: None)
+                status_getter=lambda name: "running",
+                waiter_factory=lambda pid, started_at: _BlockWaiter())
     DashboardHandler.queue = q
     try:
         res = json.loads(_request("POST", base + "/api/run/old-run/rerun").read())
@@ -458,9 +477,10 @@ def test_http_rerun_submit(server):
         DashboardHandler.queue = None
 
     q2 = TrainingQueue(server["console_dir"] / "queue4.json")
-    q2.configure(busy_checker=lambda: True,
+    q2.configure(active_getter=lambda: [{"name": "ext", "pid": 1, "started_at": 0}],
                  launcher=lambda item: server["runs_dir"] / "q-run",
-                 status_getter=lambda name: None)
+                 status_getter=lambda name: "running",
+                 waiter_factory=lambda pid, started_at: _BlockWaiter())
     DashboardHandler.queue = q2
     try:
         res = json.loads(_request("POST", base + "/api/run/old-run/rerun").read())
@@ -619,9 +639,10 @@ def test_http_queue(server):
     base = server["base"]
     from src.queue import TrainingQueue
     q = TrainingQueue(server["console_dir"] / "queue.json")
-    q.configure(busy_checker=lambda: False,
+    q.configure(active_getter=lambda: [],
                 launcher=lambda item: server["runs_dir"] / "q-run",
-                status_getter=lambda name: "running")
+                status_getter=lambda name: "running",
+                waiter_factory=lambda pid, started_at: _BlockWaiter())
     DashboardHandler.queue = q
     try:
         # 提交（空闲）→ 立即启动；条目进入队列视图
@@ -730,10 +751,11 @@ def test_http_checkpoints_resume_sample(server, monkeypatch):
 
     from src.queue import TrainingQueue
     q = TrainingQueue(server["console_dir"] / "queue.json")
-    q.configure(busy_checker=lambda: False,
+    q.configure(active_getter=lambda: [],
                 launcher=lambda item: jobs_mod.start_resume(
                     server["runs_dir"] / item["run"]) or server["runs_dir"] / item["run"],
-                status_getter=lambda name: None)
+                status_getter=lambda name: "running",
+                waiter_factory=lambda pid, started_at: _BlockWaiter())
     DashboardHandler.queue = q
     try:
         # 续训提交 → 队列启动（launcher 调 start_resume）

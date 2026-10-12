@@ -306,6 +306,85 @@ def _is_process_alive_windows(pid: int, started_at: float | None) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def wait_process_exit(pid: int, started_at: float | None = None) -> bool:
+    """句柄等待进程退出（无轮询）；返回 True=已退出 / 不存在，False=等待失败。
+
+    机制：OpenProcess(SYNCHRONIZE | QUERY_LIMITED) → 创建时间校验（不匹配 =
+    pid 已复用、原进程早已退出，立即返回）→ WaitForSingleObject(INFINITE)。
+    句柄一经打开即锁定该内核对象——pid 之后被系统复用不影响等待目标。
+    """
+    if sys.platform != "win32":
+        # 非 Windows 兜底（本机单平台使用；保守轮询）
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+            time.sleep(1.0)
+    import ctypes
+    from ctypes import wintypes
+
+    SYNCHRONIZE = 0x00100000
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    WAIT_OBJECT_0 = 0x0
+    INFINITE = 0xFFFFFFFF
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME),
+                                         ctypes.POINTER(wintypes.FILETIME))
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(
+        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return True                    # 进程不存在（已退出）
+    try:
+        if started_at is not None:
+            created = wintypes.FILETIME()
+            exit_t = wintypes.FILETIME()
+            kernel_t = wintypes.FILETIME()
+            user_t = wintypes.FILETIME()
+            ok = kernel32.GetProcessTimes(handle, ctypes.byref(created),
+                                          ctypes.byref(exit_t),
+                                          ctypes.byref(kernel_t),
+                                          ctypes.byref(user_t))
+            if ok:
+                created_epoch = (((created.dwHighDateTime << 32)
+                                  | created.dwLowDateTime)
+                                 / 1e7 - 11644473600.0)
+                if abs(created_epoch - started_at) > 120.0:
+                    return True        # pid 已复用：原进程早已退出
+        rc = kernel32.WaitForSingleObject(handle, INFINITE)
+        return rc == WAIT_OBJECT_0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class ProcessWaiter:
+    """进程退出等待器（鸭子类型兼容 Popen.wait——有 .wait() 即可）。
+
+    由 pid 重开句柄等待（供控制台重启后的继承条目 / 外部训练感知使用）。
+    """
+
+    def __init__(self, pid: int, started_at: float | None = None):
+        self.pid = pid
+        self.started_at = started_at
+
+    def wait(self) -> None:
+        wait_process_exit(self.pid, self.started_at)
+
+
 def run_process_alive(run_dir: str | Path) -> bool:
     """run 目录的 job.json 记录的进程是否存活（~毫秒级；不扫进程表）。
 
@@ -321,19 +400,37 @@ def run_process_alive(run_dir: str | Path) -> bool:
     return is_process_alive(pid, started if started_ok else None)
 
 
-def any_active_training(runs_dir: str | Path) -> bool:
-    """runs 目录下是否有存活的训练进程（逐个 run 的 job.json pid 存活检查）。
+def active_training_procs(runs_dir: str | Path) -> list[dict]:
+    """runs 目录下存活的训练进程列表（逐 run 的 job.json pid 存活检查）。
 
-    覆盖一切经 src.train 启动的训练（训练进程自写 job.json）；
+    返回 [{"name": run 名, "pid": int, "started_at": float | None}, ...]；
     成本为目录遍历 + 微量 ctypes 调用，不依赖进程表扫描。
     """
     base = Path(runs_dir)
+    out: list[dict] = []
     if not base.is_dir():
-        return False
+        return out
     for d in base.iterdir():
-        if d.is_dir() and run_process_alive(d):
-            return True
-    return False
+        if not d.is_dir():
+            continue
+        info = read_job_info(d)
+        pid = info.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            continue
+        started = info.get("started_at")
+        started_ok = isinstance(started, (int, float)) and not isinstance(started, bool)
+        if is_process_alive(pid, started if started_ok else None):
+            out.append({"name": d.name, "pid": pid,
+                        "started_at": float(started) if started_ok else None})
+    return out
+
+
+def any_active_training(runs_dir: str | Path) -> bool:
+    """runs 目录下是否有存活的训练进程（active_training_procs 的布尔形式）。
+
+    覆盖一切经 src.train 启动的训练（训练进程自写 job.json）。
+    """
+    return bool(active_training_procs(runs_dir))
 
 
 # ---------------------------------------------------------------------------

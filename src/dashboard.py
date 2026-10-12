@@ -1423,8 +1423,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         q = self.queue
         if q is None:
             return self._send_json({"items": [], "busy": False})
-        snap = activity.snapshot()
-        busy = any(j.get("type") == "train" for j in snap.get("jobs") or [])
+        busy = jobs.any_active_training(self.runs_dir)
         return self._send_json({"items": q.load(), "busy": busy})
 
     def _get_resume_candidates(self) -> None:
@@ -1533,10 +1532,11 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
         return run_dir, holder.get("proc")
 
     queue.configure(
-        busy_checker=lambda: jobs.any_active_training(DashboardHandler.runs_dir),
+        active_getter=lambda: jobs.active_training_procs(DashboardHandler.runs_dir),
         launcher=launch_task,
         status_getter=lambda name: queue_run_status(DashboardHandler.runs_dir, name),
         terminal_getter=lambda name: run_terminal_status(DashboardHandler.runs_dir, name),
+        waiter_factory=lambda pid, started_at: jobs.ProcessWaiter(pid, started_at),
     )
     queue.start()
     DashboardHandler.queue = queue
