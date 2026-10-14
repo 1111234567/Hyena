@@ -1,25 +1,18 @@
 // 资源监视：顶栏紧凑显示（CPU / 内存）+ 详细抽屉（每核热条 / 每任务 IO / 磁盘域）。
-import { getJSON } from "./api.js";
+// 数据由推送帧驱动（app.js 调 renderMonitor）；采样在服务端随连接驱动。
 import { $, fmtBytes, openDrawer } from "./ui.js";
 
 let latest = null;
-
-export function getLatestMonitor() {
-  return latest;
-}
 
 export function initMonitor() {
   $("topbar-res").addEventListener("click", openMonitorDrawer);
 }
 
-export async function pollMonitor() {
-  try {
-    latest = await getJSON("/api/monitor");
-  } catch {
-    return;
-  }
-  renderTopbar(latest);
-  updateDrawer(latest);
+export function renderMonitor(data) {
+  if (!data) return;
+  latest = data;
+  renderTopbar(data);
+  updateDrawer(data);
 }
 
 function renderTopbar(data) {

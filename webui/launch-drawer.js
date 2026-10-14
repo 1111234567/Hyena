@@ -50,13 +50,11 @@ const FIELD_SPECS = [
 ];
 
 let onStarted = () => {};
-let onChanged = () => {};
 
 let launchBusy = false;
 
 export function initLaunchDrawer(options) {
   onStarted = options.onStarted || onStarted;
-  onChanged = options.onChanged || onChanged;
 }
 
 // ---------------------------------------------------------------------------
@@ -284,11 +282,9 @@ async function submit(body, save) {
       onStarted(item.run);
     } else if (item.status === "failed") {
       toast(`提交失败：${item.error || "未知错误"}`, "error");
-      onChanged();
     } else {
       toast("已加入队列：当前有训练在运行，空闲时自动开始");
       closeDrawer();
-      onChanged();
     }
   } catch (e) {
     toast(e.message, "error");
@@ -359,7 +355,6 @@ async function renderResumeTab(box) {
         } else if (item.status === "queued") {
           toast("已加入队列：当前有训练在运行，空闲时自动开始");
           closeDrawer();
-          onChanged();
         } else {
           toast(`提交失败：${item.error || "未知错误"}`, "error");
           btn.disabled = false;
@@ -412,7 +407,6 @@ export function openTokTrainDrawer() {
         const res = await postJSON("/api/tok_train", payload);
         toast(`已启动词表训练：${res.name}`);
         closeDrawer();
-        onChanged();
       } catch (e) {
         toast(`启动失败：${e.message}`, "error");
       }
@@ -493,7 +487,6 @@ async function fillEncodeBody(body) {
       const res = await postJSON("/api/encode", payload);
       toast(`已启动编码作业：${res.out}`);
       closeDrawer();
-      onChanged();
     } catch (e) {
       toast(`启动失败：${e.message}`, "error");
     }
@@ -536,7 +529,6 @@ async function initManageBody(body) {
       body.querySelector("#m-path").value = "";
       form.hidden = true;
       renderManageList(body);
-      onChanged();
     } catch (e) {
       toast(`登记失败：${e.message}`, "error");
     }
@@ -586,7 +578,6 @@ async function renderManageList(body) {
         await delJSON(`/api/sources/${encodeURIComponent(s.name)}`);
         toast(`已移除登记：${s.name}`);
         renderManageList(body);
-        onChanged();
       } catch (e) {
         toast(`移除失败：${e.message}`, "error");
       }
@@ -687,7 +678,6 @@ async function loadDerivedDetail(body, name) {
         await postJSON("/api/activity/stop", { type: "encode", name });
         toast(`已停止：${name}`);
         closeDrawer();
-        onChanged();
       } catch (e) {
         toast(`停止失败：${e.message}`, "error");
       }
@@ -734,7 +724,6 @@ async function loadDerivedDetail(body, name) {
       await delJSON(`/api/derived/${encodeURIComponent(name)}`);
       toast(`已删除：${name}`);
       closeDrawer();
-      onChanged();
     } catch (e) {
       toast(`删除失败：${e.message}`, "error");
     }

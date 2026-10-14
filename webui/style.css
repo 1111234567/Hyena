@@ -104,6 +104,9 @@ body::after {
 #brand .muted { -webkit-text-fill-color: var(--muted); background: none; }
 
 #topbar-gpu, #topbar-disk { font-size: 12px; font-family: var(--mono); }
+#topbar-conn { font-size: 12px; }
+.conn-ok { color: var(--green); }
+.conn-wait { color: var(--orange); }
 #topbar-disk { font-family: inherit; font-size: 12px; }
 #topbar-disk span { font-family: var(--mono); }
 #topbar-right { margin-left: auto; display: flex; align-items: center; gap: 14px; }

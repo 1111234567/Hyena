@@ -5,7 +5,7 @@ import { markStopped } from "./notify.js";
 
 const TYPE_TEXT = { train: "训练", encode: "编码", tok_train: "词表" };
 
-let opts = { onOpenRun: () => {}, onOpenDerived: () => {}, onChanged: () => {} };
+let opts = { onOpenRun: () => {}, onOpenDerived: () => {} };
 
 export function initActivityBar(options) {
   opts = { ...opts, ...options };
@@ -145,7 +145,6 @@ async function stopJob(j) {
       markStopped(j.type, j.name);
     }
     toast(`已发送停止请求：${j.name}`);
-    opts.onChanged();
   } catch (e) {
     toast(`停止失败：${e.message}`, "error");
   }

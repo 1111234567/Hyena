@@ -11,7 +11,7 @@ const STATUS_TEXT = {
 const TEST_RE = /^(smoke|bench|verify|toy)[-_]/i;
 const isTest = (r) => TEST_RE.test(r.name);
 
-let opts = { onOpen: () => {}, onCompare: () => {}, onChanged: () => {} };
+let opts = { onOpen: () => {}, onCompare: () => {} };
 let filter = "all";
 let lastRuns = [];
 let lastName = null;
@@ -179,5 +179,4 @@ async function clearTests() {
     }
   }
   toast(`已删除 ${ok} 条测试记录${fail ? `；${fail} 条失败` : ""}`);
-  opts.onChanged();
 }

@@ -1,13 +1,17 @@
 // 训练详情：曲线 / 采样 / 日志 / 配置 + 操作（停止 / 强杀 / 重跑 / 删除）。
+// 数据源：空间详情缓存（首拉一次 + 推送帧增量；切回零请求；重连补差）。
 import { getJSON, postJSON, postStream, delJSON } from "./api.js";
 import { openLaunch } from "./launch-drawer.js";
 import { $, fmtDur, timeAgo, toast, openDrawer } from "./ui.js";
 import { LineChart } from "./chart.js";
+import * as space from "./space.js";
 
 const STATUS_TEXT = {
   running: "运行中", done: "已完成", stopped: "已停止",
   error: "出错", ended: "已结束", empty: "空",
 };
+
+const LOG_WINDOW = 400;            // 日志行缓冲窗口（与服务端尾部窗口一致）
 
 const charts = {
   loss: new LineChart($("chart-loss"), { color: "#4cc2ff" }),
@@ -16,23 +20,13 @@ const charts = {
   tps: new LineChart($("chart-tps"), { color: "#c792ea" }),
 };
 
-let opts = { onChanged: () => {}, onClose: () => {} };
+let opts = { onClose: () => {} };
 let current = null;
 let samplesFile = null;
 let logTab = "stdout";
-let logs = { stdout: "", launch: "" };
+let loading = null;                // 首拉中的 run 名（防重复首拉）
 const pendingStop = new Set();     // 已发送停止请求、等待生效的 run 名
 let lastFilesPath = null;          // 最近一次详情加载的 run 目录路径（复制路径用）
-
-// 详情刷新状态：metrics 增量同步（offset/mtime）+ 分层刷新（静态一次 / 动态每 tick / 低频 30s）
-const detailState = {
-  run: null,
-  metrics: [], steps: [], evals: [],
-  mOffset: null, mMtime: null,
-  mReady: false,                 // 首拉完成标记（首拉期间跳过刷新，防重复全量请求）
-  static: {}, low: {}, dynamic: {},
-  lastLow: 0,
-};
 
 export function initRunDetail(options) {
   opts = { ...opts, ...options };
@@ -50,7 +44,6 @@ export function initRunDetail(options) {
     const ok = await stopRun(current);
     if (ok) {
       pendingStop.add(current);
-      refreshRunDetail(current, null);
     }
   });
   $("btn-kill").addEventListener("click", () => { if (current) killRun(current); });
@@ -68,64 +61,90 @@ export function initRunDetail(options) {
 }
 
 export async function openRunDetail(name, runs) {
-  if (current === name && !detailState.mReady) return;   // 同一 run 首拉进行中：不重开
+  if (current === name) {
+    const c = space.getDetail(name);
+    if (c && c.ready) return;                  // 已在看且有数据：不重复打开
+    if (loading === name) return;              // 首拉进行中：不重开
+  }
   current = name;
-  samplesFile = null;                           // 切 run 重置采样选择
-  detailState.run = name;
-  detailState.mReady = false;
-  $("run-meta").textContent = "正在加载历史数据…（首次较慢；之后每 5 秒增量更新）";
-  detailState.metrics = [];
-  detailState.steps = [];
-  detailState.evals = [];
-  detailState.mOffset = null;
-  detailState.mMtime = null;
-  detailState.static = {};
-  detailState.low = {};
-  detailState.dynamic = {};
-  detailState.lastLow = 0;
+  samplesFile = null;                          // 切 run 重置采样选择
+  const cached = space.getDetail(name);
+  if (cached && cached.ready) {                // 缓存命中：零请求直接渲染
+    renderDetail(name, (runs || []).find((r) => r.name === name), cached);
+    return;
+  }
+  const d = cached || space.ensureDetail(name);
+  loading = name;
+  $("run-meta").textContent = "正在加载历史数据…（首次较慢；之后实时推送更新）";
   try {
     const [m, st, low, dyn] = await Promise.all([
       fetchMetricsAll(name), fetchStatic(name), fetchLowFreq(name),
       fetchDynamic(name),
     ]);
     if (current !== name) return;               // 期间切走了
-    ingestMetrics(m);
-    detailState.static = st;
-    detailState.low = low;
-    detailState.dynamic = dyn;
-    detailState.mReady = true;
-    detailState.lastLow = Date.now();
+    ingestMetricsInto(d, m, { reset: true });   // 全量：清空重建（含竞速期间已收的帧）
+    d.static = st;
+    d.low = low;
+    applyLogsInto(d, dyn.log || {});
+    d.ready = true;
     const summary = (runs || []).find((r) => r.name === name);
-    renderDetail(name, summary, mergedData());
+    renderDetail(name, summary, d);
   } catch (e) {
-    detailState.mReady = true;                  // 失败解锁：交给刷新循环重试
+    $("run-meta").textContent = `加载失败：${e.message}（切走再进入可重试）`;
     toast(`加载 ${name} 失败：${e.message}`, "error");
+  } finally {
+    if (loading === name) loading = null;
   }
 }
 
-export async function refreshRunDetail(name, runs) {
-  if (current !== name) return;
-  if (!detailState.mReady) return;              // 首拉未完成：跳过本轮（防重复全量请求）
+/** 重连补差：对打开的 run 拉一次增量（metrics / 低频件 / 日志尾部替换）。 */
+export async function resyncDetail(name) {
+  const d = space.getDetail(name);
+  if (!d) return;
   try {
-    const [m, dyn] = await Promise.all([
-      fetchMetricsDelta(name), fetchDynamic(name),
+    const [m, low, dyn] = await Promise.all([
+      fetchMetricsDeltaFor(d, name), fetchLowFreq(name), fetchDynamic(name),
     ]);
-    if (current !== name) return;
-    ingestMetrics(m);
-    detailState.dynamic = dyn;
-    if (Date.now() - detailState.lastLow > 30000) {     // 低频组（检查点/文件/采样）30s
-      const low = await fetchLowFreq(name);
-      if (current !== name) return;
-      detailState.low = low;
-      detailState.lastLow = Date.now();
+    ingestMetricsInto(d, m);
+    d.low = low;
+    applyLogsInto(d, dyn.log || {});
+    if (current === name && d.ready) {
+      renderDetail(name, lastSummary, d);
     }
-    const summary = (runs || []).find((r) => r.name === name);
-    renderDetail(name, summary || lastSummary, mergedData());
-  } catch { /* 忽略瞬时错误 */ }
+  } catch { /* 忽略瞬时错误：下次重连再补 */ }
 }
 
-function mergedData() {
-  return { ...detailState.static, ...detailState.low, ...detailState.dynamic };
+/** runs 域更新时重渲当前详情（摘要/状态由 runs 列表供数）。 */
+export function rerenderDetail(runs) {
+  if (!current) return;
+  const d = space.getDetail(current);
+  if (!d || !d.ready) return;
+  renderDetail(current, (runs || []).find((r) => r.name === current), d);
+}
+
+/** 推送帧应用（run-metrics / run-log / run-files）：更新空间缓存并重渲（如在看）。 */
+export function applyDetailFrame(event, data) {
+  if (!data || !data.run) return;
+  const d = space.getDetail(data.run);
+  if (!d) return;                               // 无缓存（未打开过）：丢弃——首拉补齐
+  if (event === "run-metrics") {
+    ingestMetricsInto(d, data);
+  } else if (event === "run-log") {
+    for (const key of ["stdout", "launch"]) {
+      if (Array.isArray(data[key]) && data[key].length) {
+        d.logs[key].push(...data[key]);
+        if (d.logs[key].length > LOG_WINDOW) {
+          d.logs[key] = d.logs[key].slice(-LOG_WINDOW);
+        }
+      }
+    }
+  } else if (event === "run-files") {
+    d.low = { checkpoints: data.checkpoints, samples: data.samples,
+              files: data.files, manualLog: data.manualLog };
+  }
+  if (current === data.run && d.ready) {
+    renderDetail(data.run, lastSummary, d);
+  }
 }
 
 let lastSummary = null;
@@ -165,34 +184,44 @@ async function fetchMetricsAll(name) {
   return await getJSON(`/api/run/${encodeURIComponent(name)}/metrics`);
 }
 
-async function fetchMetricsDelta(name) {
-  if (detailState.mOffset == null || detailState.mMtime == null) {
+async function fetchMetricsDeltaFor(d, name) {
+  if (d.offset == null || d.mtime == null) {
     return await fetchMetricsAll(name);          // 尚无基线：退化为全量
   }
-  const q = `?since=${encodeURIComponent(String(detailState.mOffset))}`
-    + `&mtime=${encodeURIComponent(String(detailState.mMtime))}`;
+  const q = `?since=${encodeURIComponent(String(d.offset))}`
+    + `&mtime=${encodeURIComponent(String(d.mtime))}`;
   return await getJSON(`/api/run/${encodeURIComponent(name)}/metrics${q}`);
 }
 
-function ingestMetrics(payload) {
-  const events = (payload && payload.events) || [];
-  if (payload && payload.reset) {                // 服务端检测到重写：清空重建
-    detailState.metrics = [];
-    detailState.steps = [];
-    detailState.evals = [];
+/** 把 metrics 载荷并入详情缓存（offset 去重；reset / 强重置时清空重建）。 */
+function ingestMetricsInto(d, payload, opts = {}) {
+  if (!payload) return;
+  const events = payload.events || [];
+  if (opts.reset || payload.reset) {            // 重写 / 全量首拉：清空重建
+    d.metrics = [];
+    d.steps = [];
+    d.evals = [];
+  } else if (typeof payload.offset === "number" && typeof d.offset === "number"
+             && payload.offset <= d.offset) {
+    return;                                     // 已含（重复帧 / 首拉重叠）：跳过
   }
   for (const e of events) {
-    detailState.metrics.push(e);
-    if (e.event === "step") detailState.steps.push(e);
-    else if (e.event === "eval") detailState.evals.push(e);
+    d.metrics.push(e);
+    if (e.event === "step") d.steps.push(e);
+    else if (e.event === "eval") d.evals.push(e);
   }
-  if (payload) {
-    detailState.mOffset = payload.offset;
-    detailState.mMtime = payload.mtime;
+  d.offset = payload.offset;
+  d.mtime = payload.mtime;
+}
+
+/** 日志尾部文本 → 行缓冲（首拉 / 重连补差的全量替换）。 */
+function applyLogsInto(d, log) {
+  for (const key of ["stdout", "launch"]) {
+    d.logs[key] = String(log[key] || "").split("\n");
   }
 }
 
-function renderDetail(name, summary, data) {
+function renderDetail(name, summary, d) {
   if (summary) lastSummary = summary;
   summary = summary || lastSummary || {};
   const status = summary.status || "ended";
@@ -200,8 +229,8 @@ function renderDetail(name, summary, data) {
 
   $("run-name").textContent = name;
 
-  const steps = detailState.steps;              // 增量累计（全量点，不降采样）
-  const evals = detailState.evals;
+  const steps = d.steps;                        // 增量累计（全量点，不降采样）
+  const evals = d.evals;
   const last = steps.length ? steps[steps.length - 1] : {};
 
   const meta = [];
@@ -228,17 +257,17 @@ function renderDetail(name, summary, data) {
     btnStop.hidden = true;
     $("btn-kill").hidden = true;
   }
-  $("btn-clone").hidden = !(data.intent && Object.keys(data.intent).length);
+  $("btn-clone").hidden = !(d.static.intent && Object.keys(d.static.intent).length);
   $("btn-delete").hidden = running;
 
   // 数据来源（配置中的语料与词表）
   const src = $("run-source");
-  const d = data.config && data.config.data;
-  if (d && (d.corpus || d.tokenizer_dir)) {
+  const dc = d.static.config && d.static.config.data;
+  if (dc && (dc.corpus || dc.tokenizer_dir)) {
     const parts = [];
-    if (d.corpus) parts.push(`数据 ${d.corpus}`);
-    if (d.tokenizer_dir) parts.push(`词表 ${d.tokenizer_dir}`);
-    if (d.kind) parts.push(`分词 ${d.kind}`);
+    if (dc.corpus) parts.push(`数据 ${dc.corpus}`);
+    if (dc.tokenizer_dir) parts.push(`词表 ${dc.tokenizer_dir}`);
+    if (dc.kind) parts.push(`分词 ${dc.kind}`);
     src.textContent = parts.join(" · ");
     src.hidden = false;
   } else {
@@ -253,16 +282,17 @@ function renderDetail(name, summary, data) {
   for (const c of Object.values(charts)) c.render();
 
   // 采样
+  const samples = d.low.samples || [];
   const sel = $("samples-select");
   sel.innerHTML = "";
-  for (const f of data.samples) {
+  for (const f of samples) {
     const o = document.createElement("option");
     o.value = f;
     o.textContent = f;
     sel.appendChild(o);
   }
-  if (data.samples.length) {
-    const pick = data.samples.includes(samplesFile) ? samplesFile : data.samples[data.samples.length - 1];
+  if (samples.length) {
+    const pick = samples.includes(samplesFile) ? samplesFile : samples[samples.length - 1];
     sel.value = pick;
     if (pick !== samplesFile) loadSample(pick);
   } else {
@@ -271,19 +301,18 @@ function renderDetail(name, summary, data) {
   }
 
   // 日志
-  if (data.log) logs = data.log;
-  renderLog();
+  renderLog(d);
 
   // 配置 / 环境
-  $("config-json").textContent = data.config && Object.keys(data.config).length
-    ? JSON.stringify(data.config, null, 2) : "（无）";
-  $("env-json").textContent = data.env && Object.keys(data.env).length
-    ? JSON.stringify(data.env, null, 2) : "（无）";
+  $("config-json").textContent = d.static.config && Object.keys(d.static.config).length
+    ? JSON.stringify(d.static.config, null, 2) : "（无）";
+  $("env-json").textContent = d.static.env && Object.keys(d.static.env).length
+    ? JSON.stringify(d.static.env, null, 2) : "（无）";
 
   // 检查点 / 文件 / 手动日志
-  renderCheckpoints(name, data.checkpoints || [], running, data.config);
-  renderFiles(data.files);
-  $("manual-log").textContent = data.manualLog || "（暂无手动采样日志）";
+  renderCheckpoints(name, d.low.checkpoints || [], running, d.static.config);
+  renderFiles(d.low.files);
+  $("manual-log").textContent = d.low.manualLog || "（暂无手动采样日志）";
 }
 
 // ---------------------------------------------------------------------------
@@ -303,12 +332,13 @@ function switchLogTab(tab) {
   logTab = tab;
   $("log-tab-stdout").classList.toggle("active", tab === "stdout");
   $("log-tab-launch").classList.toggle("active", tab === "launch");
-  renderLog();
+  renderLog(space.getDetail(current));
 }
 
-function renderLog() {
+function renderLog(d) {
+  const lines = d && d.logs ? d.logs[logTab] : null;
   const el = $("log-text");
-  el.textContent = logs[logTab] || "（无日志）";
+  el.textContent = lines && lines.length ? lines.join("\n") : "（无日志）";
   el.scrollTop = el.scrollHeight;
 }
 
@@ -320,7 +350,6 @@ export async function stopRun(name) {
   try {
     await postJSON(`/api/run/${encodeURIComponent(name)}/stop`);
     toast(`已发送停止请求：${name}`);
-    opts.onChanged();
     return true;
   } catch (e) {
     toast(`停止失败：${e.message}`, "error");
@@ -333,7 +362,6 @@ export async function killRun(name) {
   try {
     await postJSON(`/api/run/${encodeURIComponent(name)}/stop`, { force: true });
     toast(`已强制终止：${name}`);
-    opts.onChanged();
     return true;
   } catch (e) {
     toast(`强制终止失败：${e.message}`, "error");
@@ -346,8 +374,8 @@ export async function deleteRun(name) {
   try {
     await delJSON(`/api/run/${encodeURIComponent(name)}`);
     toast(`已删除：${name}`);
+    space.dropDetail(name);
     if (location.hash.startsWith("#/run/")) location.hash = "#/";
-    opts.onChanged();
     return true;
   } catch (e) {
     toast(`删除失败：${e.message}`, "error");
@@ -501,7 +529,6 @@ async function deleteCheckpoint(runName, ckpt) {
     await delJSON(`/api/run/${encodeURIComponent(runName)}/checkpoints/`
       + encodeURIComponent(ckpt.name));
     toast(`已删除：${ckpt.name}`);
-    refreshRunDetail(runName, null);
   } catch (e) {
     toast(`删除失败：${e.message}`, "error");
   }

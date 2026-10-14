@@ -1,24 +1,21 @@
-// 控制台入口：装配、轮询、工作流程导航（数据 → 词表 → 预训练 → 后训练）。
-import { getJSON } from "./api.js";
+// 控制台入口：装配、推送连接、缓存空间、工作流程导航（数据 → 词表 → 预训练 → 后训练）。
 import { $, initDrawer } from "./ui.js";
+import { initStream } from "./stream.js";
+import * as space from "./space.js";
 import { initActivityBar, renderActivity } from "./activity-bar.js";
 import { initDataPanel, renderDataView, renderVocabView } from "./data-panel.js";
 import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
-import { initRunDetail, openRunDetail, refreshRunDetail, clearDetail } from "./run-detail.js";
+import { initRunDetail, openRunDetail, applyDetailFrame, resyncDetail,
+         rerenderDetail, clearDetail } from "./run-detail.js";
 import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
          openDerivedDetail, openTokenizerDetail, openSourceDetail,
          openTokTrainDrawer } from "./launch-drawer.js";
 import { initCompareView, openCompare } from "./compare-view.js";
-import { initMonitor, pollMonitor, getLatestMonitor } from "./monitor.js";
+import { initMonitor, renderMonitor } from "./monitor.js";
 import { initNotify, processSnapshot } from "./notify.js";
 import { initQueuePanel, renderQueuePanel } from "./queue-panel.js";
 
 const state = {
-  activity: null,
-  runs: [],
-  derived: [],
-  tokenizers: [],
-  sources: [],
   view: "view-train",
   mode: "list",       // view-train 内部：list | detail | compare
   current: null,
@@ -45,7 +42,7 @@ function showList() {
   $("mode-detail").hidden = true;
   $("mode-compare").hidden = true;
   clearDetail();
-  renderRunsPanel(state.runs, null);
+  renderRunsList();
 }
 
 function showDetail(name) {
@@ -54,8 +51,8 @@ function showDetail(name) {
   $("mode-list").hidden = true;
   $("mode-detail").hidden = false;
   $("mode-compare").hidden = true;
-  renderRunsPanel(state.runs, name);
-  openRunDetail(name, state.runs);
+  renderRunsList();
+  openRunDetail(name, space.getDomain("runs") || []);
 }
 
 function showCompare(names) {
@@ -66,7 +63,7 @@ function showCompare(names) {
   $("mode-detail").hidden = true;
   $("mode-compare").hidden = false;
   clearDetail();
-  renderRunsPanel(state.runs, null);
+  renderRunsList();
   openCompare(names);
 }
 
@@ -124,6 +121,7 @@ function renderDisk(disk) {
 
 function updateGpu(gpu) {
   const el = $("topbar-gpu");
+  if (!el) return;
   if (!gpu || !gpu.available || !gpu.gpus.length) {
     el.textContent = "";
     return;
@@ -132,60 +130,119 @@ function updateGpu(gpu) {
   el.textContent = `GPU ${g.util}% · ${(g.mem_used / 1024).toFixed(1)}/${(g.mem_total / 1024).toFixed(0)}G · ${g.temp}°C`;
 }
 
+function renderConn(status) {
+  const el = $("topbar-conn");
+  if (!el) return;
+  if (status === "connected") {
+    el.textContent = "● 已连接";
+    el.className = "conn-ok";
+  } else if (status === "connecting") {
+    el.textContent = "○ 连接中…";
+    el.className = "conn-wait";
+  } else {
+    el.textContent = "○ 重连中…";
+    el.className = "conn-wait";
+  }
+}
+
 function renderNavSubs() {
-  const jobs = (state.activity && state.activity.jobs) || [];
+  const jobs = (space.getDomain("activity") || { jobs: [] }).jobs || [];
   const tokRunning = jobs.some((j) => j.type === "tok_train");
+  const ov = space.getDomain("overview") || {};
+  const sources = ov.sources || [];
+  const derived = ov.derived || [];
+  const tokenizers = ov.tokenizers || [];
+  const runs = space.getDomain("runs") || [];
   $("nav-data-sub").textContent =
-    `${state.sources.length} 个数据集 · ${state.derived.length} 个编码产物`;
+    `${sources.length} 个数据集 · ${derived.length} 个编码产物`;
   $("nav-vocab-sub").textContent = tokRunning
-    ? `${state.tokenizers.length} 个词表 · 训练中`
-    : `${state.tokenizers.length} 个词表`;
-  const running = state.runs.filter((r) => r.status === "running").length;
+    ? `${tokenizers.length} 个词表 · 训练中`
+    : `${tokenizers.length} 个词表`;
+  const running = runs.filter((r) => r.status === "running").length;
   $("nav-train-sub").textContent =
-    `${running} 个进行中 · ${state.runs.length} 条记录`;
+    `${running} 个进行中 · ${runs.length} 条记录`;
 }
 
 // ---------------------------------------------------------------------------
-// 轮询
+// 渲染调度（订阅空间：数据到达即重渲对应视图；不再轮询）
 // ---------------------------------------------------------------------------
 
-let ticking = false;
+function renderRunsList() {
+  renderRunsPanel(space.getDomain("runs") || [],
+                  state.mode === "detail" ? state.current : null);
+}
 
-async function tick() {
-  if (ticking) return;
-  ticking = true;
-  try {
-    const [activity, runs, overview, queue] = await Promise.all([
-      getJSON("/api/activity"),
-      getJSON("/api/runs"),
-      getJSON("/api/overview"),
-      getJSON("/api/queue").catch(() => null),
-    ]);
-    state.activity = activity;
-    state.runs = runs;
-    state.derived = overview.derived || [];
-    state.tokenizers = overview.tokenizers || [];
-    state.sources = overview.sources || [];
+function renderActivityBar() {
+  renderActivity(space.getDomain("activity") || { jobs: [] },
+                 space.getDomain("runs") || [],
+                 space.getDomain("monitor") || null);
+}
 
-    renderActivity(activity, runs, getLatestMonitor());
-    processSnapshot(activity, runs, state.derived);
-    renderQueuePanel(queue);
+function notifySnapshot() {
+  const ov = space.getDomain("overview") || {};
+  processSnapshot(space.getDomain("activity") || { jobs: [] },
+                  space.getDomain("runs") || [],
+                  ov.derived || []);
+}
+
+const RENDERERS = {
+  activity: () => {
+    renderActivityBar();
     renderNavSubs();
-    renderDataView(state.derived, state.sources);
-    renderVocabView(state.tokenizers);
-    renderDisk(overview.disk);
-
+    notifySnapshot();
+  },
+  runs: () => {
+    renderActivityBar();
+    renderRunsList();
+    renderNavSubs();
+    notifySnapshot();
     if (state.mode === "detail" && state.current) {
-      renderRunsPanel(runs, state.current);
-      refreshRunDetail(state.current, runs);
-    } else if (state.mode === "list") {
-      renderRunsPanel(runs, null);
+      rerenderDetail(space.getDomain("runs") || []);
     }
+  },
+  overview: () => {
+    const ov = space.getDomain("overview") || {};
+    renderDataView(ov.derived || [], ov.sources || []);
+    renderVocabView(ov.tokenizers || []);
+    renderDisk(ov.disk);
+    renderNavSubs();
+    notifySnapshot();
+  },
+  queue: () => {
+    renderQueuePanel(space.getDomain("queue") || { items: [], busy: false });
+  },
+  monitor: () => {
+    renderActivityBar();
+    renderMonitor(space.getDomain("monitor"));
+  },
+  gpu: () => {
+    updateGpu(space.getDomain("gpu"));
+  },
+};
 
-    try { updateGpu(await getJSON("/api/gpu")); } catch { /* GPU 查询失败忽略 */ }
-  } catch { /* 服务未就绪：静默 */ }
-  finally {
-    ticking = false;
+// ---------------------------------------------------------------------------
+// 推送帧处理
+// ---------------------------------------------------------------------------
+
+function handleFrame(event, data) {
+  if (event === "snapshot") {
+    space.applyDomains((data && data.domains) || {});
+    return;
+  }
+  if (event === "update") {
+    space.setDomain(data.domain, data.data);
+    return;
+  }
+  if (event === "run-metrics" || event === "run-log" || event === "run-files") {
+    applyDetailFrame(event, data);
+  }
+}
+
+function handleStatus(status, meta) {
+  renderConn(status);
+  if (status === "connected" && meta && meta.reconnect
+      && state.mode === "detail" && state.current) {
+    resyncDetail(state.current);   // 重连校正：打开的详情补差
   }
 }
 
@@ -196,10 +253,13 @@ async function tick() {
 initDrawer();
 initSideNav();
 
+for (const [name, fn] of Object.entries(RENDERERS)) {
+  space.onDomain(name, fn);
+}
+
 initActivityBar({
   onOpenRun: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
   onOpenDerived: (name) => openDerivedDetail(name),
-  onChanged: () => tick(),
 });
 
 initRunsPanel({
@@ -207,7 +267,6 @@ initRunsPanel({
   onCompare: (names) => {
     location.hash = `#/compare/${names.map(encodeURIComponent).join(",")}`;
   },
-  onChanged: () => tick(),
 });
 
 initCompareView({
@@ -215,7 +274,6 @@ initCompareView({
 });
 
 initRunDetail({
-  onChanged: () => tick(),
   onClose: () => showList(),
 });
 
@@ -227,7 +285,6 @@ initDataPanel({
 
 initLaunchDrawer({
   onStarted: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
-  onChanged: () => tick(),
 });
 
 $("btn-new-run").addEventListener("click", () => openLaunch());
@@ -241,10 +298,11 @@ initMonitor();
 initNotify();
 initQueuePanel({ onAddTask: () => openLaunch() });
 
+initStream({
+  onFrame: handleFrame,
+  onStatus: handleStatus,
+});
+
 routeFromHash();                 // 先出壳：框架先显示（数据未到也能切换视图）
 if (window.__mtBoot) window.__mtBoot.ok = true;   // 加载成功标记（供加载监测）
 try { sessionStorage.removeItem("mt-boot-retried"); } catch { /* 存储不可用：忽略 */ }
-tick();                          // 数据异步填充（不阻塞首屏）
-setInterval(tick, 5000);
-setInterval(pollMonitor, 2000);
-pollMonitor();
