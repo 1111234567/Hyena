@@ -1202,3 +1202,59 @@ def test_http_stream_unavailable(server):
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("GET", server["base"] + "/api/stream")
     assert err.value.code == 503
+
+
+def test_serve_wiring(tmp_path, monkeypatch):
+    """serve() 装配路径完整跑通（httpd / 队列以假对象替换——不起网络、不碰真队列）。"""
+    import src.dashboard as dash
+
+    class FakeHTTPD:
+        daemon_threads = False
+
+        def __init__(self, addr, handler):
+            self.server_address = addr
+
+        def serve_forever(self):
+            pass                     # 立即返回：只走装配与收尾路径
+
+        def server_close(self):
+            pass
+
+    class FakeQueue:
+        def __init__(self, path):
+            self.path = path
+
+        def configure(self, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def load(self):
+            return []
+
+        def pump_once(self):
+            return None
+
+    monkeypatch.setattr(dash, "ThreadingHTTPServer", FakeHTTPD)
+    monkeypatch.setattr(dash, "TrainingQueue", FakeQueue)
+    monkeypatch.setattr(dash, "_port_in_use", lambda port: False)
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    DashboardHandler.data_dir = tmp_path / "data"
+    DashboardHandler.tokenizer_dir = tmp_path / "tokenizer"
+    DashboardHandler.console_dir = tmp_path / "console"
+    try:
+        dash.serve(runs, configs, port=45999)
+        assert dash.DashboardHandler.hub is not None
+    finally:
+        hub = dash.DashboardHandler.hub
+        if hub is not None:
+            hub.stop()
+        dash.DashboardHandler.hub = None
