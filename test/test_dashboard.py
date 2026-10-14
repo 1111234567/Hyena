@@ -1143,3 +1143,62 @@ def test_http_generate_validation(server, monkeypatch):
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("POST", base + "/api/run/a-run/generate", {"prompt": "hi"})
     assert err.value.code == 500
+
+
+def _read_sse_frame(stream, max_lines=500):
+    """从 SSE 流读一条完整帧：返回 (event, data)。"""
+    event = None
+    data = None
+    for _ in range(max_lines):
+        line = stream.readline()
+        if not line:
+            raise AssertionError("SSE 流已关闭")
+        text = line.decode("utf-8").rstrip("\r\n")
+        if text.startswith("event: "):
+            event = text[7:]
+        elif text.startswith("data: "):
+            data = json.loads(text[6:])
+        elif text == "" and event is not None:
+            return event, data
+    raise AssertionError("未读到完整 SSE 帧")
+
+
+def test_http_stream_sse(server):
+    """推送流：连接收到 snapshot 帧；域变化后收到 update 帧。"""
+    import src.dashboard as dash
+    from src.stream import StreamHub
+
+    box = {"v": 0}
+    hub = StreamHub(assemblers=[(0.05, lambda: {"demo": {"v": box["v"]}})],
+                    tick=0.05, heartbeat=5.0)
+    hub.start()
+    dash.DashboardHandler.hub = hub
+    try:
+        stream = urllib.request.urlopen(server["base"] + "/api/stream",
+                                        timeout=5)
+        try:
+            event, data = _read_sse_frame(stream)
+            assert event == "snapshot"
+            assert data["domains"]["demo"] == {"v": 0}
+            box["v"] = 1
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                event, data = _read_sse_frame(stream)
+                if event == "update" and data.get("data", {}).get("v") == 1:
+                    assert data == {"domain": "demo", "data": {"v": 1}}
+                    break
+            else:
+                raise AssertionError("未收到 v=1 的 update 帧")
+        finally:
+            stream.close()
+    finally:
+        hub.stop()
+        dash.DashboardHandler.hub = None
+
+
+def test_http_stream_unavailable(server):
+    """未装配推送中枢时：显式 503（不静默）。"""
+    DashboardHandler.hub = None
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", server["base"] + "/api/stream")
+    assert err.value.code == 503

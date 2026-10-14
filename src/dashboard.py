@@ -75,6 +75,7 @@ from .compare import build_comparison
 from .config import ConfigError, config_to_dict, derive
 from .monitor import MonitorSampler
 from .queue import TrainingQueue
+from .stream import PING_FRAME, RunFeed, StreamHub
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_DIR = PROJECT_ROOT / "webui"
@@ -587,6 +588,77 @@ def list_configs(configs_dir: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# 推送组装（REST 端点与推送循环共用；单一来源）
+# ---------------------------------------------------------------------------
+
+def overview_payload(*, runs_dir: Path, data_dir: Path, tokenizer_dir: Path,
+                     console_dir: Path, snapshot: dict | None = None) -> dict:
+    """总览聚合：活跃作业 + 资产统计 + 磁盘 + 阶段 + 最近训练。"""
+    snap = snapshot if snapshot is not None else activity.snapshot(
+        runs_dir=runs_dir, derived_dir=data_dir / "derived",
+        tokenizer_dir=tokenizer_dir)
+    jobs_list = jobs.list_jobs(runs_dir=runs_dir,
+                               derived_dir=data_dir / "derived",
+                               tokenizer_dir=tokenizer_dir)
+    sources = [console_data.describe_source(s)
+               for s in console_data.load_sources(console_dir)]
+    derived = console_data.scan_derived(
+        data_dir / "derived", jobs_list=jobs_list,
+        active_encode={j["name"]: j for j in snap["jobs"]
+                       if j["type"] == "encode" and j.get("name")})
+    tokenizers = console_data.scan_tokenizers(tokenizer_dir)
+    runs = list_runs(runs_dir, active_by_run=snap.get("by_run") or {})
+    disk_paths = [PROJECT_ROOT] + [s["path"] for s in sources]
+    stages = console_data.stages_overview(
+        tokenizers=tokenizers, derived=derived, n_runs=len(runs),
+        jobs_list=snap["jobs"])
+    return {
+        "jobs": snap["jobs"],
+        "sources": sources,
+        "derived": derived,
+        "tokenizers": tokenizers,
+        "disk": console_data.disk_usage(disk_paths),
+        "stages": stages,
+        "runs": runs[:12],
+        "n_runs": len(runs),
+    }
+
+
+def monitor_payload(monitor, *, runs_dir: Path, data_dir: Path,
+                    tokenizer_dir: Path, console_dir: Path,
+                    snapshot: dict | None = None) -> dict:
+    """资源监视采样：CPU / 内存 / 每任务 IO 速率 / 磁盘域。"""
+    snap = snapshot if snapshot is not None else activity.snapshot(
+        runs_dir=runs_dir, derived_dir=data_dir / "derived",
+        tokenizer_dir=tokenizer_dir)
+    tasks = [{"type": j.get("type"), "name": j.get("name"),
+              "pids": j.get("pids") or []} for j in snap.get("jobs") or []]
+    source_paths: list[Path] = []
+    for s in console_data.load_sources(console_dir):
+        raw = s.get("path")
+        if raw:
+            source_paths.append(Path(raw))
+    return monitor.sample(tasks, data_source_paths=source_paths)
+
+
+def queue_payload(queue, runs_dir: Path) -> dict:
+    """训练队列（条目 + 繁忙标记）。"""
+    if queue is None:
+        return {"items": [], "busy": False}
+    busy = jobs.any_active_training(runs_dir)
+    return {"items": queue.load(), "busy": busy}
+
+
+def _assemble_run_low(run_dir: Path) -> dict:
+    """run 详情低频件（推送 run-files 帧）：检查点 / 采样 / 文件 / 手动日志。"""
+    return {
+        "checkpoints": list_checkpoints(run_dir),
+        "samples": list_samples(run_dir),
+        "files": files.list_dir(run_dir),
+        "manualLog": read_file_tail(run_dir / "samples" / "manual.log"),
+    }
+
+
 # HTTP 层
 # ---------------------------------------------------------------------------
 
@@ -598,6 +670,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     console_dir: Path = PROJECT_ROOT / "console"
     monitor: MonitorSampler | None = None    # 由 serve() 装配（跨请求保持差分状态）
     queue: TrainingQueue | None = None       # 由 serve() 装配（队列与泵线程）
+    hub: StreamHub | None = None             # 由 serve() 装配（SSE 推送流）
     server_version = "ModelTrainingConsole/0.6"
 
     # ---- 工具 ----
@@ -672,6 +745,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._route("POST", path, body, present)
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
+        finally:
+            self._wake_hub()
 
     def do_PUT(self) -> None:  # noqa: N802
         path = unquote(self.path.split("?", 1)[0])
@@ -680,6 +755,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._route("PUT", path, body, present)
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
+        finally:
+            self._wake_hub()
 
     def do_DELETE(self) -> None:  # noqa: N802
         path = unquote(self.path.split("?", 1)[0])
@@ -687,6 +764,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._route("DELETE", path, None, False)
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
+        finally:
+            self._wake_hub()
+
+    def _wake_hub(self) -> None:
+        """写动作后唤醒推送观察循环（立即跑一轮；未装配 hub 时静默跳过）。"""
+        hub = type(self).hub
+        if hub is not None:
+            hub.wake()
 
     # ---- 路由 ----
 
@@ -713,6 +798,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                    body_present: bool, *, query: dict | None = None) -> None:
         parts = [p for p in path.split("/") if p]        # ["api", ...]
         if method == "GET":
+            if parts == ["api", "stream"]:
+                return self._get_stream()
             if parts == ["api", "activity"]:
                 return self._get_activity()
             if parts == ["api", "compare"]:
@@ -1252,47 +1339,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._send_json(build_comparison(entries))
 
     def _get_monitor(self) -> None:
-        """资源监视：CPU / 内存 / 每任务 IO 速率 / 磁盘域（请求驱动惰性采样）。"""
-        snap = self._snapshot()
-        tasks = [{"type": j.get("type"), "name": j.get("name"),
-                  "pids": j.get("pids") or []} for j in snap.get("jobs") or []]
-        source_paths = []
-        for s in console_data.load_sources(self.console_dir):
-            raw = s.get("path")
-            if raw:
-                source_paths.append(Path(raw))
-        return self._send_json(
-            self.monitor.sample(tasks, data_source_paths=source_paths))
+        self._send_json(monitor_payload(
+            self.monitor, runs_dir=self.runs_dir, data_dir=self.data_dir,
+            tokenizer_dir=self.tokenizer_dir, console_dir=self.console_dir))
 
     def _list_runs(self) -> list[dict]:
         snap = self._snapshot()
         return list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {})
 
     def _get_overview(self) -> None:
-        """总览聚合：活跃作业 + 资产统计 + 磁盘 + 阶段 + 最近训练。"""
-        snap = self._snapshot()
-        sources = [console_data.describe_source(s)
-                   for s in console_data.load_sources(self.console_dir)]
-        derived = console_data.scan_derived(
-            self.data_dir / "derived", jobs_list=self._all_jobs(),
-            active_encode={j["name"]: j for j in snap["jobs"]
-                           if j["type"] == "encode" and j.get("name")})
-        tokenizers = console_data.scan_tokenizers(self.tokenizer_dir)
-        runs = list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {})
-        disk_paths = [PROJECT_ROOT] + [s["path"] for s in sources]
-        stages = console_data.stages_overview(
-            tokenizers=tokenizers, derived=derived, n_runs=len(runs),
-            jobs_list=snap["jobs"])
-        self._send_json({
-            "jobs": snap["jobs"],
-            "sources": sources,
-            "derived": derived,
-            "tokenizers": tokenizers,
-            "disk": console_data.disk_usage(disk_paths),
-            "stages": stages,
-            "runs": runs[:12],
-            "n_runs": len(runs),
-        })
+        self._send_json(overview_payload(
+            runs_dir=self.runs_dir, data_dir=self.data_dir,
+            tokenizer_dir=self.tokenizer_dir, console_dir=self.console_dir))
 
     def _get_disk(self) -> None:
         paths = [PROJECT_ROOT] + [s["path"]
@@ -1559,6 +1617,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {"error": f"目录内文件被占用，可能正在写入：{exc}"}, 409)
         return self._send_json({"ok": True})
 
+    def _get_stream(self) -> None:
+        """推送流（SSE 下行长流）：连接建立 → 快照帧；其后 update / 增量帧。
+
+        HTTP/1.0：不设 Content-Length，响应体随连接关闭结束；心跳防静默死链。
+        无推送中枢（未装配）时显式 503。
+        """
+        hub = type(self).hub
+        if hub is None:
+            return self._send_json({"error": "推送未启用"}, 503)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        conn = hub.register()
+        try:
+            self.wfile.write(hub.snapshot_frame())
+            self.wfile.flush()
+            while conn.alive:
+                frame = conn.get(timeout=hub.heartbeat)
+                if frame is None:
+                    self.wfile.write(PING_FRAME)
+                elif frame == b"":
+                    break                  # 慢客户端哨兵：放弃该连接
+                else:
+                    self.wfile.write(frame)
+                self.wfile.flush()
+        except OSError:
+            pass                           # 客户端断开 / 写失败：连接随之清理
+        finally:
+            hub.unregister(conn)
+
     def _get_activity(self) -> None:
         self._send_json(self._snapshot())
 
@@ -1587,11 +1676,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # ---- 队列 ----
 
     def _get_queue(self) -> None:
-        q = self.queue
-        if q is None:
-            return self._send_json({"items": [], "busy": False})
-        busy = jobs.any_active_training(self.runs_dir)
-        return self._send_json({"items": q.load(), "busy": busy})
+        self._send_json(queue_payload(self.queue, self.runs_dir))
 
     def _get_resume_candidates(self) -> None:
         """可续训 run 列表：有检查点、未跑满、非运行中（供统一入口「续训」选择）。"""
@@ -1707,6 +1792,56 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
     )
     queue.start()
     DashboardHandler.queue = queue
+
+    # ---- 推送装配（SSE 下行流：组装器 + 增量源 + 观察循环）----
+    p_runs = DashboardHandler.runs_dir
+    p_data = DashboardHandler.data_dir
+    p_tok = DashboardHandler.tokenizer_dir
+    p_console = DashboardHandler.console_dir
+
+    snap_memo: dict = {}
+
+    def _snapshot_memo() -> dict:
+        """同轮共享一份作业快照（短窗复用；activity / runs / monitor 同源）。"""
+        now = time.time()
+        if "v" in snap_memo and now - snap_memo.get("t", 0.0) <= 0.5:
+            return snap_memo["v"]
+        snap = activity.snapshot(runs_dir=p_runs, derived_dir=p_data / "derived",
+                                 tokenizer_dir=p_tok)
+        snap_memo["v"], snap_memo["t"] = snap, now
+        return snap
+
+    def assemble_operational() -> dict:
+        snap = _snapshot_memo()
+        return {"activity": snap,
+                "runs": list_runs(p_runs, active_by_run=snap.get("by_run") or {})}
+
+    def assemble_queue() -> dict:
+        return {"queue": queue_payload(queue, p_runs)}
+
+    def assemble_resources() -> dict:
+        return {"monitor": monitor_payload(
+                    DashboardHandler.monitor, runs_dir=p_runs, data_dir=p_data,
+                    tokenizer_dir=p_tok, console_dir=p_console,
+                    snapshot=_snapshot_memo()),
+                "gpu": read_gpu_status()}
+
+    def assemble_overview() -> dict:
+        return {"overview": overview_payload(
+            runs_dir=p_runs, data_dir=p_data, tokenizer_dir=p_tok,
+            console_dir=p_console)}
+
+    run_feed = RunFeed(runs_dir=p_runs, read_jsonl_range=read_jsonl_range,
+                       read_head=_read_head, assemble_low=_assemble_run_low)
+    hub = StreamHub(assemblers=[
+        (1.0, assemble_operational),
+        (1.0, assemble_queue),
+        (2.0, assemble_resources),
+        (5.0, assemble_overview),
+    ], feeds=[run_feed.poll])
+    hub.start()
+    DashboardHandler.hub = hub
+
     httpd = ThreadingHTTPServer(("127.0.0.1", port), DashboardHandler)
     httpd.daemon_threads = True
     print(f"控制台: http://127.0.0.1:{port}  (runs: {runs_dir} / configs: {configs_dir})")
@@ -1715,6 +1850,7 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
     except KeyboardInterrupt:
         print("\n控制台: 停止")
     finally:
+        hub.stop()
         queue.stop()
         httpd.server_close()
 
