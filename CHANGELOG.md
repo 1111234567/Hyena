@@ -6,7 +6,8 @@
 
 - **控制台数据流改造：观察层不再做收集（四热点的根解）**。① **作业事实层换代（进程扫描退役）**：`activity.snapshot` 重写为「三域 job.json 记录 + 毫秒级存活探测 + 尾部进度」——WMI 进程表扫描（实测 2.1~2.9s/次、并发时各请求各扫一份）整体删除；tok_encode / tok_train 改为**进程自写** job.json（`write_job_record`——与训练对齐，单一写者）；`spawn_detached` 注入 `MT_SOURCE=console` 来源标记（外部启动按 external 显示）；degraded 降级状态与 processes_known 参数族清退。② **大数据读取层换代（增量模型 · 规模解耦）**：新增 `read_jsonl_range`（只消费到最后一个换行——半行留待下轮）与 `metrics_stats` 增量统计缓存（offset + 首部字节 + mtime 三重判据；文件增长只解析新增段）——summarize_run / classify_status / queue_run_status 全部改用增量统计（terminal_status_from_stats / last_step_no_from_stats 承接代际语义）；`/api/run/<n>/metrics` 新形态（无参 = 全量包裹 {events, offset, mtime}；?since&mtime = 增量；重写检测返回 reset + 全量）；read_log_tail 改尾部窗口读（256KB）。③ **详情页增量同步（图表不降采样）**：打开一次全量 → 每 5s 只拉新增事件 append → 全量点重绘（图表任何时刻 = 文件全量点集）；静态件打开一次、低频组（检查点/文件/采样）30s——详情稳态请求 9/5s → 2~3/5s、传输 10.7MB/5s → KB 级。④ **首屏解耦与故障闭合**：routeFromHash 先于 tick（骨架立即出壳）；index.html 内联加载监测（资源错误 / 12s 超时 → 提示 + 自动重试一次，sessionStorage 防循环）。
 - **验证**：230 测试全绿（+5：read_jsonl_range 边界 / 增量对拍 / 半行 / 重写重置 / HTTP 增量与 reset；−4 旧进程扫描测试）。等效延迟（本机函数级实测）：list_runs 冷建缓存 474ms（一次性）→ 热 12.8ms；summarize_run（大 run 11MB）1.1ms；/api/activity 2.1~6s → 9~40ms。失败注入验证（临时 404 模块 → 提示 + 自动重试链）。
-- **已知边界**：详情页首拉仍为全量（跑满 ~50MB 一次性，低频）；compare 全量读保持（低频主动）；运行时全链实测随控制台重启生效。
+- **公网修复（同日晚补）**：公网实测暴露两个问题——① **重复全量请求风暴**（首拉未完成期间，公网 10.7MB 需 49s，tick 每 5s 重复发起全量——无防重门 → 并发堆积、带宽互挤 → 首拉永不完成；本机 0.5s 秒回故未暴露）：修复 = 首拉完成标记（mReady——首拉期间跳过刷新 / 同 run 首拉中不重开 / 失败解锁交刷新重试）。② **上行无压缩**（10.7MB JSON 原样经隧道 225KB/s → 49s）：修复 = 响应级 gzip（Accept-Encoding 感知；application/json 与 text/* ≥1KB 自动压缩）。验证：公网点击详情——修复前永不渲染；修复后全量落地并渲染（231 测试全绿，+gzip 用例）。
+- **已知边界**：详情页首拉仍为全量（跑满 ~50MB 一次性，低频；gzip 后公网 ~10s 级）；compare 全量读保持（低频主动）；运行时全链实测随控制台重启生效。
 
 ## v0.16.1 — 2026-10-12
 

@@ -29,6 +29,7 @@ const detailState = {
   run: null,
   metrics: [], steps: [], evals: [],
   mOffset: null, mMtime: null,
+  mReady: false,                 // 首拉完成标记（首拉期间跳过刷新，防重复全量请求）
   static: {}, low: {}, dynamic: {},
   lastLow: 0,
 };
@@ -67,9 +68,12 @@ export function initRunDetail(options) {
 }
 
 export async function openRunDetail(name, runs) {
+  if (current === name && !detailState.mReady) return;   // 同一 run 首拉进行中：不重开
   current = name;
   samplesFile = null;                           // 切 run 重置采样选择
   detailState.run = name;
+  detailState.mReady = false;
+  $("run-meta").textContent = "正在加载历史数据…（首次较慢；之后每 5 秒增量更新）";
   detailState.metrics = [];
   detailState.steps = [];
   detailState.evals = [];
@@ -89,16 +93,19 @@ export async function openRunDetail(name, runs) {
     detailState.static = st;
     detailState.low = low;
     detailState.dynamic = dyn;
+    detailState.mReady = true;
     detailState.lastLow = Date.now();
     const summary = (runs || []).find((r) => r.name === name);
     renderDetail(name, summary, mergedData());
   } catch (e) {
+    detailState.mReady = true;                  // 失败解锁：交给刷新循环重试
     toast(`加载 ${name} 失败：${e.message}`, "error");
   }
 }
 
 export async function refreshRunDetail(name, runs) {
   if (current !== name) return;
+  if (!detailState.mReady) return;              // 首拉未完成：跳过本轮（防重复全量请求）
   try {
     const [m, dyn] = await Promise.all([
       fetchMetricsDelta(name), fetchDynamic(name),

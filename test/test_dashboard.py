@@ -465,6 +465,26 @@ def test_http_metrics_incremental(server):
     assert len(p4["events"]) == 1
 
 
+def test_http_gzip_encoding(server):
+    """带 Accept-Encoding: gzip 的大 JSON 响应 → Content-Encoding: gzip + 解压可读；
+    未声明 gzip 的客户端保持原样。"""
+    import gzip as gzip_mod
+    base = server["base"]
+    _make_run(server["runs_dir"], "gz-run", steps=60, exit_reason="done")   # >1KB
+
+    req = urllib.request.Request(base + "/api/run/gz-run/metrics",
+                                 headers={"Accept-Encoding": "gzip"})
+    r = urllib.request.urlopen(req, timeout=10)
+    assert r.headers.get("Content-Encoding") == "gzip"
+    payload = json.loads(gzip_mod.decompress(r.read()))
+    assert len(payload["events"]) == 62       # 60 step + eval + exit
+
+    r2 = urllib.request.urlopen(base + "/api/run/gz-run/metrics", timeout=10)
+    assert r2.headers.get("Content-Encoding") is None
+    payload2 = json.loads(r2.read())
+    assert len(payload2["events"]) == 62
+
+
 def test_http_configs(server):
     base = server["base"]
     configs = json.loads(_request("GET", base + "/api/configs").read())

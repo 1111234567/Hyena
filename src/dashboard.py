@@ -58,6 +58,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import re
 import shutil
@@ -603,6 +604,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _send_bytes(self, body: bytes, status: int = 200,
                     content_type: str = "application/octet-stream") -> None:
+        accept = self.headers.get("Accept-Encoding", "") if self.headers else ""
+        if ("gzip" in accept and len(body) >= 1024
+                and content_type.startswith(("application/json", "text/"))):
+            gz = gzip.compress(body, compresslevel=6)
+            if len(gz) < len(body):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(gz)
+                return
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
