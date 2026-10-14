@@ -215,11 +215,15 @@ def _stats_accumulate(stats: dict, events: list[dict]) -> None:
             stats["last_gen"] = e
 
 
-def _read_head(path: Path) -> bytes | None:
-    """文件首部采样（重写检测用）；不可读返回 None。"""
+def _read_head(path: Path, limit: int = _STATS_HEAD_BYTES) -> bytes | None:
+    """文件首部采样（重写检测用）；不可读返回 None。
+
+    limit 为采样字节数（默认 256）——比较方用「已消费区前缀」定长采样，
+    使追加场景下首部字节稳定（小文件全文采样曾导致追加误判重写——已修）。
+    """
     try:
         with open(path, "rb") as fh:
-            return fh.read(_STATS_HEAD_BYTES)
+            return fh.read(limit)
     except OSError:
         return None
 
@@ -240,20 +244,28 @@ def metrics_stats(run_dir: Path) -> dict:
         if cache is None:
             cache = _stats_empty()
             _METRICS_STATS[str(path)] = cache
-        head = _read_head(path)
-        if (cache["offset"] > st.st_size
-                or (cache["head"] is not None and head is not None
-                    and cache["head"] != head)
-                or (cache["offset"] == st.st_size and cache["offset"] > 0
+        prev_off = cache["offset"]
+        head = (_read_head(path, min(prev_off, _STATS_HEAD_BYTES))
+                if prev_off > 0 else None)
+        prev_head = cache["head"]
+        changed = False
+        if head is not None and prev_head is not None:
+            k = min(len(head), len(prev_head))
+            changed = prev_head[:k] != head[:k]        # 已消费区前缀被改（重写嫌疑）
+        if (prev_off > st.st_size
+                or changed
+                or (st.st_size == prev_off and prev_off > 0
                     and cache["mtime"] is not None
-                    and cache["mtime"] != st.st_mtime)):
+                    and abs(st.st_mtime - cache["mtime"]) > 1e-6)):
             cache.clear()
             cache.update(_stats_empty())
         if st.st_size > cache["offset"]:
             events, end_off = read_jsonl_range(path, cache["offset"])
             _stats_accumulate(cache, events)
             cache["offset"] = end_off
-        cache["head"] = head
+        new_off = cache["offset"]
+        cache["head"] = (_read_head(path, min(new_off, _STATS_HEAD_BYTES))
+                          if new_off > 0 else None)     # 消费进度内前缀（下轮比较基准）
         cache["mtime"] = st.st_mtime
         return dict(cache)
 
@@ -1632,8 +1644,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         conn = hub.register()
         try:
-            self.wfile.write(hub.snapshot_frame())
-            self.wfile.flush()
+            for frame in hub.initial_frames():
+                self.wfile.write(frame)
+                self.wfile.flush()
             while conn.alive:
                 frame = conn.get(timeout=hub.heartbeat)
                 if frame is None:
@@ -1832,13 +1845,45 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
             console_dir=p_console)}
 
     run_feed = RunFeed(runs_dir=p_runs, read_jsonl_range=read_jsonl_range,
-                       read_head=_read_head, assemble_low=_assemble_run_low)
+                       read_head=_read_head, assemble_low=_assemble_run_low,
+                       read_log_tail=read_log_tail)
+
+    def assemble_snapshot_details() -> dict:
+        """预推送详情：运行中训练的全量载荷（连接建立时紧随快照帧推送）。
+
+        与 REST 首拉端点同构（metrics / logs / static / low）；RunFeed 对齐
+        增量基准（不重不漏）。单个 run 读失败时跳过（不阻塞其余）。
+        """
+        snap = _snapshot_memo()
+        out: dict[str, dict] = {}
+        for name in (snap.get("by_run") or {}):
+            run_dir = resolve_run_dir(p_runs, name)
+            if run_dir is None:
+                continue
+            try:
+                detail = run_feed.snapshot_detail(run_dir)
+            except OSError:
+                continue
+            detail["static"] = {
+                "config": _read_json(run_dir / "config.json") or {},
+                "env": _read_json(run_dir / "env.json") or {},
+                "intent": _read_json(run_dir / "intent.json") or {},
+            }
+            samples = (detail.get("low") or {}).get("samples") or []
+            if samples:
+                detail["latestSample"] = {
+                    "name": samples[-1],
+                    "text": read_sample_text(run_dir, samples[-1]) or "",
+                }
+            out[name] = detail
+        return out
+
     hub = StreamHub(assemblers=[
         (1.0, assemble_operational),
         (1.0, assemble_queue),
         (2.0, assemble_resources),
         (5.0, assemble_overview),
-    ], feeds=[run_feed.poll])
+    ], feeds=[run_feed.poll], details_provider=assemble_snapshot_details)
     hub.start()
     DashboardHandler.hub = hub
 

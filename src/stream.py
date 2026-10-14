@@ -21,6 +21,8 @@ from pathlib import Path
 
 PING_FRAME = b"event: ping\ndata: {}\n\n"
 
+_HEAD_BYTES = 256             # 重写检测的首部采样字节数（与 dashboard 的 _STATS_HEAD_BYTES 同值）
+
 
 def encode_frame(event: str, data) -> bytes:
     """SSE 帧编码：event 行 + 单行 JSON data + 空行（\n\n 分隔）。"""
@@ -91,15 +93,18 @@ class StreamHub:
     assemblers：[(interval_s, fn)]——fn() -> {domain: data}；循环按各自节奏调用，
                 逐域与上次结果对比，有变化的域以 update 帧广播（无变化零输出）。
     feeds：      [fn]——fn() -> [(event, data)]；增量源每轮调用，返回要广播的帧。
+    details_provider：fn() -> {run: payload}——连接建立时的预推送详情
+                （运行中训练的全量载荷；frame 事件名 run-detail）。
     无客户端连接时整轮跳过（含资源采样）。
     """
 
     def __init__(self, *, assemblers, feeds=(), tick: float = 1.0,
-                 heartbeat: float = 15.0):
+                 heartbeat: float = 15.0, details_provider=None):
         self._assemblers = [(float(i), fn) for i, fn in assemblers]
         self._feeds = list(feeds)
         self.tick = float(tick)
         self.heartbeat = float(heartbeat)
+        self._details_provider = details_provider
         self._lock = threading.Lock()
         self._connections: list[PushConnection] = []
         self._last: dict[str, object] = {}
@@ -153,6 +158,23 @@ class StreamHub:
                 print(f"[stream] snapshot assembler failed: {exc!r}")
         return encode_frame("snapshot", {"domains": domains})
 
+    def initial_frames(self) -> list[bytes]:
+        """连接建立的初始帧序列：快照 + 预推送详情（运行中训练——打开即零加载）。
+
+        详情帧为独立帧（run-detail）——不撑大快照帧；组装失败时跳过（不阻塞
+        快照；历史仍可由前端经 REST 首拉获取）。
+        """
+        frames = [self.snapshot_frame()]
+        if self._details_provider is not None:
+            try:
+                details = self._details_provider() or {}
+            except Exception as exc:      # noqa: BLE001
+                print(f"[stream] details provider failed: {exc!r}")
+                details = {}
+            for run, payload in details.items():
+                frames.append(encode_frame("run-detail", {"run": run, **payload}))
+        return frames
+
     def _broadcast(self, event: str, data) -> None:
         frame = encode_frame(event, data)
         with self._lock:
@@ -199,17 +221,23 @@ class RunFeed:
     无变化零读取；低频件全量组装后与上轮对比）。首轮为基准建立（记 offset 与
     低频件基准，不产生帧）。
 
-    注入项：read_jsonl_range / read_head（读取原语，来自 dashboard）、
-    assemble_low（低频件组装回调：checkpoints / samples / files / manualLog）。
+    snapshot_detail：预推送详情——读全量并把增量基准对齐到读取末尾（与后续
+    增量帧不重不漏）；与 poll 互斥（同一把锁）。
+
+    注入项：read_jsonl_range / read_head / read_log_tail（读取原语，来自
+    dashboard）、assemble_low（低频件组装回调）。
     """
 
     def __init__(self, *, runs_dir, read_jsonl_range, read_head, assemble_low,
+                 read_log_tail,
                  log_files=(("stdout", "stdout.log"), ("launch", "launch.log"))):
         self._runs_dir = Path(runs_dir)
         self._read_jsonl_range = read_jsonl_range
         self._read_head = read_head
         self._assemble_low = assemble_low
+        self._read_log_tail = read_log_tail
         self._log_files = tuple(log_files)
+        self._lock = threading.Lock()
         self._state: dict[str, dict] = {}
 
     def _make_state(self, run_dir: Path) -> dict:
@@ -229,25 +257,29 @@ class RunFeed:
         return state
 
     def _metrics_reset(self, path: Path, state: dict) -> bool:
-        """重写检测（与 REST 端点同源判据）：文件回退 / 首部变化 / 等长重写。"""
+        """重写检测（与 REST 端点同源判据）：文件回退 / 已消费区前缀变化 / 等长重写。
+
+        只读判断；head / mtime 基准由调用方在消费后统一采样。
+        """
         try:
             st = path.stat()
         except OSError:
             return False
-        offset = state.get("metrics_offset", 0)
-        head = self._read_head(path)
+        prev_off = state.get("metrics_offset", 0)
+        head = (self._read_head(path, min(prev_off, _HEAD_BYTES))
+                if prev_off > 0 else None)
         prev_head = state.get("metrics_head")
         prev_mtime = state.get("metrics_mtime")
-        reset = (
-            st.st_size < offset
-            or (offset > 0 and prev_head is not None and head is not None
-                and head != prev_head)
-            or (offset > 0 and st.st_size == offset and prev_mtime is not None
+        changed = False
+        if head is not None and prev_head is not None:
+            k = min(len(head), len(prev_head))
+            changed = prev_head[:k] != head[:k]        # 已消费区前缀被改（重写嫌疑）
+        return (
+            st.st_size < prev_off
+            or changed
+            or (st.st_size == prev_off and prev_off > 0 and prev_mtime is not None
                 and abs(st.st_mtime - prev_mtime) > 1e-6)
         )
-        state["metrics_head"] = head
-        state["metrics_mtime"] = st.st_mtime
-        return reset
 
     def _poll_run(self, run_dir: Path, state: dict) -> list[tuple[str, dict]]:
         out: list[tuple[str, dict]] = []
@@ -267,6 +299,10 @@ class RunFeed:
                 out.append(("run-metrics", {"run": run_dir.name, "reset": False,
                                             "events": events, "offset": offset,
                                             "mtime": _file_mtime(path)}))
+        consumed = state["metrics_offset"]
+        state["metrics_head"] = (self._read_head(path, min(consumed, _HEAD_BYTES))
+                                 if consumed > 0 else None)   # 消费进度内前缀
+        state["metrics_mtime"] = _file_mtime(path)
 
         log_update: dict[str, list[str]] = {}
         for key, fname in self._log_files:
@@ -288,24 +324,53 @@ class RunFeed:
             out.append(("run-files", {"run": run_dir.name, **low}))
         return out
 
+    def snapshot_detail(self, run_dir: Path) -> dict:
+        """预推送详情：读全量并把增量基准对齐到读取末尾（不重不漏）。
+
+        返回与 REST 各首拉端点同构的载荷：{metrics: {events, offset, mtime},
+        logs: {stdout, launch}, low: {checkpoints, samples, files, manualLog}}；
+        对齐后，后续增量帧从读取末尾继续。与 poll 互斥（同一把锁）。
+        """
+        run_dir = Path(run_dir)
+        with self._lock:
+            path = run_dir / "metrics.jsonl"
+            events, offset = self._read_jsonl_range(path, 0)
+            mtime = _file_mtime(path)
+            state = self._state.get(run_dir.name)
+            if state is None:
+                state = self._make_state(run_dir)
+                self._state[run_dir.name] = state
+            state["metrics_offset"] = offset
+            state["metrics_head"] = (self._read_head(path, min(offset, _HEAD_BYTES))
+                                     if offset > 0 else None)
+            state["metrics_mtime"] = mtime
+            logs = self._read_log_tail(run_dir)
+            for key, fname in self._log_files:
+                state["log_offsets"][key] = _file_size(run_dir / fname)
+            low = self._assemble_low(run_dir)
+            state["low"] = low
+        return {"metrics": {"events": events, "offset": offset, "mtime": mtime},
+                "logs": logs, "low": low}
+
     def poll(self) -> list[tuple[str, dict]]:
         """一轮观察：返回要广播的帧列表（无变化为空列表）。"""
         frames: list[tuple[str, dict]] = []
         if not self._runs_dir.is_dir():
             return frames
-        seen = set()
-        for d in sorted(self._runs_dir.iterdir()):
-            if not d.is_dir():
-                continue
-            seen.add(d.name)
-            state = self._state.get(d.name)
-            if state is None:
-                self._state[d.name] = self._make_state(d)
-                continue
-            frames.extend(self._poll_run(d, state))
-        for name in list(self._state):
-            if name not in seen:
-                del self._state[name]           # run 已删除：清理状态
+        with self._lock:
+            seen = set()
+            for d in sorted(self._runs_dir.iterdir()):
+                if not d.is_dir():
+                    continue
+                seen.add(d.name)
+                state = self._state.get(d.name)
+                if state is None:
+                    self._state[d.name] = self._make_state(d)
+                    continue
+                frames.extend(self._poll_run(d, state))
+            for name in list(self._state):
+                if name not in seen:
+                    del self._state[name]           # run 已删除：清理状态
         return frames
 
 

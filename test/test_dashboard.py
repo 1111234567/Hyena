@@ -1164,13 +1164,17 @@ def _read_sse_frame(stream, max_lines=500):
 
 
 def test_http_stream_sse(server):
-    """推送流：连接收到 snapshot 帧；域变化后收到 update 帧。"""
+    """推送流：连接收到 snapshot + 预推送详情帧；域变化后收到 update 帧。"""
     import src.dashboard as dash
     from src.stream import StreamHub
 
     box = {"v": 0}
     hub = StreamHub(assemblers=[(0.05, lambda: {"demo": {"v": box["v"]}})],
-                    tick=0.05, heartbeat=5.0)
+                    tick=0.05, heartbeat=5.0,
+                    details_provider=lambda: {
+                        "demo-run": {"metrics": {"events": [], "offset": 0,
+                                                  "mtime": None},
+                                     "logs": {}, "low": {}, "static": {}}})
     hub.start()
     dash.DashboardHandler.hub = hub
     try:
@@ -1180,6 +1184,9 @@ def test_http_stream_sse(server):
             event, data = _read_sse_frame(stream)
             assert event == "snapshot"
             assert data["domains"]["demo"] == {"v": 0}
+            event, data = _read_sse_frame(stream)      # 预推送详情帧（独立于快照）
+            assert event == "run-detail"
+            assert data["run"] == "demo-run"
             box["v"] = 1
             deadline = time.time() + 5
             while time.time() < deadline:

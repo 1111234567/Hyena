@@ -157,10 +157,22 @@ def test_connection_slow_client_sentinel():
 # RunFeed
 # ---------------------------------------------------------------------------
 
+def _fake_log_tail(run_dir):
+    """简化版日志尾部读（测试用：小文件直接全文读）。"""
+    out = {}
+    for key, fname in (("stdout", "stdout.log"), ("launch", "launch.log")):
+        try:
+            out[key] = (run_dir / fname).read_text(encoding="utf-8")
+        except OSError:
+            out[key] = ""
+    return out
+
+
 def _feed(tmp_path, low=None):
     return RunFeed(runs_dir=tmp_path, read_jsonl_range=read_jsonl_range,
                    read_head=_read_head,
-                   assemble_low=low if low is not None else (lambda p: {"v": 1}))
+                   assemble_low=low if low is not None else (lambda p: {"v": 1}),
+                   read_log_tail=_fake_log_tail)
 
 
 def _make_run(tmp_path, name="r1"):
@@ -263,3 +275,72 @@ def test_read_new_lines_semantics(tmp_path):
     assert lines == ["b"] and off == 4
     lines, off = _read_new_lines(p, off)
     assert lines == [] and off == 4
+
+
+def test_hub_initial_frames_with_details():
+    """初始帧序列：快照 + 预推送详情（run-detail——独立帧，不撑大快照）。"""
+    hub = StreamHub(assemblers=[(1.0, lambda: {"a": 1})],
+                    details_provider=lambda: {"r1": {"metrics": {"events": []},
+                                                    "logs": {}, "low": {}}})
+    frames = hub.initial_frames()
+    assert len(frames) == 2
+    event, data = _decode_frame(frames[0])
+    assert event == "snapshot" and data["domains"] == {"a": 1}
+    event, data = _decode_frame(frames[1])
+    assert event == "run-detail" and data["run"] == "r1"
+
+
+def test_hub_initial_frames_without_details():
+    hub = StreamHub(assemblers=[(1.0, lambda: {"a": 1})])
+    assert len(hub.initial_frames()) == 1         # 无 provider：仅快照
+
+
+def test_hub_initial_frames_provider_failure():
+    def bad():
+        raise RuntimeError("boom")
+
+    hub = StreamHub(assemblers=[(1.0, lambda: {"a": 1})], details_provider=bad)
+    frames = hub.initial_frames()
+    assert len(frames) == 1                       # 详情失败：跳过，快照不受阻
+    event, _ = _decode_frame(frames[0])
+    assert event == "snapshot"
+
+
+def test_feed_snapshot_detail_alignment(tmp_path):
+    """预推送详情：读全量 + 基准对齐——后续 poll 从末尾继续（不重不漏）。"""
+    d = _make_run(tmp_path)
+    f = d / "metrics.jsonl"
+    log = d / "stdout.log"
+    f.write_text('{"event":"step","step":1}\n{"event":"step","step":2}\n',
+                 encoding="utf-8")
+    log.write_text("line1\n", encoding="utf-8")
+    feed = _feed(tmp_path)
+
+    detail = feed.snapshot_detail(d)
+    assert [e["step"] for e in detail["metrics"]["events"]] == [1, 2]
+    assert detail["metrics"]["offset"] > 0
+    assert detail["logs"]["stdout"] == "line1\n"
+    assert detail["low"] == {"v": 1}
+
+    assert feed.poll() == []                     # 对齐后无新增：零输出（不重）
+
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write('{"event":"step","step":3}\n')
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("line2\n")
+    frames = feed.poll()
+    events = {e: d2 for e, d2 in frames}
+    assert events["run-metrics"]["events"] == [{"event": "step", "step": 3}]
+    assert events["run-log"]["stdout"] == ["line2"]   # 不重不漏
+
+
+def test_feed_snapshot_detail_then_poll_baseline(tmp_path):
+    """snapshot_detail 对未见过 run：全量读 + 建基准；二次调用幂等。"""
+    d = _make_run(tmp_path)
+    (d / "metrics.jsonl").write_text('{"event":"step","step":1}\n',
+                                      encoding="utf-8")
+    feed = _feed(tmp_path)
+    one = feed.snapshot_detail(d)
+    two = feed.snapshot_detail(d)
+    assert one["metrics"]["events"] == two["metrics"]["events"]
+    assert one["metrics"]["offset"] == two["metrics"]["offset"]

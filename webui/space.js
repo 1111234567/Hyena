@@ -53,6 +53,7 @@ export function newDetail(run) {
     offset: null, mtime: null,
     static: {},            // config / env / intent（首拉一次）
     low: {},               // checkpoints / samples / files / manualLog
+    sample: null,          // 最新样本文本（{name, text}——预推送 / 首拉后命中）
     logs: { stdout: [], launch: [] },   // 日志行缓冲（尾部窗口）
   };
 }

@@ -147,6 +147,21 @@ export function applyDetailFrame(event, data) {
   }
 }
 
+/** 预填充（连接建立预推送 run-detail）：为运行中训练建立详情缓存——打开即零加载。 */
+export function prefillDetail(run, payload) {
+  if (!run || !payload) return;
+  const d = space.ensureDetail(run);
+  if (d.ready) return;                         // 已首拉过（罕见于时序）：不覆盖
+  const m = payload.metrics || {};
+  ingestMetricsInto(d, { events: m.events || [], offset: m.offset ?? null,
+                         mtime: m.mtime ?? null }, { reset: true });
+  d.static = payload.static || {};
+  d.low = payload.low || {};
+  d.sample = payload.latestSample || null;     // 最新样本文本（打开详情零请求）
+  applyLogsInto(d, payload.logs || {});
+  d.ready = true;
+}
+
 let lastSummary = null;
 
 export function clearDetail() {
@@ -321,6 +336,11 @@ function renderDetail(name, summary, d) {
 
 async function loadSample(fname) {
   samplesFile = fname;
+  const cached = space.getDetail(current);
+  if (cached && cached.sample && cached.sample.name === fname) {
+    $("sample-text").textContent = cached.sample.text || "（无内容）";
+    return;                                    // 预推送命中：零请求
+  }
   try {
     const r = await fetch(`/api/run/${encodeURIComponent(current)}/samples/${encodeURIComponent(fname)}`);
     if (!r.ok) return;

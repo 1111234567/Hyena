@@ -5,8 +5,8 @@ import * as space from "./space.js";
 import { initActivityBar, renderActivity } from "./activity-bar.js";
 import { initDataPanel, renderDataView, renderVocabView } from "./data-panel.js";
 import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
-import { initRunDetail, openRunDetail, applyDetailFrame, resyncDetail,
-         rerenderDetail, clearDetail } from "./run-detail.js";
+import { initRunDetail, openRunDetail, applyDetailFrame, prefillDetail,
+         resyncDetail, rerenderDetail, clearDetail } from "./run-detail.js";
 import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
          openDerivedDetail, openTokenizerDetail, openSourceDetail,
          openTokTrainDrawer } from "./launch-drawer.js";
@@ -231,6 +231,10 @@ function handleFrame(event, data) {
   }
   if (event === "update") {
     space.setDomain(data.domain, data.data);
+    return;
+  }
+  if (event === "run-detail") {
+    prefillDetail(data.run, data);
     return;
   }
   if (event === "run-metrics" || event === "run-log" || event === "run-files") {
