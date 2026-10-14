@@ -12,7 +12,6 @@
     <div id="topbar-right">
       <div id="topbar-disk" class="muted"></div>
       <div id="topbar-res" class="muted" title="点击查看资源详情"></div>
-      <span id="degraded-note" class="muted" hidden title="进程扫描不可用：仅显示文件证据">进程扫描不可用</span>
       <div id="topbar-gpu" class="muted"></div>
       <button id="btn-notify" class="bell" title="通知中心">🔔<span id="notify-count" class="bell-count" hidden>0</span></button>
     </div>
@@ -234,6 +233,45 @@
   </aside>
 
   <div id="toast" hidden></div>
+  <div id="boot-hint" hidden style="position:fixed;top:0;left:0;right:0;z-index:9999;padding:6px 12px;background:#3a2a12;color:#ffd08a;font:13px/1.5 'Segoe UI','Microsoft YaHei',system-ui,sans-serif;text-align:center"></div>
+
+  <script>
+  // 加载监测：模块加载失败 / 超时 → 提示 + 自动重试一次（白屏故障面闭合）。
+  (function () {
+    "use strict";
+    window.__mtBoot = { ok: false };
+    function hint(msg) {
+      var el = document.getElementById("boot-hint");
+      if (el) { el.hidden = false; el.textContent = msg; }
+    }
+    function onFail(msg) {
+      if (window.__mtBoot.ok) return;
+      if (sessionStorage.getItem("mt-boot-retried") !== "1") {
+        sessionStorage.setItem("mt-boot-retried", "1");
+        hint(msg + "——正在自动重试…");
+        setTimeout(function () { location.reload(); }, 800);
+      } else {
+        hint(msg + "——自动重试未成功，请手动刷新（F5）");
+      }
+    }
+    window.addEventListener("error", function (e) {
+      var t = e.target;
+      if (t && (t.tagName === "SCRIPT" || t.tagName === "LINK")) {
+        onFail("界面资源加载失败");
+      }
+    }, true);
+    window.addEventListener("unhandledrejection", function (e) {
+      var r = e && e.reason ? String(e.reason) : "";
+      if (r.indexOf("Failed to fetch dynamically imported module") >= 0
+          || r.indexOf("Importing a module script failed") >= 0) {
+        onFail("界面模块加载失败");
+      }
+    });
+    setTimeout(function () {
+      if (!window.__mtBoot.ok) onFail("界面加载超时");
+    }, 12000);
+  })();
+  </script>
 
   <script type="module" src="/app.js"></script>
 </body>

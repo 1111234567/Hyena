@@ -142,6 +142,144 @@ def read_metrics(run_dir: Path) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# 增量读取（统计缓存与明细增量共用同一原语；成本与文件历史大小解耦）
+# ---------------------------------------------------------------------------
+
+_METRICS_STATS: dict[str, dict] = {}
+_METRICS_STATS_LOCK = threading.Lock()
+_STATS_HEAD_BYTES = 256       # 重写检测的首部采样字节数
+
+
+def read_jsonl_range(path: Path, start_byte: int) -> tuple[list[dict], int]:
+    """从 start_byte 读 JSONL 至 EOF；只消费到最后一个换行（半行留待下轮）。
+
+    返回 (events, end_byte)——end_byte 为「最后完整行」的字节边界（不是文件
+    大小）；起点处若没有完整行（尚在半行中），返回空列表、end_byte 不变。
+    坏行跳过。
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return [], start_byte
+    if start_byte > size:
+        return [], start_byte
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(start_byte)
+            raw = fh.read()
+    except OSError:
+        return [], start_byte
+    cut = raw.rfind(b"\n")
+    if cut < 0:
+        return [], start_byte
+    end_byte = start_byte + cut + 1
+    out: list[dict] = []
+    for line in raw[:cut + 1].decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out, end_byte
+
+
+def _stats_empty() -> dict:
+    """空统计（增量缓存条目）。"""
+    return {"offset": 0, "mtime": None, "head": None,
+            "n_steps": 0, "train_time_s": 0.0, "n_samples": 0,
+            "last_step": None, "last_eval": None, "last_gen": None}
+
+
+def _stats_accumulate(stats: dict, events: list[dict]) -> None:
+    """把新增事件累计进统计（step / eval / sample / 代际事件）。"""
+    for e in events:
+        ev = e.get("event")
+        if ev == "step":
+            stats["n_steps"] += 1
+            dt = e.get("dt_s")
+            if isinstance(dt, (int, float)) and not isinstance(dt, bool):
+                stats["train_time_s"] += float(dt)
+            stats["last_step"] = e
+        elif ev == "eval":
+            stats["last_eval"] = e
+        elif ev == "sample":
+            stats["n_samples"] += 1
+        elif ev in ("exit", "resume", "extend"):
+            stats["last_gen"] = e
+
+
+def _read_head(path: Path) -> bytes | None:
+    """文件首部采样（重写检测用）；不可读返回 None。"""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(_STATS_HEAD_BYTES)
+    except OSError:
+        return None
+
+
+def metrics_stats(run_dir: Path) -> dict:
+    """run 的 metrics 统计（增量解析；文件增长只读新增段）。
+
+    重置判据（任一命中即全量重算）：文件大小回退（截断）；首部字节变化
+    （重写）；大小不变但 mtime 变化（等长重写）。正常追加只解析新增段。
+    """
+    path = run_dir / "metrics.jsonl"
+    with _METRICS_STATS_LOCK:
+        try:
+            st = path.stat()
+        except OSError:
+            return _stats_empty()
+        cache = _METRICS_STATS.get(str(path))
+        if cache is None:
+            cache = _stats_empty()
+            _METRICS_STATS[str(path)] = cache
+        head = _read_head(path)
+        if (cache["offset"] > st.st_size
+                or (cache["head"] is not None and head is not None
+                    and cache["head"] != head)
+                or (cache["offset"] == st.st_size and cache["offset"] > 0
+                    and cache["mtime"] is not None
+                    and cache["mtime"] != st.st_mtime)):
+            cache.clear()
+            cache.update(_stats_empty())
+        if st.st_size > cache["offset"]:
+            events, end_off = read_jsonl_range(path, cache["offset"])
+            _stats_accumulate(cache, events)
+            cache["offset"] = end_off
+        cache["head"] = head
+        cache["mtime"] = st.st_mtime
+        return dict(cache)
+
+
+def last_step_no_from_stats(stats: dict) -> int | None:
+    """统计中最后一条 step 事件的步数。"""
+    last = stats.get("last_step")
+    if isinstance(last, dict):
+        s = last.get("step")
+        return s if isinstance(s, int) else None
+    return None
+
+
+def terminal_status_from_stats(stats: dict) -> str | None:
+    """统计 → 终态词（与 terminal_status 全量扫描同语义）。
+
+    增量维护的 last_gen 即「从尾部看到的第一条代际事件」：exit → 该代终结
+    （按 reason 归类）；resume / extend → 新代开始且未终结（None）。
+    """
+    gen = stats.get("last_gen")
+    if not isinstance(gen, dict):
+        return None
+    if gen.get("event") == "exit":
+        reason = gen.get("reason")
+        return reason if reason in ("done", "stopped", "error") else "ended"
+    return None
+
+
 def list_checkpoints(run_dir: Path) -> list[dict]:
     """检查点列表（按文件名升序）：文件名 / 步数 / 大小 / 修改时间。"""
     ckpt_dir = run_dir / "checkpoints"
@@ -174,24 +312,6 @@ def read_file_tail(path: Path, max_bytes: int = 16384) -> str:
         return ""
 
 
-def terminal_status(metrics: list[dict]) -> str | None:
-    """metrics 的代际扫描 → 终态词（done / stopped / error / ended）或 None。
-
-    run 目录可含多代（续训写 resume 事件、计划演化写 extend）——从尾部找第一条
-    exit / resume / extend：exit → 该代终结；resume / extend → 新代开始且未终结
-    （返回 None）。step / eval / ckpt / sample 等非代际事件跳过（手动采样可能写在
-    exit 之后，不改变终态）。
-    """
-    for m in reversed(metrics):
-        ev = m.get("event")
-        if ev == "exit":
-            reason = m.get("reason")
-            return reason if reason in ("done", "stopped", "error") else "ended"
-        if ev in ("resume", "extend"):
-            return None
-    return None
-
-
 def queue_run_status(runs_dir: Path, run_name: str | None) -> str | None:
     """队列用：run 的当前状态词（job.json pid 存活 + 终态事件；不扫进程表）。
 
@@ -206,8 +326,8 @@ def queue_run_status(runs_dir: Path, run_name: str | None) -> str | None:
         return None
     if jobs.run_process_alive(run_dir):
         return "running"
-    metrics = read_metrics(run_dir)
-    st = terminal_status(metrics)
+    stats = metrics_stats(run_dir)
+    st = terminal_status_from_stats(stats)
     if st is not None:
         return st
     has_trace = any(p.is_file() for p in
@@ -216,7 +336,7 @@ def queue_run_status(runs_dir: Path, run_name: str | None) -> str | None:
     if not has_trace:
         return "empty"
     total = target_steps(run_dir)
-    last = last_step_no(metrics)
+    last = last_step_no_from_stats(stats)
     if isinstance(total, int) and isinstance(last, int) and last >= total:
         return "done"
     if (time.time() - _latest_mtime(run_dir)) < LIVE_WINDOW_S:
@@ -231,23 +351,22 @@ def run_terminal_status(runs_dir: Path, run_name: str | None) -> str | None:
     run_dir = resolve_run_dir(runs_dir, run_name)
     if run_dir is None:
         return None
-    return terminal_status(read_metrics(run_dir))
+    return terminal_status_from_stats(metrics_stats(run_dir))
 
 
-def classify_status(run_dir: Path, metrics: list[dict], *,
-                    active_job: dict | None = None,
-                    processes_known: bool = True) -> str:
-    """状态分类：running / done / stopped / error / ended / empty。
+def classify_status(run_dir: Path, stats: dict, *,
+                    active_job: dict | None = None) -> str:
+    """状态分类：running / done / stopped / error / ended / empty（stats＝增量统计）。
 
     - 进程在（active_job）→ running；
     - 有终态事件（exit）→ 按 reason 归类；
     - 无终态事件：步数达目标补判 done；否则按活动时间判 running / ended。
       活动时间取统一定义（_latest_mtime）——启动空窗期（metrics / job 尚未
-      写出）取目录 mtime 判 running；进程表不可用（降级）时同一口径。
+      写出）取目录 mtime 判 running。
     """
     if active_job is not None:
         return "running"
-    st = terminal_status(metrics)
+    st = terminal_status_from_stats(stats)
     if st is not None:
         return st
     has_trace = any(p.is_file() for p in
@@ -256,11 +375,8 @@ def classify_status(run_dir: Path, metrics: list[dict], *,
     if not has_trace:
         return "empty"
     last_activity = _latest_mtime(run_dir)
-    if not processes_known:
-        return ("running" if (time.time() - last_activity) < LIVE_WINDOW_S
-                else "ended")
     total = target_steps(run_dir)
-    last = last_step_no(metrics)
+    last = last_step_no_from_stats(stats)
     if isinstance(total, int) and isinstance(last, int) and last >= total:
         return "done"
     if (time.time() - last_activity) < LIVE_WINDOW_S:
@@ -299,14 +415,6 @@ def resume_target_steps(run_dir: Path) -> int | None:
         return t if isinstance(t, int) else None
 
 
-def last_step_no(metrics: list[dict]) -> int | None:
-    """metrics 中最后一条 step 事件的步数。"""
-    for m in reversed(metrics):
-        if m.get("event") == "step":
-            s = m.get("step")
-            return s if isinstance(s, int) else None
-    return None
-
 def _latest_mtime(run_dir: Path) -> float:
     """run 目录内活动时间（metrics / job 取新；缺省目录 mtime）。"""
     mtimes = [p.stat().st_mtime for p in
@@ -314,26 +422,24 @@ def _latest_mtime(run_dir: Path) -> float:
     return max(mtimes) if mtimes else run_dir.stat().st_mtime
 
 
-def summarize_run(run_dir: Path, *, active_job: dict | None = None,
-                  processes_known: bool = True) -> dict:
-    """摘要：状态分类 / 最后一步 / 最后评估 / 累计耗时；活跃时含实时字段。"""
-    metrics = read_metrics(run_dir)
-    steps = [m for m in metrics if m.get("event") == "step"]
-    evals = [m for m in metrics if m.get("event") == "eval"]
-    samples = [m for m in metrics if m.get("event") == "sample"]
-    last_step = steps[-1] if steps else {}
-    last_eval = evals[-1] if evals else {}
+def summarize_run(run_dir: Path, *, active_job: dict | None = None) -> dict:
+    """摘要：状态分类 / 最后一步 / 最后评估 / 累计耗时；活跃时含实时字段。
+
+    统计取自增量缓存（metrics_stats）——成本与 metrics 历史大小解耦。
+    """
+    stats = metrics_stats(run_dir)
+    last_step = stats["last_step"] or {}
+    last_eval = stats["last_eval"] or {}
     out = {
         "name": run_dir.name,
         "mtime": _latest_mtime(run_dir),
-        "status": classify_status(run_dir, metrics, active_job=active_job,
-                                  processes_known=processes_known),
+        "status": classify_status(run_dir, stats, active_job=active_job),
         "steps": last_step.get("step"),
         "loss": last_step.get("loss"),
         "bpb": last_eval.get("val_bpb"),
-        "train_time_s": round(sum(float(s.get("dt_s") or 0.0) for s in steps), 1),
-        "n_steps": len(steps),
-        "n_samples": len(samples),
+        "train_time_s": round(stats["train_time_s"], 1),
+        "n_steps": stats["n_steps"],
+        "n_samples": stats["n_samples"],
         "active": active_job is not None,
         "progress": None,
         "eta_seconds": None,
@@ -361,13 +467,11 @@ def summarize_run(run_dir: Path, *, active_job: dict | None = None,
     return out
 
 
-def list_runs(runs_dir: Path, *, active_by_run: dict[str, dict] | None = None,
-              processes_known: bool = True) -> list[dict]:
+def list_runs(runs_dir: Path, *, active_by_run: dict[str, dict] | None = None) -> list[dict]:
     if not runs_dir.is_dir():
         return []
     active_map = active_by_run or {}
-    runs = [summarize_run(p, active_job=active_map.get(p.name),
-                          processes_known=processes_known)
+    runs = [summarize_run(p, active_job=active_map.get(p.name))
             for p in runs_dir.iterdir() if p.is_dir()]
     runs.sort(key=lambda r: r["mtime"], reverse=True)
     return runs
@@ -393,16 +497,30 @@ def read_sample_text(run_dir: Path, fname: str) -> str | None:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+_LOG_TAIL_BYTES = 262144       # 日志尾部读取窗口（字节）
+
+
 def read_log_tail(run_dir: Path, tail: int = LOG_TAIL_LINES) -> dict:
-    """读取 stdout.log / launch.log 的尾部文本。"""
+    """读取 stdout.log / launch.log 的尾部文本（只读文件尾部窗口，不读全文）。"""
     out: dict[str, str] = {}
     for key, fname in (("stdout", "stdout.log"), ("launch", "launch.log")):
         path = run_dir / fname
-        if path.is_file():
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            out[key] = "\n".join(lines[-tail:])
-        else:
-            out[key] = ""
+        out[key] = ""
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        try:
+            with path.open("rb") as fh:
+                if size > _LOG_TAIL_BYTES:
+                    fh.seek(size - _LOG_TAIL_BYTES)
+                raw = fh.read()
+        except OSError:
+            continue
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if size > _LOG_TAIL_BYTES and lines:
+            lines = lines[1:]              # 首行可能从中间截断
+        out[key] = "\n".join(lines[-tail:])
     return out
 
 
@@ -602,7 +720,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if len(parts) == 3 and parts[1] == "configs":
                 return self._get_config(parts[2])
             if len(parts) >= 3 and parts[1] == "run":
-                return self._get_run(parts[2], parts[3:])
+                return self._get_run(parts[2], parts[3:], query or {})
             if parts == ["api", "overview"]:
                 return self._get_overview()
             if parts == ["api", "disk"]:
@@ -683,13 +801,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "配置文件不是合法 JSON"}, 400)
         self._send_json(obj)
 
-    def _get_run(self, name: str, subs: list[str]) -> None:
+    def _get_run(self, name: str, subs: list[str], query: dict | None = None) -> None:
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
         sub = subs[0] if subs else ""
         if sub == "metrics":
-            return self._send_json(read_metrics(run_dir))
+            return self._get_run_metrics(run_dir, query or {})
         if sub == "config":
             return self._send_json(_read_json(run_dir / "config.json") or {})
         if sub == "env":
@@ -711,6 +829,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_text(
                 read_file_tail(run_dir / "samples" / "manual.log") or "（暂无手动采样日志）")
         self._send_json({"error": "not found"}, 404)
+
+    def _get_run_metrics(self, run_dir: Path, query: dict) -> None:
+        """metrics 接口：无参 = 全量包裹；?since=<offset>&mtime=<m> = 增量。
+
+        返回 {events, offset, mtime}；offset 为「最后完整行」的字节边界。
+        重置场景（文件回退 / 改写 / 等长重写）返回 {reset: true, events: 全量}。
+        """
+        path = run_dir / "metrics.jsonl"
+        try:
+            st = path.stat()
+        except OSError:
+            return self._send_json({"events": [], "offset": 0, "mtime": None})
+        since_raw = (query.get("since") or [None])[0]
+        if since_raw is None:
+            events, offset = read_jsonl_range(path, 0)
+            return self._send_json({"events": events, "offset": offset,
+                                    "mtime": st.st_mtime})
+        try:
+            since = int(since_raw)
+        except (TypeError, ValueError):
+            return self._send_json({"error": "since 必须是整数（字节偏移）"}, 400)
+        reset = st.st_size < since
+        if not reset and since > 0 and st.st_size == since:
+            mtime_raw = (query.get("mtime") or [None])[0]
+            if mtime_raw is not None:
+                try:
+                    if abs(st.st_mtime - float(mtime_raw)) > 1e-6:
+                        reset = True
+                except (TypeError, ValueError):
+                    pass
+        if reset:
+            events, offset = read_jsonl_range(path, 0)
+            return self._send_json({"reset": True, "events": events,
+                                    "offset": offset, "mtime": st.st_mtime})
+        events, offset = read_jsonl_range(path, since)
+        return self._send_json({"events": events, "offset": offset,
+                                "mtime": st.st_mtime})
 
     # ---- 控制子路由 ----
 
@@ -775,7 +930,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if body_present and body is None:
             return self._send_json({"error": "请求体必须是合法 JSON 对象"}, 400)
         if body and body.get("force"):
-            snap = activity.snapshot()
+            snap = self._snapshot()
             act = (snap.get("by_run") or {}).get(name)
             if act is not None:
                 # 进程发现路径：从进程树根终止（覆盖 venv 启动器与 worker）
@@ -1019,7 +1174,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
-        snap = activity.snapshot()
+        snap = self._snapshot()
         if (snap.get("by_run") or {}).get(name) is not None:
             return self._send_json({"error": "运行中不能删除检查点"}, 409)
         if not re.fullmatch(r"step_\d+\.pt", fname):
@@ -1046,8 +1201,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                               tokenizer_dir=self.tokenizer_dir)
 
     def _snapshot(self) -> dict:
-        """进程事实层快照（活跃作业；进程扫描 10 秒节流）。"""
-        return activity.snapshot()
+        """作业快照（三域 job.json 记录 + 毫秒级存活探测）。"""
+        return activity.snapshot(runs_dir=self.runs_dir,
+                                 derived_dir=self.data_dir / "derived",
+                                 tokenizer_dir=self.tokenizer_dir)
 
     def _get_compare(self, query: dict) -> None:
         """对比数据：?runs=a,b,c。"""
@@ -1094,14 +1251,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.monitor.sample(tasks, data_source_paths=source_paths))
 
     def _list_runs(self) -> list[dict]:
-        snap = activity.snapshot()
-        return list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {},
-                         processes_known=not snap.get("degraded"))
+        snap = self._snapshot()
+        return list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {})
 
     def _get_overview(self) -> None:
         """总览聚合：活跃作业 + 资产统计 + 磁盘 + 阶段 + 最近训练。"""
-        snap = activity.snapshot()
-        known = not snap.get("degraded")
+        snap = self._snapshot()
         sources = [console_data.describe_source(s)
                    for s in console_data.load_sources(self.console_dir)]
         derived = console_data.scan_derived(
@@ -1109,15 +1264,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             active_encode={j["name"]: j for j in snap["jobs"]
                            if j["type"] == "encode" and j.get("name")})
         tokenizers = console_data.scan_tokenizers(self.tokenizer_dir)
-        runs = list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {},
-                         processes_known=known)
+        runs = list_runs(self.runs_dir, active_by_run=snap.get("by_run") or {})
         disk_paths = [PROJECT_ROOT] + [s["path"] for s in sources]
         stages = console_data.stages_overview(
             tokenizers=tokenizers, derived=derived, n_runs=len(runs),
             jobs_list=snap["jobs"])
         self._send_json({
             "jobs": snap["jobs"],
-            "degraded": snap.get("degraded", False),
             "sources": sources,
             "derived": derived,
             "tokenizers": tokenizers,
@@ -1155,7 +1308,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _get_derived(self) -> None:
         jobs_list = self._all_jobs()
-        snap = activity.snapshot()
+        snap = self._snapshot()
         self._send_json(console_data.scan_derived(
             self.data_dir / "derived", jobs_list=jobs_list,
             active_encode={j["name"]: j for j in snap["jobs"]
@@ -1226,7 +1379,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 or segment_chars < 100000):
             return self._send_json(
                 {"error": "segment_chars 必须是 >= 100000 的整数（或省略）"}, 400)
-        snap = activity.snapshot()
+        snap = self._snapshot()
         if any(j["type"] == "encode" and j.get("name") == out_name
                for j in snap["jobs"]):
             return self._send_json({"error": f"该输出已有运行中的编码作业：{out_name}"}, 409)
@@ -1313,7 +1466,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         domain = str((body or {}).get("domain") or "")
         name = str((body or {}).get("name") or "")
         rel = str((body or {}).get("path") or "")
-        snap = activity.snapshot()
+        snap = self._snapshot()
         active = snap.get("jobs") or []
         if domain == "runs" and (snap.get("by_run") or {}).get(name) is not None:
             return self._send_json({"error": "该 run 运行中，不能删除"}, 409)
@@ -1346,7 +1499,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         d = console_data.resolve_child(self.data_dir / "derived", name)
         if d is None:
             return self._send_json({"error": "no such derived"}, 404)
-        snap = activity.snapshot()
+        snap = self._snapshot()
         act = (snap.get("by_encode") or {}).get(name)
         if act is not None:
             result = jobs.kill_pid_tree(act.get("root_pid") or act.get("pid"),
@@ -1362,7 +1515,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         d = console_data.resolve_child(self.tokenizer_dir, name)
         if d is None or not d.is_dir():
             return self._send_json({"error": "no such tokenizer"}, 404)
-        snap = activity.snapshot()
+        snap = self._snapshot()
         if any(j.get("type") == "tok_train" and j.get("name") == name
                for j in snap.get("jobs") or []):
             return self._send_json({"error": "该词表训练中，不能删除"}, 409)
@@ -1373,7 +1526,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         d = console_data.resolve_child(self.data_dir / "derived", name)
         if d is None:
             return self._send_json({"error": "no such derived"}, 404)
-        snap = activity.snapshot()
+        snap = self._snapshot()
         if (snap.get("by_encode") or {}).get(name) is not None:
             return self._send_json(
                 {"error": "该产物有运行中的作业，不能删除（请先停止）"}, 409)
@@ -1393,7 +1546,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._send_json({"ok": True})
 
     def _get_activity(self) -> None:
-        self._send_json(activity.snapshot(runs_dir=self.runs_dir))
+        self._send_json(self._snapshot())
 
     def _post_activity_stop(self, body: dict | None) -> None:
         """停止进程发现的作业（编码 / 词表训练；训练走 /api/run/<name>/stop）。"""
@@ -1403,7 +1556,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         name = str(body.get("name") or "")
         if jtype not in ("train", "encode", "tok_train") or not name:
             return self._send_json({"error": "需要 type 与 name 字段"}, 400)
-        snap = activity.snapshot(runs_dir=self.runs_dir)
+        snap = self._snapshot()
         act = next((j for j in snap["jobs"]
                     if j["type"] == jtype and j["name"] == name), None)
         if act is None:
@@ -1428,7 +1581,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _get_resume_candidates(self) -> None:
         """可续训 run 列表：有检查点、未跑满、非运行中（供统一入口「续训」选择）。"""
-        snap = activity.snapshot()
+        snap = self._snapshot()
         running = snap.get("by_run") or {}
         out = []
         if self.runs_dir.is_dir():

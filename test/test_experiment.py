@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import time
 
-from src.experiment import RunLogger, plan_run_dir
+from src.experiment import RunLogger, plan_run_dir, write_job_record
 
 
 def test_plan_run_dir_not_created_and_unique(tmp_path):
@@ -66,8 +66,9 @@ def test_write_intent_no_overwrite(tmp_path):
         run.close()
 
 
-def test_write_job_info(tmp_path):
+def test_write_job_info(tmp_path, monkeypatch):
     import os
+    monkeypatch.delenv("MT_SOURCE", raising=False)
     run = RunLogger.create(tmp_path / "runs", "t")
     try:
         run.write_job_info()
@@ -75,5 +76,22 @@ def test_write_job_info(tmp_path):
         assert info["pid"] == os.getpid()
         assert isinstance(info["started_at"], float)
         assert isinstance(info["argv"], list) and info["argv"]
+        assert info["type"] == "train"
+        assert info["source"] == "external"
     finally:
         run.close()
+
+
+def test_write_job_record(tmp_path, monkeypatch):
+    """三类作业共用自述记录：type / params / source（MT_SOURCE 环境识别）。"""
+    import os
+    monkeypatch.setenv("MT_SOURCE", "console")
+    d = tmp_path / "out"
+    d.mkdir()
+    write_job_record(d, type="encode", params={"total": 5, "workers": 8})
+    info = json.loads((d / "job.json").read_text(encoding="utf-8"))
+    assert info["type"] == "encode"
+    assert info["params"] == {"total": 5, "workers": 8}
+    assert info["source"] == "console"
+    assert info["pid"] == os.getpid()
+    assert isinstance(info["started_at"], float)

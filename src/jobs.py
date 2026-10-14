@@ -4,8 +4,8 @@
 
 - 启动：控制台建工作目录并以游离进程方式启动（脱离控制台与父子生命周期；
   控制台重启不影响作业）；训练作业另写 intent.json；
-- 记录：启动后在产物目录写 job.json（pid / argv / 参数快照）——供状态推导与
-  强制终止；训练作业的 job.json 由训练进程自身写入；
+- 记录：job.json 均由作业进程自身写入（pid / argv / 参数快照 / source 标记）
+  ——供状态推导与强制终止；控制台不再代写；
 - 停止：训练写入 stop.flag（步边界响应）；编码类作业直接强杀（可续算）；
 - 强杀：依据 job.json 记录的 pid（终止前校验进程创建时间，防 pid 复用误杀）。
 
@@ -99,15 +99,21 @@ def _create_run_dir(runs_dir: Path, name: str) -> Path:
 
 
 def spawn_detached(cmd: list[str], *, cwd: str, log_path: Path) -> subprocess.Popen:
-    """启动游离进程：脱离控制台与父子生命周期；输出重定向到 launch.log。"""
+    """启动游离进程：脱离控制台与父子生命周期；输出重定向到 launch.log。
+
+    注入 MT_SOURCE=console 环境标记：作业进程写 job.json 时据此标注启动
+    来源（缺席 → external——手工 / 脚本启动）。
+    """
     _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
     with open(log_path, "ab") as log_fh:
         kwargs = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = (subprocess.DETACHED_PROCESS
                                        | subprocess.CREATE_NEW_PROCESS_GROUP)
+        env = {**os.environ, "MT_SOURCE": "console"}
         proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
-                                stdout=log_fh, stderr=subprocess.STDOUT, **kwargs)
+                                stdout=log_fh, stderr=subprocess.STDOUT,
+                                env=env, **kwargs)
     _SPAWNED.append(proc)
     return proc
 
@@ -508,7 +514,7 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
     - limit：只处理前 N 个文件（None = 全部）；workers：并行进程数；
     - pin：逐核绑定（Windows；建议 workers = 逻辑核数）；segment_chars：缓存段级
       清理的段长（缺省由 tok_encode 取默认值）；overwrite：覆盖已有分片；
-    - 产物目录内写 job.json（pid / argv / 参数快照〔含目标分片数〕）与 launch.log。
+    - launch.log 由控制台重定向；job.json 由编码进程自写。
     """
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
     source = Path(source)
@@ -536,8 +542,6 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
         total = 1
     if total == 0:
         raise ValueError(f"数据源中没有 .jsonl 文件：{source}")
-    if limit is not None:
-        total = min(total, limit)
 
     tokenizer_dir = Path(tokenizer_dir)
     if not (tokenizer_dir / "tokenizer.json").is_file():
@@ -562,28 +566,7 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
     if overwrite:
         cmd += ["--overwrite"]
 
-    proc = (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
-    pid = getattr(proc, "pid", None)
-
-    info = {
-        "type": "encode",
-        "pid": pid,
-        "argv": cmd,
-        "started_at": time.time(),
-        "params": {
-            "source": str(source),
-            "out": str(out_dir),
-            "tokenizer": str(tokenizer_dir),
-            "limit": limit,
-            "workers": workers,
-            "pin": pin,
-            "segment_chars": segment_chars,
-            "overwrite": overwrite,
-            "total": total,
-        },
-    }
-    (out_dir / "job.json").write_text(
-        json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
     return out_dir
 
 
@@ -596,7 +579,7 @@ def start_tok_train(*, corpus: str | Path, out_dir: str | Path,
     - corpus：语料（jsonl 目录 / 单个 jsonl 或文本文件）；
     - out_dir：词表输出目录（不存在则创建；已存在则报错——词表训练不支持续算）；
     - vocab_size：词表大小；max_chars：最多使用的字符数（None = tok_train 默认）；
-    - 词表目录内写 job.json（pid / argv / 参数快照）与 launch.log。
+    - launch.log 由控制台重定向；job.json 由词表训练进程自写。
     """
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
     corpus = Path(corpus)
@@ -623,23 +606,7 @@ def start_tok_train(*, corpus: str | Path, out_dir: str | Path,
     if max_chars is not None:
         cmd += ["--max-chars", str(max_chars)]
 
-    proc = (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
-    pid = getattr(proc, "pid", None)
-
-    info = {
-        "type": "tok_train",
-        "pid": pid,
-        "argv": cmd,
-        "started_at": time.time(),
-        "params": {
-            "corpus": str(corpus),
-            "vocab_size": vocab_size,
-            "max_chars": max_chars,
-            "out": str(out_dir),
-        },
-    }
-    (out_dir / "job.json").write_text(
-        json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
     return out_dir
 
 

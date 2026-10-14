@@ -16,8 +16,9 @@ import pytest
 import src.jobs as jobs_mod
 from src.monitor import MonitorSampler
 from src.dashboard import (DashboardHandler, classify_status, list_configs,
-                           list_runs, list_samples, queue_run_status,
-                           read_gpu_status, read_log_tail,
+                           list_runs, list_samples, metrics_stats,
+                           queue_run_status,
+                           read_gpu_status, read_jsonl_range, read_log_tail,
                            read_metrics, read_sample_text, resolve_config_path,
                            resolve_run_dir, summarize_run)
 
@@ -53,18 +54,8 @@ def _make_run(root: Path, name: str, steps: int = 5, exit_reason: str | None = N
     return d
 
 
-@pytest.fixture(autouse=True)
-def _no_process_scan(monkeypatch):
-    """隔离进程扫描：测试不依赖本机真实进程表（activity 快照取空）。"""
-    import src.activity as activity_mod
-    monkeypatch.setattr(activity_mod, "snapshot",
-                        lambda **kw: {"jobs": [], "degraded": False,
-                                      "scanned_at": 0.0,
-                                      "by_run": {}, "by_encode": {}})
-
-
 def _status(d: Path) -> str:
-    return classify_status(d, read_metrics(d))
+    return classify_status(d, metrics_stats(d))
 
 
 def _valid_intent(name="t"):
@@ -109,6 +100,109 @@ def test_read_metrics_tolerates_bad_lines(tmp_path):
     assert len(metrics) == 6          # 5 step + 1 eval，坏行被跳过
     assert metrics[0]["event"] == "step"
     assert metrics[-1]["event"] == "eval"
+
+
+def test_read_jsonl_range(tmp_path):
+    """增量读取原语：空文件 / 完整行 / 半行不消费 / 补全 / 坏行 / 越界。"""
+    p = tmp_path / "m.jsonl"
+    p.write_bytes(b"")
+    assert read_jsonl_range(p, 0) == ([], 0)
+
+    p.write_bytes(b'{"a": 1}\n')
+    ev, off = read_jsonl_range(p, 0)
+    assert ev == [{"a": 1}] and off == 9
+
+    assert read_jsonl_range(p, off) == ([], off)      # 无新增
+
+    p.write_bytes(b'{"a": 1}\n{"b":')             # 半行：不消费
+    ev, off2 = read_jsonl_range(p, off)
+    assert ev == [] and off2 == off
+
+    p.write_bytes(b'{"a": 1}\n{"b": 2}\n')       # 补全：一次读入
+    ev, off3 = read_jsonl_range(p, off)
+    assert ev == [{"b": 2}] and off3 == 18
+
+    p.write_bytes(b'{"a": 1}\nBAD\n{"c": 3}\n')  # 坏行跳过
+    ev, _ = read_jsonl_range(p, 0)
+    assert ev == [{"a": 1}, {"c": 3}]
+
+    assert read_jsonl_range(p, 10 ** 9) == ([], 10 ** 9)   # 起点越过 EOF
+
+
+def test_metrics_stats_incremental(tmp_path):
+    """增量累计 vs 全量重算逐字段一致；追加只解析新增段。"""
+    d = tmp_path / "run"
+    d.mkdir()
+    path = d / "metrics.jsonl"
+    rows = [
+        {"event": "step", "step": 1, "loss": 5.0, "dt_s": 1.0},
+        {"event": "step", "step": 2, "loss": 4.0, "dt_s": 1.0},
+        {"event": "eval", "step": 2, "val_bpb": 2.0},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    s1 = metrics_stats(d)
+    assert s1["n_steps"] == 2 and s1["n_samples"] == 0
+    assert s1["last_step"]["step"] == 2
+    assert s1["last_eval"]["val_bpb"] == 2.0
+    off1 = s1["offset"]
+
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "sample", "step": 2, "file": "x"}) + "\n")
+        fh.write(json.dumps({"event": "step", "step": 3, "loss": 3.5,
+                             "dt_s": 2.0}) + "\n")
+    s2 = metrics_stats(d)
+    assert s2["offset"] > off1                    # 只读新增
+    assert s2["n_steps"] == 3 and s2["n_samples"] == 1
+    assert s2["train_time_s"] == 4.0
+    assert s2["last_step"]["step"] == 3
+
+    # 对拍全量
+    full = read_metrics(d)
+    steps = [m for m in full if m.get("event") == "step"]
+    assert s2["n_steps"] == len(steps)
+    assert s2["train_time_s"] == sum(m.get("dt_s", 0) for m in steps)
+
+
+def test_metrics_stats_half_line(tmp_path):
+    """边写边读：半行不消费；写完补全后一次读入；不丢不重。"""
+    d = tmp_path / "run"
+    d.mkdir()
+    path = d / "metrics.jsonl"
+    path.write_bytes(b'{"event": "step", "step": 1}\n{"event": "ste')
+    s1 = metrics_stats(d)
+    assert s1["n_steps"] == 1
+    off1 = s1["offset"]
+
+    with open(path, "ab") as fh:
+        fh.write(b'p", "step": 2}\n')
+    s2 = metrics_stats(d)
+    assert s2["n_steps"] == 2
+    assert s2["last_step"]["step"] == 2
+    assert s2["offset"] > off1
+
+
+def test_metrics_stats_reset_on_rewrite(tmp_path):
+    """重写（截断 / 首部变化）→ 全量重算；正常追加不重算。"""
+    d = tmp_path / "run"
+    d.mkdir()
+    path = d / "metrics.jsonl"
+    path.write_text('{"event": "step", "step": 1}\n{"event": "step", "step": 2}\n',
+                    encoding="utf-8")
+    s1 = metrics_stats(d)
+    assert s1["n_steps"] == 2
+
+    # 截断重写（更短）：回退判据
+    path.write_text('{"event": "step", "step": 9}\n', encoding="utf-8")
+    s2 = metrics_stats(d)
+    assert s2["n_steps"] == 1 and s2["last_step"]["step"] == 9
+
+    # 变长重写（首部变化）：首字节判据
+    path.write_text('{"event": "eval", "step": 9, "val_bpb": 1.0}\n'
+                    '{"event": "step", "step": 10}\n{"event": "step", "step": 11}\n',
+                    encoding="utf-8")
+    s3 = metrics_stats(d)
+    assert s3["n_steps"] == 2 and s3["last_step"]["step"] == 11
+    assert s3["last_eval"]["val_bpb"] == 1.0
 
 
 def test_classify_status(tmp_path):
@@ -316,8 +410,10 @@ def test_http_read_endpoints(server):
     assert runs[0]["name"] == "a-run"
     assert runs[0]["status"] == "done"
 
-    metrics = json.loads(_request("GET", base + "/api/run/a-run/metrics").read())
-    assert len(metrics) == 7            # 5 step + eval + exit
+    payload = json.loads(_request("GET", base + "/api/run/a-run/metrics").read())
+    assert len(payload["events"]) == 7        # 5 step + eval + exit
+    assert isinstance(payload["offset"], int) and payload["offset"] > 0
+    assert payload["mtime"]
 
     text = _request("GET", base + "/api/run/a-run/samples/step_000005.txt").read().decode("utf-8")
     assert text == "hello"
@@ -337,6 +433,36 @@ def test_http_read_endpoints(server):
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("GET", base + "/api/run/not-exist/metrics")
     assert err.value.code == 404
+
+
+def test_http_metrics_incremental(server):
+    """metrics 接口：全量包裹 → ?since 增量 → 截断重写 reset（带全量）。"""
+    base = server["base"]
+    d = _make_run(server["runs_dir"], "inc-run", steps=3, exit_reason="done")
+
+    p1 = json.loads(_request("GET", base + "/api/run/inc-run/metrics").read())
+    assert len(p1["events"]) == 5            # 3 step + eval + exit
+    off, mt = p1["offset"], p1["mtime"]
+
+    with open(d / "metrics.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "sample", "step": 3, "file": "x"}) + "\n")
+    p2 = json.loads(_request(
+        "GET", base + f"/api/run/inc-run/metrics?since={off}&mtime={mt}").read())
+    assert not p2.get("reset")
+    assert len(p2["events"]) == 1
+    assert p2["events"][0]["event"] == "sample"
+    assert p2["offset"] > off
+
+    p3 = json.loads(_request(
+        "GET", base + f"/api/run/inc-run/metrics?since={p2['offset']}&mtime={p2['mtime']}").read())
+    assert p3["events"] == []                # 无变化
+
+    (d / "metrics.jsonl").write_text('{"event": "step", "step": 1}\n',
+                                      encoding="utf-8")
+    p4 = json.loads(_request(
+        "GET", base + f"/api/run/inc-run/metrics?since={p2['offset']}&mtime={p2['mtime']}").read())
+    assert p4.get("reset") is True           # 截断重写 → reset + 全量送达
+    assert len(p4["events"]) == 1
 
 
 def test_http_configs(server):
@@ -551,7 +677,7 @@ def test_http_data_domain(server):
     assert isinstance(jobs, list)
 
     act = json.loads(_request("GET", base + "/api/activity").read())
-    assert "jobs" in act and "degraded" in act
+    assert "jobs" in act
 
     with pytest.raises(urllib.error.HTTPError) as err:
         _request("GET", base + "/api/derived/not-exist")

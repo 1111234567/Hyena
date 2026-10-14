@@ -6,7 +6,7 @@
         intent.json     启动意图原文（控制台启动时写入；终端启动时由训练进程复制）
         config.json     生效配置快照（推导后）
         env.json        环境信息
-        job.json        进程信息（pid / argv / started_at）
+        job.json        进程信息（pid / argv / started_at / source）
         stop.flag       停止请求标记（控制面写入，训练在步边界响应）
         metrics.jsonl   逐步指标（每行一个 JSON）
         stdout.log      日志文本
@@ -36,6 +36,28 @@ def plan_run_dir(root: str | Path, name: str) -> Path:
         run_dir = root / f"{name}-{stamp}-{seq}"
         seq += 1
     return run_dir
+
+
+def write_job_record(dir_path: str | Path, *, type: str,
+                     params: dict | None = None) -> None:
+    """写作业自述记录（job.json）——三类作业共用（进程自写，单一写者）。
+
+    字段：type / pid / argv / started_at / source（+ 可选 params 快照）。
+    source 读环境变量 MT_SOURCE（控制台经 spawn_detached 注入 console；缺席 →
+    external——手工 / 脚本启动）。
+    """
+    info: dict = {
+        "type": type,
+        "pid": os.getpid(),
+        "argv": list(sys.argv),
+        "started_at": time.time(),
+        "source": os.environ.get("MT_SOURCE", "external"),
+    }
+    if params is not None:
+        info["params"] = params
+    path = Path(dir_path) / "job.json"
+    path.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
 
 
 class RunLogger:
@@ -88,10 +110,7 @@ class RunLogger:
 
     def write_job_info(self) -> None:
         """写入当前训练进程信息（供控制台做存活探测与强制终止）。"""
-        info = {"pid": os.getpid(), "argv": list(sys.argv), "started_at": time.time()}
-        path = self.run_dir / "job.json"
-        path.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
+        write_job_record(self.run_dir, type="train")
 
     # ---- 记录 ----
 

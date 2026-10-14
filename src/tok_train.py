@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .bpe import BPETokenizer
+from .experiment import write_job_record
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -108,6 +109,15 @@ def main(argv=None) -> None:
     out_dir = Path(args.out)
     if not out_dir.is_absolute():
         out_dir = PROJECT_ROOT / out_dir
+
+    # 作业自述记录（进程自写——控制台据此发现作业；单一写者）
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_job_record(out_dir, type="tok_train", params={
+        "corpus": str(paths[0]) if len(paths) == 1 else [str(p) for p in paths],
+        "vocab_size": args.vocab_size,
+        "max_chars": args.max_chars,
+        "out": str(out_dir),
+    })
 
     log(f"语料路径：{[str(p) for p in paths]}")
     t0 = time.time()

@@ -174,7 +174,6 @@ async function tick() {
     renderDataView(state.derived, state.sources);
     renderVocabView(state.tokenizers);
     renderDisk(overview.disk);
-    $("degraded-note").hidden = !(activity && activity.degraded);
 
     if (state.mode === "detail" && state.current) {
       renderRunsPanel(runs, state.current);
@@ -242,8 +241,10 @@ initMonitor();
 initNotify();
 initQueuePanel({ onAddTask: () => openLaunch() });
 
-await tick();
-routeFromHash();
+routeFromHash();                 // 先出壳：框架先显示（数据未到也能切换视图）
+if (window.__mtBoot) window.__mtBoot.ok = true;   // 加载成功标记（供加载监测）
+try { sessionStorage.removeItem("mt-boot-retried"); } catch { /* 存储不可用：忽略 */ }
+tick();                          // 数据异步填充（不阻塞首屏）
 setInterval(tick, 5000);
 setInterval(pollMonitor, 2000);
 pollMonitor();

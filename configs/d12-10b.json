@@ -34,6 +34,6 @@
     "sample_prompts": ["中国的首都是", "人工智能的未来"]
   },
   "checkpoint": {
-    "save_every": 10000
+    "save_every": 2000
   }
 }

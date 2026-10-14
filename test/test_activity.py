@@ -1,4 +1,4 @@
-"""activity 模块测试：命令行解析、进程分组、进度取证、快照合并。"""
+"""activity 模块测试：argv 解析、metrics 尾部读、快照（三域 job.json + 存活探测）。"""
 from __future__ import annotations
 
 import json
@@ -10,69 +10,19 @@ import src.activity as activity
 
 
 # ---------------------------------------------------------------------------
-# 命令行解析
+# argv 解析
 # ---------------------------------------------------------------------------
 
-def test_parse_job_returns_none_for_other_commands():
-    assert activity.parse_job("py -m src.dashboard") is None
-    assert activity.parse_job("py scripts/probe.py") is None
-    assert activity.parse_job("py -m src.tok_encodex") is None
-
-
-def test_parse_job_train():
-    p = activity.parse_job(
-        "py -m src.train --config c.json --run-dir runs\\x --device cuda --max-steps 100")
-    assert p["type"] == "train"
-    assert p["dir"] == "runs\\x"
-    assert p["max_steps"] == 100
-    assert p["device"] == "cuda"
-
-
-def test_parse_job_encode():
-    p = activity.parse_job(
-        '"py" -m src.tok_encode --input "F:\\data dir" --out O '
-        "--limit-files 44 --workers 8")
-    assert p["type"] == "encode"
-    assert p["dir"] == "O"
-    assert p["source"] == "F:\\data dir"
-    assert p["limit"] == 44
-    assert p["workers"] == 8
-
-
-def test_parse_job_tok_train():
-    p = activity.parse_job("py -m src.tok_train --corpus C --vocab-size 32768 --out TOK")
-    assert p["type"] == "tok_train"
-    assert p["dir"] == "TOK"
-    assert p["corpus"] == "C"
-
-
-def test_arg_forms():
-    assert activity._arg("x --out=A\\B", "--out") == "A\\B"
-    assert activity._arg('x --out "A B"', "--out") == "A B"
-    assert activity._arg("x --output z", "--out") is None        # 不误配前缀
-    assert activity._arg("x --out", "--out") is None
-
-
-# ---------------------------------------------------------------------------
-# 进程分组
-# ---------------------------------------------------------------------------
-
-def test_pick_main_and_root():
-    group = [{"pid": 100, "ppid": 1}, {"pid": 101, "ppid": 100}]
-    by_pid = {p["pid"]: p for p in group}
-    assert activity._pick_main(group, by_pid)["pid"] == 101
-    assert activity._pick_root(group, by_pid)["pid"] == 100
-
-
-def test_descendant_count():
-    procs = [
-        {"pid": 1, "ppid": 0},
-        {"pid": 2, "ppid": 1},
-        {"pid": 3, "ppid": 2},
-        {"pid": 4, "ppid": 1},
-    ]
-    assert activity._descendant_count(procs, 1) == 3
-    assert activity._descendant_count(procs, 3) == 0
+def test_argv_value_forms():
+    argv = ["py", "-m", "src.train", "--run-dir", r"runs\x", "--device", "cuda",
+            "--max-steps=100"]
+    assert activity._argv_value(argv, "--run-dir") == r"runs\x"
+    assert activity._argv_value(argv, "--device") == "cuda"
+    assert activity._argv_value(argv, "--max-steps") == "100"
+    assert activity._argv_value(argv, "--output") is None     # 不误配前缀
+    assert activity._argv_value(argv, "--missing") is None
+    assert activity._argv_value(None, "--x") is None
+    assert activity._argv_value(["x", "--out"], "--out") is None
 
 
 # ---------------------------------------------------------------------------
@@ -93,73 +43,65 @@ def test_read_metrics_tail(tmp_path):
 # 快照
 # ---------------------------------------------------------------------------
 
-def test_snapshot_degraded(monkeypatch):
-    monkeypatch.setattr(activity, "_scan_processes_raw", lambda: None)
-    snap = activity.snapshot(ttl=0)
-    assert snap["degraded"] is True
-    assert snap["jobs"] == []
+def _dirs(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    derived = tmp_path / "derived"
+    derived.mkdir()
+    toks = tmp_path / "toks"
+    toks.mkdir()
+    return runs, derived, toks
+
+
+def _write_job(d, **over):
+    rec = {"pid": 4321, "started_at": 1000.0, "argv": [], "source": "console"}
+    rec.update(over)
+    (d / "job.json").write_text(json.dumps(rec), encoding="utf-8")
+
+
+def _alive(monkeypatch, value=True):
+    monkeypatch.setattr(activity.jobs, "is_process_alive",
+                        lambda pid, started=None: value)
 
 
 def test_snapshot_encode(tmp_path, monkeypatch):
-    src = tmp_path / "src"
-    src.mkdir()
-    for i in range(5):
-        (src / f"f{i}.jsonl").write_text("{}\n", encoding="utf-8")
-    out = tmp_path / "out"
+    runs, derived, toks = _dirs(tmp_path)
+    out = derived / "prod-a"
     out.mkdir()
     np.save(out / "a.npy", np.zeros(3, dtype=np.uint16))
     np.save(out / "b.npy", np.zeros(3, dtype=np.uint16))
+    _write_job(out, type="encode",
+               params={"source": "X", "limit": 5, "workers": 2, "total": 5})
 
-    cmd = (f'"py" -m src.tok_encode --input "{src}" --out "{out}" '
-           "--workers 2 --limit-files 5")
-    fake = [
-        {"pid": 100, "ppid": 1, "created": 1000.0, "cmd": cmd},
-        {"pid": 101, "ppid": 100, "created": 1000.1, "cmd": cmd},
-        {"pid": 102, "ppid": 101, "created": 1000.2,
-         "cmd": 'py -c "from multiprocessing.spawn import spawn_main"'},
-    ]
-    monkeypatch.setattr(activity, "_scan_processes_raw", lambda: fake)
-    snap = activity.snapshot(ttl=0)
-
-    assert snap["degraded"] is False
+    _alive(monkeypatch)
+    snap = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
     assert len(snap["jobs"]) == 1
     job = snap["jobs"][0]
     assert job["type"] == "encode"
-    assert job["pid"] == 101 and job["root_pid"] == 100
-    assert job["workers"] == 1
-    assert job["external"] is True
+    assert job["pid"] == 4321 and job["root_pid"] == 4321
+    assert job["pids"] == [4321]
+    assert job["workers"] == 2
+    assert job["external"] is False
     assert job["progress"]["done"] == 2
     assert job["progress"]["total"] == 5
     assert job["name"] == out.name
     assert snap["by_encode"][out.name] is job
 
 
-def test_snapshot_external_flag_false_with_job_record(tmp_path, monkeypatch):
-    out = tmp_path / "out2"
-    out.mkdir()
-    (out / "job.json").write_text(
-        json.dumps({"pid": 300, "started_at": 1.0}), encoding="utf-8")
-    cmd = f'"py" -m src.tok_encode --input X --out "{out}"'
-    fake = [{"pid": 300, "ppid": 1, "created": 1000.0, "cmd": cmd}]
-    monkeypatch.setattr(activity, "_scan_processes_raw", lambda: fake)
-    snap = activity.snapshot(ttl=0)
-    assert snap["jobs"][0]["external"] is False
-
-
 def test_snapshot_train_progress(tmp_path, monkeypatch):
-    run = tmp_path / "runs" / "r1"
-    run.mkdir(parents=True)
+    runs, derived, toks = _dirs(tmp_path)
+    run = runs / "r1"
+    run.mkdir()
     lines = [json.dumps({"event": "step", "step": s, "loss": 3.0, "dt_s": 2.0})
              for s in (98, 99, 100)]
     (run / "metrics.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (run / "config.json").write_text(
-        json.dumps({"train": {"num_steps": 500}}), encoding="utf-8")
+    (run / "config.json").write_text(json.dumps({"train": {"num_steps": 500}}),
+                                     encoding="utf-8")
+    _write_job(run, argv=["py", "-m", "src.train", "--run-dir", str(run),
+                          "--device", "cpu", "--max-steps", "200"])
 
-    cmd = f'"py" -m src.train --config c.json --run-dir "{run}" --device cpu --max-steps 200'
-    monkeypatch.setattr(activity, "_scan_processes_raw",
-                        lambda: [{"pid": 200, "ppid": 1, "created": 1000.0,
-                                  "cmd": cmd}])
-    snap = activity.snapshot(ttl=0)
+    _alive(monkeypatch)
+    snap = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
     job = snap["jobs"][0]
     assert job["progress"]["done"] == 100
     assert job["progress"]["total"] == 200        # --max-steps 优先
@@ -167,10 +109,55 @@ def test_snapshot_train_progress(tmp_path, monkeypatch):
     assert job["metrics"]["loss"] == pytest.approx(3.0)
     assert job["rate"] == pytest.approx(0.5)      # 1 / 2.0 步每秒
     assert job["eta_seconds"] == pytest.approx(200.0)
+    assert job["external"] is False
+    assert snap["by_run"]["r1"] is job
 
-    cmd2 = f'"py" -m src.train --config c.json --run-dir "{run}" --device cpu'
-    monkeypatch.setattr(activity, "_scan_processes_raw",
-                        lambda: [{"pid": 200, "ppid": 1, "created": 1000.0,
-                                  "cmd": cmd2}])
-    snap2 = activity.snapshot(ttl=0)
-    assert snap2["jobs"][0]["progress"]["total"] == 500   # 缺省取配置快照
+    # 缺 --max-steps → 取配置快照
+    _write_job(run, argv=["py", "-m", "src.train", "--run-dir", str(run)])
+    snap2 = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
+    assert snap2["jobs"][0]["progress"]["total"] == 500
+
+
+def test_snapshot_external_default(tmp_path, monkeypatch):
+    runs, derived, toks = _dirs(tmp_path)
+    out = derived / "x"
+    out.mkdir()
+    _write_job(out, type="encode")
+    (out / "job.json").write_text(
+        json.dumps({"pid": 4321, "started_at": 1000.0}), encoding="utf-8")
+    # 无 source 字段（旧记录）→ external
+    _alive(monkeypatch)
+    snap = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
+    assert snap["jobs"][0]["external"] is True
+
+
+def test_snapshot_dead_process_excluded(tmp_path, monkeypatch):
+    runs, derived, toks = _dirs(tmp_path)
+    out = derived / "x"
+    out.mkdir()
+    _write_job(out, type="encode")
+    _alive(monkeypatch, value=False)
+    snap = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
+    assert snap["jobs"] == []
+    assert snap["by_run"] == {} and snap["by_encode"] == {}
+
+
+def test_snapshot_missing_dirs(tmp_path):
+    """三域目录缺失：空快照（不报错）。"""
+    snap = activity.snapshot(runs_dir=tmp_path / "no-runs",
+                             derived_dir=tmp_path / "no-derived",
+                             tokenizer_dir=tmp_path / "no-toks")
+    assert snap["jobs"] == []
+
+
+def test_snapshot_tok_train_no_progress(tmp_path, monkeypatch):
+    runs, derived, toks = _dirs(tmp_path)
+    tok = toks / "bpe-x"
+    tok.mkdir()
+    _write_job(tok, type="tok_train", params={"corpus": "C", "vocab_size": 32768})
+    _alive(monkeypatch)
+    snap = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
+    job = snap["jobs"][0]
+    assert job["type"] == "tok_train"
+    assert job["progress"] is None
+    assert job["metrics"] is None

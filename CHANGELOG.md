@@ -2,6 +2,12 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.17.0 — 2026-10-14
+
+- **控制台数据流改造：观察层不再做收集（四热点的根解）**。① **作业事实层换代（进程扫描退役）**：`activity.snapshot` 重写为「三域 job.json 记录 + 毫秒级存活探测 + 尾部进度」——WMI 进程表扫描（实测 2.1~2.9s/次、并发时各请求各扫一份）整体删除；tok_encode / tok_train 改为**进程自写** job.json（`write_job_record`——与训练对齐，单一写者）；`spawn_detached` 注入 `MT_SOURCE=console` 来源标记（外部启动按 external 显示）；degraded 降级状态与 processes_known 参数族清退。② **大数据读取层换代（增量模型 · 规模解耦）**：新增 `read_jsonl_range`（只消费到最后一个换行——半行留待下轮）与 `metrics_stats` 增量统计缓存（offset + 首部字节 + mtime 三重判据；文件增长只解析新增段）——summarize_run / classify_status / queue_run_status 全部改用增量统计（terminal_status_from_stats / last_step_no_from_stats 承接代际语义）；`/api/run/<n>/metrics` 新形态（无参 = 全量包裹 {events, offset, mtime}；?since&mtime = 增量；重写检测返回 reset + 全量）；read_log_tail 改尾部窗口读（256KB）。③ **详情页增量同步（图表不降采样）**：打开一次全量 → 每 5s 只拉新增事件 append → 全量点重绘（图表任何时刻 = 文件全量点集）；静态件打开一次、低频组（检查点/文件/采样）30s——详情稳态请求 9/5s → 2~3/5s、传输 10.7MB/5s → KB 级。④ **首屏解耦与故障闭合**：routeFromHash 先于 tick（骨架立即出壳）；index.html 内联加载监测（资源错误 / 12s 超时 → 提示 + 自动重试一次，sessionStorage 防循环）。
+- **验证**：230 测试全绿（+5：read_jsonl_range 边界 / 增量对拍 / 半行 / 重写重置 / HTTP 增量与 reset；−4 旧进程扫描测试）。等效延迟（本机函数级实测）：list_runs 冷建缓存 474ms（一次性）→ 热 12.8ms；summarize_run（大 run 11MB）1.1ms；/api/activity 2.1~6s → 9~40ms。失败注入验证（临时 404 模块 → 提示 + 自动重试链）。
+- **已知边界**：详情页首拉仍为全量（跑满 ~50MB 一次性，低频）；compare 全量读保持（低频主动）；运行时全链实测随控制台重启生效。
+
 ## v0.16.1 — 2026-10-12
 
 - **队列驱动换代：全事件化（无周期性轮询）**。① **完成事件**：启动任务时经 spawn 注入点捕获进程句柄（Popen）——等待线程在进程退出瞬间标终态并衔接下一任务。② **继承恢复**：控制台重启后，running 条目按活跃进程表（runs/*/job.json 的 pid）重开句柄挂等待（`wait_process_exit`：OpenProcess(SYNCHRONIZE) + WaitForSingleObject——句柄一经打开即锁定内核对象，pid 复用不影响）；进程已结束的直接按终态事件结算。③ **外部训练等待**：队列发现「有等待任务 + 系统忙 + 无自管任务」时对活跃进程挂等待，全部结束即衔接（不再有「队头挂着等下次触发」的缺口）；外部结束→运行的等待跨度为进程实际寿命（实测 6.3s / 进程 6s）。④ **忙碌判定换零件**：activity 全量进程表扫描（PowerShell 0.5~2s）→ job.json pid 存活检查（`active_training_procs`；ctypes 微秒级）——提交 / 重排响应 1~3s → ~20ms（实测 8~24ms）。⑤ **状态判定换零件**：`queue_run_status` = pid 存活 + 终态事件 / 活动时间兜底（不再依赖 activity）；删除保护与续训判定归一同一口径。删除 30 秒循环泵（PUMP_INTERVAL_S / _loop 全删）——等待全部挂在进程句柄上。

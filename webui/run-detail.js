@@ -24,6 +24,15 @@ let logs = { stdout: "", launch: "" };
 const pendingStop = new Set();     // 已发送停止请求、等待生效的 run 名
 let lastFilesPath = null;          // 最近一次详情加载的 run 目录路径（复制路径用）
 
+// 详情刷新状态：metrics 增量同步（offset/mtime）+ 分层刷新（静态一次 / 动态每 tick / 低频 30s）
+const detailState = {
+  run: null,
+  metrics: [], steps: [], evals: [],
+  mOffset: null, mMtime: null,
+  static: {}, low: {}, dynamic: {},
+  lastLow: 0,
+};
+
 export function initRunDetail(options) {
   opts = { ...opts, ...options };
 
@@ -60,11 +69,29 @@ export function initRunDetail(options) {
 export async function openRunDetail(name, runs) {
   current = name;
   samplesFile = null;                           // 切 run 重置采样选择
+  detailState.run = name;
+  detailState.metrics = [];
+  detailState.steps = [];
+  detailState.evals = [];
+  detailState.mOffset = null;
+  detailState.mMtime = null;
+  detailState.static = {};
+  detailState.low = {};
+  detailState.dynamic = {};
+  detailState.lastLow = 0;
   try {
-    const data = await fetchDetail(name);
+    const [m, st, low, dyn] = await Promise.all([
+      fetchMetricsAll(name), fetchStatic(name), fetchLowFreq(name),
+      fetchDynamic(name),
+    ]);
     if (current !== name) return;               // 期间切走了
+    ingestMetrics(m);
+    detailState.static = st;
+    detailState.low = low;
+    detailState.dynamic = dyn;
+    detailState.lastLow = Date.now();
     const summary = (runs || []).find((r) => r.name === name);
-    renderDetail(name, summary, data);
+    renderDetail(name, summary, mergedData());
   } catch (e) {
     toast(`加载 ${name} 失败：${e.message}`, "error");
   }
@@ -73,11 +100,25 @@ export async function openRunDetail(name, runs) {
 export async function refreshRunDetail(name, runs) {
   if (current !== name) return;
   try {
-    const data = await fetchDetail(name);
+    const [m, dyn] = await Promise.all([
+      fetchMetricsDelta(name), fetchDynamic(name),
+    ]);
     if (current !== name) return;
+    ingestMetrics(m);
+    detailState.dynamic = dyn;
+    if (Date.now() - detailState.lastLow > 30000) {     // 低频组（检查点/文件/采样）30s
+      const low = await fetchLowFreq(name);
+      if (current !== name) return;
+      detailState.low = low;
+      detailState.lastLow = Date.now();
+    }
     const summary = (runs || []).find((r) => r.name === name);
-    renderDetail(name, summary || lastSummary, data);
+    renderDetail(name, summary || lastSummary, mergedData());
   } catch { /* 忽略瞬时错误 */ }
+}
+
+function mergedData() {
+  return { ...detailState.static, ...detailState.low, ...detailState.dynamic };
 }
 
 let lastSummary = null;
@@ -87,21 +128,61 @@ export function clearDetail() {
   lastSummary = null;
 }
 
-async function fetchDetail(name) {
+async function fetchStatic(name) {
   const enc = encodeURIComponent(name);
-  const [metrics, config, env, samples, log, intent, checkpoints, files, manualLog] =
-    await Promise.all([
-      getJSON(`/api/run/${enc}/metrics`),
-      getJSON(`/api/run/${enc}/config`),
-      getJSON(`/api/run/${enc}/env`),
-      getJSON(`/api/run/${enc}/samples`),
-      getJSON(`/api/run/${enc}/log`),
-      getJSON(`/api/run/${enc}/intent`),
-      getJSON(`/api/run/${enc}/checkpoints`).catch(() => []),
-      getJSON(`/api/files?domain=runs&name=${enc}`).catch(() => null),
-      fetch(`/api/run/${enc}/manual-log`).then((r) => r.text()).catch(() => ""),
-    ]);
-  return { metrics, config, env, samples, log, intent, checkpoints, files, manualLog };
+  const [config, env, intent] = await Promise.all([
+    getJSON(`/api/run/${enc}/config`),
+    getJSON(`/api/run/${enc}/env`),
+    getJSON(`/api/run/${enc}/intent`),
+  ]);
+  return { config, env, intent };
+}
+
+async function fetchDynamic(name) {
+  const enc = encodeURIComponent(name);
+  return { log: await getJSON(`/api/run/${enc}/log`) };
+}
+
+async function fetchLowFreq(name) {
+  const enc = encodeURIComponent(name);
+  const [samples, checkpoints, files, manualLog] = await Promise.all([
+    getJSON(`/api/run/${enc}/samples`),
+    getJSON(`/api/run/${enc}/checkpoints`).catch(() => []),
+    getJSON(`/api/files?domain=runs&name=${enc}`).catch(() => null),
+    fetch(`/api/run/${enc}/manual-log`).then((r) => r.text()).catch(() => ""),
+  ]);
+  return { samples, checkpoints, files, manualLog };
+}
+
+async function fetchMetricsAll(name) {
+  return await getJSON(`/api/run/${encodeURIComponent(name)}/metrics`);
+}
+
+async function fetchMetricsDelta(name) {
+  if (detailState.mOffset == null || detailState.mMtime == null) {
+    return await fetchMetricsAll(name);          // 尚无基线：退化为全量
+  }
+  const q = `?since=${encodeURIComponent(String(detailState.mOffset))}`
+    + `&mtime=${encodeURIComponent(String(detailState.mMtime))}`;
+  return await getJSON(`/api/run/${encodeURIComponent(name)}/metrics${q}`);
+}
+
+function ingestMetrics(payload) {
+  const events = (payload && payload.events) || [];
+  if (payload && payload.reset) {                // 服务端检测到重写：清空重建
+    detailState.metrics = [];
+    detailState.steps = [];
+    detailState.evals = [];
+  }
+  for (const e of events) {
+    detailState.metrics.push(e);
+    if (e.event === "step") detailState.steps.push(e);
+    else if (e.event === "eval") detailState.evals.push(e);
+  }
+  if (payload) {
+    detailState.mOffset = payload.offset;
+    detailState.mMtime = payload.mtime;
+  }
 }
 
 function renderDetail(name, summary, data) {
@@ -112,8 +193,8 @@ function renderDetail(name, summary, data) {
 
   $("run-name").textContent = name;
 
-  const steps = data.metrics.filter((m) => m.event === "step");
-  const evals = data.metrics.filter((m) => m.event === "eval");
+  const steps = detailState.steps;              // 增量累计（全量点，不降采样）
+  const evals = detailState.evals;
   const last = steps.length ? steps[steps.length - 1] : {};
 
   const meta = [];

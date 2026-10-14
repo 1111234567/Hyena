@@ -12,8 +12,8 @@ from src.config import ConfigError
 from src.experiment import STOP_FLAG_NAME
 from src.jobs import (any_active_training, default_python, force_kill,
                       is_process_alive, list_jobs, request_stop, run_process_alive,
-                      start_encode, start_resume, start_sample, start_tok_train,
-                      start_training)
+                      spawn_detached, start_encode, start_resume, start_sample,
+                      start_tok_train, start_training)
 
 
 class FakeSpawn:
@@ -115,6 +115,17 @@ def test_force_kill_missing_pid(tmp_path):
     assert res["ok"] is False
 
 
+def test_spawn_detached_injects_source_env(tmp_path):
+    """spawn_detached 注入 MT_SOURCE=console（作业自述记录的来源标记通道）。"""
+    log = tmp_path / "launch.log"
+    code = "import os; print(os.environ.get('MT_SOURCE'))"
+    proc = spawn_detached([default_python(), "-c", code],
+                          cwd=str(tmp_path), log_path=log)
+    proc.wait(timeout=60)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    assert "console" in text
+
+
 def test_default_python():
     p = default_python()
     assert isinstance(p, str) and p.lower().endswith("python.exe")
@@ -180,10 +191,8 @@ def test_start_encode_creates_job_and_spawns(tmp_path):
                        limit=2, workers=4, spawn=spawn, project_root=tmp_path)
     assert out.is_dir()
 
-    info = json.loads((out / "job.json").read_text(encoding="utf-8"))
-    assert info["type"] == "encode"
-    assert info["params"]["total"] == 2
-    assert info["params"]["limit"] == 2
+    # job.json 由编码进程自写（控制台不代写）——FakeSpawn 未启动真进程，故不存在
+    assert not (out / "job.json").exists()
 
     cmd = spawn.calls[0]["cmd"]
     assert "src.tok_encode" in cmd
@@ -232,10 +241,8 @@ def test_start_tok_train_creates_job_and_spawns(tmp_path):
                           spawn=spawn, project_root=tmp_path)
     assert out.is_dir()
 
-    info = json.loads((out / "job.json").read_text(encoding="utf-8"))
-    assert info["type"] == "tok_train"
-    assert info["params"]["vocab_size"] == 16384
-    assert info["params"]["max_chars"] == 1_000_000
+    # job.json 由词表训练进程自写（控制台不代写）——FakeSpawn 未启动真进程
+    assert not (out / "job.json").exists()
 
     cmd = spawn.calls[0]["cmd"]
     assert "src.tok_train" in cmd
@@ -283,10 +290,6 @@ def test_start_encode_full_params(tmp_path):
     assert "--pin" in cmd
     assert "--segment-chars" in cmd and "5000000" in cmd
     assert "--overwrite" in cmd
-    info = json.loads((out / "job.json").read_text(encoding="utf-8"))
-    assert info["params"]["pin"] is True
-    assert info["params"]["segment_chars"] == 5000000
-    assert info["params"]["overwrite"] is True
 
     with pytest.raises(ValueError):
         start_encode(source=src, out_dir=tmp_path / "o2", tokenizer_dir=tok,

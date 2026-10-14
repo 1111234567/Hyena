@@ -33,6 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .experiment import write_job_record
 from .tokenizer import load_tokenizer
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -218,6 +219,19 @@ def main(argv=None) -> None:
         if not out_dir.is_absolute():
             out_dir = PROJECT_ROOT / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 作业自述记录（进程自写——控制台据此发现作业；单一写者）
+    write_job_record(out_dir, type="encode", params={
+        "source": str(inputs[0].parent),
+        "out": str(out_dir),
+        "tokenizer": str(tok_dir),
+        "limit": args.limit_files,
+        "workers": args.workers,
+        "pin": bool(args.pin),
+        "segment_chars": args.segment_chars,
+        "overwrite": bool(args.overwrite),
+        "total": len(inputs),
+    })
 
     workers = max(1, min(args.workers, len(inputs)))
     print(f"输入 {len(inputs)} 个文件 | 输出 {out_dir}", flush=True)
