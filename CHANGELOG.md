@@ -2,6 +2,14 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.18.0 — 2026-10-14 · 实时推送（SSE 下行流 + 前端缓存空间）
+
+- **控制台数据链路重构：5 秒轮询 → 服务端推送（与 Pando 推送形态同构）**。服务端新增 `src/stream.py`：① `GET /api/stream`（SSE 下行长流——事件帧 snapshot / update / run-metrics / run-log / run-files / ping；心跳 15 秒防静默死链；未装配显式 503）；② `StreamHub`——连接注册（每连接发送队列，慢客户端哨兵放弃）+ 观察循环（按节奏组装 → 与上轮对比 → 仅变化域广播；无连接整轮跳过）+ `wake`（POST/PUT/DELETE 处理完成即触发一轮）；③ `RunFeed`——run 详情增量源（metrics / 日志按字节 offset 增量、半行留待下轮；低频件变化推送；重写检测自动重置；观察 runs 目录全部 run，与「谁发起」无关）。REST 组装提取为模块级共享函数（overview / monitor / queue）——端点与推送单一来源。
+- **前端缓存空间（数据与显示分离）**：新增 `webui/stream.js`（SSE 连接 / 帧解析 / 1s-5s 退避重连 / 状态通知）+ `webui/space.js`（六域 + run 详情缓存）；`app.js` 装配改为「推送 → 空间 → 渲染」——5 秒 tick 轮询退役、动作后等推送（onChanged 机制清除）、顶栏连接状态指示；`run-detail.js` 详情缓存（打开过即零请求切回）+ 推送帧应用 + 重连补差（REST 增量 + 日志尾部替换），图表保持全量点不降采样。
+- **语义变更**：资源采样从「请求驱动」改为「连接驱动」（无客户端连接时不采样）。
+- **验证**（本机 + 公网实测）：249 测试全绿（新增 test_stream 15 + SSE HTTP 冒烟 2 + serve 装配路径 1）；前端语法检查与 import/export 对账通过。实时性——活跃训练（d12-10b）活跃条 / 列表 / 详情秒级更新（step 持续前进）、外部文件变化（新建 run → 追加行）≤3s 反映到 UI（前端 0 请求）；零请求——切页往返 0 请求、详情打开后 8 秒 0 请求（纯推送）、详情切走切回 0 请求；断线重连——中断数据流 0.4s 内「重连中…」→ 自动重连恢复 → 重连补差（打开的详情拉增量）；公网——SSE 经 Cloudflare Tunnel 建立、帧无缓冲（step 持续前进）。顺带清 v0.17.0 遗留欠账：gzip 生效（导航 4.3KB）；详情「请求数」远优于目标（推送化后打开后 0 请求）。
+- **已知边界**：runs / overview 帧为全量对象（活跃时约数十 KB / 1~5 秒——本机与公网体感正常；如需再降可改差分）；公网首屏 DCL ~5s（静态资源逐个经隧道——与推送无关）。
+
 ## v0.17.0 — 2026-10-14
 
 - **控制台数据流改造：观察层不再做收集（四热点的根解）**。① **作业事实层换代（进程扫描退役）**：`activity.snapshot` 重写为「三域 job.json 记录 + 毫秒级存活探测 + 尾部进度」——WMI 进程表扫描（实测 2.1~2.9s/次、并发时各请求各扫一份）整体删除；tok_encode / tok_train 改为**进程自写** job.json（`write_job_record`——与训练对齐，单一写者）；`spawn_detached` 注入 `MT_SOURCE=console` 来源标记（外部启动按 external 显示）；degraded 降级状态与 processes_known 参数族清退。② **大数据读取层换代（增量模型 · 规模解耦）**：新增 `read_jsonl_range`（只消费到最后一个换行——半行留待下轮）与 `metrics_stats` 增量统计缓存（offset + 首部字节 + mtime 三重判据；文件增长只解析新增段）——summarize_run / classify_status / queue_run_status 全部改用增量统计（terminal_status_from_stats / last_step_no_from_stats 承接代际语义）；`/api/run/<n>/metrics` 新形态（无参 = 全量包裹 {events, offset, mtime}；?since&mtime = 增量；重写检测返回 reset + 全量）；read_log_tail 改尾部窗口读（256KB）。③ **详情页增量同步（图表不降采样）**：打开一次全量 → 每 5s 只拉新增事件 append → 全量点重绘（图表任何时刻 = 文件全量点集）；静态件打开一次、低频组（检查点/文件/采样）30s——详情稳态请求 9/5s → 2~3/5s、传输 10.7MB/5s → KB 级。④ **首屏解耦与故障闭合**：routeFromHash 先于 tick（骨架立即出壳）；index.html 内联加载监测（资源错误 / 12s 超时 → 提示 + 自动重试一次，sessionStorage 防循环）。
