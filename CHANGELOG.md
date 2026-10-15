@@ -2,6 +2,14 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.19.0 — 2026-10-15 · 流式推送改造（统一 gzip 管线 + per-客户端消息序列）
+
+- **统一编码管线（gzip，不区分）**：所有响应（REST / SSE 帧流 / NDJSON 流 / 静态文件）经同一编码出口，按 `Accept-Encoding` 协商（取消「≥1KB + JSON/text」阈值）；SSE 与 NDJSON 接流式压缩（`GzipStream`——每帧 `compress + Z_SYNC_FLUSH`，帧级实时；连接收尾 flush）。
+- **推送改为 per-客户端消息序列（不广播）**：每个客户端一条独立序列——独立编号（消息 `id` 单调递增）、独立发送进度。客户端只维护一个数字 `last`（已收最大 id）：跳号（`id ≠ last+1`）即丢帧 + `POST /api/stream/resync`（带 last）→ 服务端重发缺口；重连（建连带 `client`/`last`）按缺口续推。重发依据 = 每客户端已发窗口（`id → 重放依据`：域/静态件/低频件重发当前值，metrics 按数据段精确重读）；窗口外 / 服务端重启 → 全量重建（序列续编 + `rebuild` 标记 + 初始批次）。
+- **「全量 = 前缀为零的增量」**：初始批次即普通分段消息（`snapshot` 域快照 → 运行中训练逐个推 `run-static` / `run-files` / `run-metrics`〔分段上限 256KB〕/ `run-log`〔尾部窗口〕/ `run-sample`）——取消 v0.18.0 的预推送巨型帧（run-detail）。
+- **前端**：`stream.js`（client id + last 维护 + 跳号上报 + 重连带参）；`run-detail.js`（运行中 = 纯缓存渐进渲染、零请求——数据自连接起持续流入；冷 run = REST 首拉；关闭冷详情清缓存）；`app.js`（`rebuild` 分发 → 清详情缓存重建；离开冷详情清缓存）；`space.js`（`resetAll` / 日志 `logOffsets` 防重）。旧机制全删：广播（`PushConnection` / `_broadcast`）、`RunFeed` 全局观察、`details_provider` 预推送、前端 `prefillDetail` / `resyncDetail`。
+- **验证**：255 测试全绿（`test_stream.py` 重写 18 项：编号 / 初始批次 / 分段 / 增量 / 新 run 出生 / 域更新 / 重写 reset / 缺口重发 / 窗口外重建 / 连接替换 / resync / 心跳 / 会话清理 / 流式 gzip；`test_dashboard` 流用例更新 + **SSE + gzip 组合**用例）。真实数据实测（运行中 d12-10b，metrics 16.9MB）：初始批次 70 帧 / 0.49s（gzip 后 3.82MB——4.4×）；增量单帧 ~300B；断线重发 3 帧 / 55KB（旧实现为每次连接 14.6MB 全量）。**待重启生效 + 公网一轮**。
+
 ## v0.18.0 — 2026-10-14 · 实时推送（SSE 下行流 + 前端缓存空间）
 
 - **控制台数据链路重构：5 秒轮询 → 服务端推送（与 Pando 推送形态同构）**。服务端新增 `src/stream.py`：① `GET /api/stream`（SSE 下行长流——事件帧 snapshot / update / run-metrics / run-log / run-files / ping；心跳 15 秒防静默死链；未装配显式 503）；② `StreamHub`——连接注册（每连接发送队列，慢客户端哨兵放弃）+ 观察循环（按节奏组装 → 与上轮对比 → 仅变化域广播；无连接整轮跳过）+ `wake`（POST/PUT/DELETE 处理完成即触发一轮）；③ `RunFeed`——run 详情增量源（metrics / 日志按字节 offset 增量、半行留待下轮；低频件变化推送；重写检测自动重置；观察 runs 目录全部 run，与「谁发起」无关）。REST 组装提取为模块级共享函数（overview / monitor / queue）——端点与推送单一来源。

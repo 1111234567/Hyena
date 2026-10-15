@@ -1164,38 +1164,98 @@ def _read_sse_frame(stream, max_lines=500):
 
 
 def test_http_stream_sse(server):
-    """推送流：连接收到 snapshot + 预推送详情帧；域变化后收到 update 帧。"""
+    """推送流：连接收到快照消息（编号）；域变化后收到 update 消息。"""
     import src.dashboard as dash
     from src.stream import StreamHub
 
     box = {"v": 0}
     hub = StreamHub(assemblers=[(0.05, lambda: {"demo": {"v": box["v"]}})],
                     tick=0.05, heartbeat=5.0,
-                    details_provider=lambda: {
-                        "demo-run": {"metrics": {"events": [], "offset": 0,
-                                                  "mtime": None},
-                                     "logs": {}, "low": {}, "static": {}}})
+                    read_jsonl_range=dash.read_jsonl_range,
+                    read_head=dash._read_head,
+                    read_log_tail=dash.read_log_tail,
+                    read_json=dash._read_json,
+                    resolve_run=lambda name: None,
+                    assemble_low=lambda run_dir: {},
+                    running_runs=lambda: {},
+                    read_sample_text=lambda run_dir, fname: None)
     hub.start()
+    hub.wake()
+    time.sleep(0.25)                     # 等组装器跑到一轮（快照里带 demo 域）
     dash.DashboardHandler.hub = hub
     try:
-        stream = urllib.request.urlopen(server["base"] + "/api/stream",
-                                        timeout=5)
+        stream = urllib.request.urlopen(
+            server["base"] + "/api/stream?client=test-1&last=0", timeout=5)
         try:
             event, data = _read_sse_frame(stream)
             assert event == "snapshot"
+            assert data["id"] == 1
             assert data["domains"]["demo"] == {"v": 0}
-            event, data = _read_sse_frame(stream)      # 预推送详情帧（独立于快照）
-            assert event == "run-detail"
-            assert data["run"] == "demo-run"
             box["v"] = 1
             deadline = time.time() + 5
             while time.time() < deadline:
                 event, data = _read_sse_frame(stream)
                 if event == "update" and data.get("data", {}).get("v") == 1:
-                    assert data == {"domain": "demo", "data": {"v": 1}}
+                    assert data["domain"] == "demo"
+                    assert data["id"] == 2
                     break
             else:
                 raise AssertionError("未收到 v=1 的 update 帧")
+        finally:
+            stream.close()
+    finally:
+        hub.stop()
+        dash.DashboardHandler.hub = None
+
+
+def test_http_stream_sse_gzip(server):
+    """SSE + gzip：统一编码管线覆盖帧流（帧级实时；解压后帧可解析）。"""
+    import zlib
+    import src.dashboard as dash
+    from src.stream import StreamHub
+
+    hub = StreamHub(assemblers=[],
+                    tick=0.05, heartbeat=0.2,
+                    read_jsonl_range=dash.read_jsonl_range,
+                    read_head=dash._read_head,
+                    read_log_tail=dash.read_log_tail,
+                    read_json=dash._read_json,
+                    resolve_run=lambda name: None,
+                    assemble_low=lambda run_dir: {},
+                    running_runs=lambda: {},
+                    read_sample_text=lambda run_dir, fname: None)
+    hub.start()
+    dash.DashboardHandler.hub = hub
+    try:
+        req = urllib.request.Request(
+            server["base"] + "/api/stream?client=gz-1&last=0",
+            headers={"Accept-Encoding": "gzip"})
+        stream = urllib.request.urlopen(req, timeout=5)
+        try:
+            assert stream.headers.get("Content-Encoding") == "gzip"
+            dec = zlib.decompressobj(16 + 15)
+            buf = b""
+            got = None
+            deadline = time.time() + 5
+            while time.time() < deadline and got is None:
+                chunk = stream.read1(4096)
+                if not chunk:
+                    break
+                buf += dec.decompress(chunk)
+                while b"\n\n" in buf:
+                    block, _, buf = buf.partition(b"\n\n")
+                    ev = None
+                    data = None
+                    for line in block.decode("utf-8").split("\n"):
+                        if line.startswith("event: "):
+                            ev = line[7:]
+                        elif line.startswith("data: "):
+                            data = json.loads(line[6:])
+                    if ev == "snapshot":
+                        got = data
+                        break
+            assert got is not None, "gzip 流中未收到 snapshot 帧"
+            assert got["id"] == 1
         finally:
             stream.close()
     finally:

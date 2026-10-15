@@ -75,7 +75,7 @@ from .compare import build_comparison
 from .config import ConfigError, config_to_dict, derive
 from .monitor import MonitorSampler
 from .queue import TrainingQueue
-from .stream import PING_FRAME, RunFeed, StreamHub
+from .stream import GzipStream, StreamHub
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_DIR = PROJECT_ROOT / "webui"
@@ -153,8 +153,12 @@ _METRICS_STATS_LOCK = threading.Lock()
 _STATS_HEAD_BYTES = 256       # 重写检测的首部采样字节数
 
 
-def read_jsonl_range(path: Path, start_byte: int) -> tuple[list[dict], int]:
-    """从 start_byte 读 JSONL 至 EOF；只消费到最后一个换行（半行留待下轮）。
+def read_jsonl_range(path: Path, start_byte: int,
+                     max_bytes: int | None = None) -> tuple[list[dict], int]:
+    """从 start_byte 读 JSONL；只消费到最后一个换行（半行留待下轮）。
+
+    max_bytes 限制单次读取的字节上限（分段读取用）；None = 读到 EOF。
+    段内无完整行（超长行）时继续扩读，保证至少消费一行或到 EOF。
 
     返回 (events, end_byte)——end_byte 为「最后完整行」的字节边界（不是文件
     大小）；起点处若没有完整行（尚在半行中），返回空列表、end_byte 不变。
@@ -169,7 +173,18 @@ def read_jsonl_range(path: Path, start_byte: int) -> tuple[list[dict], int]:
     try:
         with open(path, "rb") as fh:
             fh.seek(start_byte)
-            raw = fh.read()
+            raw = fh.read() if max_bytes is None else fh.read(max_bytes)
+            if max_bytes is not None and b"\n" not in raw:
+                # 段内无完整行（超长行）：继续扩读（上限 8x 保护）
+                budget = max_bytes * 8
+                while raw and budget > 0:
+                    chunk = fh.read(min(max_bytes, budget))
+                    if not chunk:
+                        break
+                    raw += chunk
+                    budget -= len(chunk)
+                    if b"\n" in raw:
+                        break
     except OSError:
         return [], start_byte
     cut = raw.rfind(b"\n")
@@ -689,21 +704,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _send_bytes(self, body: bytes, status: int = 200,
                     content_type: str = "application/octet-stream") -> None:
+        """统一编码出口：按 Accept-Encoding 协商 gzip（不按大小 / 类型区分）。"""
         accept = self.headers.get("Accept-Encoding", "") if self.headers else ""
-        if ("gzip" in accept and len(body) >= 1024
-                and content_type.startswith(("application/json", "text/"))):
-            gz = gzip.compress(body, compresslevel=6)
-            if len(gz) < len(body):
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", str(len(gz)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(gz)
-                return
+        use_gzip = "gzip" in accept
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=6)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -853,6 +862,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_jobs(body)
             if parts == ["api", "configs", "derive"]:
                 return self._post_derive(body)
+            if parts == ["api", "stream", "resync"]:
+                return self._post_stream_resync(body)
             if len(parts) == 4 and parts[1] == "run" and parts[3] == "stop":
                 return self._post_stop(parts[2], body, body_present)
             if len(parts) == 4 and parts[1] == "run" and parts[3] == "rerun":
@@ -1233,16 +1244,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     {"error": "已有生成任务在进行，请等它完成"}, 409)
             _GENERATE_STATE["busy"] = True
+        writer = None
         try:
+            use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            writer = GzipStream(self.wfile, use_gzip)
 
             def send_event(obj: dict) -> None:
                 line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-                self.wfile.write((line + "\n").encode("utf-8"))
-                self.wfile.flush()
+                writer.write((line + "\n").encode("utf-8"))
 
             cmd = self._generate_cmd(run_dir, prompt, mn, temp, tk, ck, stream=True)
             try:
@@ -1258,8 +1273,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not line:
                     continue
                 # 原样转发子进程的事件行（它们本身就是 NDJSON）
-                self.wfile.write((line + "\n").encode("utf-8"))
-                self.wfile.flush()
+                writer.write((line + "\n").encode("utf-8"))
             rc = proc.wait(timeout=30)
             if rc != 0:
                 tail = [ln for ln in proc.stderr.read().strip().splitlines()
@@ -1267,6 +1281,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 send_event({"event": "error",
                             "message": "生成进程异常退出：" + " / ".join(tail)})
         finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except OSError:
+                    pass
             with _GENERATE_STATE["lock"]:
                 _GENERATE_STATE["busy"] = False
 
@@ -1630,7 +1649,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._send_json({"ok": True})
 
     def _get_stream(self) -> None:
-        """推送流（SSE 下行长流）：连接建立 → 快照帧；其后 update / 增量帧。
+        """推送流（SSE 下行长流）：每客户端一条消息序列。
+
+        连接参数：client（客户端标识——同页重连沿用以续传；缺省=匿名新会话）、
+        last（已收最大消息 id——重连/续传对账）。
 
         HTTP/1.0：不设 Content-Length，响应体随连接关闭结束；心跳防静默死链。
         无推送中枢（未装配）时显式 503。
@@ -1638,28 +1660,52 @@ class DashboardHandler(BaseHTTPRequestHandler):
         hub = type(self).hub
         if hub is None:
             return self._send_json({"error": "推送未启用"}, 503)
+        raw = self.path.split("?", 1)
+        query = parse_qs(raw[1]) if len(raw) > 1 else {}
+        client_id = (query.get("client") or [None])[0] or None
+        last_raw = (query.get("last") or [None])[0]
+        try:
+            last = int(last_raw) if last_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            last = None
+        session, mode, resume_last = hub.acquire(client_id, last)
+        use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        conn = hub.register()
+        writer = GzipStream(self.wfile, use_gzip)
+        conn = hub.attach(session, writer)
         try:
-            for frame in hub.initial_frames():
-                self.wfile.write(frame)
-                self.wfile.flush()
+            hub.begin_session(session, mode, resume_last)
             while conn.alive:
-                frame = conn.get(timeout=hub.heartbeat)
-                if frame is None:
-                    self.wfile.write(PING_FRAME)
-                elif frame == b"":
-                    break                  # 慢客户端哨兵：放弃该连接
-                else:
-                    self.wfile.write(frame)
-                self.wfile.flush()
+                hub.step(session)
+                time.sleep(hub.tick)
         except OSError:
             pass                           # 客户端断开 / 写失败：连接随之清理
         finally:
-            hub.unregister(conn)
+            hub.release(session, conn)
+            try:
+                writer.close()
+            except OSError:
+                pass
+
+    def _post_stream_resync(self, body: dict | None) -> None:
+        """客户端报告缺口（跳号 / 落后）：服务端在下一条连接动作中重发缺口。"""
+        hub = type(self).hub
+        if hub is None:
+            return self._send_json({"error": "推送未启用"}, 503)
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        client_id = str(body.get("client") or "")
+        last = body.get("last")
+        if (not client_id or isinstance(last, bool)
+                or not isinstance(last, int) or last < 0):
+            return self._send_json({"error": "需要 client 与 last（>=0 整数）"}, 400)
+        ok = hub.request_resend(client_id, last)
+        return self._send_json({"ok": True, "resend": ok})
 
     def _get_activity(self) -> None:
         self._send_json(self._snapshot())
@@ -1844,46 +1890,21 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
             runs_dir=p_runs, data_dir=p_data, tokenizer_dir=p_tok,
             console_dir=p_console)}
 
-    run_feed = RunFeed(runs_dir=p_runs, read_jsonl_range=read_jsonl_range,
-                       read_head=_read_head, assemble_low=_assemble_run_low,
-                       read_log_tail=read_log_tail)
-
-    def assemble_snapshot_details() -> dict:
-        """预推送详情：运行中训练的全量载荷（连接建立时紧随快照帧推送）。
-
-        与 REST 首拉端点同构（metrics / logs / static / low）；RunFeed 对齐
-        增量基准（不重不漏）。单个 run 读失败时跳过（不阻塞其余）。
-        """
-        snap = _snapshot_memo()
-        out: dict[str, dict] = {}
-        for name in (snap.get("by_run") or {}):
-            run_dir = resolve_run_dir(p_runs, name)
-            if run_dir is None:
-                continue
-            try:
-                detail = run_feed.snapshot_detail(run_dir)
-            except OSError:
-                continue
-            detail["static"] = {
-                "config": _read_json(run_dir / "config.json") or {},
-                "env": _read_json(run_dir / "env.json") or {},
-                "intent": _read_json(run_dir / "intent.json") or {},
-            }
-            samples = (detail.get("low") or {}).get("samples") or []
-            if samples:
-                detail["latestSample"] = {
-                    "name": samples[-1],
-                    "text": read_sample_text(run_dir, samples[-1]) or "",
-                }
-            out[name] = detail
-        return out
-
     hub = StreamHub(assemblers=[
         (1.0, assemble_operational),
         (1.0, assemble_queue),
         (2.0, assemble_resources),
         (5.0, assemble_overview),
-    ], feeds=[run_feed.poll], details_provider=assemble_snapshot_details)
+    ], tick=0.5, heartbeat=15.0,
+        read_jsonl_range=read_jsonl_range,
+        read_head=_read_head,
+        read_log_tail=read_log_tail,
+        read_json=_read_json,
+        resolve_run=lambda name: resolve_run_dir(p_runs, name),
+        assemble_low=_assemble_run_low,
+        running_runs=lambda: (_snapshot_memo().get("by_run") or {}),
+        read_sample_text=read_sample_text,
+    )
     hub.start()
     DashboardHandler.hub = hub
 

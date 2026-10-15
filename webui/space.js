@@ -48,13 +48,14 @@ function emit(name) {
 export function newDetail(run) {
   return {
     run,
-    ready: false,          // 首拉是否完成
+    ready: false,          // 冷首拉是否完成（运行中数据由推送流入，恒 false）
     metrics: [], steps: [], evals: [],
     offset: null, mtime: null,
-    static: {},            // config / env / intent（首拉一次）
+    static: {},            // config / env / intent
     low: {},               // checkpoints / samples / files / manualLog
-    sample: null,          // 最新样本文本（{name, text}——预推送 / 首拉后命中）
+    sample: null,          // 最新样本文本（{name, text}）
     logs: { stdout: [], launch: [] },   // 日志行缓冲（尾部窗口）
+    logOffsets: { stdout: null, launch: null },   // 日志增量段位置（防重）
   };
 }
 
@@ -70,7 +71,12 @@ export function ensureDetail(run) {
   return d;
 }
 
-/** 丢弃详情缓存（run 被删除时）。 */
+/** 丢弃详情缓存（冷 run 关闭 / run 被删除时）。 */
 export function dropDetail(run) {
   details.delete(run);
+}
+
+/** 全量重建（服务端 rebuild 标记）：清全部详情缓存（域由随后快照替换）。 */
+export function resetAll() {
+  details.clear();
 }

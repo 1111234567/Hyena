@@ -5,8 +5,8 @@ import * as space from "./space.js";
 import { initActivityBar, renderActivity } from "./activity-bar.js";
 import { initDataPanel, renderDataView, renderVocabView } from "./data-panel.js";
 import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
-import { initRunDetail, openRunDetail, applyDetailFrame, prefillDetail,
-         resyncDetail, rerenderDetail, clearDetail } from "./run-detail.js";
+import { initRunDetail, openRunDetail, applyDetailFrame,
+         rerenderDetail, clearDetail } from "./run-detail.js";
 import { initLaunchDrawer, openLaunch, openEncodeDrawer, openDataManage,
          openDerivedDetail, openTokenizerDetail, openSourceDetail,
          openTokTrainDrawer } from "./launch-drawer.js";
@@ -27,7 +27,17 @@ const VIEWS = ["view-data", "view-vocab", "view-train", "view-post"];
 // 视图切换（左侧工作流程导航；view-train 内部再分三模式）
 // ---------------------------------------------------------------------------
 
+/** 离开详情视图时：冷 run（非运行中）清理其缓存（运行中保留——数据持续流入）。 */
+function closeDetailIfCold() {
+  if (state.mode !== "detail" || !state.current) return;
+  const runs = space.getDomain("runs") || [];
+  const r = runs.find((x) => x.name === state.current);
+  const cold = !r || r.status !== "running";
+  if (cold) space.dropDetail(state.current);
+}
+
 function showView(view) {
+  if (view !== "view-train") closeDetailIfCold();
   state.view = view;
   for (const v of VIEWS) $(v).hidden = v !== view;
   for (const b of document.querySelectorAll("#side-nav .nav-item[data-view]")) {
@@ -36,6 +46,7 @@ function showView(view) {
 }
 
 function showList() {
+  closeDetailIfCold();
   state.mode = "list";
   state.current = null;
   $("mode-list").hidden = false;
@@ -46,6 +57,7 @@ function showList() {
 }
 
 function showDetail(name) {
+  if (state.current !== name) closeDetailIfCold();
   state.mode = "detail";
   state.current = name;
   $("mode-list").hidden = true;
@@ -57,6 +69,7 @@ function showDetail(name) {
 
 function showCompare(names) {
   if (names.length < 2) return showList();
+  closeDetailIfCold();
   state.mode = "compare";
   state.current = null;
   $("mode-list").hidden = true;
@@ -233,21 +246,18 @@ function handleFrame(event, data) {
     space.setDomain(data.domain, data.data);
     return;
   }
-  if (event === "run-detail") {
-    prefillDetail(data.run, data);
+  if (event === "rebuild") {
+    space.resetAll();                  // 全量重建：清详情缓存（域由随后快照替换）
     return;
   }
-  if (event === "run-metrics" || event === "run-log" || event === "run-files") {
+  if (event === "run-metrics" || event === "run-log" || event === "run-files"
+      || event === "run-static" || event === "run-sample") {
     applyDetailFrame(event, data);
   }
 }
 
-function handleStatus(status, meta) {
+function handleStatus(status) {
   renderConn(status);
-  if (status === "connected" && meta && meta.reconnect
-      && state.mode === "detail" && state.current) {
-    resyncDetail(state.current);   // 重连校正：打开的详情补差
-  }
 }
 
 // ---------------------------------------------------------------------------
