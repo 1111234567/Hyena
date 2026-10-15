@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 import zlib
+
+import pytest
 
 from src.dashboard import _read_head, read_jsonl_range
 from src.stream import (GzipStream, StreamHub, _read_new_lines, encode_frame)
@@ -40,6 +44,19 @@ class _FakeWriter:
 
     def close(self) -> None:
         pass
+
+
+class _FailingWriter(_FakeWriter):
+    """在第 fail_at 次 write 起抛 OSError（模拟连接断开）。"""
+
+    def __init__(self, fail_at):
+        super().__init__()
+        self.fail_at = fail_at
+
+    def write(self, data: bytes) -> None:
+        if len(self.frames) >= self.fail_at:
+            raise OSError("broken pipe (模拟)")
+        super().write(data)
 
 
 def _drain(writer: _FakeWriter):
@@ -448,3 +465,92 @@ def test_read_new_lines_semantics(tmp_path):
         fh.write(b"-line\n")
     lines3, off3 = _read_new_lines(p, off)
     assert lines3 == ["half-line"] and off3 > off
+
+
+# ---------------------------------------------------------------------------
+# 写失败语义：不烧号 / 批次断点续推 / 并发不死锁
+# ---------------------------------------------------------------------------
+
+def test_emit_write_failure_does_not_burn_id(tmp_path):
+    """写失败：编号 / 窗口 / 进度均不推进——该号留给下一次成功发送。"""
+    hub, state, runs_dir = _make_hub(tmp_path)
+    session, mode, rl = hub.acquire("c1", None)
+    fw = _FailingWriter(0)          # 立即失败
+    hub.attach(session, fw)
+    old_next = session.next_id
+    old_sent = session.last_sent
+    with pytest.raises(OSError):
+        hub._emit(session, "update", {"domain": "d", "data": {}},
+                  ("domain", "d"))
+    assert session.next_id == old_next          # 编号未消耗
+    assert session.last_sent == old_sent
+    assert len(session.window) == 0
+    w = _FakeWriter()
+    hub.attach(session, w)
+    hub._emit(session, "update", {"domain": "d", "data": {}},
+              ("domain", "d"))
+    frames = _drain(w)
+    assert frames[0][1]["id"] == old_next       # 同号可用（未烧）
+
+
+def test_batch_resume_after_interrupt(tmp_path):
+    """批次中断后续推：已发段不重发、metrics 从断点继续、完成后转增量。"""
+    hub, state, runs_dir = _make_hub(tmp_path, batch_bytes=64)
+    lines = [{"event": "step", "step": i, "pad": "x" * 30} for i in range(1, 6)]
+    _make_run(runs_dir, "r1", metrics_lines=lines)
+    state["running"]["r1"] = {"name": "r1"}
+    session, mode, rl = hub.acquire("c1", None)
+    fw = _FailingWriter(fail_at=5)   # snapshot/static/files/段1/段2 后失败
+    hub.attach(session, fw)
+    with pytest.raises(OSError):
+        hub.begin_session(session, mode, rl)
+    st = session.progress["r1"]
+    assert st["metrics"] > 0 and st["batch_done"] is False
+    sent_upto = st["metrics"]
+    # 重连（resume）：step 续推批次
+    w2 = _FakeWriter()
+    hub.attach(session, w2)
+    hub.begin_session(session, "resume", session.last_sent)
+    hub.step(session)
+    frames = _drain(w2)
+    kinds = [e for e, _ in frames]
+    assert "run-static" not in kinds             # 已发过：不重发
+    ms = [d for e, d in frames if e == "run-metrics"]
+    assert ms and ms[0]["start"] == sent_upto    # 从断点续（不漏）
+    assert session.progress["r1"]["batch_done"] is True
+
+
+def test_concurrent_step_and_attach_no_deadlock(tmp_path):
+    """并发压力：连接线程 step 与请求线程 acquire/attach 交替——不死锁。"""
+    hub, state, runs_dir = _make_hub(tmp_path)
+    _make_run(runs_dir, "r1", metrics_lines=[{"event": "step", "step": 1}])
+    state["running"]["r1"] = {"name": "r1"}
+    session, mode, rl = hub.acquire("c1", None)
+    w = _FakeWriter()
+    hub.attach(session, w)
+    hub.begin_session(session, mode, rl)
+    _drain(w)
+    stop = threading.Event()
+    errors = []
+
+    def stepper():
+        try:
+            while not stop.is_set():
+                hub.step(session)
+        except Exception as exc:               # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=stepper, daemon=True)
+    t.start()
+    try:
+        for _ in range(60):
+            s2, m2, rl2 = hub.acquire("c1", session.last_sent)
+            w2 = _FakeWriter()
+            hub.attach(session, w2)
+            hub.begin_session(session, m2, rl2)
+            time.sleep(0.001)
+    finally:
+        stop.set()
+        t.join(timeout=5.0)
+    assert not t.is_alive(), "死锁：stepper 线程未能退出"
+    assert not errors

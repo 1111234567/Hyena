@@ -163,7 +163,7 @@ class StreamHub:
         self._assemble_low = assemble_low
         self._running_runs = running_runs
         self._read_sample_text = read_sample_text
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()        # 锁序：仅「会话锁 → hub 锁」单向嵌套（无环）
         self._sessions: dict[str, ClientSession] = {}
         self._domains: dict[str, dict] = {}   # name -> {"gen": g, "data": d}
         self._asm_at: list[float] = [0.0] * len(self._assemblers)
@@ -217,24 +217,28 @@ class StreamHub:
             return session, "rebuild", None
 
     def attach(self, session: ClientSession, writer) -> ClientConn:
-        """绑定新连接（替换旧连接：旧连接标记关闭后自行退出）。"""
+        """绑定新连接（替换旧连接：旧连接标记关闭后自行退出）。
+
+        锁序：不嵌套持锁（先 hub 锁短段、后会话锁段）——与连接线程的
+        「会话锁 → hub 锁」方向不构成环。
+        """
         conn = ClientConn(writer)
         with self._lock:
-            with session.lock:
-                old = session.conn
-                if old is not None:
-                    old.alive = False
-                session.conn = conn
-                session.last_seen = time.time()
-                session.last_hb = time.time()
+            session.last_seen = time.time()   # 会话清理保护（两段之间不被清理）
+        with session.lock:
+            old = session.conn
+            if old is not None:
+                old.alive = False
+            session.conn = conn
+            session.last_seen = time.time()
+            session.last_hb = time.time()
         return conn
 
     def release(self, session: ClientSession, conn: ClientConn) -> None:
-        with self._lock:
-            with session.lock:
-                if session.conn is conn:
-                    session.conn = None
-                session.last_seen = time.time()
+        with session.lock:
+            if session.conn is conn:
+                session.conn = None
+            session.last_seen = time.time()
 
     def request_resend(self, client_id: str, last: int) -> bool:
         """客户端报告缺口（跳号 / 落后）——待发送步骤处理。"""
@@ -284,8 +288,8 @@ class StreamHub:
                 running = {}
             for name in running:
                 st = session.progress.get(name)
-                if st is None:
-                    self._send_run_batch(session, name)   # 新 run 出生
+                if st is None or not st.get("batch_done"):
+                    self._send_run_batch(session, name)   # 新 run 出生 / 批次续推
                 else:
                     self._poll_run_increments(session, name, st)
             now = time.time()
@@ -298,12 +302,16 @@ class StreamHub:
 
     def _emit(self, session: ClientSession, event: str, data: dict,
               replay: tuple) -> None:
-        """新消息：编号 + 发送 + 记入窗口。"""
+        """新消息：编号 + 发送 + 记入窗口。
+
+        写失败（连接已断）时异常直接飞出——编号 / 窗口 / 发送进度均不推进
+        （该号留给下一次成功发送；上层据此退出连接循环）。
+        """
         conn = session.conn
         msg_id = session.next_id
-        session.next_id += 1
         payload = {"id": msg_id, **data}
         conn.writer.write(encode_frame(event, payload))
+        session.next_id = msg_id + 1
         session.window.append((msg_id, replay))
         session.last_sent = msg_id
 
@@ -340,31 +348,43 @@ class StreamHub:
         return True
 
     def _send_run_batch(self, session: ClientSession, run: str) -> None:
-        """单个 run 的初始批次（也用于新 run 出生）。"""
+        """单个 run 的初始批次（也用于新 run 出生 / 中断后续推）。
+
+        断点续推：发送进度保存在 session.progress[run]（static/files 只发一次，
+        metrics 逐段推进）——中途断开后重入从断点继续（不重已发段、不漏）。
+        """
         run_dir = self._resolve_run(run)
         if run_dir is None:
             return
-        # 静态件
-        try:
-            static = {"config": self._read_json(run_dir / "config.json") or {},
-                      "env": self._read_json(run_dir / "env.json") or {},
-                      "intent": self._read_json(run_dir / "intent.json") or {}}
-        except Exception:                      # noqa: BLE001
-            static = {"config": {}, "env": {}, "intent": {}}
-        self._emit(session, "run-static", {"run": run, **static},
-                   ("run-static", run))
-        # 低频件
-        try:
-            low = self._assemble_low(run_dir)
-        except OSError:
-            low = {}
-        self._emit(session, "run-files", {"run": run, **low},
-                   ("run-files", run))
-        # metrics 全量（分段消息）
-        progress = {"metrics": 0, "metrics_head": None, "metrics_mtime": None,
-                    "logs": {}, "low": low, "low_at": time.time()}
+        st = session.progress.get(run)
+        if st is None:
+            st = {"metrics": 0, "metrics_head": None, "metrics_mtime": None,
+                  "logs": {}, "low": None, "low_at": 0.0,
+                  "static_sent": False, "logs_sent": False,
+                  "batch_done": False}
+            session.progress[run] = st
+        # 静态件 + 低频件（一次）
+        if not st.get("static_sent"):
+            try:
+                static = {"config": self._read_json(run_dir / "config.json") or {},
+                          "env": self._read_json(run_dir / "env.json") or {},
+                          "intent": self._read_json(run_dir / "intent.json") or {}}
+            except Exception:                  # noqa: BLE001
+                static = {"config": {}, "env": {}, "intent": {}}
+            self._emit(session, "run-static", {"run": run, **static},
+                       ("run-static", run))
+            try:
+                low = self._assemble_low(run_dir)
+            except OSError:
+                low = {}
+            self._emit(session, "run-files", {"run": run, **low},
+                       ("run-files", run))
+            st["static_sent"] = True
+            st["low"] = low
+            st["low_at"] = time.time()
+        # metrics 全量（分段消息；从已发位置续）
         path = run_dir / "metrics.jsonl"
-        offset = 0
+        offset = st.get("metrics", 0)
         for _ in range(100000):                # 防御上限（正常远不可达）
             try:
                 size = path.stat().st_size
@@ -382,34 +402,35 @@ class StreamHub:
                         "reset": False},
                        ("run-metrics", run, offset, end, False))
             offset = end
-        progress["metrics"] = offset
-        progress["metrics_head"] = (self._read_head(path, min(offset, _HEAD_BYTES))
-                                    if offset > 0 else None)
-        progress["metrics_mtime"] = _file_mtime(path)
-        # logs 尾部窗口（从其字节窗口起点作近似段起点）
-        try:
-            log_tail = self._read_log_tail(run_dir)
-        except Exception:                      # noqa: BLE001
-            log_tail = {"stdout": "", "launch": ""}
-        for key, fname in _LOG_FILES:
-            text = (log_tail or {}).get(key) or ""
+            st["metrics"] = offset             # 逐段推进（中断安全）
+        st["metrics_head"] = (self._read_head(path, min(offset, _HEAD_BYTES))
+                              if offset > 0 else None)
+        st["metrics_mtime"] = _file_mtime(path)
+        # logs 尾部窗口 + 最新样本（一次）
+        if not st.get("logs_sent"):
             try:
-                size = (run_dir / fname).stat().st_size
-            except OSError:
-                size = 0
-            lines = text.split("\n") if text else []
-            start = max(0, size - _LOG_TAIL_BYTES)
-            self._emit(session, "run-log",
-                       {"run": run, key: {"start": start, "end": size,
-                                           "lines": lines}},
-                       ("run-log", run, key, start, size))
-            progress["logs"][key] = size
-        # 最新样本
-        sample = self._latest_sample(run_dir)
-        if sample is not None:
-            self._emit(session, "run-sample", {"run": run, **sample},
-                       ("run-sample", run))
-        session.progress[run] = progress
+                log_tail = self._read_log_tail(run_dir)
+            except Exception:                  # noqa: BLE001
+                log_tail = {"stdout": "", "launch": ""}
+            for key, fname in _LOG_FILES:
+                text = (log_tail or {}).get(key) or ""
+                try:
+                    size = (run_dir / fname).stat().st_size
+                except OSError:
+                    size = 0
+                lines = text.split("\n") if text else []
+                start = max(0, size - _LOG_TAIL_BYTES)
+                self._emit(session, "run-log",
+                           {"run": run, key: {"start": start, "end": size,
+                                               "lines": lines}},
+                           ("run-log", run, key, start, size))
+                st["logs"][key] = size
+            sample = self._latest_sample(run_dir)
+            if sample is not None:
+                self._emit(session, "run-sample", {"run": run, **sample},
+                           ("run-sample", run))
+            st["logs_sent"] = True
+        st["batch_done"] = True
 
     # ---- 重发 ----
 
