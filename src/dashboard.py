@@ -60,6 +60,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import queue
 import re
 import shutil
 import socket
@@ -75,7 +76,7 @@ from .compare import build_comparison
 from .config import ConfigError, config_to_dict, derive
 from .monitor import MonitorSampler
 from .queue import TrainingQueue
-from .stream import GzipStream, StreamHub
+from .stream import GzipStream, PING_FRAME, StreamHub
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_DIR = PROJECT_ROOT / "webui"
@@ -1654,6 +1655,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         连接参数：client（客户端标识——同页重连沿用以续传；缺省=匿名新会话）、
         last（已收最大消息 id——重连/续传对账）。
 
+        本侧为发送循环：只消费本连接的消息队列、只写自己的 socket（心跳
+        与 gzip 状态归本循环）；消息生成 / 编号 / 入队全在观察线程。
         HTTP/1.0：不设 Content-Length，响应体随连接关闭结束；心跳防静默死链。
         无推送中枢（未装配）时显式 503。
         """
@@ -1668,7 +1671,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             last = int(last_raw) if last_raw not in (None, "") else None
         except (TypeError, ValueError):
             last = None
-        session, mode, resume_last = hub.acquire(client_id, last)
+        cid, q = hub.connect(client_id, last)
         use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1677,16 +1680,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         writer = GzipStream(self.wfile, use_gzip)
-        conn = hub.attach(session, writer)
+        last_hb = time.time()
         try:
-            hub.begin_session(session, mode, resume_last)
-            while conn.alive:
-                hub.step(session)
-                time.sleep(hub.tick)
+            while True:
+                try:
+                    item = q.get(timeout=1.0)
+                except queue.Empty:
+                    if time.time() - last_hb >= hub.heartbeat:
+                        writer.write(PING_FRAME)
+                        last_hb = time.time()
+                    continue
+                if item is None:
+                    break                  # 关闭标记（替换 / 停机）：本循环退出
+                writer.write(item)
+                last_hb = time.time()
         except OSError:
             pass                           # 客户端断开 / 写失败：连接随之清理
         finally:
-            hub.release(session, conn)
+            hub.disconnect(cid, q)
             try:
                 writer.close()
             except OSError:
