@@ -169,6 +169,12 @@ def _diff(saved, current, prefix: str = "") -> list[str]:
 # 记录）；其余任何差异（模型 / 数据 / 优化超参 / 分词器等）仍严格拒绝。
 _PLAN_FIELDS = {"train.total_tokens", "train.num_steps"}
 
+# 「监控字段」：只影响评估 / 采样行为（多久跑一次、取多少批次、提示词），
+# 不影响权重、数据流或优化器——差异直接忽略（不进 plan 回报，也不报错）。
+# 这条白名单让「评估口径」可以独立调整，不必为了改 val 频率而重跑。
+_MONITOR_FIELDS = {"eval.eval_every", "eval.eval_batches",
+                   "eval.sample_every", "eval.sample_prompts"}
+
 
 def _diff_field(line: str) -> str:
     """diff 行 → 字段路径（行格式：<路径>: <说明>）。"""
@@ -190,6 +196,8 @@ def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> list[str]:
     if saved_tok["fingerprint"] != str(tokenizer.fingerprint):
         diffs.append(f"tokenizer.fingerprint: 检查点 {saved_tok['fingerprint']!r}"
                      f" != 当前 {str(tokenizer.fingerprint)!r}")
+    # 监控字段（评估 / 采样参数）差异不影响续训正确性：直接忽略
+    diffs = [d for d in diffs if _diff_field(d) not in _MONITOR_FIELDS]
     plan = [d for d in diffs if _diff_field(d) in _PLAN_FIELDS]
     hard = [d for d in diffs if _diff_field(d) not in _PLAN_FIELDS]
     if hard:

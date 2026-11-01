@@ -12,6 +12,7 @@ import torch
 
 import src.train as train_mod
 from src.config import ModelConfig, derive
+from src.evaluate import EVAL_BATCH_ROWS
 from src.experiment import RunLogger
 from src.model import build_model
 from src.train import run_training
@@ -185,3 +186,35 @@ def test_main_stop_request(tmp_path, monkeypatch):
 
     exits = [m for m in _read_metrics(run_dir) if m.get("event") == "exit"]
     assert exits and exits[-1]["reason"] == "stopped"
+
+
+def test_eval_rows_independent_of_micro(tmp_path, monkeypatch):
+    """评估装载行数固定为 EVAL_BATCH_ROWS，不随 micro_batch_size 变。
+
+    锁住「评估口径与显存参数解耦」：改 micro 不能让 val bpb 的历史不可比。
+    """
+    seen = []
+    real = train_mod.take_eval_batches
+
+    def spy(stream, n_batches, rows_per_batch):
+        seen.append(rows_per_batch)
+        return real(stream, n_batches, rows_per_batch)
+
+    monkeypatch.setattr(train_mod, "take_eval_batches", spy)
+
+    for micro in (1, 2):
+        sub = tmp_path / f"micro{micro}"
+        sub.mkdir()
+        intent = _intent(str(_write_corpus(sub)))
+        intent["train"]["micro_batch_size"] = micro
+        intent["eval"]["eval_every"] = 2
+        cfg = derive(intent)
+        run = RunLogger.create(sub / "runs", "t")
+        try:
+            run_training(cfg, run, device=torch.device("cpu"), max_steps=2,
+                         project_root=sub)
+        finally:
+            run.close()
+
+    assert seen, "评估未触发"
+    assert all(r == EVAL_BATCH_ROWS for r in seen), seen

@@ -194,3 +194,26 @@ def test_assert_matches_plan_fields_allowed(tmp_path):
     cfg2.train.lr = 0.02                    # 非计划字段差异仍报错
     with pytest.raises(ValueError, match="lr"):
         assert_matches(loaded, cfg=cfg2, tokenizer=tok)
+
+
+def test_assert_matches_monitor_fields_allowed(tmp_path):
+    """监控字段（评估频率 / 批数 / 采样提示）差异：不影响续训，直接忽略（返回空）。
+
+    评估口径与权重无关——允许独立调整，不必为了改 val 频率而重跑。
+    """
+    cfg, tok, model, opt = _make_state()
+    path = tmp_path / "step_000001.pt"
+    save_checkpoint(path, step=1, model=model, optimizer=opt,
+                    data_state={"pos": 0, "epoch": 0}, cfg=cfg, tokenizer=tok)
+    loaded = load_checkpoint(path)
+
+    cfg2 = _make_cfg()
+    cfg2.model.vocab_size = tok.vocab_size
+    cfg2.eval.eval_batches = 8
+    cfg2.eval.eval_every = 999
+    cfg2.eval.sample_prompts = ["changed"]
+    assert assert_matches(loaded, cfg=cfg2, tokenizer=tok) == []
+
+    cfg2.train.lr = 0.02                    # 非监控字段差异仍报错
+    with pytest.raises(ValueError, match="lr"):
+        assert_matches(loaded, cfg=cfg2, tokenizer=tok)

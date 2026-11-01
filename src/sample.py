@@ -22,7 +22,7 @@ from .common import pick_compute_dtype, pick_device, supports_fp8
 from .config import load_config
 from .dataloader import TokenStream, take_eval_batches
 from .dataset import prepare_corpus
-from .evaluate import evaluate_bpb, sample_and_save
+from .evaluate import EVAL_BATCH_ROWS, evaluate_bpb, sample_and_save
 from .model import build_model, enable_matmul_fp8
 from .tokenizer import load_tokenizer
 
@@ -108,8 +108,7 @@ def main(argv=None) -> None:
                                      start=data["val_start"])
         else:
             val_stream = TokenStream([data["val_path"]], cfg.model.sequence_len, device)
-        batches = take_eval_batches(val_stream, cfg.eval.eval_batches,
-                                    cfg.train.micro_batch_size)
+        batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
         token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32,
                                    device=device)
         bpb = evaluate_bpb(model, batches, token_bytes)

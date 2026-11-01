@@ -107,7 +107,7 @@ python -m src.train --config configs/<配置名>.json
 
 **检查点与续训。** 检查点自包含（模型 / 优化器 / 数据流位置 / 随机状态 / 配置快照 + 分词器指纹），原子写为 `checkpoints/step_XXXXXX.pt`；周期保存由 `checkpoint.save_every` 控制，收尾（正常完成 / 停止 / 异常）恒保存一次。续训以 run 目录的 `intent.json` 重推导配置、与检查点校验后恢复全部状态并从已完成步数继续；校验分层——「计划字段」（total_tokens / num_steps）允许演化（延长训练），其余任何差异仍立即报错。**训练计划演化（延长）**：修改 intent 的 total_tokens 后 resume 即开启「接管段」——数据续点按「已训 token 数」恒等式（每步推进 = 行数 × 行长；旧代位置记录自动识别并弃用），学习率按段坐标调度并以「检查点末步倍率」为起点连续接入（无跳变），run 记录 `extend` 事件。
 
-**评估。** 主指标为 bpb（bits per byte），按预测 token 的 UTF-8 字节数精确加权计算，固定评估集，跨分词器与跨配置可比。采样使用固定提示集合，产出存入 run 目录供检查。
+**评估。** 主指标为 bpb（bits per byte），按预测 token 的 UTF-8 字节数精确加权计算，固定评估集，跨分词器与跨配置可比。评估集大小 = `eval.eval_batches × EVAL_BATCH_ROWS`（每批 8 行，常量）——**与训练 `micro_batch_size` 无关**，改 micro 不改变评估口径。评估按行前向（行间独立），批行数只决定取数粒度。采样使用固定提示集合，产出存入 run 目录供检查。
 
 **训练记录。** 一次训练 = 一份配置文件 + 一个 run 目录。目录内含：意图原文（intent.json）、生效配置快照、环境信息、进程信息（job.json）、逐步指标（jsonl）、标准输出日志、检查点、样本。
 

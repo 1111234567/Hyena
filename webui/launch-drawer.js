@@ -43,7 +43,7 @@ const FIELD_SPECS = [
   { path: "train.seed", label: "seed", type: "int", min: 0, section: "训练" },
   { path: "train.compute", label: "compute（计算精度）", type: "select", options: ["bf16", "fp8"], section: "训练" },
   { path: "eval.eval_every", label: "eval_every", type: "int", min: 1, section: "评估" },
-  { path: "eval.eval_batches", label: "eval_batches", type: "int", min: 1, section: "评估" },
+  { path: "eval.eval_batches", label: "eval_batches（每批 8 行固定）", type: "int", min: 1, section: "评估" },
   { path: "eval.sample_every", label: "sample_every（-1=不采样）", type: "int", min: -1, section: "评估" },
   { path: "eval.sample_prompts", label: "sample_prompts（一行一个）", type: "lines", section: "评估", span: 2 },
   { path: "checkpoint.save_every", label: "save_every（-1=仅结束保存）", type: "int", min: -1, section: "检查点" },

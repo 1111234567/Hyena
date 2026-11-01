@@ -12,6 +12,12 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+# 评估装载的每批行数（固定值，**不随训练的 micro_batch_size 变**）。
+# 评估是逐行前向（行间独立），批行数只决定取数粒度；固定它才能保证评估口径
+# 不随显存参数（micro batch）漂移——否则改 micro 就会改变评估集大小，历史 bpb 不可比。
+# 评估集总量 = eval_batches × EVAL_BATCH_ROWS 行。
+EVAL_BATCH_ROWS = 8
+
 SAMPLE_MAX_NEW_TOKENS = 120
 SAMPLE_TEMPERATURE = 0.8
 SAMPLE_TOP_K = 50

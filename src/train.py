@@ -24,7 +24,7 @@ from .common import Timer, pick_compute_dtype, pick_device, seed_all, supports_f
 from .config import Config, config_to_dict, load_config
 from .dataloader import TokenStream, take_eval_batches
 from .dataset import prepare_corpus
-from .evaluate import evaluate_bpb, sample_and_save
+from .evaluate import EVAL_BATCH_ROWS, evaluate_bpb, sample_and_save
 from .experiment import RunLogger, plan_run_dir
 from .model import build_model, enable_matmul_fp8
 from .optim import build_optimizer, lr_multiplier, set_lr
@@ -152,7 +152,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     timer = Timer(device)
 
     def do_eval(step: int) -> float:
-        batches = take_eval_batches(val_stream, cfg.eval.eval_batches, micro)
+        # 评估集大小 = eval_batches × EVAL_BATCH_ROWS（固定行数，与 micro 无关）
+        batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
         bpb = evaluate_bpb(model, batches, token_bytes)
         run.log_line(f"[eval] step {step} | val bpb {bpb:.4f}")
         run.log_metrics({"event": "eval", "step": step, "val_bpb": bpb})

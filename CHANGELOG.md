@@ -2,6 +2,14 @@
 
 > 版本历程（倒序、只追加）。
 
+## v0.19.1 — 2026-11-02 · 评估口径与显存参数解耦（EVAL_BATCH_ROWS）
+
+- **问题**：`do_eval` / `sample.py --eval` 把训练的 `micro_batch_size` 当评估装载行数——评估集大小 = `eval_batches × micro × seq_len`。micro 是显存参数，改它就会改变评估口径（d12-10b：micro=2 → 4 批 × 2 行 = **16,384 token**），且该评估集每次取的是验证流开头一段连续文本（难度低于整体约 10%）。实测后果：单次 bpb 标准误≈±0.02，监控曲线出现假的「触底后 +4.2%」。
+- **修改**：`src/evaluate.py` 新增 `EVAL_BATCH_ROWS = 8`（评估装载的每批行数，固定值）；`train.py::do_eval` 与 `sample.py --eval` 不再传 `micro`。评估集 = `eval_batches × 8` 行（d12-10b：4×8 = 32 行 = **65,536 token**，原 16,384，噪声从 ±0.02 降到 ±0.01）。
+- **检查点校验**：新增「监控字段」白名单（`eval.eval_every` / `eval.eval_batches` / `eval.sample_every` / `eval.sample_prompts`）——它们只影响评估/采样行为，不影响权重、数据流或优化，差异**直接忽略**；「计划字段」（`train.total_tokens` / `train.num_steps`）语义不变（仍返回差异、触发延长接管段）。改评估频率/批数不再阻断续训。
+- **实测验证**（d12-10b / step 242000）：旧口径（8 行）1.0981 → 新口径（32 行）**1.1764**；独立用 20 批（82K token）测同一检查点为 1.1816——差 0.005（噪声内）。**结论：历史 val bpb 系统性偏低约 0.08，跨口径不可直接比较**（新口径的阈值要重定）。
+- **测试**：259 全绿（+2：`test_assert_matches_monitor_fields_allowed` / `test_eval_rows_independent_of_micro`）。
+
 ## v0.19.0 — 2026-10-15 · 流式推送改造（统一 gzip 管线 + per-客户端消息序列）
 
 - **统一编码管线（gzip，不区分）**：所有响应（REST / SSE 帧流 / NDJSON 流 / 静态文件）经同一编码出口，按 `Accept-Encoding` 协商（取消「≥1KB + JSON/text」阈值）；SSE 与 NDJSON 接流式压缩（`GzipStream`——每帧 `compress + Z_SYNC_FLUSH`，帧级实时；连接收尾 flush）。
