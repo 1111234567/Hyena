@@ -21,6 +21,10 @@ EVAL_BATCH_ROWS = 8
 SAMPLE_MAX_NEW_TOKENS = 120
 SAMPLE_TEMPERATURE = 0.8
 SAMPLE_TOP_K = 50
+# 解码约束（抑制小模型的重复倾向）：实测基线 distinct-2 仅 0.70~0.92，
+# 加这两个后 0.975、最长重复片段 11 → 2。参数扫描见 `workspace/_probe/mt-penalty-sweep.py`。
+SAMPLE_REPETITION_PENALTY = 1.15
+SAMPLE_NO_REPEAT_NGRAM_SIZE = 3
 
 
 @torch.no_grad()
@@ -62,6 +66,8 @@ def sample_and_save(model, tokenizer, prompts: list[str], device: torch.device,
         out = model.generate(
             idx, max_new_tokens=max_new_tokens,
             temperature=SAMPLE_TEMPERATURE, top_k=SAMPLE_TOP_K,
+            repetition_penalty=SAMPLE_REPETITION_PENALTY,
+            no_repeat_ngram_size=SAMPLE_NO_REPEAT_NGRAM_SIZE,
         )
         text = tokenizer.decode(out[0].tolist())
         lines.append(f"### prompt {i}: {prompt!r}\n{text}\n")

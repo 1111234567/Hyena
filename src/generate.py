@@ -48,6 +48,10 @@ def main(argv=None) -> None:
     parser.add_argument("--max-new-tokens", type=int, default=120)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument("--repetition-penalty", type=float, default=1.15,
+                        help="重复惩罚（>1 抑制已出现 token；1.0 关闭）")
+    parser.add_argument("--no-repeat-ngram-size", type=int, default=3,
+                        help="禁止重复的 n-gram 长度（0 关闭）")
     parser.add_argument("--checkpoint", default=None,
                         help="指定检查点（相对 run 目录或绝对路径）；缺省用步数最大的")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
@@ -59,6 +63,10 @@ def main(argv=None) -> None:
         raise SystemExit("max-new-tokens 必须在 [1, 2000] 范围内")
     if args.top_k is not None and args.top_k < 1:
         raise SystemExit("top-k 必须 >= 1")
+    if args.repetition_penalty < 1.0:
+        raise SystemExit("repetition-penalty 必须 >= 1.0（1.0 = 关闭）")
+    if args.no_repeat_ngram_size < 0:
+        raise SystemExit("no-repeat-ngram-size 必须 >= 0（0 = 关闭）")
 
     run_dir = Path(args.run_dir)
     intent_path = run_dir / "intent.json"
@@ -106,7 +114,9 @@ def main(argv=None) -> None:
     t0 = time.perf_counter()
     with torch.no_grad():
         out = model.generate(idx, max_new_tokens=args.max_new_tokens,
-                             temperature=args.temperature, top_k=args.top_k)
+                             temperature=args.temperature, top_k=args.top_k,
+                             repetition_penalty=args.repetition_penalty,
+                             no_repeat_ngram_size=args.no_repeat_ngram_size)
     elapsed = time.perf_counter() - t0
 
     text = tokenizer.decode(out[0].tolist())
@@ -141,7 +151,9 @@ def _run_stream(model, tokenizer, idx, args, ckpt_path, payload) -> None:
     with torch.no_grad():
         for token_id in model.generate_iter(idx, args.max_new_tokens,
                                             temperature=args.temperature,
-                                            top_k=args.top_k):
+                                            top_k=args.top_k,
+                                            repetition_penalty=args.repetition_penalty,
+                                            no_repeat_ngram_size=args.no_repeat_ngram_size):
             generated.append(token_id)
             full = tokenizer.decode(prompt_ids + generated)
             delta = full[prev_len:]
