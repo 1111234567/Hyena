@@ -11,6 +11,9 @@ __pycache__/
 .idea/
 .vscode/
 
+# 本机工具链（自持 Python，随机器重装重建，不进版本控制）
+.tools/
+
 # 运行时数据与产物
 data/
 runs/
