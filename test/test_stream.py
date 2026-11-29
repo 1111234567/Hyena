@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import queue as queue_mod
-import threading
 import time
 import zlib
 

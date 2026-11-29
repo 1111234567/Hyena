@@ -18,6 +18,7 @@
   - 4 个正式 run（`d12-10b` / `d12-200m` / `d4-100m` / `d4-100m-fp8`）各自仅保留最后 1 个终版 `.pt`，裁剪 175 个中间检查点（释放 **275.77 GB**）。
   - 清理 28 个压测/失败/冒烟 run 目录（释放 **13.29 GB**）与 3 个一次性基准日志（保留 `runs/tok-bpe-32k.log`）；清理后 `runs/` 占 **3.78 GB**。
   - 清理 `data/_verify/` 与 `data/test-corpus-small/`（释放 **85.76 MB**；44 集编码数据 `20.81 GB` 与 `toy-corpus-byte-v1` 完整保留）；移除 6 个 `configs/bench-*.json`；重置 `console/queue.json` 为 `[]`（保留 `console/data-sources.json`）；清理 Python 缓存（1.90 MB）。
+- **代码、前端与文档深度整理**：移除 `src/bpe.py`、`test/test_stream.py`、`scripts/probe_penalty_gen.py` 未使用导入，修复 `scripts/` 4 个脚本 `SyntaxWarning` 与 `src/evaluate.py` 失效注释；消除 `test_dashboard.py` 与 `test_jobs.py` 共 48 条 `ResourceWarning`；清理 `webui/style.css` 遗留死样式/变量与 `run-detail.js`/`space.js` 多余导出；移除 `test/.gitkeep` 与零字节日志，补齐 `src/dashboard.py` 7 条接口 docstring、`model-training.md` 模块与测试表（`fp8.py` 及 3 个测试）和 `README.md` 工作台与命令说明；`pytest -W default` 全量 264 项零告警通过。
 
 ## v0.19.2 — 2026-11-02 · 解码约束：重复惩罚 + 禁重复 n-gram
 

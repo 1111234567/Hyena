@@ -1,6 +1,6 @@
 """探针：语料重复形态 + 特定 token 后继统计。
 
-用法：.venv\\Scripts\\python.exe scripts\probe_corpus_repeat.py
+用法：.venv/Scripts/python.exe scripts/probe_corpus_repeat.py
 
 1. 对若干 token 统计后继分布（重点：后继 = 自身 的占比）。
 2. 统计连续相同 token 的段长分布。

@@ -45,7 +45,7 @@ function emit(name) {
 // ---------------------------------------------------------------------------
 
 /** 详情缓存结构（每个 run 一份）。 */
-export function newDetail(run) {
+function newDetail(run) {
   return {
     run,
     ready: false,          // 冷首拉是否完成（运行中数据由推送流入，恒 false）

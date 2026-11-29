@@ -20,7 +20,7 @@ import re
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable
 
 import numpy as np
 

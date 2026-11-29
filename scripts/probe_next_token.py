@@ -1,7 +1,7 @@
 """探针：检查模型对给定前缀的 next-token 预测（teacher-forced）。
 
 用法：
-    .venv\\Scripts\\python.exe scripts\probe_next_token.py <run-dir> "前缀1" "前缀2" ...
+    .venv/Scripts/python.exe scripts/probe_next_token.py <run-dir> "前缀1" "前缀2" ...
 
 对每个前缀：打印末位置的 top-10 预测（token id / 解码文本 / 概率）与分布熵。
 判定：若 top-10 里出现合乎语境的高概率字（如「中国的首都是」→「北」），

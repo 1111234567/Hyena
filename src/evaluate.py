@@ -22,7 +22,7 @@ SAMPLE_MAX_NEW_TOKENS = 120
 SAMPLE_TEMPERATURE = 0.8
 SAMPLE_TOP_K = 50
 # 解码约束（抑制小模型的重复倾向）：实测基线 distinct-2 仅 0.70~0.92，
-# 加这两个后 0.975、最长重复片段 11 → 2。参数扫描见 `workspace/_probe/mt-penalty-sweep.py`。
+# 加这两个后 0.975、最长重复片段 11 → 2。参数扫描结果见 CHANGELOG.md v0.19.2。
 SAMPLE_REPETITION_PENALTY = 1.15
 SAMPLE_NO_REPEAT_NGRAM_SIZE = 3
 

@@ -351,7 +351,7 @@ function renderLog(d) {
 // 操作
 // ---------------------------------------------------------------------------
 
-export async function stopRun(name) {
+async function stopRun(name) {
   try {
     await postJSON(`/api/run/${encodeURIComponent(name)}/stop`);
     toast(`已发送停止请求：${name}`);
@@ -362,7 +362,7 @@ export async function stopRun(name) {
   }
 }
 
-export async function killRun(name) {
+async function killRun(name) {
   if (!confirm(`强制终止 ${name} 的训练进程？\n\n仅在优雅停止无效时使用；未保存的进度将丢失。`)) return false;
   try {
     await postJSON(`/api/run/${encodeURIComponent(name)}/stop`, { force: true });
@@ -374,7 +374,7 @@ export async function killRun(name) {
   }
 }
 
-export async function deleteRun(name) {
+async function deleteRun(name) {
   if (!confirm(`确认删除 ${name}？\n\n该 run 目录（含采样与检查点）将被永久删除。`)) return false;
   try {
     await delJSON(`/api/run/${encodeURIComponent(name)}`);

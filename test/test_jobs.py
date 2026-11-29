@@ -376,18 +376,22 @@ def test_force_kill_tree(tmp_path):
     )
     parent = sp.Popen([sp.sys.executable, "-c", parent_code],
                       stdout=sp.PIPE, text=True)
-    child_pid = int(parent.stdout.readline().strip())
+    try:
+        child_pid = int(parent.stdout.readline().strip())
 
-    d = tmp_path / "job"
-    d.mkdir()
-    (d / "job.json").write_text(json.dumps(
-        {"pid": parent.pid, "started_at": time.time()}), encoding="utf-8")
+        d = tmp_path / "job"
+        d.mkdir()
+        (d / "job.json").write_text(json.dumps(
+            {"pid": parent.pid, "started_at": time.time()}), encoding="utf-8")
 
-    res = force_kill(d)
-    assert res["ok"] is True, res
-    time.sleep(0.8)
-    assert parent.poll() is not None
-    parent.wait(timeout=5)
+        res = force_kill(d)
+        assert res["ok"] is True, res
+        time.sleep(0.8)
+        assert parent.poll() is not None
+        parent.wait(timeout=5)
+    finally:
+        if parent.stdout:
+            parent.stdout.close()
 
     probe = sp.run(
         [sp.sys.executable, "-c",

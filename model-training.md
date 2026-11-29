@@ -58,6 +58,7 @@ python -m src.train --config configs/<配置名>.json
 | `src/dataset.py` | 语料 → 分词 → uint16 分片（离线管线） | `prepare_corpus()` |
 | `src/dataloader.py` | 文档流顺序切窗 → 批次流（零丢弃、精确位置恢复） | `TokenStream.next_batch()` |
 | `src/model.py` | 基线 GPT（模型层样板） | `build_model(config)` |
+| `src/fp8.py` | 线性层 FP8 动态缩放矩阵乘（实验路径） | `fp8_linear(x, weight)` |
 | `src/optim.py` | 参数分组、优化器与学习率调度装配 | `build_optimizer()` |
 | `src/checkpoint.py` | 检查点：原子保存 / 加载（含数据位置与随机状态） | `save_checkpoint()` / `load_checkpoint()` |
 | `src/evaluate.py` | 验证集 bpb 计算、采样输出 | `evaluate_bpb()` |
@@ -156,6 +157,9 @@ python -m src.train --config configs/<配置名>.json
 | `test/test_dataloader.py` | 窗口流性质（跨文件拼接、区间回绕、零丢弃恒等式、精确恢复、前缀指纹） |
 | `test/test_model.py` | 前向形状、loss 有限、参数量、采样形状 |
 | `test/test_train_smoke.py` | 单批过拟合（loss 显著下降）、端到端微跑、终态事件、停止协议 |
+| `test/test_checkpoint.py` | 检查点原子保存/加载（含 RNG）、一致性校验、监控/计划字段分级 |
+| `test/test_train_resume.py` | 中断续训位级等价（黄金验收）、停止保存、计划延长接管段 |
+| `test/test_sample.py` | 离线采样入口端到端、manual 命名、`--eval` 写入 metrics |
 | `test/test_experiment.py` | run 目录规划、控制协议（stop.flag）、启动元信息 |
 | `test/test_jobs.py` | 启动参数校验、run 目录与意图落盘、停止协议、强杀（含进程树清除）、进程存活（含僵尸态）、作业聚合扫描 |
 | `test/test_activity.py` | 命令行解析、进程分组、进度取证、快照合并 |

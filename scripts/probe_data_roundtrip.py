@@ -1,6 +1,6 @@
 """探针：训练数据（npy）与分词器的编解码对账。
 
-用法：.venv\\Scripts\\python.exe scripts\probe_data_roundtrip.py <run-dir>
+用法：.venv/Scripts/python.exe scripts/probe_data_roundtrip.py <run-dir>
 
 读一个训练分片，用运行侧 tokenizer 解码开头一段 → 打印文本；再把文本重新编码 →
 逐位置对比是否与原 ids 一致。若不一致，定位第一处差异并打印两侧片段。

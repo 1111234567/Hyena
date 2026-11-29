@@ -1,6 +1,7 @@
 """dashboard 模块测试：状态分类、数据读取、路径安全、HTTP 冒烟（读取 + 控制）。"""
 from __future__ import annotations
 
+import io
 import json
 import os
 import threading
@@ -394,6 +395,36 @@ def server(tmp_path):
     t.join(timeout=5)
 
 
+class _BufferedResponse:
+    """缓冲 HTTP 响应：读取完字节流后立即关闭底层连接，避免测试期 socket 泄漏。"""
+
+    def __init__(self, status: int, headers, data: bytes):
+        self.status = status
+        self.headers = headers
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+    def close(self) -> None:
+        pass
+
+
+class _BufferedHTTPError(urllib.error.HTTPError):
+    """缓冲 HTTPError：保留状态码与响应体，同时立即注销底层 fp 析构追踪。"""
+
+    def __init__(self, url, code, msg, hdrs, raw: bytes):
+        super().__init__(url, code, msg, hdrs, io.BytesIO(b""))
+        super().close()
+        self._raw = raw
+
+    def read(self, amt=None):
+        return self._raw if amt is None else self._raw[:amt]
+
+    def close(self) -> None:
+        pass
+
+
 def _request(method, url, body=None):
     data = None
     headers = {}
@@ -401,7 +432,13 @@ def _request(method, url, body=None):
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    return urllib.request.urlopen(req, timeout=5)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return _BufferedResponse(resp.status, resp.headers, resp.read())
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        exc.close()
+        raise _BufferedHTTPError(exc.url, exc.code, exc.msg, exc.headers, raw) from None
 
 
 def test_http_read_endpoints(server):
@@ -474,15 +511,15 @@ def test_http_gzip_encoding(server):
 
     req = urllib.request.Request(base + "/api/run/gz-run/metrics",
                                  headers={"Accept-Encoding": "gzip"})
-    r = urllib.request.urlopen(req, timeout=10)
-    assert r.headers.get("Content-Encoding") == "gzip"
-    payload = json.loads(gzip_mod.decompress(r.read()))
-    assert len(payload["events"]) == 62       # 60 step + eval + exit
+    with urllib.request.urlopen(req, timeout=10) as r:
+        assert r.headers.get("Content-Encoding") == "gzip"
+        payload = json.loads(gzip_mod.decompress(r.read()))
+        assert len(payload["events"]) == 62       # 60 step + eval + exit
 
-    r2 = urllib.request.urlopen(base + "/api/run/gz-run/metrics", timeout=10)
-    assert r2.headers.get("Content-Encoding") is None
-    payload2 = json.loads(r2.read())
-    assert len(payload2["events"]) == 62
+    with urllib.request.urlopen(base + "/api/run/gz-run/metrics", timeout=10) as r2:
+        assert r2.headers.get("Content-Encoding") is None
+        payload2 = json.loads(r2.read())
+        assert len(payload2["events"]) == 62
 
 
 def test_http_configs(server):

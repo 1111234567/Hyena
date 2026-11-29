@@ -1,7 +1,6 @@
 """探针：词表超长 token 统计 + 带 repetition penalty 的生成对照。
 用法: probe_penalty_gen.py <run-dir>
 """
-import json
 import sys
 from collections import Counter
 from pathlib import Path

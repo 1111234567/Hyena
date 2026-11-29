@@ -1,6 +1,6 @@
 """探针：语料模式后继统计（数据里该模式后面实际接什么）。
 
-用法：.venv\\Scripts\\python.exe scripts\probe_corpus_pattern.py
+用法：.venv/Scripts/python.exe scripts/probe_corpus_pattern.py
 
 在训练分片采样前若干文件的前 500 万 token，统计每个模式的后继 token 分布。
 用于对照模型预测：若模型预测 ≈ 语料统计，则模型正常、是数据分布问题；

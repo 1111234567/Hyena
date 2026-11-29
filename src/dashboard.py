@@ -31,20 +31,27 @@
     GET /api/files?domain=&name=&path= → 文件域列目录（四资产域白名单）
     GET /api/queue                      → 训练队列（条目 + 繁忙标记）
     GET /api/resume-candidates         → 可续训 run 列表（有检查点 / 未跑满 / 非运行中）
+    GET /api/stream                    → SSE 推送长流（per-客户端消息序列 + 流式 gzip）
+    GET /api/activity                  → 作业活性快照（进程 / 自述 / 文件三源合并）
 
 控制接口：
     POST /api/jobs                     → 提交训练（{config|intent, device?, max_steps?}；空闲立即启动，忙则排队）
+    POST /api/stream/resync            → 流式推送缺口重发请求（{client, last}）
     POST /api/run/<name>/stop          → 停止（{"force": true} 时强制终止）
     POST /api/run/<name>/rerun         → 用 intent.json 原文重跑
     POST /api/run/<name>/resume        → 从最新检查点续训
     POST /api/run/<name>/sample        → 手动采样 / 评估（{eval?}）
+    POST /api/run/<name>/generate      → 单次试跑推理（{prompt, max_new_tokens?, ...}）
+    POST /api/run/<name>/generate_stream → NDJSON 流式试跑推理（start / token / done）
     DELETE /api/run/<name>/checkpoints/<file> → 删除检查点
     POST /api/configs/derive           → 校验并推导预览（body = 意图本体）
     PUT  /api/configs/<name>           → 保存意图配置（body = 意图本体）
     DELETE /api/run/<name>             → 删除 run（运行中拒绝）
     POST /api/sources                  → 登记数据源（{name, path}）
     DELETE /api/sources/<name>         → 移除登记（不碰文件）
+    POST /api/activity/stop            → 按活性条目停止作业（{type, name}）
     POST /api/encode                   → 发起编码作业（{source, tokenizer, limit?, workers?, out?, pin?, segment_chars?, overwrite?}）
+    POST /api/tok_train                → 发起 BPE 词表训练（{corpus, out?, vocab_size?, max_chars?}）
     POST /api/derived/<name>/stop      → 停止编码作业（强杀，pid 校验）
     POST /api/derived/<name>/verify    → 编码产物校验（结构 + token 统计 + 抽样 decode）
     POST /api/files/open               → 资源管理器打开（{domain, name, path?}）
