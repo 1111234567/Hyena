@@ -1,9 +1,9 @@
 """优化器装配：参数分组 + AdamW + 学习率调度。
 
 分组规则（自动，不需要模型参与）：
-    名称含 embed 或 lm_head → 嵌入组（无权重衰减）
-    二维及以上参数           → 矩阵组（权重衰减 = 配置值）
-    其余（一维 / 标量）      → 标量组（无权重衰减）
+    nn.Embedding 参数，或名称含 embed / lm_head / wte / wpe → 嵌入组（无权重衰减）
+    二维及以上参数                                           → 矩阵组（权重衰减 = 配置值）
+    其余（一维 / 标量）                                      → 标量组（无权重衰减）
 
 学习率调度：线性预热 → 峰值 → 线性衰减到 final_lr_frac。
 """
@@ -16,11 +16,20 @@ from .config import TrainConfig
 
 def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Optimizer:
     """按分组规则装配 AdamW。"""
+    embed_param_ids = {
+        id(p)
+        for m in model.modules()
+        if isinstance(m, torch.nn.Embedding)
+        for p in m.parameters(recurse=False)
+    }
     groups: dict[str, list] = {"matrix": [], "embed": [], "scalar": []}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "embed" in name or "lm_head" in name:
+        low = name.lower()
+        if (id(p) in embed_param_ids
+                or "embed" in low or "lm_head" in low
+                or "wte" in low or "wpe" in low):
             groups["embed"].append(p)
         elif p.ndim >= 2:
             groups["matrix"].append(p)

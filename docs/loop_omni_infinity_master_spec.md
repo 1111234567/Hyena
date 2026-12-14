@@ -190,10 +190,10 @@ $$o_{c,h}^b = \operatorname{SDPA}\!\big(q_{\text{abs},h}^{(1)}, C_{kv}^b\big) - 
 | **★ 本地 `RTX 4060 Ti 8GB` (`6.91 GiB` WDDM)** | 常驻 `0 CU` | 仅电费 `¥0.156/h` | `50M/150M` `CompleteP`/`RegMix` + 单测 + 最终日用 **`1M KV4 (6.08G @ 262–285 t/s)`** / **`1M KV8 (5.95G)`** / **`4M KV4 (~290 t/s)`** |
 | **✖ 明确淘汰 / 禁碰** | — | — | AutoDL **`H20-NVLink`**（同价慢 6.6× 巨坑）、`A800/A100/V100/MTT`、Colab `L4/v5e-1`、单芯 `v6e-1`（8.3B 物理 OOM）、自购二手 `MI210`（1 张卡钱够租 `4× H800` 训 5–10 轮！） |
 
-### 6.3 仓库开工前必修的 3 个已知旧代码 Bug
-1. [`src/optim.py`](../src/optim.py#L23-L38)：`"embed" in name` 漏判 `wte.weight`，导致词嵌入被误送进矩阵/Muon 桶；
-2. [`src/bpe.py`](../src/bpe.py#L29-L38)：正则 `r"| ?\d{1,2}"` 把前导空格粘到数字上并合并两位数，破坏竖式算术进位，须改为独立单数字 `r"|\d"`；
-3. [`src/checkpoint.py`](../src/checkpoint.py#L110)：大模型续训直接 `map_location=device` 载入 GPU 触发峰值 OOM，须改为 `map_location="cpu"` 分片流式恢复。
+### 6.3 仓库开工前必修的 3 个已知旧代码 Bug（✅ 已全部修复并通过 271 项回归测试）
+1. ~~[`src/optim.py`](../src/optim.py#L23-L38)~~：**已修复** — 改为按 `nn.Embedding` 实例 + `embed/lm_head/wte/wpe` 匹配，词嵌入彻底归入无衰减嵌入组；
+2. ~~[`src/bpe.py`](../src/bpe.py#L29-L38)~~：**已修复** — 正则改为独立单数字 `r"|\d"`（旧词表加载自动沿用各自保存的 `pattern` 零破坏），并顺手修正 `vocab_size <= 65536` 的 uint16 边界；
+3. ~~[`src/checkpoint.py`](../src/checkpoint.py#L110)~~：**已修复** — 统一 `map_location="cpu"` 载入并在 `load_state_dict` 后立即释放临时字典，消除 GPU 双份峰值 OOM。
 
 ---
 

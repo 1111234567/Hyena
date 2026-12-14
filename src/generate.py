@@ -91,7 +91,7 @@ def main(argv=None) -> None:
     tokenizer = load_tokenizer(cfg.data.kind, _resolve_tokenizer_dir(cfg))
     cfg.model.vocab_size = tokenizer.vocab_size
 
-    payload = load_checkpoint(ckpt_path, device=device)
+    payload = load_checkpoint(ckpt_path, device="cpu")
     assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
 
     model = build_model(cfg.model, compute_dtype=compute_dtype).to(device)
@@ -101,7 +101,8 @@ def main(argv=None) -> None:
                 f"该 run 为 FP8 实验路径，但设备不支持：{device}（需要 CUDA 算力 >= 8.9）"
             )
         enable_matmul_fp8(model)
-    model.load_state_dict(payload["model"])
+    model.load_state_dict(payload.pop("model"))
+    payload.pop("optimizer", None)
     model.eval()
 
     ids = tokenizer.encode(args.prompt) or [tokenizer.bos_id]

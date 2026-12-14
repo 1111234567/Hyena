@@ -98,10 +98,12 @@ def _count_npy(d: Path) -> int:
 def _count_jsonl(src) -> int | None:
     if not isinstance(src, str) or not src:
         return None
+    from .corpus_io import iter_corpus_files
+
     p = Path(src)
     try:
         if p.is_dir():
-            return sum(1 for _ in p.glob("*.jsonl"))
+            return len(iter_corpus_files(p, recursive=True))
         if p.is_file():
             return 1
     except OSError:

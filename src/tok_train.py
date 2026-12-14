@@ -4,15 +4,14 @@
 用法：
     python -m src.tok_train --corpus <路径> [--corpus <路径> ...] \
         [--vocab-size 32768] [--max-chars 50000000] [--doc-cap 10000] \
-        [--out assets/tokenizer/bpe-32k]
+        [--text-field text] [--out assets/tokenizer/bpe-32k]
 
---corpus 可给文件（.jsonl 每行一个 {"text": ...} 文档；其它文件整文件作文档）
-或目录（取其下 *.jsonl）。相对路径按项目根解析。
+--corpus 可给文件（.jsonl / .jsonl.gz / .parquet；其它文件整文件作文档）
+或目录（递归取其下 *.jsonl / *.jsonl.gz / *.parquet）。相对路径按项目根解析。
 """
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from itertools import islice
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .bpe import BPETokenizer
+from .corpus_io import is_corpus_file, iter_corpus_files, iter_texts_from_file
 from .experiment import write_job_record
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -28,29 +28,24 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def iter_documents(paths: list[Path], doc_cap: int) -> Iterator[str]:
+def iter_documents(paths: list[Path], doc_cap: int,
+                   text_field: str | None = None) -> Iterator[str]:
     """从一组路径（文件或目录）迭代文档文本。
 
-    目录取其下的 *.jsonl；.jsonl 每行一个 {"text": ...} 文档（截断到 doc_cap）；
-    其它文件整文件作文档（同样截断）。
+    目录递归取其下 .jsonl / .jsonl.gz / .parquet；单文件按格式流式读取并截断到 doc_cap。
     """
     for p in paths:
-        files = sorted(p.glob("*.jsonl")) if p.is_dir() else [p]
+        files = iter_corpus_files(p, recursive=True) if p.is_dir() else [p]
         for f in files:
-            if f.suffix == ".jsonl":
-                with open(f, encoding="utf-8") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        obj = json.loads(line)
-                        text = obj.get("text")
-                        if isinstance(text, str) and text:
-                            yield text[:doc_cap]
-            else:
-                text = f.read_text(encoding="utf-8")
-                if text:
-                    yield text[:doc_cap]
+            try:
+                yield from iter_texts_from_file(
+                    f, text_field=text_field, doc_cap=doc_cap
+                )
+            except ValueError:
+                # 目录下混入无文本列的元数据 parquet 时跳过，不中断整体词表训练
+                if p.is_dir() and is_corpus_file(f):
+                    continue
+                raise
 
 
 def resolve_paths(raw: list[str]) -> list[Path]:
@@ -67,13 +62,13 @@ def resolve_paths(raw: list[str]) -> list[Path]:
 
 
 def capped_documents(paths: list[Path], doc_cap: int, max_chars: int,
-                     log) -> Iterator[str]:
+                     log, text_field: str | None = None) -> Iterator[str]:
     """按路径均分预算迭代文档：每条路径读至多 max_chars/len(paths) 字符。"""
     per_path = max(1, max_chars // len(paths))
     total = 0
     for p in paths:
         sub = 0
-        for doc in iter_documents([p], doc_cap):
+        for doc in iter_documents([p], doc_cap, text_field=text_field):
             sub += len(doc)
             total += len(doc)
             yield doc
@@ -94,6 +89,8 @@ def main(argv=None) -> None:
                         help="训练读取的最大字符数")
     parser.add_argument("--doc-cap", type=int, default=10000,
                         help="单文档截断字符数")
+    parser.add_argument("--text-field", default=None,
+                        help="显式指定文本列名/字段名（默认自动探测 text/content/段落）")
     parser.add_argument("--min-count", type=int, default=1,
                         help="pair 频次下限（低于则停止学习）")
     parser.add_argument("--log-every", type=int, default=1000,
@@ -122,7 +119,8 @@ def main(argv=None) -> None:
     log(f"语料路径：{[str(p) for p in paths]}")
     t0 = time.time()
     tokenizer = BPETokenizer.train(
-        capped_documents(paths, args.doc_cap, args.max_chars, log),
+        capped_documents(paths, args.doc_cap, args.max_chars, log,
+                         text_field=args.text_field),
         vocab_size=args.vocab_size, log=log, min_count=args.min_count,
         log_every=args.log_every,
     )
@@ -131,7 +129,9 @@ def main(argv=None) -> None:
         f"merges {tokenizer.num_merges}")
 
     # 压缩率抽样（用读取到的前若干文档）
-    sample = "".join(islice(iter_documents(paths, args.doc_cap), 50))[:1_000_000]
+    sample = "".join(islice(
+        iter_documents(paths, args.doc_cap, text_field=args.text_field), 50
+    ))[:1_000_000]
     if sample:
         n_bytes = len(sample.encode("utf-8"))
         n_tokens = len(tokenizer.encode(sample))

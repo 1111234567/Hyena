@@ -99,14 +99,14 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         if ckpt_path is None:
             raise FileNotFoundError(
                 f"续训需要检查点，但 {run.run_dir / 'checkpoints'} 下没有 step_*.pt")
-        payload = load_checkpoint(ckpt_path, device=device)
+        payload = load_checkpoint(ckpt_path, device="cpu")
         plan_diffs = assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
         start_step = int(payload["step"])
         if start_step >= total_steps:
             raise ValueError(
                 f"检查点已完成 {start_step} 步，达到目标 {total_steps} 步，无需续训")
-        model.load_state_dict(payload["model"])
-        optimizer.load_state_dict(payload["optimizer"])
+        model.load_state_dict(payload.pop("model"))
+        optimizer.load_state_dict(payload.pop("optimizer"))
         # ---- 数据位置续点 ----
         old_state = payload.get("data_state") or {}
         if old_state.get("kind") == "stream-position":

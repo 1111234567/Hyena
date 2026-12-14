@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""BPE 批量编码入口：jsonl（多文档）→ uint16 token ids（npy），多进程并行。
+"""BPE 批量编码入口：.jsonl / .jsonl.gz / .parquet → uint16 token ids（npy），多进程并行。
 
 用法：
     python -m src.tok_encode --input <语料路径或目录> --out <输出目录> [--workers 8] \
         [--tokenizer assets/tokenizer/bpe-32k] [--limit-files N] [--overwrite] \
-        [--segment-chars 25000000] [--pin]
+        [--segment-chars 25000000] [--text-field text] [--pin]
 
 语义：
-- 输入 .jsonl：逐行解析 {"text": ...}（一行 = 一篇文档）；
+- 输入支持 .jsonl / .jsonl.gz / .parquet（目录递归扫描），自动识别 text / content /
+  markdown / body 字段及 MNBVC 段落格式，也可用 --text-field 指定；
 - 每篇文档编码为 [BOS] + tokens，按顺序拼接；
-- 每个输入文件产出 <stem>.npy（uint16 数组）；已存在时默认跳过（重跑续算），--overwrite 强制重算；
+- 每个输入文件产出 <stem>.npy（uint16 数组；嵌套子目录自动带相对路径前缀防重名）；
+  已存在时默认跳过（重跑续算），--overwrite 强制重算；
 - 并行：文件级分发到进程池；每个 worker 独立加载分词器；文件内部按「段」清空编码
   缓存（--segment-chars），文件之间也清空。
 - --pin：worker 进程逐个绑定专属逻辑核（Windows）——避免系统把 worker 集中调度到
@@ -23,7 +25,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import struct
 import sys
@@ -33,6 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .corpus_io import is_corpus_file, iter_corpus_files, iter_texts_from_file, output_stem
 from .experiment import write_job_record
 from .tokenizer import load_tokenizer
 
@@ -97,8 +99,9 @@ def _patch_npy_header(path: Path, n_tokens: int) -> None:
 
 
 def encode_file(src: str, out_path: str, tok_dir: str, overwrite: bool,
-                segment_chars: int = SEGMENT_CHARS) -> dict:
-    """编码单个 jsonl 文件并保存为 npy；返回统计。"""
+                segment_chars: int = SEGMENT_CHARS,
+                text_field: str | None = None) -> dict:
+    """编码单个语料文件（.jsonl / .jsonl.gz / .parquet）并保存为 npy；返回统计。"""
     t0 = time.perf_counter()
     src_p = Path(src)
     out_p = Path(out_path)
@@ -115,19 +118,9 @@ def encode_file(src: str, out_path: str, tok_dir: str, overwrite: bool,
     n_tokens = 0
     last_seg = 0
     tmp_p = out_p.parent / (out_p.name + ".tmp")
-    with open(tmp_p, "wb") as f, open(src_p, encoding="utf-8") as fh:
+    with open(tmp_p, "wb") as f:
         f.write(b" " * HDR_ROOM)  # 占位 header（文件完成时回填）
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            text = obj.get("text") if isinstance(obj, dict) else None
-            if not isinstance(text, str) or not text:
-                continue
+        for text in iter_texts_from_file(src_p, text_field=text_field):
             n_docs += 1
             n_chars += len(text)
             buf.append(tok.bos_id)
@@ -159,11 +152,13 @@ def collect_inputs(raw_inputs: list[str]) -> list[Path]:
         if not p.is_absolute():
             p = PROJECT_ROOT / p
         if p.is_dir():
-            files.extend(sorted(p.glob("*.jsonl")))
-        elif p.is_file() and p.suffix == ".jsonl":
+            files.extend(iter_corpus_files(p, recursive=True))
+        elif p.is_file() and is_corpus_file(p):
             files.append(p)
         else:
-            raise SystemExit(f"输入必须是 .jsonl 文件或含 .jsonl 的目录：{p}")
+            raise SystemExit(
+                f"输入必须是 .jsonl / .jsonl.gz / .parquet 文件或包含它们的目录：{p}"
+            )
     seen = set()
     uniq = []
     for f in files:
@@ -172,14 +167,56 @@ def collect_inputs(raw_inputs: list[str]) -> list[Path]:
             seen.add(key)
             uniq.append(f)
     if not uniq:
-        raise SystemExit("没有找到任何 .jsonl 输入文件")
+        raise SystemExit("没有找到任何 .jsonl / .jsonl.gz / .parquet 输入文件")
     return uniq
+
+
+def _build_jobs(inputs: list[Path], raw_inputs: list[str],
+                out_dir: Path) -> list[tuple[str, str]]:
+    """为每个输入文件分配无冲突的 .npy 输出路径（扁平目录保持原文件名）。"""
+    roots: list[Path] = []
+    for item in raw_inputs:
+        p = Path(item)
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
+        if p.is_dir():
+            roots.append(p.resolve())
+
+    stems: list[str] = []
+    for src in inputs:
+        resolved = src.resolve()
+        matched_root = None
+        for r in roots:
+            try:
+                resolved.relative_to(r)
+                matched_root = r
+                break
+            except ValueError:
+                continue
+        stems.append(output_stem(src, matched_root))
+
+    # 多输入源恰巧同名时用父目录名消歧，避免互相覆盖
+    counts: dict[str, int] = {}
+    for s in stems:
+        counts[s] = counts.get(s, 0) + 1
+    used: set[str] = set()
+    jobs: list[tuple[str, str]] = []
+    for src, stem in zip(inputs, stems):
+        name = f"{src.parent.name}__{stem}" if counts[stem] > 1 else stem
+        cand = name
+        idx = 2
+        while cand in used:
+            cand = f"{name}_{idx}"
+            idx += 1
+        used.add(cand)
+        jobs.append((str(src), str(out_dir / f"{cand}.npy")))
+    return jobs
 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="BPE 批量编码（多进程）")
     parser.add_argument("--input", action="append", required=True,
-                        help="语料路径（.jsonl 文件或目录），可多次提供")
+                        help="语料路径（.jsonl / .jsonl.gz / .parquet 文件或目录），可多次提供")
     parser.add_argument("--out", default=None,
                         help="输出目录（默认 data/derived/<输入名>-<指纹>）")
     parser.add_argument("--tokenizer", default=DEFAULT_TOKENIZER,
@@ -193,6 +230,8 @@ def main(argv=None) -> None:
                         help="输出已存在时强制重算")
     parser.add_argument("--segment-chars", type=int, default=SEGMENT_CHARS,
                         help="块缓存段长（字符）：每段清一次缓存，0 表示不清")
+    parser.add_argument("--text-field", default=None,
+                        help="显式指定文本列名/字段名（默认自动探测 text/content/段落）")
     parser.add_argument("--pin", action="store_true",
                         help="将 worker 逐个绑定专属逻辑核（避免被集中调度到 E 核；"
                              "建议 --workers = 逻辑核数）")
@@ -239,7 +278,7 @@ def main(argv=None) -> None:
           f"段长 {args.segment_chars:,} 字符" + (" | 逐核绑定" if args.pin else ""),
           flush=True)
 
-    jobs = [(str(src), str(out_dir / (src.stem + ".npy"))) for src in inputs]
+    jobs = _build_jobs(inputs, args.input, out_dir)
 
     t_start = time.perf_counter()
     done = 0
@@ -251,7 +290,8 @@ def main(argv=None) -> None:
     ex_kwargs = {"initializer": _init_worker} if args.pin else {}
     with ProcessPoolExecutor(max_workers=workers, **ex_kwargs) as ex:
         futs = {ex.submit(encode_file, src, out, str(tok_dir), args.overwrite,
-                          segment_chars=args.segment_chars): src
+                          segment_chars=args.segment_chars,
+                          text_field=args.text_field): src
                 for src, out in jobs}
         for fut in as_completed(futs):
             src = futs[fut]

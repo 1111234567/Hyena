@@ -110,3 +110,68 @@ def test_encode_file_segment_clearing_same_output(tmp_path):
     b = np.load(out_b, mmap_mode="r")
     assert a.tolist() == _expected(texts)
     assert a.tolist() == b.tolist()
+
+
+def test_encode_parquet_and_jsonl_gz_and_mnbvc(tmp_path):
+    """支持 .parquet（text / content 列）与 .jsonl.gz（含 MNBVC 段落结构）直读编码。"""
+    import gzip
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from src.tok_train import iter_documents
+
+    texts_pq = ["第一篇中文 PDF 文本。", "Second real English doc."]
+    pq_text = tmp_path / "p1.parquet"
+    pq.write_table(pa.table({"text": texts_pq}), pq_text)
+
+    texts_code = ["def add(a, b):\n    return a + b\n", "int main() { return 0; }"]
+    pq_content = tmp_path / "p2.parquet"
+    pq.write_table(pa.table({"content": texts_code}), pq_content)
+
+    gz_path = tmp_path / "mnbvc.jsonl.gz"
+    mnbvc_rows = [
+        {"段落": [
+            {"内容": "第一段真实人话。", "是否重复": False},
+            {"内容": "重复段应跳过。", "是否重复": True},
+            {"内容": "第二段接续。", "是否重复": False},
+        ]},
+        {"text": "普通 jsonl.gz 文本。"},
+    ]
+    with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+        for row in mnbvc_rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    # 1) tok_encode 直接编码三类格式
+    for src, expected_texts in [
+        (pq_text, texts_pq),
+        (pq_content, texts_code),
+        (gz_path, ["第一段真实人话。\n第二段接续。", "普通 jsonl.gz 文本。"]),
+    ]:
+        out = tmp_path / (src.name + ".npy")
+        stats = encode_file(str(src), str(out), TOK_DIR, False)
+        assert stats["docs"] == len(expected_texts)
+        assert np.load(out).tolist() == _expected(expected_texts)
+
+    # 2) tok_train.iter_documents 同样无损直读
+    docs = list(iter_documents([pq_text, pq_content, gz_path], doc_cap=1000))
+    assert docs == texts_pq + texts_code + ["第一段真实人话。\n第二段接续。", "普通 jsonl.gz 文本。"]
+
+
+def test_nested_dirs_no_output_collision(tmp_path):
+    """嵌套子目录中同名分片编码不互相覆盖，且忽略 .part 半成品。"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root = tmp_path / "raw"
+    (root / "python").mkdir(parents=True)
+    (root / "cpp").mkdir(parents=True)
+    pq.write_table(pa.table({"content": ["print(1)"]}), root / "python" / "000.parquet")
+    pq.write_table(pa.table({"content": ["int x = 1;"]}), root / "cpp" / "000.parquet")
+    (root / "cpp" / "001.parquet.part").write_bytes(b"partial")
+
+    out = tmp_path / "out"
+    main(["--input", str(root), "--out", str(out), "--workers", "2"])
+    py_npy = out / "python__000.npy"
+    cpp_npy = out / "cpp__000.npy"
+    assert py_npy.is_file() and cpp_npy.is_file()
+    assert np.load(py_npy).tolist() == _expected(["print(1)"])
+    assert np.load(cpp_npy).tolist() == _expected(["int x = 1;"])

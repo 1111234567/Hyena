@@ -217,3 +217,27 @@ def test_assert_matches_monitor_fields_allowed(tmp_path):
     cfg2.train.lr = 0.02                    # 非监控字段差异仍报错
     with pytest.raises(ValueError, match="lr"):
         assert_matches(loaded, cfg=cfg2, tokenizer=tok)
+
+
+def test_load_checkpoint_stays_on_cpu_and_restores_target_device(tmp_path):
+    """检查点加载始终先落 CPU（防 GPU 双份峰值 OOM），再向目标设备流式恢复。"""
+    cfg, tok, model, opt = _make_state()
+    path = tmp_path / "step_000002.pt"
+    save_checkpoint(path, step=2, model=model, optimizer=opt,
+                    data_state={"pos": 0, "epoch": 0}, cfg=cfg, tokenizer=tok)
+
+    loaded = load_checkpoint(path, device="cuda" if torch.cuda.is_available() else "cpu")
+    for t in loaded["model"].values():
+        assert t.device.type == "cpu"
+
+    if torch.cuda.is_available():
+        gpu_model = build_model(cfg.model, compute_dtype=torch.float32).to("cuda")
+        gpu_opt = torch.optim.AdamW(gpu_model.parameters(), lr=0.01)
+        gpu_model.load_state_dict(loaded["model"])
+        gpu_opt.load_state_dict(loaded["optimizer"])
+        for k, v in model.state_dict().items():
+            assert torch.equal(gpu_model.state_dict()[k].cpu(), v)
+        for st in gpu_opt.state.values():
+            for val in st.values():
+                if torch.is_tensor(val) and val.ndim > 0:
+                    assert val.device.type == "cuda"

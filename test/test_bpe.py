@@ -141,3 +141,18 @@ def test_train_stops_early_when_corpus_insufficient():
     assert t.num_merges < 1024 - 257
     assert t.vocab_size == 256 + t.num_merges + 1
     assert t.decode(t.encode(small)) == small
+
+
+def test_split_chunks_single_digit_isolated():
+    """数字必须逐位独立切分，不吞前导空格、不合并多位数（保算术进位）。"""
+    assert split_chunks(" 12345") == [" ", "1", "2", "3", "4", "5"]
+    assert split_chunks("a98b") == ["a", "9", "8", "b"]
+    assert split_chunks("2026年12月") == ["2", "0", "2", "6", "年", "1", "2", "月"]
+
+
+def test_train_vocab_size_uint16_limit():
+    """uint16 可容纳 0..65535（共 65536 个 token）；超过 65536 才报错。"""
+    t = BPETokenizer.train(iter(["ab" * 10]), vocab_size=65536)
+    assert t.vocab_size <= 65536
+    with pytest.raises(ValueError, match="65536"):
+        BPETokenizer.train(iter(["ab" * 10]), vocab_size=65537)

@@ -126,7 +126,9 @@ def remove_source(console_dir: Path, name: str) -> bool:
 
 
 def describe_source(src: dict) -> dict:
-    """数据源现状：存在性 / 分片数 / 总大小 / 最新修改。"""
+    """数据源现状：存在性 / 分片数 / 总大小 / 最新修改（支持 .jsonl / .jsonl.gz / .parquet）。"""
+    from .corpus_io import iter_corpus_files
+
     p = Path(src["path"])
     info = {"name": src["name"], "path": str(p), "exists": p.is_dir(),
             "n_files": 0, "total_bytes": 0, "mtime": None}
@@ -135,7 +137,7 @@ def describe_source(src: dict) -> dict:
     total = 0
     newest = 0.0
     n = 0
-    for f in p.glob("*.jsonl"):
+    for f in iter_corpus_files(p, recursive=True):
         try:
             st = f.stat()
         except OSError:

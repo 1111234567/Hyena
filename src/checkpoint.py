@@ -102,12 +102,17 @@ def save_checkpoint(path: str | Path, *, step: int, model, optimizer,
 
 
 def load_checkpoint(path: str | Path, *, device: str | torch.device = "cpu") -> dict:
-    """加载并校验文件级字段；返回完整负载（张量已映射到 device）。"""
+    """加载并校验文件级字段；张量统一先载入 CPU，防止大模型续训直接落 GPU 触发 2× 峰值 OOM。
+
+    保留 device 形参以兼容既有调用方；调用方执行 model/optimizer.load_state_dict() 时，
+    PyTorch 会直接把 CPU 张量就地拷贝到目标设备参数上，不再在 GPU 上保留双份副本。
+    """
+    _ = device
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"检查点不存在: {path}")
     try:
-        payload = torch.load(path, map_location=device, weights_only=True)
+        payload = torch.load(path, map_location="cpu", weights_only=True)
     except Exception as exc:
         raise ValueError(f"无法加载检查点（文件损坏或不是检查点）: {path}") from exc
     if not isinstance(payload, dict) or payload.get("kind") != CHECKPOINT_KIND:

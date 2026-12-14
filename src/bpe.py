@@ -29,7 +29,7 @@ import numpy as np
 SPLIT_PATTERN = (
     r"'(?i:[sdmt]|ll|ve|re)"       # 英语缩写
     r"| ?[^\W\d_]+"               # （可选前导空格）字母 / 汉字串
-    r"| ?\d{1,2}"                 # （可选前导空格）数字（1-2 位，对齐 nanochat）
+    r"|\d"                         # 独立单数字（不吞前导空格、不合并多位，保竖式算术进位）
     r"| ?[^\w\s]+"                # （可选前导空格）符号串
     r"|\s*[\r\n]+"                # 换行段
     r"|\s+(?!\S)"                 # 行尾空白
@@ -212,8 +212,8 @@ class BPETokenizer:
               log: Callable[[str], None] | None = None,
               log_every: int = 1000, min_count: int = 1) -> "BPETokenizer":
         """从文本迭代器训练 BPE 词表。vocab_size 为含特殊 token 的总词表目标。"""
-        if vocab_size > 65535:
-            raise ValueError("vocab_size 超过 uint16 数据分片上限（65535）")
+        if vocab_size > 65536:
+            raise ValueError("vocab_size 超过 uint16 数据分片上限（65536）")
         num_merges = vocab_size - _MERGE_OFFSET - 1
         if num_merges < 1:
             raise ValueError(f"vocab_size 至少为 {_MERGE_OFFSET + 2}")

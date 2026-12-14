@@ -52,8 +52,9 @@ python -m src.train --config configs/<配置名>.json
 | `src/common.py` | 设备探测、计算精度开关、随机种子、计时 | `COMPUTE_DTYPE` / `seed_all()` |
 | `src/experiment.py` | run 目录、指标记录（jsonl）、日志、控制协议（stop.flag） | `RunLogger.create()` |
 | `src/tokenizer.py` | 分词器加载工厂（byte / bpe 两种实现） | `load_tokenizer(kind, dir)` |
-| `src/bpe.py` | 自实现 byte-level BPE（训练 / 编码 / 存储） | `BPETokenizer.train()` / `.load()` |
-| `src/tok_encode.py` | BPE 批量编码入口（jsonl → npy，多进程并行） | `python -m src.tok_encode` |
+| `src/bpe.py` | 自实现 byte-level BPE（训练 / 编码 / 存储；独立单数字切分） | `BPETokenizer.train()` / `.load()` |
+| `src/corpus_io.py` | 统一语料发现与流式读取（`.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC） | `iter_corpus_files()` / `iter_texts_from_file()` |
+| `src/tok_encode.py` | BPE 批量编码入口（`.jsonl` / `.jsonl.gz` / `.parquet` → npy，多进程并行） | `python -m src.tok_encode` |
 | `src/tok_train.py` | BPE 词表训练入口（jsonl / 文本语料） | `python -m src.tok_train` |
 | `src/dataset.py` | 语料 → 分词 → uint16 分片（离线管线） | `prepare_corpus()` |
 | `src/dataloader.py` | 文档流顺序切窗 → 批次流（零丢弃、精确位置恢复） | `TokenStream.next_batch()` |
@@ -92,7 +93,7 @@ python -m src.train --config configs/<配置名>.json
 
 基座对模型的承诺：批次张量已就位（dtype 与 device 正确）；优化器、学习率调度、梯度累积、裁剪、检查点、评估全部由基座处理，模型不感知。
 
-参数分组不需要模型实现：基座按形状与名称自动分桶（二维权重归矩阵组；名称含 `embed` 或 `lm_head` 归嵌入组；其余归标量组）。特殊结构出现时在 `src/optim.py` 增加约定，仍不碰模型。
+参数分组不需要模型实现：基座按模块类型与名称自动分桶（`nn.Embedding` 参数或名称含 `embed` / `lm_head` / `wte` / `wpe` 归嵌入组；其余二维权重归矩阵组；其余归标量组）。特殊结构出现时在 `src/optim.py` 增加约定，仍不碰模型。
 
 ### 关键机制
 
@@ -174,8 +175,9 @@ python -m src.train --config configs/<配置名>.json
 | `test/test_dataset.py` | 编码产物装载（指纹校验 / 索引缓存 / val 切点） |
 | `test/test_fp8.py` | FP8 量化边界 / 矩阵乘数值与梯度对拍 / 端到端（GPU，算力 ≥ 8.9） |
 | `test/test_generate.py` | 生成入口（JSON 输出 / 缺检查点 / 参数校验） |
-| `test/test_bpe.py` | BPE 训练 / 编解码往返（fuzz）/ 存储 / 字节表 / 分块无损 |
-| `test/test_tok_encode.py` | 批量编码（BOS 拼接语义 / 跳过逻辑 / 端到端小语料） |
+| `test/test_optim.py` | 参数自动分桶（`wte` / `nn.Embedding` / `lm_head` 归无衰减嵌入组） |
+| `test/test_bpe.py` | BPE 训练 / 编解码往返（fuzz）/ 单数字切分 / uint16 边界 / 存储 / 字节表 |
+| `test/test_tok_encode.py` | 批量编码（`.jsonl`/`.jsonl.gz`/`.parquet`/MNBVC、BOS 拼接、防覆盖命名、跳过逻辑） |
 
 ## 现状
 

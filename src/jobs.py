@@ -536,12 +536,14 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
                 or segment_chars < 1):
             raise ValueError("segment_chars 必须是 >= 1 的整数（或省略）")
 
+    from .corpus_io import iter_corpus_files
+
     if source.is_dir():
-        total = len(list(source.glob("*.jsonl")))
+        total = len(iter_corpus_files(source, recursive=True))
     else:
         total = 1
     if total == 0:
-        raise ValueError(f"数据源中没有 .jsonl 文件：{source}")
+        raise ValueError(f"数据源中没有 .jsonl / .jsonl.gz / .parquet 文件：{source}")
 
     tokenizer_dir = Path(tokenizer_dir)
     if not (tokenizer_dir / "tokenizer.json").is_file():
