@@ -1362,3 +1362,161 @@ def test_serve_wiring(tmp_path, monkeypatch):
         if hub is not None:
             hub.stop()
         dash.DashboardHandler.hub = None
+
+
+def test_http_tokenizer_inspect(server):
+    """词表试切 API：正常试切、空文本、边界校验与 404。"""
+    from src.bpe import BPETokenizer
+
+    base = server["base"]
+    tok = BPETokenizer.train(["你好世界 hello world 12345 " * 20], vocab_size=290)
+    tok.save(server["tokenizer_dir"] / "mini-bpe")
+
+    res = json.loads(_request(
+        "POST", base + "/api/tokenizers/mini-bpe/inspect",
+        {"text": "你好世界 12345", "dropout": 0.0},
+    ).read())
+    assert res["name"] == "mini-bpe"
+    assert res["vocab_size"] == tok.vocab_size
+    assert res["is_superbpe"] is False
+    assert res["superbpe_transition"] == 0
+    assert res["n_special"] == 1
+    assert res["roundtrip_ok"] is True
+    assert res["bytes"] == len("你好世界 12345".encode("utf-8"))
+    assert res["n_tokens"] == len(res["tokens"])
+    assert res["bytes_per_token"] > 0
+    assert all({"id", "text", "hex", "n_bytes", "kind"} <= set(t) for t in res["tokens"])
+
+    # 空文本允许
+    empty = json.loads(_request(
+        "POST", base + "/api/tokenizers/mini-bpe/inspect", {"text": ""},
+    ).read())
+    assert empty["n_tokens"] == 0 and empty["roundtrip_ok"] is True
+
+    # 超长文本 / dropout 越界 → 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/tokenizers/mini-bpe/inspect", {"text": "a" * 9000})
+    assert err.value.code == 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/tokenizers/mini-bpe/inspect",
+                 {"text": "hi", "dropout": 0.8})
+    assert err.value.code == 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/tokenizers/nope/inspect", {"text": "hi"})
+    assert err.value.code == 404
+
+
+def test_http_source_preview(server, tmp_path):
+    """数据源分桶统计 + 原文抽样预览端点。"""
+    base = server["base"]
+    src = tmp_path / "omni_src"
+    (src / "zh_a").mkdir(parents=True)
+    (src / "en_b").mkdir(parents=True)
+    (src / "zh_a" / "d1.jsonl").write_text(
+        json.dumps({"text": "中文预览正文" * 80}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (src / "en_b" / "d2.jsonl").write_text(
+        json.dumps({"text": "English preview document body"}) + "\n",
+        encoding="utf-8",
+    )
+    _request("POST", base + "/api/sources", {"name": "omni", "path": str(src)})
+
+    sources = json.loads(_request("GET", base + "/api/sources").read())
+    item = next(s for s in sources if s["name"] == "omni")
+    assert item["formats"]["jsonl"] == 2
+    assert len(item["buckets"]) == 2
+
+    pv = json.loads(_request("GET", base + "/api/sources/omni/preview?limit=2").read())
+    assert pv["name"] == "omni"
+    assert len(pv["buckets"]) == 2
+    assert len(pv["samples"]) == 2
+    assert all(len(s["text"]) <= 360 for s in pv["samples"])
+
+    pv_b = json.loads(_request("GET", base + "/api/sources/omni/preview?limit=3&bucket=en_b").read())
+    assert len(pv_b["samples"]) == 1
+    assert pv_b["samples"][0]["bucket"] == "en_b"
+    assert "English preview" in pv_b["samples"][0]["text"]
+
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/sources/omni/preview?limit=abc")
+    assert err.value.code == 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/sources/omni/preview?bucket=no-such")
+    assert err.value.code == 404
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("GET", base + "/api/sources/nope/preview")
+    assert err.value.code == 404
+
+
+def test_http_tok_train_superbpe_and_alias(server, monkeypatch, tmp_path):
+    """POST /api/tok_train 与 /api/jobs/tok_train 均支持多路径 + SuperBPE 参数透传。"""
+    base = server["base"]
+    calls = []
+
+    def fake_start(**kw):
+        calls.append(kw)
+        return Path(kw["out_dir"])
+
+    monkeypatch.setattr(jobs_mod, "start_tok_train", fake_start)
+
+    c1 = tmp_path / "c1"
+    c2 = tmp_path / "c2"
+    c1.mkdir()
+    c2.mkdir()
+
+    # 单路径旧格式（/api/tok_train）
+    res1 = json.loads(_request("POST", base + "/api/tok_train", {
+        "name": "classic-32k", "corpus": str(c1), "vocab_size": 32768,
+    }).read())
+    assert res1["name"] == "classic-32k"
+    assert calls[-1]["corpus"] == c1
+    assert calls[-1]["superbpe_transition"] == 0
+    assert calls[-1]["num_special"] == 1
+
+    # 多路径 + SuperBPE 新格式（/api/jobs/tok_train）
+    res2 = json.loads(_request("POST", base + "/api/jobs/tok_train", {
+        "name": "superbpe-64k",
+        "corpus": [str(c1), str(c2)],
+        "vocab_size": 65536,
+        "max_chars": 80_000_000,
+        "superbpe_transition": 57344,
+        "num_special": 256,
+    }).read())
+    assert res2["name"] == "superbpe-64k"
+    assert calls[-1]["corpus"] == [c1, c2]
+    assert calls[-1]["vocab_size"] == 65536
+    assert calls[-1]["superbpe_transition"] == 57344
+    assert calls[-1]["num_special"] == 256
+
+    # 空列表 → 400
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _request("POST", base + "/api/jobs/tok_train",
+                 {"name": "bad", "corpus": []})
+    assert err.value.code == 400
+
+
+def test_http_tokenizers_live_running(server):
+    """GET /api/tokenizers 与 /api/overview 返回训练中的实时词表条目。"""
+    base = server["base"]
+    live = server["tokenizer_dir"] / "superbpe-live"
+    live.mkdir()
+    (live / "progress.json").write_text(json.dumps({
+        "status": "stage2",
+        "stage": "stage2",
+        "stage_label": "阶段 2 · 跨词 SuperBPE",
+        "merges_done": 58000,
+        "total_merges": 65024,
+        "stage1_merges": 57088,
+        "stage2_merges": 7936,
+        "vocab_size": 65536,
+    }, ensure_ascii=False), encoding="utf-8")
+
+    toks = {t["name"]: t for t in json.loads(_request("GET", base + "/api/tokenizers").read())}
+    assert toks["superbpe-live"]["status"] == "running"
+    assert toks["superbpe-live"]["progress"]["merges_done"] == 58000
+    assert toks["tiny"]["status"] == "ready"
+
+    ov = json.loads(_request("GET", base + "/api/overview").read())
+    bpe_stage = next(s for s in ov["stages"] if s["key"] == "bpe")
+    assert bpe_stage["status"] == "running"

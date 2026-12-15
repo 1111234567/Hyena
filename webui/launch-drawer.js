@@ -1,6 +1,7 @@
 // 抽屉：发起训练 / 发起编码 / 数据源管理 / 产物详情 / 词表详情。
 import { getJSON, postJSON, putJSON, delJSON } from "./api.js";
-import { openDrawer, closeDrawer, toast, fmtBytes, fmtCount, timeAgo } from "./ui.js";
+import { openDrawer, closeDrawer, toast, fmtBytes, fmtCount, timeAgo, fmtEta, fmtDur } from "./ui.js";
+import { markStopped } from "./notify.js";
 
 const BLANK_TEMPLATE = {
   name: "my-exp",
@@ -374,43 +375,346 @@ async function renderResumeTab(box) {
 // 发起编码
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 训练新词表（支持 64k SuperBPE / 32k 经典 BPE 预设与多数据源/子桶勾选）
+// ---------------------------------------------------------------------------
+
+const TOK_PRESETS = {
+  superbpe64k: {
+    name: "superbpe-64k",
+    vocab_size: 65536,
+    superbpe_transition: 57344,
+    num_special: 256,
+    max_chars: 80000000,
+  },
+  bpe32k: {
+    name: "bpe-32k-v2",
+    vocab_size: 32768,
+    superbpe_transition: 0,
+    num_special: 1,
+    max_chars: 50000000,
+  },
+};
+
+const BUCKET_COLORS = [
+  "#4cc2ff", "#c792ea", "#3ddc97", "#ffb454",
+  "#60a5fa", "#f472b6", "#34d399", "#fbbf24",
+];
+
+function joinPath(base, child) {
+  if (!base) return child;
+  const sep = base.includes("\\") ? "\\" : "/";
+  return base.replace(/[\\/]+$/, "") + sep + child;
+}
+
+function isNonTextBucket(name) {
+  const low = String(name || "").toLowerCase();
+  return low.startsWith("audio_") || low.startsWith("video_") || low.startsWith("vision_");
+}
+
 export function openTokTrainDrawer() {
   openDrawer("训练新词表", (body) => {
     body.innerHTML = `
       <div class="f-grid">
+        <div class="tok-preset-bar">
+          <button type="button" id="t-preset-superbpe" class="btn small primary tok-preset-btn active">
+            64k SuperBPE（Loop-Omni-∞ 推荐：V=65536 / t=57344 / 256 控槽）
+          </button>
+          <button type="button" id="t-preset-bpe32k" class="btn small tok-preset-btn">
+            32k 经典 BPE
+          </button>
+        </div>
+
         <div class="row">
-          <label>词表名 <input id="t-name" type="text" value="bpe-32k-v2" style="width:220px"></label>
-          <label>词表大小 <input id="t-vocab" type="number" min="1024" value="32768" style="width:110px"></label>
+          <label>词表名 <input id="t-name" type="text" value="superbpe-64k" style="width:200px"></label>
+          <label>词表大小 <input id="t-vocab" type="number" min="512" max="65536" value="65536" style="width:105px"></label>
+        </div>
+
+        <div class="row">
+          <label>跨词切换点 t <input id="t-transition" type="number" min="0" max="65535" value="57344" style="width:105px"></label>
+          <label>控制词槽 <input id="t-special" type="number" min="1" max="1024" value="256" style="width:90px"></label>
+          <label>字符上限 <input id="t-maxchars" type="number" min="1" max="200000000" value="80000000" placeholder="最高 2 亿" style="width:130px"></label>
+        </div>
+
+        <div class="row tok-quick-chars">
+          <span class="muted" style="font-size:12px">快捷字符上限：</span>
+          <button type="button" class="btn small" data-mc="50000000">50M</button>
+          <button type="button" class="btn small" data-mc="80000000">80M</button>
+          <button type="button" class="btn small" data-mc="100000000">100M</button>
+          <button type="button" class="btn small" data-mc="200000000">200M</button>
+        </div>
+
+        <div id="t-formula" class="tok-formula mono"></div>
+
+        <div class="tok-src-section">
+          <div class="tok-src-head">
+            <span>选择训练语料（可多选数据源或子桶）</span>
+            <span id="t-corpus-count" class="chip">已选 0 项</span>
+          </div>
+          <div id="t-source-list" class="tok-src-list">
+            <div class="muted" style="font-size:12px">加载已登记数据源中…</div>
+          </div>
+        </div>
+
+        <label class="gen-label">
+          <span>额外/手动语料路径（可选，每行一个目录或文件；支持 .parquet / .jsonl.gz / .jsonl / .txt）</span>
+          <textarea id="t-corpus" rows="2" spellcheck="false"
+            placeholder="例如：F:\\数据集\\loop_omni_corpus\\raw\\zh_finepdfs（留空则仅使用上方勾选）"></textarea>
+        </label>
+
+        <div class="row muted" style="font-size:12px;line-height:1.6">
+          词表训练为单次长跑，不支持续算；训练期间可在顶部活跃条与词表卡片实时查看阶段、合并速率与 ETA。
         </div>
         <div class="row">
-          <label style="flex:1">语料（目录或文件）<input id="t-corpus" type="text" placeholder="例如：F:\\数据集\\... 或 data/derived/...（jsonl 目录或文本文件）" style="width:100%"></label>
-        </div>
-        <div class="row">
-          <label>最多使用字符数 <input id="t-maxchars" type="number" min="1" placeholder="默认 5000 万" style="width:160px"></label>
-        </div>
-        <div class="row muted" style="font-size:12px;line-height:1.7">
-          词表训练为单次长跑（分钟级），不支持续算；训练期间该词表尚未可用。
-        </div>
-        <div class="row">
-          <button id="t-submit" class="btn primary">启动</button>
+          <button id="t-submit" class="btn primary">启动词表训练</button>
         </div>
       </div>`;
-    body.querySelector("#t-submit").addEventListener("click", async () => {
-      const payload = {
-        name: body.querySelector("#t-name").value.trim(),
-        corpus: body.querySelector("#t-corpus").value.trim(),
-        vocab_size: Number(body.querySelector("#t-vocab").value.trim() || "32768"),
-      };
-      const mc = body.querySelector("#t-maxchars").value.trim();
-      if (mc) payload.max_chars = Number(mc);
-      try {
-        const res = await postJSON("/api/tok_train", payload);
-        toast(`已启动词表训练：${res.name}`);
-        closeDrawer();
-      } catch (e) {
-        toast(`启动失败：${e.message}`, "error");
+    initTokTrainBody(body);
+  });
+}
+
+async function initTokTrainBody(body) {
+  const nameEl = body.querySelector("#t-name");
+  const vocabEl = body.querySelector("#t-vocab");
+  const transEl = body.querySelector("#t-transition");
+  const specEl = body.querySelector("#t-special");
+  const mcEl = body.querySelector("#t-maxchars");
+  const corpusEl = body.querySelector("#t-corpus");
+  const formulaEl = body.querySelector("#t-formula");
+  const srcListEl = body.querySelector("#t-source-list");
+  const countEl = body.querySelector("#t-corpus-count");
+  const btnSuper = body.querySelector("#t-preset-superbpe");
+  const btnClassic = body.querySelector("#t-preset-bpe32k");
+
+  const applyPreset = (key) => {
+    const p = TOK_PRESETS[key];
+    if (!p) return;
+    nameEl.value = p.name;
+    vocabEl.value = String(p.vocab_size);
+    transEl.value = String(p.superbpe_transition);
+    specEl.value = String(p.num_special);
+    mcEl.value = String(p.max_chars);
+    btnSuper.classList.toggle("active", key === "superbpe64k");
+    btnSuper.classList.toggle("primary", key === "superbpe64k");
+    btnClassic.classList.toggle("active", key === "bpe32k");
+    btnClassic.classList.toggle("primary", key === "bpe32k");
+    updateFormula();
+  };
+
+  const updateFormula = () => {
+    const v = Number(vocabEl.value || 0);
+    const t = Number(transEl.value || 0);
+    const s = Number(specEl.value || 1);
+    const bos = v - s;
+    formulaEl.classList.remove("err");
+    if (!Number.isInteger(v) || v < 512 || v > 65536) {
+      formulaEl.textContent = "词表大小需为 512 ~ 65536 的整数";
+      formulaEl.classList.add("err");
+      return;
+    }
+    if (!Number.isInteger(s) || s < 1 || s >= v - 256) {
+      formulaEl.textContent = "控制词槽数量不合法";
+      formulaEl.classList.add("err");
+      return;
+    }
+    if (t > 0) {
+      if (t <= 256 || t >= bos) {
+        formulaEl.textContent = `跨词切换点 t 需满足 256 < t < ${bos}（或填 0 表示经典 BPE）`;
+        formulaEl.classList.add("err");
+        return;
       }
-    });
+      const s1 = t - 256;
+      const s2 = bos - t;
+      formulaEl.textContent = `SuperBPE v2：256 字节 + Stage1 ${s1.toLocaleString()} + Stage2 ${s2.toLocaleString()} + ${s} 控制槽 = ${v.toLocaleString()}（BOS #${bos}）`;
+    } else {
+      const m = bos - 256;
+      formulaEl.textContent = `经典 BPE：256 字节 + ${m.toLocaleString()} 次合并 + ${s} 控制槽 = ${v.toLocaleString()}（BOS #${bos}）`;
+    }
+  };
+
+  const collectPaths = () => {
+    const out = [];
+    const seen = new Set();
+    const push = (p) => {
+      const trimmed = String(p || "").trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    for (const cb of srcListEl.querySelectorAll("input[type='checkbox']:checked")) {
+      push(cb.dataset.path);
+    }
+    for (const ln of corpusEl.value.split("\n")) {
+      push(ln);
+    }
+    return out;
+  };
+
+  const updateCount = () => {
+    const n = collectPaths().length;
+    countEl.textContent = `已选 ${n} 项`;
+    countEl.className = n > 0 ? "chip chip-cyan" : "chip";
+  };
+
+  btnSuper.addEventListener("click", () => applyPreset("superbpe64k"));
+  btnClassic.addEventListener("click", () => applyPreset("bpe32k"));
+  for (const b of body.querySelectorAll(".tok-quick-chars button[data-mc]")) {
+    b.addEventListener("click", () => { mcEl.value = b.dataset.mc; });
+  }
+  for (const el of [vocabEl, transEl, specEl]) {
+    el.addEventListener("input", updateFormula);
+  }
+  corpusEl.addEventListener("input", updateCount);
+  updateFormula();
+
+  try {
+    const sources = await getJSON("/api/sources");
+    srcListEl.innerHTML = "";
+    const valid = (sources || []).filter((s) => s.exists !== false);
+    if (!valid.length) {
+      srcListEl.innerHTML = '<div class="muted" style="font-size:12px">（暂无可用数据源，可在下方手动填入路径）</div>';
+    } else {
+      for (const s of valid) {
+        const item = document.createElement("div");
+        item.className = "tok-src-item";
+
+        const headRow = document.createElement("label");
+        headRow.className = "tok-src-row";
+        const parentCb = document.createElement("input");
+        parentCb.type = "checkbox";
+        parentCb.className = "tok-src-parent";
+        parentCb.dataset.path = s.path;
+        const nameSpan = document.createElement("b");
+        nameSpan.textContent = s.name;
+        const infoSpan = document.createElement("span");
+        infoSpan.className = "muted";
+        infoSpan.style.fontSize = "11.5px";
+        const bCount = Array.isArray(s.buckets) && s.buckets.length ? ` · ${s.buckets.length} 桶` : "";
+        infoSpan.textContent = `${fmtCount(s.n_files)} 文件 · ${fmtBytes(s.total_bytes)}${bCount}`;
+        headRow.append(parentCb, nameSpan, infoSpan);
+        item.appendChild(headRow);
+
+        const buckets = Array.isArray(s.buckets) ? s.buckets : [];
+        if (buckets.length) {
+          const det = document.createElement("details");
+          det.className = "tok-bucket-fold";
+          const sum = document.createElement("summary");
+          sum.textContent = `按子桶精细勾选（${buckets.length} 个子桶）`;
+          det.appendChild(sum);
+
+          const quickRow = document.createElement("div");
+          quickRow.className = "tok-bucket-actions";
+          const selTextBtn = document.createElement("button");
+          selTextBtn.type = "button";
+          selTextBtn.className = "btn small";
+          selTextBtn.textContent = "全选文本桶（跳过音视频）";
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "btn small";
+          clearBtn.textContent = "清空子桶";
+          quickRow.append(selTextBtn, clearBtn);
+          det.appendChild(quickRow);
+
+          const bGrid = document.createElement("div");
+          bGrid.className = "tok-bucket-grid";
+          const childCbs = [];
+          for (const b of buckets) {
+            const bl = document.createElement("label");
+            bl.className = "tok-bucket-item";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.dataset.path = joinPath(s.path, b.name);
+            cb.dataset.bucketName = b.name;
+            cb.addEventListener("change", () => {
+              if (cb.checked) parentCb.checked = false;
+              updateCount();
+            });
+            childCbs.push(cb);
+            const bn = document.createElement("span");
+            bn.className = "mono";
+            bn.textContent = b.name;
+            const bs = document.createElement("span");
+            bs.className = "muted";
+            bs.textContent = fmtBytes(b.bytes);
+            bl.append(cb, bn, bs);
+            bGrid.appendChild(bl);
+          }
+
+          parentCb.addEventListener("change", () => {
+            if (parentCb.checked) {
+              for (const c of childCbs) c.checked = false;
+            }
+            updateCount();
+          });
+          selTextBtn.addEventListener("click", () => {
+            parentCb.checked = false;
+            for (const c of childCbs) {
+              c.checked = !isNonTextBucket(c.dataset.bucketName);
+            }
+            updateCount();
+          });
+          clearBtn.addEventListener("click", () => {
+            for (const c of childCbs) c.checked = false;
+            updateCount();
+          });
+
+          det.appendChild(bGrid);
+          item.appendChild(det);
+        } else {
+          parentCb.addEventListener("change", updateCount);
+        }
+
+        srcListEl.appendChild(item);
+      }
+    }
+  } catch {
+    srcListEl.innerHTML = '<div class="muted" style="font-size:12px">数据源列表加载失败，请在下方手动输入语料路径。</div>';
+  }
+  updateCount();
+
+  body.querySelector("#t-submit").addEventListener("click", async () => {
+    const name = nameEl.value.trim();
+    const paths = collectPaths();
+    const vocab = Number(vocabEl.value.trim() || "32768");
+    const transition = Number(transEl.value.trim() || "0");
+    const numSpecial = Number(specEl.value.trim() || "1");
+    const mcRaw = mcEl.value.trim();
+    const maxChars = mcRaw ? Number(mcRaw) : null;
+
+    if (!name) return toast("请填写词表名", "error");
+    if (!paths.length) return toast("请至少勾选一个数据源/子桶，或填写语料路径", "error");
+    if (!Number.isInteger(vocab) || vocab < 512 || vocab > 65536) {
+      return toast("词表大小必须是 512 ~ 65536 的整数", "error");
+    }
+    if (!Number.isInteger(transition) || transition < 0) {
+      return toast("跨词切换点必须是非负整数", "error");
+    }
+    if (transition > 0 && (transition <= 256 || transition >= vocab - numSpecial)) {
+      return toast(`跨词切换点 t 需满足 256 < t < ${vocab - numSpecial}`, "error");
+    }
+    if (!Number.isInteger(numSpecial) || numSpecial < 1 || numSpecial >= vocab - 256) {
+      return toast("控制词槽数不合法", "error");
+    }
+    if (maxChars !== null && (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > 200000000)) {
+      return toast("最多使用字符数需为 1 ~ 200,000,000 的整数", "error");
+    }
+
+    const payload = {
+      name,
+      corpus: paths.length === 1 ? paths[0] : paths,
+      vocab_size: vocab,
+      superbpe_transition: transition,
+      num_special: numSpecial,
+    };
+    if (maxChars !== null) payload.max_chars = maxChars;
+
+    try {
+      const res = await postJSON("/api/tok_train", payload);
+      toast(`已启动词表训练：${res.name}`);
+      closeDrawer();
+    } catch (e) {
+      toast(`启动失败：${e.message}`, "error");
+    }
   });
 }
 
@@ -458,9 +762,10 @@ async function fillEncodeBody(body) {
       sSel.appendChild(o);
     }
     for (const t of toks) {
+      if (t.status === "running" || t.error) continue;
       const o = document.createElement("option");
       o.value = t.name;
-      o.textContent = t.name;
+      o.textContent = t.is_superbpe ? `${t.name} (SuperBPE)` : t.name;
       tSel.appendChild(o);
     }
   } catch { /* 空列表时提交会报错提示 */ }
@@ -504,7 +809,7 @@ export function openDataManage() {
         <div class="row"><button id="m-add" class="btn small">＋ 登记数据源</button></div>
         <div id="m-form" class="row" hidden>
           <label>名称 <input id="m-name" type="text" style="width:140px"></label>
-          <label>路径 <input id="m-path" type="text" style="width:330px" placeholder="含 jsonl 分片的目录"></label>
+          <label>路径 <input id="m-path" type="text" style="width:330px" placeholder="含 .parquet / .jsonl.gz / .jsonl 语料分片的目录"></label>
           <button id="m-submit" class="btn small primary">登记</button>
           <button id="m-cancel" class="btn small">取消</button>
         </div>
@@ -564,7 +869,8 @@ async function renderManageList(body) {
     const meta = document.createElement("span");
     meta.className = "sub";
     if (s.exists) {
-      meta.textContent = `${fmtCount(s.n_files)} 个分片 · ${fmtBytes(s.total_bytes)}`;
+      const bCnt = Array.isArray(s.buckets) && s.buckets.length ? ` · ${s.buckets.length} 桶` : "";
+      meta.textContent = `${fmtCount(s.n_files)} 个文件 · ${fmtBytes(s.total_bytes)}${bCnt}`;
     } else {
       meta.textContent = "路径不存在";
       meta.style.color = "var(--red)";
@@ -736,7 +1042,7 @@ async function loadDerivedDetail(body, name) {
 // ---------------------------------------------------------------------------
 
 export function openTokenizerDetail(name) {
-  openDrawer("词表", (body) => {
+  openDrawer(name ? `词表 · ${name}` : "词表", (body) => {
     body.innerHTML = '<div class="muted">加载中…</div>';
     getJSON("/api/tokenizers").then((toks) => {
       body.innerHTML = "";
@@ -744,76 +1050,244 @@ export function openTokenizerDetail(name) {
         body.innerHTML = '<div class="empty-hint">（暂无词表）</div>';
         return;
       }
-      const rows = document.createElement("div");
-      rows.className = "rows";
+      const grid = document.createElement("div");
+      grid.className = "f-grid";
+      body.appendChild(grid);
+
       const ordered = name
         ? [...toks].sort((a, b) => (b.name === name) - (a.name === name))
         : toks;
-      for (const t of ordered) {
-        const row = document.createElement("div");
-        row.className = "row-item";
-        const wrap = document.createElement("span");
-        wrap.className = "grow";
-        const b = document.createElement("b");
-        b.textContent = t.name;
-        const p = document.createElement("div");
-        p.className = "sub";
-        p.textContent = t.error
-          ? t.error
-          : `vocab ${t.vocab_size} · ${t.n_merges} merges · 指纹 ${t.fingerprint}`;
-        wrap.append(b, p);
-        const meta = document.createElement("span");
-        meta.className = "sub";
-        meta.textContent = `${fmtBytes(t.bytes)} · ${timeAgo(t.mtime)}`;
-        const openBtn = document.createElement("button");
-        openBtn.className = "btn small";
-        openBtn.textContent = "打开";
-        openBtn.onclick = async () => {
-          try {
-            await postJSON("/api/files/open", { domain: "tokenizers", name: t.name });
-          } catch (e) {
-            toast(`打开失败：${e.message}`, "error");
-          }
-        };
-        const delBtn = document.createElement("button");
-        delBtn.className = "btn danger small";
-        delBtn.textContent = "删除";
-        delBtn.onclick = async () => {
-          if (!confirm(`确认删除词表 ${t.name}？\n\n引用它的产物 / 训练将无法重编或采样；此操作不可恢复。`)) return;
-          try {
-            await delJSON(`/api/tokenizers/${encodeURIComponent(t.name)}`);
-            toast(`已删除词表：${t.name}`);
-            openTokenizerDetail();
-          } catch (e) {
-            toast(`删除失败：${e.message}`, "error");
-          }
-        };
-        row.append(wrap, meta, openBtn, delBtn);
-        rows.appendChild(row);
+      const focus = name ? ordered.find((x) => x.name === name) : null;
+      if (focus) {
+        grid.appendChild(buildTokFocusCard(focus));
       }
-      body.appendChild(rows);
+
+      const rest = focus ? ordered.filter((x) => x.name !== focus.name) : ordered;
+      if (rest.length) {
+        if (focus) {
+          const h = document.createElement("h4");
+          h.className = "form-section";
+          h.textContent = "其他词表";
+          grid.appendChild(h);
+        }
+        const rows = document.createElement("div");
+        rows.className = "rows";
+        for (const t of rest) {
+          rows.appendChild(buildTokRow(t));
+        }
+        grid.appendChild(rows);
+      }
     }).catch(() => {
       body.innerHTML = '<div class="empty-hint">加载失败</div>';
     });
   });
 }
 
+function buildTokFocusCard(t) {
+  const box = document.createElement("div");
+  box.className = "detail-box tok-detail-card";
+
+  const head = document.createElement("div");
+  head.className = "row";
+  head.style.marginTop = "0";
+  const title = document.createElement("b");
+  title.style.fontSize = "15px";
+  title.textContent = t.name;
+  head.appendChild(title);
+  if (t.status === "running") {
+    const st = document.createElement("span");
+    st.className = "badge running";
+    st.textContent = "训练中";
+    head.appendChild(st);
+  } else if (t.is_superbpe) {
+    const sp = document.createElement("span");
+    sp.className = "badge superbpe";
+    sp.textContent = "SuperBPE v" + (t.version || 2);
+    head.appendChild(sp);
+  } else if (!t.error) {
+    const bp = document.createElement("span");
+    bp.className = "badge";
+    bp.textContent = "经典 BPE v" + (t.version || 1);
+    head.appendChild(bp);
+  }
+  box.appendChild(head);
+
+  if (t.status === "running") {
+    const p = t.progress || {};
+    const table = document.createElement("table");
+    const pairs = [
+      ["当前阶段", p.stage_label || p.status || "运行中"],
+      ["合并进度", p.total_merges ? `${Number(p.merges_done || 0).toLocaleString()} / ${Number(p.total_merges).toLocaleString()}` : "—"],
+      ["合并速率", p.merges_per_sec ? `${Number(p.merges_per_sec).toFixed(1)} merges/s` : "—"],
+      ["已读字符", p.chars_read != null ? `${fmtCount(p.chars_read)}${p.target_chars ? ` / ${fmtCount(p.target_chars)}` : ""}` : "—"],
+      ["已用时间", p.elapsed_s != null ? fmtDur(p.elapsed_s) : "—"],
+      ["预计剩余", fmtEta(p.eta_s) || "—"],
+    ];
+    for (const [k, v] of pairs) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.textContent = k;
+      const td = document.createElement("td");
+      td.textContent = v;
+      tr.append(th, td);
+      table.appendChild(tr);
+    }
+    box.appendChild(table);
+  } else if (t.error) {
+    const err = document.createElement("div");
+    err.className = "sub";
+    err.style.color = "var(--red)";
+    err.textContent = t.error;
+    box.appendChild(err);
+  } else {
+    const table = document.createElement("table");
+    const pairs = [
+      ["词表规模", t.vocab_size != null ? Number(t.vocab_size).toLocaleString() : "—"],
+      ["合并总数", t.n_merges != null ? Number(t.n_merges).toLocaleString() : "—"],
+    ];
+    if (t.is_superbpe) {
+      pairs.push(["跨词切换点 t", Number(t.superbpe_transition).toLocaleString()]);
+      pairs.push(["Stage1 / Stage2", `${Number(t.n_stage1_merges ?? 0).toLocaleString()} / ${Number(t.n_stage2_merges ?? 0).toLocaleString()}`]);
+    }
+    pairs.push(
+      ["控制词槽", t.n_special != null ? `${t.n_special} 个（BOS #${t.bos_id ?? "—"}）` : "—"],
+      ["单数字隔离", t.single_digit_isolated ? "已启用" : "未启用"],
+      ["词表指纹", t.fingerprint || "—"],
+      ["体积 / 时间", `${fmtBytes(t.bytes)} · ${t.mtime ? timeAgo(t.mtime) : "—"}`],
+    );
+    for (const [k, v] of pairs) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.textContent = k;
+      const td = document.createElement("td");
+      td.textContent = v;
+      tr.append(th, td);
+      table.appendChild(tr);
+    }
+    box.appendChild(table);
+
+    if (Array.isArray(t.special_preview) && t.special_preview.length) {
+      const spTitle = document.createElement("div");
+      spTitle.className = "sub";
+      spTitle.style.margin = "10px 0 6px";
+      spTitle.textContent = `控制词槽预览（前 ${t.special_preview.length} 个 / 共 ${t.n_special || t.special_preview.length} 个）`;
+      const spWrap = document.createElement("div");
+      spWrap.className = "chip-row";
+      for (const tok of t.special_preview) {
+        const c = document.createElement("span");
+        c.className = "chip chip-purple mono";
+        c.textContent = tok;
+        spWrap.appendChild(c);
+      }
+      box.append(spTitle, spWrap);
+    }
+  }
+
+  const acts = document.createElement("div");
+  acts.className = "row";
+  acts.style.marginTop = "10px";
+  const openBtn = document.createElement("button");
+  openBtn.className = "btn small";
+  openBtn.textContent = "打开文件夹";
+  openBtn.onclick = async () => {
+    try {
+      await postJSON("/api/files/open", { domain: "tokenizers", name: t.name });
+    } catch (e) {
+      toast(`打开失败：${e.message}`, "error");
+    }
+  };
+  acts.appendChild(openBtn);
+
+  if (t.status === "running") {
+    const stopBtn = document.createElement("button");
+    stopBtn.className = "btn danger small";
+    stopBtn.textContent = "停止训练";
+    stopBtn.onclick = async () => {
+      if (!confirm(`停止词表训练「${t.name}」？\n\n将终止进程（词表训练不支持续算）。`)) return;
+      try {
+        await postJSON("/api/activity/stop", { type: "tok_train", name: t.name });
+        markStopped("tok_train", t.name);
+        toast(`已发送停止请求：${t.name}`);
+        closeDrawer();
+      } catch (e) {
+        toast(`停止失败：${e.message}`, "error");
+      }
+    };
+    acts.appendChild(stopBtn);
+  } else {
+    const delBtn = document.createElement("button");
+    delBtn.className = "btn danger small";
+    delBtn.textContent = "删除词表";
+    delBtn.onclick = async () => {
+      if (!confirm(`确认删除词表 ${t.name}？\n\n引用它的产物 / 训练将无法重编或采样；此操作不可恢复。`)) return;
+      try {
+        await delJSON(`/api/tokenizers/${encodeURIComponent(t.name)}`);
+        toast(`已删除词表：${t.name}`);
+        openTokenizerDetail();
+      } catch (e) {
+        toast(`删除失败：${e.message}`, "error");
+      }
+    };
+    acts.appendChild(delBtn);
+  }
+  box.appendChild(acts);
+  return box;
+}
+
+function buildTokRow(t) {
+  const row = document.createElement("div");
+  row.className = "row-item";
+  const wrap = document.createElement("span");
+  wrap.className = "grow";
+  const b = document.createElement("b");
+  b.textContent = t.name;
+  const p = document.createElement("div");
+  p.className = "sub";
+  if (t.status === "running") {
+    const prog = t.progress || {};
+    p.textContent = `训练中 · ${prog.stage_label || prog.status || "运行中"}`;
+  } else if (t.error) {
+    p.textContent = t.error;
+  } else {
+    const tag = t.is_superbpe ? "SuperBPE · " : "";
+    p.textContent = `${tag}vocab ${t.vocab_size} · ${t.n_merges} merges · 指纹 ${t.fingerprint}`;
+  }
+  wrap.append(b, p);
+  const meta = document.createElement("span");
+  meta.className = "sub";
+  meta.textContent = t.bytes ? `${fmtBytes(t.bytes)} · ${t.mtime ? timeAgo(t.mtime) : ""}` : "—";
+  const openBtn = document.createElement("button");
+  openBtn.className = "btn small";
+  openBtn.textContent = "详情";
+  openBtn.onclick = () => openTokenizerDetail(t.name);
+  row.append(wrap, meta, openBtn);
+  return row;
+}
+
 // ---------------------------------------------------------------------------
-// 数据集详情（文件清单 / 目录导航 / 打开 / 删除文件）
+// 数据集详情（分桶体积分布条 / 原文抽样预览 / 文件清单 / 目录导航 / 删除）
 // ---------------------------------------------------------------------------
 
 export function openSourceDetail(name) {
   openDrawer(`数据集 · ${name}`, (body) => {
-    loadSourceDetail(body, name, "");
+    loadSourceDetail(body, name, "", null);
   });
 }
 
-async function loadSourceDetail(body, name, rel) {
+async function loadSourceDetail(body, name, rel, cachedSource) {
   body.innerHTML = '<div class="muted">加载中…</div>';
   let data;
+  let sourceInfo = cachedSource;
   try {
-    data = await getJSON(`/api/files?domain=sources&name=${encodeURIComponent(name)}`
-      + `&path=${encodeURIComponent(rel || "")}`);
+    const reqs = [
+      getJSON(`/api/files?domain=sources&name=${encodeURIComponent(name)}&path=${encodeURIComponent(rel || "")}`),
+    ];
+    if (!sourceInfo) reqs.push(getJSON("/api/sources").catch(() => []));
+    const [fileRes, sourcesRes] = await Promise.all(reqs);
+    data = fileRes;
+    if (!sourceInfo && Array.isArray(sourcesRes)) {
+      sourceInfo = sourcesRes.find((s) => s.name === name) || null;
+    }
   } catch (e) {
     body.innerHTML = "";
     const err = document.createElement("div");
@@ -828,14 +1302,56 @@ async function loadSourceDetail(body, name, rel) {
   grid.className = "f-grid";
   body.appendChild(grid);
 
-  // 路径与导航
+  // 概览标签 + 分桶分布条（根目录展示完整分桶体积分布）
+  const buckets = (sourceInfo && Array.isArray(sourceInfo.buckets)) ? sourceInfo.buckets : [];
+  if (sourceInfo && !rel) {
+    const fmts = sourceInfo.formats && typeof sourceInfo.formats === "object" ? sourceInfo.formats : {};
+    const fmtEntries = Object.entries(fmts).filter(([, c]) => Number(c) > 0);
+    if (fmtEntries.length || buckets.length) {
+      const chipRow = document.createElement("div");
+      chipRow.className = "chip-row";
+      for (const [ext, cnt] of fmtEntries) {
+        const c = document.createElement("span");
+        const cls = ext === "parquet" ? "chip-cyan"
+          : ext === "jsonl.gz" ? "chip-purple"
+          : ext === "jsonl" ? "chip-ok" : "";
+        c.className = `chip ${cls}`.trim();
+        c.textContent = `.${ext} ${Number(cnt).toLocaleString()}`;
+        chipRow.appendChild(c);
+      }
+      if (buckets.length) {
+        const c = document.createElement("span");
+        c.className = "chip chip-bucket";
+        c.textContent = `${buckets.length} 个子桶 · ${fmtBytes(sourceInfo.total_bytes)}`;
+        chipRow.appendChild(c);
+      }
+      grid.appendChild(chipRow);
+    }
+  }
+
+  let previewTrigger = null;
+
+  if (buckets.length && !rel) {
+    grid.appendChild(buildBucketDistribution(buckets, {
+      onPreviewBucket: (bName) => { if (previewTrigger) previewTrigger(bName); },
+      onOpenBucketDir: (bName) => loadSourceDetail(body, name, bName, sourceInfo),
+    }));
+  }
+
+  // 原文抽样预览区
+  const currentBucket = rel ? rel.split("/")[0] : "";
+  const previewUI = buildSourcePreviewPanel(name, buckets, currentBucket);
+  previewTrigger = previewUI.trigger;
+  grid.appendChild(previewUI.el);
+
+  // 路径与目录导航
   const nav = document.createElement("div");
   nav.className = "row";
   const up = document.createElement("button");
   up.className = "btn small";
   up.textContent = "← 上级";
   up.disabled = !rel;
-  up.onclick = () => loadSourceDetail(body, name, relParent(rel));
+  up.onclick = () => loadSourceDetail(body, name, relParent(rel), sourceInfo);
   const pathEl = document.createElement("span");
   pathEl.className = "muted mono";
   pathEl.style.wordBreak = "break-all";
@@ -862,8 +1378,9 @@ async function loadSourceDetail(body, name, rel) {
     link.textContent = e.is_dir ? `${e.name}/` : e.name;
     if (e.is_dir) {
       link.style.cursor = "pointer";
+      link.style.color = "var(--accent)";
       link.onclick = () => loadSourceDetail(body, name,
-        rel ? `${rel}/${e.name}` : e.name);
+        rel ? `${rel}/${e.name}` : e.name, sourceInfo);
     }
     tdName.appendChild(link);
     tr.appendChild(tdName);
@@ -885,7 +1402,7 @@ async function loadSourceDetail(body, name, rel) {
           await postJSON("/api/files/delete",
             { domain: "sources", name, path: fileRel });
           toast(`已删除：${e.name}`);
-          loadSourceDetail(body, name, rel);
+          loadSourceDetail(body, name, rel, sourceInfo);
         } catch (err2) {
           toast(`删除失败：${err2.message}`, "error");
         }
@@ -919,6 +1436,204 @@ async function loadSourceDetail(body, name, rel) {
   };
   actions.appendChild(openBtn);
   grid.appendChild(actions);
+}
+
+function buildBucketDistribution(buckets, handlers) {
+  const wrap = document.createElement("div");
+  wrap.className = "detail-box bucket-dist-box";
+
+  const totalBytes = buckets.reduce((acc, b) => acc + (Number(b.bytes) || 0), 0);
+  const head = document.createElement("div");
+  head.className = "bucket-dist-head";
+  const title = document.createElement("span");
+  title.textContent = `语料分桶体积分布（共 ${buckets.length} 个子桶）`;
+  const sumSpan = document.createElement("span");
+  sumSpan.className = "mono muted";
+  sumSpan.textContent = fmtBytes(totalBytes);
+  head.append(title, sumSpan);
+  wrap.appendChild(head);
+
+  const bar = document.createElement("div");
+  bar.className = "bucket-bar";
+  const topSegs = buckets.slice(0, BUCKET_COLORS.length);
+  const restBytes = buckets.slice(BUCKET_COLORS.length)
+    .reduce((acc, b) => acc + (Number(b.bytes) || 0), 0);
+
+  topSegs.forEach((b, idx) => {
+    const pct = totalBytes > 0 ? (b.bytes / totalBytes) * 100 : 0;
+    if (pct <= 0) return;
+    const seg = document.createElement("span");
+    seg.className = "bucket-seg";
+    seg.style.width = `${Math.max(pct, 0.8)}%`;
+    seg.style.background = BUCKET_COLORS[idx % BUCKET_COLORS.length];
+    seg.title = `${b.name} · ${fmtBytes(b.bytes)} (${pct.toFixed(1)}%) · ${b.n_files} 文件（点击抽样）`;
+    seg.onclick = () => handlers.onPreviewBucket(b.name);
+    bar.appendChild(seg);
+  });
+  if (restBytes > 0 && totalBytes > 0) {
+    const pct = (restBytes / totalBytes) * 100;
+    const seg = document.createElement("span");
+    seg.className = "bucket-seg";
+    seg.style.width = `${Math.max(pct, 0.8)}%`;
+    seg.style.background = "#4b5563";
+    seg.title = `其余 ${buckets.length - topSegs.length} 个子桶 · ${fmtBytes(restBytes)} (${pct.toFixed(1)}%)`;
+    bar.appendChild(seg);
+  }
+  wrap.appendChild(bar);
+
+  const list = document.createElement("div");
+  list.className = "bucket-list";
+  let expanded = false;
+  const renderRows = () => {
+    list.innerHTML = "";
+    const slice = expanded ? buckets : buckets.slice(0, 8);
+    slice.forEach((b, idx) => {
+      const pct = totalBytes > 0 ? (b.bytes / totalBytes) * 100 : 0;
+      const row = document.createElement("div");
+      row.className = "bucket-row";
+      const dot = document.createElement("span");
+      dot.className = "bucket-dot";
+      dot.style.background = idx < BUCKET_COLORS.length ? BUCKET_COLORS[idx] : "#6b7280";
+      const nm = document.createElement("span");
+      nm.className = "bucket-name mono";
+      nm.textContent = b.name;
+      nm.title = `点击进入 ${b.name}/ 目录`;
+      nm.onclick = () => handlers.onOpenBucketDir(b.name);
+      const stat = document.createElement("span");
+      stat.className = "bucket-stat mono muted";
+      stat.textContent = `${b.n_files} 文件 · ${fmtBytes(b.bytes)} (${pct.toFixed(1)}%)`;
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "btn small";
+      prevBtn.textContent = "抽样";
+      prevBtn.onclick = () => handlers.onPreviewBucket(b.name);
+      row.append(dot, nm, stat, prevBtn);
+      list.appendChild(row);
+    });
+    if (buckets.length > 8) {
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "btn small bucket-more";
+      toggle.textContent = expanded ? "收起子桶列表" : `展开全部 ${buckets.length} 个子桶`;
+      toggle.onclick = () => { expanded = !expanded; renderRows(); };
+      list.appendChild(toggle);
+    }
+  };
+  renderRows();
+  wrap.appendChild(list);
+  return wrap;
+}
+
+function buildSourcePreviewPanel(sourceName, buckets, initialBucket) {
+  const wrap = document.createElement("div");
+  wrap.className = "detail-box preview-panel";
+
+  const bar = document.createElement("div");
+  bar.className = "row";
+  bar.style.marginTop = "0";
+  const label = document.createElement("span");
+  label.style.fontWeight = "600";
+  label.textContent = "原文抽样预览";
+  bar.appendChild(label);
+
+  const sel = document.createElement("select");
+  sel.id = "src-preview-bucket";
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "全部子桶";
+  sel.appendChild(allOpt);
+  for (const b of buckets) {
+    const o = document.createElement("option");
+    o.value = b.name;
+    o.textContent = b.name;
+    sel.appendChild(o);
+  }
+  if (initialBucket && buckets.some((b) => b.name === initialBucket)) {
+    sel.value = initialBucket;
+  }
+  if (buckets.length) bar.appendChild(sel);
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.id = "src-preview-btn";
+  btn.className = "btn small primary";
+  btn.textContent = "原文抽样预览";
+  bar.appendChild(btn);
+  wrap.appendChild(bar);
+
+  const out = document.createElement("div");
+  out.id = "src-preview-list";
+  out.className = "preview-list";
+  out.innerHTML = '<div class="muted" style="font-size:12px">点击「原文抽样预览」即时抽查真实语料正文与文风。</div>';
+  wrap.appendChild(out);
+
+  const runPreview = async (overrideBucket) => {
+    if (overrideBucket !== undefined) {
+      if (overrideBucket && ![...sel.options].some((o) => o.value === overrideBucket)) {
+        const o = document.createElement("option");
+        o.value = overrideBucket;
+        o.textContent = overrideBucket;
+        sel.appendChild(o);
+      }
+      sel.value = overrideBucket || "";
+    }
+    const chosen = sel.value;
+    btn.disabled = true;
+    btn.textContent = "抽样中…";
+    out.innerHTML = '<div class="muted" style="font-size:12px">正在读取语料原文…</div>';
+    try {
+      let url = `/api/sources/${encodeURIComponent(sourceName)}/preview?limit=3`;
+      if (chosen) url += `&bucket=${encodeURIComponent(chosen)}`;
+      const res = await getJSON(url);
+      const samples = Array.isArray(res.samples) ? res.samples : [];
+      out.innerHTML = "";
+      if (!samples.length) {
+        out.innerHTML = '<div class="muted" style="font-size:12px">（未抽到可读文本样本）</div>';
+      } else {
+        for (const sm of samples) {
+          const card = document.createElement("div");
+          card.className = "preview-card";
+          const head = document.createElement("div");
+          head.className = "preview-card-head";
+          if (sm.bucket) {
+            const bChip = document.createElement("span");
+            bChip.className = "chip chip-bucket mono";
+            bChip.textContent = sm.bucket;
+            head.appendChild(bChip);
+          }
+          const fn = document.createElement("span");
+          fn.className = "mono muted preview-file";
+          fn.textContent = sm.file || "";
+          head.appendChild(fn);
+          const bodyEl = document.createElement("div");
+          bodyEl.className = "preview-text";
+          bodyEl.textContent = sm.text || "";
+          card.append(head, bodyEl);
+          out.appendChild(card);
+        }
+      }
+      btn.textContent = "重新抽样";
+    } catch (e) {
+      out.innerHTML = "";
+      const err = document.createElement("div");
+      err.className = "lab-err";
+      err.textContent = `抽样失败：${e.message}`;
+      out.appendChild(err);
+      btn.textContent = "原文抽样预览";
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  btn.addEventListener("click", () => { void runPreview(); });
+  sel.addEventListener("change", () => { void runPreview(); });
+  return {
+    el: wrap,
+    trigger: (bName) => {
+      wrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      void runPreview(bName);
+    },
+  };
 }
 
 function relParent(rel) {

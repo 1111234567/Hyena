@@ -3,7 +3,7 @@ import { $, initDrawer } from "./ui.js";
 import { initStream } from "./stream.js";
 import * as space from "./space.js";
 import { initActivityBar, renderActivity } from "./activity-bar.js";
-import { initDataPanel, renderDataView, renderVocabView } from "./data-panel.js";
+import { initDataPanel, renderDataView, renderVocabView, onVocabViewShown } from "./data-panel.js";
 import { initRunsPanel, renderRunsPanel } from "./runs-panel.js";
 import { initRunDetail, openRunDetail, applyDetailFrame,
          rerenderDetail, clearDetail } from "./run-detail.js";
@@ -43,6 +43,7 @@ function showView(view) {
   for (const b of document.querySelectorAll("#side-nav .nav-item[data-view]")) {
     b.classList.toggle("active", b.dataset.view === view);
   }
+  if (view === "view-vocab") onVocabViewShown();
 }
 
 function showList() {
@@ -160,17 +161,19 @@ function renderConn(status) {
 
 function renderNavSubs() {
   const jobs = (space.getDomain("activity") || { jobs: [] }).jobs || [];
-  const tokRunning = jobs.some((j) => j.type === "tok_train");
   const ov = space.getDomain("overview") || {};
   const sources = ov.sources || [];
   const derived = ov.derived || [];
   const tokenizers = ov.tokenizers || [];
+  const tokRunning = jobs.some((j) => j.type === "tok_train")
+    || tokenizers.some((t) => t.status === "running");
+  const readyTokCount = tokenizers.filter((t) => t.status !== "running").length;
   const runs = space.getDomain("runs") || [];
   $("nav-data-sub").textContent =
     `${sources.length} 个数据集 · ${derived.length} 个编码产物`;
   $("nav-vocab-sub").textContent = tokRunning
-    ? `${tokenizers.length} 个词表 · 训练中`
-    : `${tokenizers.length} 个词表`;
+    ? `${readyTokCount} 个词表 · 训练中`
+    : `${readyTokCount} 个词表`;
   const running = runs.filter((r) => r.status === "running").length;
   $("nav-train-sub").textContent =
     `${running} 个进行中 · ${runs.length} 条记录`;
@@ -198,9 +201,16 @@ function notifySnapshot() {
                   ov.derived || []);
 }
 
+function renderVocab() {
+  const ov = space.getDomain("overview") || {};
+  const jobs = (space.getDomain("activity") || { jobs: [] }).jobs || [];
+  renderVocabView(ov.tokenizers || [], jobs);
+}
+
 const RENDERERS = {
   activity: () => {
     renderActivityBar();
+    renderVocab();
     renderNavSubs();
     notifySnapshot();
   },
@@ -216,7 +226,7 @@ const RENDERERS = {
   overview: () => {
     const ov = space.getDomain("overview") || {};
     renderDataView(ov.derived || [], ov.sources || []);
-    renderVocabView(ov.tokenizers || []);
+    renderVocab();
     renderDisk(ov.disk);
     renderNavSubs();
     notifySnapshot();
@@ -274,6 +284,10 @@ for (const [name, fn] of Object.entries(RENDERERS)) {
 initActivityBar({
   onOpenRun: (name) => { location.hash = `#/run/${encodeURIComponent(name)}`; },
   onOpenDerived: (name) => openDerivedDetail(name),
+  onOpenVocab: () => {
+    if (location.hash === "#/vocab") showView("view-vocab");
+    else location.hash = "#/vocab";
+  },
 });
 
 initRunsPanel({

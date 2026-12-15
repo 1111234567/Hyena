@@ -18,6 +18,8 @@ __pycache__/
 data/
 runs/
 console/
+assets/tokenizer/*/job.json
+assets/tokenizer/*/progress.json
 checkpoints/
 wandb/
 logs/

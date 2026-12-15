@@ -271,6 +271,43 @@ def test_start_tok_train_validation(tmp_path):
     with pytest.raises(ValueError):
         start_tok_train(corpus=corpus, out_dir=existing,
                         spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=corpus, out_dir=tmp_path / "o5",
+                        vocab_size=65537, spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=[], out_dir=tmp_path / "o6",
+                        spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=corpus, out_dir=tmp_path / "o7",
+                        vocab_size=65536, superbpe_transition=256,
+                        spawn=FakeSpawn(), project_root=tmp_path)
+    with pytest.raises(ValueError):
+        start_tok_train(corpus=corpus, out_dir=tmp_path / "o8",
+                        vocab_size=65536, superbpe_transition=65280, num_special=256,
+                        spawn=FakeSpawn(), project_root=tmp_path)
+
+
+def test_start_tok_train_multi_corpus_and_superbpe(tmp_path):
+    c1 = tmp_path / "c1"
+    c2 = tmp_path / "c2"
+    c1.mkdir()
+    c2.mkdir()
+    (c1 / "a.jsonl").write_text("{}\n", encoding="utf-8")
+    (c2 / "b.jsonl").write_text("{}\n", encoding="utf-8")
+
+    spawn = FakeSpawn()
+    out = start_tok_train(corpus=[c1, c2], out_dir=tmp_path / "superbpe-64k",
+                          vocab_size=65536, max_chars=80_000_000,
+                          superbpe_transition=57344, num_special=256,
+                          spawn=spawn, project_root=tmp_path)
+    assert out.is_dir()
+    cmd = spawn.calls[0]["cmd"]
+    corpus_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--corpus"]
+    assert corpus_args == [str(c1), str(c2)]
+    assert "--vocab-size" in cmd and "65536" in cmd
+    assert "--max-chars" in cmd and "80000000" in cmd
+    assert "--superbpe-transition" in cmd and "57344" in cmd
+    assert "--num-special" in cmd and "256" in cmd
 
 
 def test_start_encode_full_params(tmp_path):

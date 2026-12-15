@@ -572,26 +572,62 @@ def start_encode(*, source: str | Path, out_dir: str | Path, tokenizer_dir: str 
     return out_dir
 
 
-def start_tok_train(*, corpus: str | Path, out_dir: str | Path,
+def start_tok_train(*, corpus: str | Path | list[str | Path] | tuple[str | Path, ...],
+                    out_dir: str | Path,
                     vocab_size: int = 32768, max_chars: int | None = None,
+                    superbpe_transition: int = 0, num_special: int = 1,
                     python: str | None = None, project_root: str | Path | None = None,
                     spawn=None) -> Path:
     """启动词表训练作业（游离进程）；返回词表输出目录。
 
-    - corpus：语料（jsonl 目录 / 单个 jsonl 或文本文件）；
+    - corpus：单路径（目录 / 文件）或多路径列表（生成多个 --corpus 参数）；
     - out_dir：词表输出目录（不存在则创建；已存在则报错——词表训练不支持续算）；
-    - vocab_size：词表大小；max_chars：最多使用的字符数（None = tok_train 默认）；
+    - vocab_size：词表大小（上限 65536）；max_chars：最多使用的字符数；
+    - superbpe_transition：SuperBPE 阶段切换 id（>0 时透传 --superbpe-transition）；
+    - num_special：特殊控制词槽数（>1 时透传 --num-special）；
     - launch.log 由控制台重定向；job.json 由词表训练进程自写。
     """
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
-    corpus = Path(corpus)
-    if not corpus.exists():
-        raise ValueError(f"语料不存在：{corpus}")
-    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 1:
-        raise ValueError("vocab_size 必须是 >= 1 的整数")
+    if isinstance(corpus, (str, Path)):
+        if isinstance(corpus, str) and not corpus.strip():
+            raise ValueError("语料路径不能为空")
+        corpora = [Path(corpus)]
+    elif isinstance(corpus, (list, tuple)):
+        if not corpus:
+            raise ValueError("语料路径列表不能为空")
+        corpora = []
+        for item in corpus:
+            if not isinstance(item, (str, Path)) or (isinstance(item, str) and not item.strip()):
+                raise ValueError(f"非法语料路径：{item!r}")
+            corpora.append(Path(item))
+    else:
+        raise ValueError("corpus 必须是路径字符串或路径列表")
+    for p in corpora:
+        if not p.exists():
+            raise ValueError(f"语料不存在：{p}")
+    if (isinstance(vocab_size, bool) or not isinstance(vocab_size, int)
+            or vocab_size < 1 or vocab_size > 65536):
+        raise ValueError("vocab_size 必须是 [1, 65536] 的整数")
     if max_chars is not None:
         if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
             raise ValueError("max_chars 必须是 >= 1 的整数（或省略）")
+    if num_special is None:
+        num_special = 1
+    if isinstance(num_special, bool) or not isinstance(num_special, int) or num_special < 1:
+        raise ValueError("num_special 必须是 >= 1 的整数")
+    if num_special > 1 and 256 + num_special >= vocab_size:
+        raise ValueError("num_special 过大（256 + num_special 必须小于 vocab_size）")
+    if superbpe_transition is None:
+        superbpe_transition = 0
+    if (isinstance(superbpe_transition, bool)
+            or not isinstance(superbpe_transition, int)
+            or superbpe_transition < 0):
+        raise ValueError("superbpe_transition 必须是 >= 0 的整数")
+    if superbpe_transition > 0 and (
+            superbpe_transition <= 256 or superbpe_transition >= vocab_size - num_special):
+        raise ValueError(
+            "superbpe_transition 必须满足 256 < superbpe_transition < vocab_size - num_special"
+        )
 
     out_dir = Path(out_dir)
     if out_dir.exists():
@@ -601,12 +637,19 @@ def start_tok_train(*, corpus: str | Path, out_dir: str | Path,
     cmd = [
         python or default_python(root),
         "-m", "src.tok_train",
-        "--corpus", str(corpus),
+    ]
+    for p in corpora:
+        cmd += ["--corpus", str(p)]
+    cmd += [
         "--vocab-size", str(vocab_size),
         "--out", str(out_dir),
     ]
     if max_chars is not None:
         cmd += ["--max-chars", str(max_chars)]
+    if superbpe_transition > 0:
+        cmd += ["--superbpe-transition", str(superbpe_transition)]
+    if num_special > 1:
+        cmd += ["--num-special", str(num_special)]
 
     (spawn or spawn_detached)(cmd, cwd=str(root), log_path=out_dir / "launch.log")
     return out_dir

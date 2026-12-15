@@ -21,10 +21,11 @@
     GET /api/gpu                       → GPU 状态（nvidia-smi）
     GET /api/overview                  → 总览聚合（作业 + 资产 + 磁盘 + 阶段 + runs）
     GET /api/disk                      → 磁盘余量（项目盘 + 数据源盘）
-    GET /api/sources                   → 数据源列表（含分片数/大小）
+    GET /api/sources                   → 数据源列表（含分片数/大小/格式/分桶）
+    GET /api/sources/<name>/preview    → 数据源原文抽样预览（?limit=3&bucket=）
     GET /api/derived                   → 编码产物列表（含统计与状态）
     GET /api/derived/<name>            → 产物详情（分片清单 + 潜在引用）
-    GET /api/tokenizers                → 词表列表（含指纹）
+    GET /api/tokenizers                → 词表列表（含指纹 / SuperBPE 属性 / 实时训练进度）
     GET /api/jobs                      → 作业聚合列表（含 alive 标记）
     GET /api/compare?runs=a,b,c        → 对比数据（序列 + 指标摘要 + 配置差异）
     GET /api/monitor                   → 资源监视（CPU/内存/每任务 IO 速率/磁盘域）
@@ -51,7 +52,9 @@
     DELETE /api/sources/<name>         → 移除登记（不碰文件）
     POST /api/activity/stop            → 按活性条目停止作业（{type, name}）
     POST /api/encode                   → 发起编码作业（{source, tokenizer, limit?, workers?, out?, pin?, segment_chars?, overwrite?}）
-    POST /api/tok_train                → 发起 BPE 词表训练（{corpus, out?, vocab_size?, max_chars?}）
+    POST /api/tok_train                → 发起 BPE/SuperBPE 词表训练（同 /api/jobs/tok_train）
+    POST /api/jobs/tok_train           → 发起 BPE/SuperBPE 词表训练（{name, corpus, vocab_size?, max_chars?, superbpe_transition?, num_special?}）
+    POST /api/tokenizers/<name>/inspect → 词表实时试切实验室（{text, dropout?}）
     POST /api/derived/<name>/stop      → 停止编码作业（强杀，pid 校验）
     POST /api/derived/<name>/verify    → 编码产物校验（结构 + token 统计 + 抽样 decode）
     POST /api/files/open               → 资源管理器打开（{domain, name, path?}）
@@ -104,6 +107,7 @@ CONTENT_TYPES = {
 LIVE_WINDOW_S = 30.0          # 无终态事件时，心跳新鲜度窗口（秒）
 LOG_TAIL_LINES = 400          # 日志接口返回的最大行数
 MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_INSPECT_CHARS = 8192      # 词表试切文本长度上限（防 DoS）
 
 
 # ---------------------------------------------------------------------------
@@ -641,7 +645,10 @@ def overview_payload(*, runs_dir: Path, data_dir: Path, tokenizer_dir: Path,
         data_dir / "derived", jobs_list=jobs_list,
         active_encode={j["name"]: j for j in snap["jobs"]
                        if j["type"] == "encode" and j.get("name")})
-    tokenizers = console_data.scan_tokenizers(tokenizer_dir)
+    active_tok = {j["name"]: j for j in snap["jobs"]
+                  if j["type"] == "tok_train" and j.get("name")}
+    tokenizers = console_data.scan_tokenizers(tokenizer_dir,
+                                              active_tok_train=active_tok)
     runs = list_runs(runs_dir, active_by_run=snap.get("by_run") or {})
     disk_paths = [PROJECT_ROOT] + [s["path"] for s in sources]
     stages = console_data.stages_overview(
@@ -857,12 +864,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._get_disk()
             if parts == ["api", "sources"]:
                 return self._get_sources()
+            if len(parts) == 4 and parts[1] == "sources" and parts[3] == "preview":
+                return self._get_source_preview(parts[2], query or {})
             if parts == ["api", "derived"]:
                 return self._get_derived()
             if len(parts) == 3 and parts[1] == "derived":
                 return self._get_derived_detail(parts[2])
             if parts == ["api", "tokenizers"]:
-                return self._send_json(console_data.scan_tokenizers(self.tokenizer_dir))
+                return self._get_tokenizers()
             if parts == ["api", "jobs"]:
                 return self._get_jobs()
         elif method == "POST":
@@ -890,8 +899,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._post_activity_stop(body)
             if parts == ["api", "encode"]:
                 return self._post_encode(body)
-            if parts == ["api", "tok_train"]:
+            if parts == ["api", "tok_train"] or parts == ["api", "jobs", "tok_train"]:
                 return self._post_tok_train(body)
+            if len(parts) == 4 and parts[1] == "tokenizers" and parts[3] == "inspect":
+                return self._post_tokenizer_inspect(parts[2], body)
             if parts == ["api", "files", "open"]:
                 return self._post_files_open(body)
             if parts == ["api", "files", "delete"]:
@@ -1401,6 +1412,66 @@ class DashboardHandler(BaseHTTPRequestHandler):
                    for s in console_data.load_sources(self.console_dir)]
         self._send_json(sources)
 
+    def _get_source_preview(self, name: str, query: dict) -> None:
+        """数据源原文抽样预览：?limit=3&bucket=<可选>。"""
+        src = next((s for s in console_data.load_sources(self.console_dir)
+                    if s["name"] == name), None)
+        if src is None:
+            return self._send_json({"error": f"数据源未登记：{name!r}"}, 404)
+        raw_limit = (query.get("limit") or [None])[0]
+        if raw_limit in (None, ""):
+            limit = console_data.PREVIEW_DEFAULT_LIMIT
+        else:
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                return self._send_json({"error": "limit 必须是整数"}, 400)
+            if limit < 1:
+                return self._send_json({"error": "limit 必须是 >= 1 的整数"}, 400)
+            limit = min(limit, console_data.PREVIEW_MAX_LIMIT)
+        bucket = ((query.get("bucket") or [""])[0] or "").strip() or None
+        try:
+            res = console_data.preview_source(src, limit=limit, bucket=bucket)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        except FileNotFoundError as exc:
+            return self._send_json({"error": str(exc)}, 404)
+        return self._send_json(res)
+
+    def _get_tokenizers(self) -> None:
+        snap = self._snapshot()
+        active_tok = {j["name"]: j for j in snap["jobs"]
+                      if j["type"] == "tok_train" and j.get("name")}
+        self._send_json(console_data.scan_tokenizers(
+            self.tokenizer_dir, active_tok_train=active_tok))
+
+    def _post_tokenizer_inspect(self, name: str, body: dict | None) -> None:
+        """词表实时试切实验室：{text, dropout?}。"""
+        tok_dir = console_data.resolve_child(self.tokenizer_dir, name)
+        if tok_dir is None or not (tok_dir / "tokenizer.json").is_file():
+            return self._send_json({"error": f"词表不存在或尚未就绪：{name!r}"}, 404)
+        if body is None:
+            return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
+        text = body.get("text")
+        if not isinstance(text, str):
+            return self._send_json({"error": "text 必须是字符串"}, 400)
+        if len(text) > MAX_INSPECT_CHARS:
+            return self._send_json(
+                {"error": f"text 长度超过上限（最多 {MAX_INSPECT_CHARS} 字符）"}, 400)
+        raw_dropout = body.get("dropout", 0.0)
+        if raw_dropout is None:
+            raw_dropout = 0.0
+        if (isinstance(raw_dropout, bool)
+                or not isinstance(raw_dropout, (int, float))
+                or not (0.0 <= float(raw_dropout) <= 0.5)):
+            return self._send_json({"error": "dropout 必须在 [0.0, 0.5] 范围内"}, 400)
+        try:
+            res = console_data.inspect_tokenizer(
+                tok_dir, name, text, dropout=float(raw_dropout))
+        except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError) as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        return self._send_json(res)
+
     def _post_sources(self, body: dict | None) -> None:
         if body is None:
             return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
@@ -1433,29 +1504,49 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(detail)
 
     def _post_tok_train(self, body: dict | None) -> None:
-        """启动词表训练：{name, corpus, vocab_size?, max_chars?}。
+        """启动词表训练：{name, corpus, vocab_size?, max_chars?,
+        superbpe_transition?, num_special?}。
 
-        name 为词表目录名（assets/tokenizer/<name>）；corpus 为语料路径
-        （相对项目根或绝对路径）。词表训练为单次长跑（不支持续算）。
+        name 为词表目录名（assets/tokenizer/<name>）；corpus 为单路径字符串或
+        多路径数组（相对项目根或绝对路径）。词表训练为单次长跑（不支持续算）。
         """
         if body is None:
             return self._send_json({"error": "请求体必须是 JSON 对象"}, 400)
         name = str(body.get("name") or "").strip()
         if not name:
             return self._send_json({"error": "name 必填"}, 400)
-        corpus = str(body.get("corpus") or "").strip()
-        if not corpus:
-            return self._send_json({"error": "corpus 必填"}, 400)
-        corpus_path = Path(corpus)
-        if not corpus_path.is_absolute():
-            corpus_path = PROJECT_ROOT / corpus_path
+        raw_corpus = body.get("corpus")
+        if isinstance(raw_corpus, str):
+            c = raw_corpus.strip()
+            if not c:
+                return self._send_json({"error": "corpus 必填"}, 400)
+            p = Path(c)
+            corpus_arg: Path | list[Path] = p if p.is_absolute() else PROJECT_ROOT / p
+        elif isinstance(raw_corpus, list):
+            if not raw_corpus:
+                return self._send_json({"error": "corpus 列表不能为空"}, 400)
+            paths: list[Path] = []
+            for item in raw_corpus:
+                if not isinstance(item, str) or not item.strip():
+                    return self._send_json(
+                        {"error": "corpus 列表元素必须是非空路径字符串"}, 400)
+                p = Path(item.strip())
+                paths.append(p if p.is_absolute() else PROJECT_ROOT / p)
+            corpus_arg = paths
+        else:
+            return self._send_json({"error": "corpus 必填（路径字符串或路径数组）"}, 400)
         out_dir = console_data.resolve_new_child(self.tokenizer_dir, name)
         if out_dir is None:
             return self._send_json({"error": f"词表目录名非法：{name!r}"}, 400)
         try:
-            out = jobs.start_tok_train(corpus=corpus_path, out_dir=out_dir,
-                                       vocab_size=body.get("vocab_size", 32768),
-                                       max_chars=body.get("max_chars"))
+            out = jobs.start_tok_train(
+                corpus=corpus_arg,
+                out_dir=out_dir,
+                vocab_size=body.get("vocab_size", 32768),
+                max_chars=body.get("max_chars"),
+                superbpe_transition=body.get("superbpe_transition", 0),
+                num_special=body.get("num_special", 1),
+            )
         except ValueError as exc:
             return self._send_json({"error": str(exc)}, 400)
         return self._send_json({"name": out.name, "dir": str(out)}, 201)
@@ -1906,7 +1997,7 @@ def serve(runs_dir: Path, configs_dir: Path, port: int = 8901) -> None:
     def assemble_overview() -> dict:
         return {"overview": overview_payload(
             runs_dir=p_runs, data_dir=p_data, tokenizer_dir=p_tok,
-            console_dir=p_console)}
+            console_dir=p_console, snapshot=_snapshot_memo())}
 
     hub = StreamHub(assemblers=[
         (1.0, assemble_operational),

@@ -86,6 +86,62 @@
         <div class="view-foot">
           <button id="btn-tok-train" class="btn primary">＋ 训练新词表</button>
         </div>
+
+        <h2 class="section-head">分词实验室（实时试切）</h2>
+        <section id="vocab-lab" class="panel vocab-lab">
+          <div class="lab-toolbar">
+            <label class="lab-field">
+              <span>主词表</span>
+              <select id="lab-tok-a"></select>
+            </label>
+            <label class="lab-compare-toggle" title="同时使用两个词表切分当前文本并对比节省的 token 数">
+              <input id="lab-compare-on" type="checkbox">
+              <span>双词表对比</span>
+            </label>
+            <label class="lab-field" id="lab-tok-b-wrap" hidden>
+              <span>对比词表</span>
+              <select id="lab-tok-b"></select>
+            </label>
+            <div class="tabs lab-dropout" id="lab-dropout-group" role="group" aria-label="BPE-Dropout">
+              <button type="button" class="tab active" data-dropout="0">0% 确定性</button>
+              <button type="button" class="tab" data-dropout="0.05">5% 随机切分</button>
+            </div>
+            <span class="a-grow"></span>
+            <button id="lab-run-btn" type="button" class="btn small primary">立即试切</button>
+          </div>
+
+          <div class="lab-presets">
+            <span class="muted lab-preset-label">测试样例</span>
+            <button type="button" class="btn small lab-preset" data-preset="zh">中文长文</button>
+            <button type="button" class="btn small lab-preset" data-preset="code">英文+代码</button>
+            <button type="button" class="btn small lab-preset" data-preset="math">算术数字</button>
+            <button type="button" class="btn small lab-preset" data-preset="mix">中英混排</button>
+          </div>
+
+          <textarea id="lab-input" class="lab-textarea" rows="4" spellcheck="false"
+            placeholder="输入任意文本或点击上方测试样例，实时查看 BPE / SuperBPE 分词胶囊、跨词合并与字节压缩率…"></textarea>
+
+          <div id="lab-compare-banner" class="lab-compare-banner" hidden></div>
+
+          <div id="lab-results" class="lab-results">
+            <div class="lab-pane" id="lab-pane-a">
+              <div class="lab-pane-head" id="lab-head-a" hidden></div>
+              <div class="lab-kpis" id="lab-kpis-a"></div>
+              <div class="lab-legend" id="lab-legend-a"></div>
+              <div class="lab-tokens" id="lab-tokens-a">
+                <div class="muted">选择就绪词表并输入文本，或点击上方样例开始实时试切。</div>
+              </div>
+              <div class="lab-hover mono" id="lab-hover-a">悬停任意 Token 胶囊查看 ID、类别、UTF-8 字节数与 hex</div>
+            </div>
+            <div class="lab-pane" id="lab-pane-b" hidden>
+              <div class="lab-pane-head" id="lab-head-b"></div>
+              <div class="lab-kpis" id="lab-kpis-b"></div>
+              <div class="lab-legend" id="lab-legend-b"></div>
+              <div class="lab-tokens" id="lab-tokens-b"></div>
+              <div class="lab-hover mono" id="lab-hover-b">悬停任意 Token 胶囊查看 ID、类别、UTF-8 字节数与 hex</div>
+            </div>
+          </div>
+        </section>
       </section>
 
       <!-- ③ 预训练 -->

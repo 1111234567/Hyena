@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import os
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -125,30 +129,280 @@ def remove_source(console_dir: Path, name: str) -> bool:
     return True
 
 
-def describe_source(src: dict) -> dict:
-    """数据源现状：存在性 / 分片数 / 总大小 / 最新修改（支持 .jsonl / .jsonl.gz / .parquet）。"""
-    from .corpus_io import iter_corpus_files
+_SOURCE_CACHE: dict[str, dict] = {}
+_SOURCE_CACHE_LOCK = threading.Lock()
+SOURCE_CACHE_TTL_S = 30.0
+MAX_SOURCE_BUCKETS = 30
+PREVIEW_DEFAULT_LIMIT = 3
+PREVIEW_MAX_LIMIT = 10
+PREVIEW_MAX_CHARS = 360
 
-    p = Path(src["path"])
-    info = {"name": src["name"], "path": str(p), "exists": p.is_dir(),
-            "n_files": 0, "total_bytes": 0, "mtime": None}
-    if not p.is_dir():
-        return info
-    total = 0
+
+def _classify_corpus_format(name: str) -> str | None:
+    """识别语料文件格式（.parquet / .jsonl.gz / .jsonl），忽略临时文件。"""
+    low = name.lower()
+    if low.endswith((".part", ".tmp")):
+        return None
+    if low.endswith(".parquet"):
+        return "parquet"
+    if low.endswith(".jsonl.gz"):
+        return "jsonl.gz"
+    if low.endswith(".jsonl"):
+        return "jsonl"
+    return None
+
+
+def _source_dir_sig(p: Path) -> tuple:
+    """轻量目录签名：根目录 + 顶层子目录的 mtime_ns（单次 scandir，毫秒级）。"""
+    root_mtime = p.stat().st_mtime_ns
+    sub_mtimes: list[tuple[str, int]] = []
+    with os.scandir(p) as it:
+        for entry in it:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    sub_mtimes.append((entry.name, entry.stat(follow_symlinks=False).st_mtime_ns))
+            except OSError:
+                continue
+    sub_mtimes.sort()
+    return (root_mtime, tuple(sub_mtimes))
+
+
+def _scan_corpus_tree(root: Path) -> tuple[int, int, float, dict[str, int]]:
+    """递归扫描目录下语料文件（os.scandir 复用 Windows WIN32_FIND_DATA，零额外 stat）。"""
+    n_files = 0
+    total_bytes = 0
     newest = 0.0
-    n = 0
-    for f in iter_corpus_files(p, recursive=True):
+    formats = {"parquet": 0, "jsonl.gz": 0, "jsonl": 0}
+    stack = [root]
+    while stack:
+        cur = stack.pop()
         try:
-            st = f.stat()
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        fmt = _classify_corpus_format(entry.name)
+                        if fmt is None:
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        n_files += 1
+                        total_bytes += st.st_size
+                        if st.st_mtime > newest:
+                            newest = st.st_mtime
+                        formats[fmt] += 1
+                    except OSError:
+                        continue
         except OSError:
             continue
-        n += 1
-        total += st.st_size
-        newest = max(newest, st.st_mtime)
-    info["n_files"] = n
-    info["total_bytes"] = total
-    info["mtime"] = newest or None
-    return info
+    return n_files, total_bytes, newest, formats
+
+
+def _scan_source_dir(p: Path) -> dict:
+    """扫描数据源目录：总文件/字节/最新修改 + 格式统计 + 顶层子桶（按字节降序前 30）。"""
+    n_files = 0
+    total_bytes = 0
+    newest = 0.0
+    formats = {"parquet": 0, "jsonl.gz": 0, "jsonl": 0}
+    buckets: list[dict] = []
+    try:
+        with os.scandir(p) as it:
+            entries = list(it)
+    except OSError:
+        entries = []
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                bn, bbytes, bnew, bfmts = _scan_corpus_tree(Path(entry.path))
+                n_files += bn
+                total_bytes += bbytes
+                if bnew > newest:
+                    newest = bnew
+                for k, v in bfmts.items():
+                    formats[k] += v
+                if bn > 0:
+                    buckets.append({"name": entry.name, "n_files": bn, "bytes": bbytes})
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            fmt = _classify_corpus_format(entry.name)
+            if fmt is None:
+                continue
+            st = entry.stat(follow_symlinks=False)
+            n_files += 1
+            total_bytes += st.st_size
+            if st.st_mtime > newest:
+                newest = st.st_mtime
+            formats[fmt] += 1
+        except OSError:
+            continue
+    buckets.sort(key=lambda b: (-b["bytes"], b["name"]))
+    return {
+        "n_files": n_files,
+        "total_bytes": total_bytes,
+        "mtime": newest or None,
+        "formats": formats,
+        "buckets": buckets[:MAX_SOURCE_BUCKETS],
+    }
+
+
+def describe_source(src: dict) -> dict:
+    """数据源现状：存在性 / 分片数 / 总大小 / 最新修改 / 格式统计 / 顶层分桶。
+
+    支持 .jsonl / .jsonl.gz / .parquet；按目录 mtime 签名 + TTL 缓存，
+    避免数千文件目录反复递归扫描卡顿 SSE 观察线程。
+    """
+    p = Path(src["path"])
+    if not p.is_dir():
+        return {
+            "name": src["name"], "path": str(p), "exists": False,
+            "n_files": 0, "total_bytes": 0, "mtime": None,
+            "formats": {"parquet": 0, "jsonl.gz": 0, "jsonl": 0},
+            "buckets": [],
+        }
+
+    key = str(p)
+    now = time.monotonic()
+    try:
+        sig = _source_dir_sig(p)
+    except OSError:
+        sig = None
+
+    with _SOURCE_CACHE_LOCK:
+        cached = _SOURCE_CACHE.get(key)
+        if (cached is not None and sig is not None
+                and cached["sig"] == sig
+                and (now - cached["t"]) < SOURCE_CACHE_TTL_S):
+            stat = cached["stat"]
+            return {
+                "name": src["name"], "path": str(p), "exists": True,
+                "n_files": stat["n_files"],
+                "total_bytes": stat["total_bytes"],
+                "mtime": stat["mtime"],
+                "formats": dict(stat["formats"]),
+                "buckets": [dict(b) for b in stat["buckets"]],
+            }
+
+    stat = _scan_source_dir(p)
+    if sig is not None:
+        with _SOURCE_CACHE_LOCK:
+            _SOURCE_CACHE[key] = {"sig": sig, "t": now, "stat": stat}
+    return {
+        "name": src["name"], "path": str(p), "exists": True,
+        "n_files": stat["n_files"],
+        "total_bytes": stat["total_bytes"],
+        "mtime": stat["mtime"],
+        "formats": dict(stat["formats"]),
+        "buckets": [dict(b) for b in stat["buckets"]],
+    }
+
+
+def _sample_from_file(path: Path, *, max_docs: int, max_chars: int) -> list[str]:
+    """安全从单个语料文件抽样至多 max_docs 条非空预览文本（每条截断 max_chars）。"""
+    from .corpus_io import iter_texts_from_file
+
+    out: list[str] = []
+    try:
+        for raw in iter_texts_from_file(path, doc_cap=max_chars + 128,
+                                        parquet_batch_size=16):
+            text = raw.strip()
+            if not text:
+                continue
+            out.append(text[:max_chars])
+            if len(out) >= max_docs:
+                break
+    except Exception:          # noqa: BLE001（非文本列 parquet / 坏文件跳过）
+        return out
+    return out
+
+
+def preview_source(src: dict, *, limit: int = PREVIEW_DEFAULT_LIMIT,
+                   bucket: str | None = None,
+                   max_chars: int = PREVIEW_MAX_CHARS) -> dict:
+    """安全抽样返回数据源真实文档预览。
+
+    返回 {"name", "buckets": [{"name", "n_files", "bytes"}], "samples": [{"bucket", "file", "text"}]}。
+    """
+    from .corpus_io import iter_corpus_files
+
+    limit = max(1, min(PREVIEW_MAX_LIMIT, int(limit)))
+    base = Path(src["path"])
+    if not base.is_dir():
+        raise FileNotFoundError(f"数据源目录不存在：{base}")
+
+    desc = describe_source(src)
+    buckets = desc["buckets"]
+    samples: list[dict] = []
+
+    if bucket:
+        if any(c in bucket for c in ("/", "\\")) or bucket in (".", ".."):
+            raise ValueError(f"非法分桶名：{bucket!r}")
+        bdir = resolve_child(base, bucket)
+        if bdir is None:
+            raise FileNotFoundError(f"分桶不存在：{bucket!r}")
+        files = iter_corpus_files(bdir, recursive=True)
+        for f in files[:max(15, limit * 3)]:
+            need = limit - len(samples)
+            if need <= 0:
+                break
+            rel_file = f.relative_to(bdir).as_posix()
+            for text in _sample_from_file(f, max_docs=need, max_chars=max_chars):
+                samples.append({"bucket": bucket, "file": rel_file, "text": text})
+                if len(samples) >= limit:
+                    break
+        return {"name": src["name"], "buckets": buckets, "samples": samples}
+
+    if buckets:
+        # 优先按字节降序轮询各子桶（每桶先取 1 条展示多样性；自动跳过无文本列分桶）
+        working_files: list[tuple[str, Path, Path]] = []
+        for b in buckets:
+            if len(samples) >= limit:
+                break
+            bname = b["name"]
+            bdir = base / bname
+            if not bdir.is_dir():
+                continue
+            files = iter_corpus_files(bdir, recursive=True)
+            for f in files[:3]:
+                docs = _sample_from_file(f, max_docs=1, max_chars=max_chars)
+                if docs:
+                    rel_file = f.relative_to(bdir).as_posix()
+                    samples.append({"bucket": bname, "file": rel_file, "text": docs[0]})
+                    working_files.append((bname, bdir, f))
+                    break
+        # 若可用桶数少于 limit，从已验证可读的桶补齐剩余条数
+        if len(samples) < limit and working_files:
+            seen_texts = {(s["bucket"], s["file"], s["text"]) for s in samples}
+            for bname, bdir, f in working_files:
+                if len(samples) >= limit:
+                    break
+                rel_file = f.relative_to(bdir).as_posix()
+                docs = _sample_from_file(f, max_docs=limit + 1, max_chars=max_chars)
+                for text in docs:
+                    key = (bname, rel_file, text)
+                    if key in seen_texts:
+                        continue
+                    seen_texts.add(key)
+                    samples.append({"bucket": bname, "file": rel_file, "text": text})
+                    if len(samples) >= limit:
+                        break
+        return {"name": src["name"], "buckets": buckets, "samples": samples}
+
+    # 扁平目录（无子桶）
+    files = iter_corpus_files(base, recursive=True)
+    for f in files[:max(15, limit * 3)]:
+        need = limit - len(samples)
+        if need <= 0:
+            break
+        rel_file = f.relative_to(base).as_posix()
+        for text in _sample_from_file(f, max_docs=need, max_chars=max_chars):
+            samples.append({"bucket": "", "file": rel_file, "text": text})
+            if len(samples) >= limit:
+                break
+    return {"name": src["name"], "buckets": buckets, "samples": samples}
 
 
 # ---------------------------------------------------------------------------
@@ -300,8 +554,175 @@ def _find_run_refs(derived_name: str, runs_dir: Path) -> list[str]:
 # 词表（assets/tokenizer/）
 # ---------------------------------------------------------------------------
 
-def scan_tokenizers(tok_dir: Path) -> list[dict]:
-    """扫描词表目录（每个含 tokenizer.json 的子目录一条记录）。
+_TOK_META_CACHE: dict[str, tuple[int, int, dict]] = {}
+_TOK_META_LOCK = threading.Lock()
+_TOK_OBJ_CACHE: dict[str, tuple[int, int, object, threading.Lock]] = {}
+_TOK_OBJ_LOCK = threading.Lock()
+
+
+def _is_single_digit_isolated(pattern: object) -> bool:
+    """判断预分词正则是否实行单数字隔离（含 |\\d 且不含 \\d{1,2} 等多位数字匹配）。"""
+    if not isinstance(pattern, str):
+        return False
+    return ("|\\d" in pattern
+            and "\\d{1,2}" not in pattern
+            and "\\d{" not in pattern
+            and "\\d+" not in pattern)
+
+
+def _extract_special_info(payload: dict) -> tuple[int, list[str]]:
+    raw = payload.get("special_tokens")
+    if isinstance(raw, list) and raw:
+        return len(raw), [str(s) for s in raw[:24]]
+    if isinstance(raw, dict) and raw:
+        keys = [str(k) for k in raw.keys()]
+        return len(keys), keys[:24]
+    return 1, ["<|bos|>"]
+
+
+def _parse_tokenizer_meta(p: Path, st) -> dict:
+    """解析 tokenizer.json 元数据（按 mtime_ns + size 缓存；fingerprint 口径锁定）。"""
+    key = str(p)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _TOK_META_LOCK:
+        cached = _TOK_META_CACHE.get(key)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            meta = dict(cached[2])
+            if "special_preview" in meta:
+                meta["special_preview"] = list(meta["special_preview"])
+            return meta
+
+    payload = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("tokenizer.json 顶层必须是对象")
+    merges = payload.get("merges") or []
+    vocab_size = payload.get("vocab_size")
+    blob = json.dumps(merges, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.md5(blob).hexdigest()[:8]
+
+    raw_ver = payload.get("version", 1)
+    version = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 1
+    raw_t = payload.get("superbpe_transition", 0)
+    superbpe_transition = (int(raw_t) if isinstance(raw_t, int)
+                           and not isinstance(raw_t, bool) and raw_t > 0 else 0)
+    is_superbpe = superbpe_transition > 0
+    n_merges = len(merges)
+    if is_superbpe:
+        n_stage1 = max(0, min(n_merges, superbpe_transition - 256))
+        n_stage2 = max(0, n_merges - n_stage1)
+    else:
+        n_stage1 = n_merges
+        n_stage2 = 0
+    n_special, special_preview = _extract_special_info(payload)
+
+    meta = {
+        "vocab_size": vocab_size,
+        "bos_id": payload.get("bos_id"),
+        "n_merges": n_merges,
+        "fingerprint": f"bpe-{vocab_size}-{digest}",
+        "version": version,
+        "is_superbpe": is_superbpe,
+        "superbpe_transition": superbpe_transition,
+        "n_stage1_merges": n_stage1,
+        "n_stage2_merges": n_stage2,
+        "n_special": n_special,
+        "special_preview": special_preview,
+        "single_digit_isolated": _is_single_digit_isolated(payload.get("pattern")),
+    }
+    with _TOK_META_LOCK:
+        _TOK_META_CACHE[key] = (sig[0], sig[1], meta)
+    out = dict(meta)
+    out["special_preview"] = list(meta["special_preview"])
+    return out
+
+
+def _tok_job_state(d: Path, job: dict | None,
+                   active_tok_train: dict[str, dict] | None) -> tuple[bool, bool]:
+    """返回 (alive, has_dead_pid)：判断词表目录关联的训练进程是否存活。"""
+    if active_tok_train is not None and d.name in active_tok_train:
+        return True, False
+    if isinstance(job, dict):
+        pid = job.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            started = job.get("started_at")
+            started_ok = (isinstance(started, (int, float))
+                          and not isinstance(started, bool))
+            from . import jobs
+            if jobs.is_process_alive(pid, started if started_ok else None):
+                return True, False
+            return False, True
+    return False, False
+
+
+def _running_tokenizer_entry(d: Path, job: dict | None, prog: dict | None) -> dict:
+    """为正在训练、尚未写出 tokenizer.json 的词表目录构造实时条目。"""
+    params = (job.get("params") if isinstance(job, dict)
+              and isinstance(job.get("params"), dict) else {})
+    prog_dict = prog if isinstance(prog, dict) else None
+
+    vocab_size = (prog_dict.get("vocab_size") if prog_dict else None) or params.get("vocab_size")
+    total_merges = prog_dict.get("total_merges") if prog_dict else None
+    s1 = prog_dict.get("stage1_merges") if prog_dict else None
+    s2 = prog_dict.get("stage2_merges") if prog_dict else None
+    sbpe_t = params.get("superbpe_transition")
+    if (not isinstance(sbpe_t, int) or isinstance(sbpe_t, bool) or sbpe_t <= 0):
+        if isinstance(s2, int) and s2 > 0 and isinstance(s1, int):
+            sbpe_t = 256 + s1
+        else:
+            sbpe_t = 0
+    is_superbpe = sbpe_t > 0 or (isinstance(s2, int) and s2 > 0)
+
+    n_special = params.get("num_special")
+    if not isinstance(n_special, int) or isinstance(n_special, bool) or n_special < 1:
+        if (isinstance(vocab_size, int) and isinstance(total_merges, int)
+                and vocab_size > 256 + total_merges):
+            n_special = vocab_size - 256 - total_merges
+        else:
+            n_special = 1
+
+    n_merges = total_merges if isinstance(total_merges, int) else 0
+    if isinstance(s1, int) and isinstance(s2, int):
+        n_stage1, n_stage2 = s1, s2
+    elif is_superbpe and n_merges > 0:
+        n_stage1 = max(0, min(n_merges, sbpe_t - 256))
+        n_stage2 = max(0, n_merges - n_stage1)
+    else:
+        n_stage1, n_stage2 = n_merges, 0
+
+    mtime = None
+    for cand in (d / "progress.json", d / "job.json", d):
+        try:
+            if cand.exists():
+                mtime = cand.stat().st_mtime
+                break
+        except OSError:
+            continue
+
+    return {
+        "name": d.name,
+        "path": str(d),
+        "bytes": 0,
+        "mtime": mtime,
+        "vocab_size": vocab_size,
+        "bos_id": None,
+        "n_merges": n_merges,
+        "fingerprint": None,
+        "version": 2 if (is_superbpe or n_special > 1) else 1,
+        "is_superbpe": bool(is_superbpe),
+        "superbpe_transition": sbpe_t,
+        "n_stage1_merges": n_stage1,
+        "n_stage2_merges": n_stage2,
+        "n_special": n_special,
+        "special_preview": [],
+        "single_digit_isolated": True,
+        "status": "running",
+        "progress": prog_dict,
+    }
+
+
+def scan_tokenizers(tok_dir: Path,
+                    active_tok_train: dict[str, dict] | None = None) -> list[dict]:
+    """扫描词表目录（每个含 tokenizer.json 或正在训练中的子目录一条记录）。
 
     fingerprint 算法与 src/bpe.py 的 _compute_fingerprint 保持同步（测试锁定）。
     """
@@ -313,31 +734,148 @@ def scan_tokenizers(tok_dir: Path) -> list[dict]:
         if not d.is_dir():
             continue
         p = d / "tokenizer.json"
+        job = _read_json_file(d / "job.json")
+        if not isinstance(job, dict):
+            job = None
+        prog = _read_json_file(d / "progress.json")
+        if not isinstance(prog, dict):
+            prog = None
+        alive, has_dead_pid = _tok_job_state(d, job, active_tok_train)
+
         if not p.is_file():
+            prog_active = (prog is not None
+                           and prog.get("status") not in ("done", "error", "failed"))
+            if alive or (prog_active and not has_dead_pid):
+                out.append(_running_tokenizer_entry(d, job, prog))
             continue
+
         try:
             st = p.stat()
-            payload = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError:
             out.append({"name": d.name, "path": str(d), "error": "tokenizer.json 读取失败"})
             continue
-        info = {"name": d.name, "path": str(d),
-                "bytes": st.st_size, "mtime": st.st_mtime}
+
+        info: dict = {"name": d.name, "path": str(d),
+                      "bytes": st.st_size, "mtime": st.st_mtime}
         try:
-            merges = payload.get("merges") or []
-            vocab_size = payload.get("vocab_size")
-            blob = json.dumps(merges, separators=(",", ":")).encode("utf-8")
-            digest = hashlib.md5(blob).hexdigest()[:8]
-            info.update({
-                "vocab_size": vocab_size,
-                "bos_id": payload.get("bos_id"),
-                "n_merges": len(merges),
-                "fingerprint": f"bpe-{vocab_size}-{digest}",
-            })
+            meta = _parse_tokenizer_meta(p, st)
+            info.update(meta)
+            info["status"] = "running" if alive else "ready"
+            info["progress"] = prog if alive else None
+        except (OSError, json.JSONDecodeError):
+            info["error"] = "tokenizer.json 读取失败"
         except (TypeError, ValueError):
             info["error"] = "词表字段解析失败"
         out.append(info)
     return out
+
+
+def _load_cached_bpe(tok_dir: Path) -> tuple[object, threading.Lock]:
+    """按 tokenizer.json mtime_ns + size 缓存加载好的 BPETokenizer 实例。"""
+    p = tok_dir / "tokenizer.json"
+    st = p.stat()
+    key = str(tok_dir.resolve())
+    sig = (st.st_mtime_ns, st.st_size)
+    with _TOK_OBJ_LOCK:
+        cached = _TOK_OBJ_CACHE.get(key)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            return cached[2], cached[3]
+
+    from .tokenizer import load_tokenizer
+    tok = load_tokenizer("bpe", tok_dir)
+    lock = threading.Lock()
+    with _TOK_OBJ_LOCK:
+        _TOK_OBJ_CACHE[key] = (sig[0], sig[1], tok, lock)
+    return tok, lock
+
+
+def inspect_tokenizer(tok_dir: Path, name: str, text: str, *,
+                      dropout: float = 0.0) -> dict:
+    """词表实时试切：编码 + 无损往返校验 + 逐 token 分类与字节视图。"""
+    tok, lock = _load_cached_bpe(tok_dir)
+    sig = inspect.signature(tok.encode)
+    accepts_dropout = (
+        "dropout" in sig.parameters
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    )
+    with lock:
+        if accepts_dropout:
+            ids = tok.encode(text, dropout=dropout)
+        else:
+            ids = tok.encode(text)
+        decoded = tok.decode(ids)
+
+    vocab_size = int(getattr(tok, "vocab_size", 0))
+    n_merges = int(getattr(tok, "num_merges", len(getattr(tok, "merges", ()))))
+    raw_t = getattr(tok, "superbpe_transition", 0) or 0
+    superbpe_transition = int(raw_t) if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t > 0 else 0
+    is_superbpe = superbpe_transition > 0
+
+    special_start = 256 + n_merges
+    raw_special = getattr(tok, "special_tokens", None)
+    special_id_to_name: dict[int, str] = {}
+    if isinstance(raw_special, (list, tuple)) and raw_special:
+        n_special = len(raw_special)
+        special_id_to_name = {special_start + i: str(s) for i, s in enumerate(raw_special)}
+    elif isinstance(raw_special, dict) and raw_special:
+        n_special = len(raw_special)
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in raw_special.values()):
+            special_id_to_name = {int(v): str(k) for k, v in raw_special.items()}
+        else:
+            special_id_to_name = {special_start + i: str(k) for i, k in enumerate(raw_special.keys())}
+    else:
+        n_special = max(1, vocab_size - 256 - n_merges)
+        special_id_to_name = {special_start: "<|bos|>"}
+
+    id_bytes = getattr(tok, "_id_bytes", None)
+    bos_id = getattr(tok, "bos_id", special_start)
+
+    tokens_out: list[dict] = []
+    for raw_id in ids:
+        tid = int(raw_id)
+        if tid < 256:
+            kind = "byte"
+        elif tid >= special_start:
+            kind = "special"
+        elif is_superbpe and tid >= superbpe_transition:
+            kind = "stage2"
+        else:
+            kind = "stage1"
+
+        if kind == "special":
+            tok_text = special_id_to_name.get(
+                tid, "<|bos|>" if tid == bos_id else f"<|special_{tid}|>"
+            )
+            tokens_out.append({
+                "id": tid, "text": tok_text, "hex": "", "n_bytes": 0, "kind": kind,
+            })
+        else:
+            if id_bytes is not None and 0 <= tid < len(id_bytes):
+                b = bytes(id_bytes[tid])
+            else:
+                b = tok.decode([tid]).encode("utf-8")
+            tokens_out.append({
+                "id": tid,
+                "text": b.decode("utf-8", errors="replace"),
+                "hex": b.hex(),
+                "n_bytes": len(b),
+                "kind": kind,
+            })
+
+    n_bytes = len(text.encode("utf-8"))
+    n_tokens = len(tokens_out)
+    return {
+        "name": name,
+        "vocab_size": vocab_size,
+        "is_superbpe": is_superbpe,
+        "superbpe_transition": superbpe_transition,
+        "n_special": n_special,
+        "bytes": n_bytes,
+        "n_tokens": n_tokens,
+        "bytes_per_token": round(n_bytes / n_tokens, 4) if n_tokens > 0 else 0.0,
+        "roundtrip_ok": decoded == text,
+        "tokens": tokens_out,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -388,15 +926,17 @@ def stages_overview(*, tokenizers: list[dict], derived: list[dict],
     预训练：有活跃编码/训练作业 → running；有产物或 runs → started；否则 empty。
     后训练：planned（静态，直至未来接入）。
     """
-    bpe_active = any(j.get("type") == "tok_train" and _is_active(j)
-                     for j in jobs_list)
+    bpe_active = (any(j.get("type") == "tok_train" and _is_active(j)
+                      for j in jobs_list)
+                  or any(t.get("status") == "running" for t in tokenizers))
+    ready_toks = [t for t in tokenizers if t.get("status") != "running"]
     pt_active = any(j.get("type") in ("encode", "train") and _is_active(j)
                     for j in jobs_list)
     n_tokens = sum(int(d.get("tokens") or 0) for d in derived)
     return [
         {"key": "bpe", "label": "BPE / 词表",
-         "status": "running" if bpe_active else ("ready" if tokenizers else "empty"),
-         "summary": f"词表 {len(tokenizers)} 个"},
+         "status": "running" if bpe_active else ("ready" if ready_toks else "empty"),
+         "summary": f"词表 {len(ready_toks)} 个"},
         {"key": "pretrain", "label": "预训练",
          "status": "running" if pt_active else ("started" if (derived or n_runs) else "empty"),
          "summary": (f"编码产物 {len(derived)} 个 · {_fmt_tokens(n_tokens)} token · "

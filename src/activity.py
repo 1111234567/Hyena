@@ -159,7 +159,50 @@ def _compute_progress(job: dict, dir_path: Path, params: dict,
                 if isinstance(t, dict) and isinstance(t.get("num_steps"), int):
                     total = t["num_steps"]
 
-    # tok_train：单次长跑，无结构化进度（只显示运行中）
+    elif jtype == "tok_train":
+        prog = _read_json(dir_path / "progress.json")
+        if isinstance(prog, dict):
+            merges_done = prog.get("merges_done")
+            total_merges = prog.get("total_merges")
+            done_val = (merges_done if isinstance(merges_done, int)
+                        and not isinstance(merges_done, bool) else None)
+            total_val = (total_merges if isinstance(total_merges, int)
+                         and not isinstance(total_merges, bool)
+                         and total_merges > 0 else None)
+            frac = None
+            is_reading = (prog.get("status") == "reading"
+                          or prog.get("stage") == "reading")
+            if (done_val is not None and total_val is not None
+                    and not (is_reading and done_val == 0)):
+                frac = min(1.0, max(0.0, done_val / total_val))
+            job["progress"] = {
+                "done": done_val,
+                "total": total_val,
+                "fraction": frac,
+                "unit": "merges",
+                "stage": prog.get("stage"),
+                "stage_label": prog.get("stage_label"),
+                "status": prog.get("status"),
+            }
+            m: dict = {
+                "chars_read": prog.get("chars_read"),
+                "target_chars": prog.get("target_chars"),
+                "vocab_size": prog.get("vocab_size"),
+            }
+            for extra in ("stage1_merges", "stage2_merges",
+                          "elapsed_s", "compression_bpt"):
+                if extra in prog:
+                    m[extra] = prog.get(extra)
+            job["metrics"] = m
+            mps = prog.get("merges_per_sec")
+            job["rate"] = (float(mps) if isinstance(mps, (int, float))
+                           and not isinstance(mps, bool) else None)
+            eta_s = prog.get("eta_s")
+            job["eta_seconds"] = (float(eta_s) if isinstance(eta_s, (int, float))
+                                  and not isinstance(eta_s, bool)
+                                  and eta_s >= 0 else None)
+            return
+        # 无 progress.json 时保持旧行为（progress / metrics 均为 None）
 
     job["metrics"] = metrics
     if isinstance(done, int):
@@ -263,4 +306,6 @@ def snapshot(*, runs_dir, derived_dir, tokenizer_dir) -> dict:
                    if j["type"] == "train" and j.get("name")},
         "by_encode": {j["name"]: j for j in out_jobs
                       if j["type"] == "encode" and j.get("name")},
+        "by_tok_train": {j["name"]: j for j in out_jobs
+                         if j["type"] == "tok_train" and j.get("name")},
     }

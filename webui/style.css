@@ -1000,3 +1000,642 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: rgba(76
 .fold-actions { margin-top: 10px; }
 .run-check { opacity: 0.35; }
 li:hover .run-check { opacity: 1; }
+
+
+/* ===========================================================================
+   SuperBPE 词表工作区 / 分词实验室 / 语料分桶与原文抽样（暗室仪表盘升级）
+   =========================================================================== */
+
+/* ---------- 活跃条：词表训练阶段徽章与 Stage2 进度条 ---------- */
+
+.a-type.a-type-tok {
+  border-color: rgba(199, 146, 234, 0.5);
+  color: #e2c2ff;
+  background: rgba(199, 146, 234, 0.11);
+}
+
+.a-stage {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(76, 194, 255, 0.38);
+  background: rgba(76, 194, 255, 0.09);
+  color: #9ddcff;
+  white-space: nowrap;
+}
+.a-stage.stage2 {
+  border-color: rgba(199, 146, 234, 0.55);
+  background: rgba(199, 146, 234, 0.14);
+  color: #e8ccff;
+  box-shadow: 0 0 10px rgba(199, 146, 234, 0.18);
+}
+.a-stage.reading {
+  border-color: rgba(255, 180, 84, 0.45);
+  background: rgba(255, 180, 84, 0.10);
+  color: #ffd394;
+}
+.a-stage.saving {
+  border-color: rgba(61, 220, 151, 0.48);
+  background: rgba(61, 220, 151, 0.10);
+  color: #8bf0c3;
+}
+
+.a-bar i.stage2,
+.row-progress i.stage2 {
+  background: linear-gradient(90deg, var(--accent), var(--purple));
+}
+
+/* ---------- 特性芯片与 SuperBPE 徽章 ---------- */
+
+.badge.superbpe {
+  border-color: rgba(199, 146, 234, 0.62);
+  color: #ebd0ff;
+  background: linear-gradient(135deg, rgba(76, 194, 255, 0.15), rgba(199, 146, 234, 0.22));
+  box-shadow: 0 0 12px rgba(199, 146, 234, 0.18);
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 2px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(26, 30, 38, 0.85);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.chip-cyan {
+  border-color: rgba(76, 194, 255, 0.38);
+  background: rgba(76, 194, 255, 0.09);
+  color: #a6e0ff;
+}
+.chip-purple {
+  border-color: rgba(199, 146, 234, 0.44);
+  background: rgba(199, 146, 234, 0.11);
+  color: #e5c6ff;
+}
+.chip-ok {
+  border-color: rgba(61, 220, 151, 0.42);
+  background: rgba(61, 220, 151, 0.09);
+  color: #8df0c4;
+}
+.chip-stage2 {
+  border-color: rgba(155, 130, 240, 0.45);
+  background: linear-gradient(135deg, rgba(76, 194, 255, 0.09), rgba(199, 146, 234, 0.14));
+  color: #d7ccff;
+  font-family: var(--mono);
+}
+.chip-bucket {
+  border-color: rgba(255, 180, 84, 0.38);
+  background: rgba(255, 180, 84, 0.09);
+  color: #ffd396;
+}
+
+/* ---------- 词表卡片（运行中发光 / SuperBPE 质感） ---------- */
+
+.asset-card {
+  position: relative;
+  backdrop-filter: blur(8px);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.asset-card:hover {
+  border-color: #343d52;
+}
+
+.vocab-card.superbpe {
+  border-color: rgba(156, 142, 246, 0.36);
+  box-shadow: inset 0 1px 0 rgba(199, 146, 234, 0.18);
+}
+.vocab-card.superbpe:hover {
+  border-color: rgba(199, 146, 234, 0.55);
+  box-shadow: 0 0 18px rgba(123, 97, 255, 0.12), inset 0 1px 0 rgba(199, 146, 234, 0.25);
+}
+
+.vocab-card.vocab-running {
+  border-color: rgba(61, 220, 151, 0.45);
+  box-shadow: 0 0 18px rgba(61, 220, 151, 0.10);
+}
+
+.row-progress.glow {
+  height: 7px;
+  box-shadow: inset 0 0 6px rgba(0, 0, 0, 0.5);
+}
+.row-progress.glow i {
+  position: relative;
+  transition: width 0.35s ease;
+}
+.row-progress.glow i::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+  transform: translateX(-100%);
+  animation: shimmer 2.2s ease-in-out infinite;
+}
+.row-progress.glow i.indeterminate {
+  width: 35% !important;
+  animation: tok-indeterminate 1.6s ease-in-out infinite;
+}
+@keyframes tok-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+/* ---------- 分词实验室（实时试切） ---------- */
+
+.vocab-lab {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+}
+
+.lab-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.lab-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.lab-field select {
+  max-width: 240px;
+}
+
+.lab-compare-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(26, 30, 38, 0.78);
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.lab-compare-toggle:hover {
+  border-color: rgba(199, 146, 234, 0.55);
+}
+
+.lab-dropout {
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(10, 12, 16, 0.5);
+}
+
+.lab-presets {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.lab-preset-label { font-size: 12px; }
+.lab-preset.active {
+  border-color: rgba(76, 194, 255, 0.65);
+  color: #a8deff;
+  background: rgba(76, 194, 255, 0.12);
+}
+
+.lab-textarea {
+  width: 100%;
+  min-height: 90px;
+  resize: vertical;
+  background: rgba(10, 12, 16, 0.78);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font: 13.5px/1.65 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.lab-textarea:focus {
+  border-color: rgba(76, 194, 255, 0.6);
+  box-shadow: 0 0 0 3px rgba(76, 194, 255, 0.10);
+}
+
+.lab-compare-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(199, 146, 234, 0.42);
+  background: linear-gradient(90deg, rgba(76, 194, 255, 0.10), rgba(199, 146, 234, 0.14));
+  font-size: 13px;
+  color: #eef4ff;
+}
+
+.lab-results {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.lab-results.dual {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.lab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.lab-results.dual .lab-pane {
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: rgba(12, 15, 21, 0.45);
+}
+
+.lab-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+
+.lab-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.lab-results.dual .lab-kpis {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.lab-kpi {
+  background: rgba(10, 12, 16, 0.62);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 11px;
+  min-width: 0;
+}
+.lab-kpi-label { font-size: 11px; color: var(--muted); }
+.lab-kpi-val {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.25;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lab-kpi-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+.lab-kpi.accent .lab-kpi-val { color: var(--accent); }
+.lab-kpi.purple .lab-kpi-val { color: #deb8ff; }
+.lab-kpi.ok .lab-kpi-val { color: var(--green); }
+.lab-kpi.err .lab-kpi-val { color: var(--red); }
+
+.lab-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.lab-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lab-leg-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.lab-leg-item.tok-byte .lab-leg-dot { background: var(--orange); }
+.lab-leg-item.tok-stage1 .lab-leg-dot { background: var(--accent); }
+.lab-leg-item.tok-stage2 .lab-leg-dot { background: var(--purple); box-shadow: 0 0 6px rgba(199, 146, 234, 0.7); }
+.lab-leg-item.tok-special .lab-leg-dot { background: var(--green); }
+
+.lab-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 5px 4px;
+  padding: 12px;
+  min-height: 92px;
+  max-height: 360px;
+  overflow-y: auto;
+  background: rgba(10, 12, 16, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  line-height: 1.5;
+}
+
+.tok-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-all;
+  cursor: default;
+  transition: transform 0.1s ease, filter 0.12s ease, border-color 0.12s ease;
+}
+.tok-pill:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.18);
+}
+
+.tok-pill.tok-byte {
+  background: rgba(255, 180, 84, 0.14);
+  border-color: rgba(255, 180, 84, 0.45);
+  color: #ffd69e;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.tok-pill.tok-stage1 {
+  background: rgba(76, 194, 255, 0.11);
+  border-color: rgba(76, 194, 255, 0.36);
+  color: #cdeeff;
+}
+.tok-pill.tok-stage2 {
+  background: linear-gradient(135deg, rgba(164, 118, 255, 0.22), rgba(214, 130, 240, 0.18));
+  border-color: rgba(199, 146, 234, 0.62);
+  color: #f3e0ff;
+  box-shadow: 0 0 8px rgba(199, 146, 234, 0.16);
+}
+.tok-pill.tok-special {
+  background: rgba(61, 220, 151, 0.14);
+  border-color: rgba(61, 220, 151, 0.5);
+  color: #9bf5cd;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.tok-ws {
+  opacity: 0.48;
+  font-family: var(--mono);
+  padding: 0 1px;
+}
+.tok-hex {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  opacity: 0.9;
+}
+
+.lab-hover {
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(10, 12, 16, 0.45);
+  border: 1px solid var(--border-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lab-err {
+  color: var(--red);
+  font-size: 12.5px;
+}
+
+/* ---------- 抽屉：训练新词表（预设 / 多数据源勾选） ---------- */
+
+.tok-preset-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tok-preset-btn {
+  text-align: left;
+  padding: 8px 12px;
+}
+.tok-preset-btn.active {
+  box-shadow: 0 0 14px rgba(76, 194, 255, 0.20);
+}
+
+.tok-quick-chars { margin-top: -4px; }
+
+.tok-formula {
+  font-size: 12px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(76, 194, 255, 0.30);
+  background: rgba(76, 194, 255, 0.06);
+  color: #bfe8ff;
+}
+.tok-formula.err {
+  border-color: rgba(255, 107, 107, 0.5);
+  background: rgba(255, 107, 107, 0.08);
+  color: #ff9c9c;
+}
+
+.tok-src-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tok-src-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.tok-src-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(10, 12, 16, 0.58);
+}
+.tok-src-item {
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: rgba(21, 24, 31, 0.65);
+}
+.tok-src-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  font-size: 13px;
+}
+.tok-bucket-fold {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+}
+.tok-bucket-fold > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--accent);
+}
+.tok-bucket-actions {
+  display: flex;
+  gap: 6px;
+  margin: 7px 0;
+  flex-wrap: wrap;
+}
+.tok-bucket-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 10px;
+}
+.tok-bucket-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+  min-width: 0;
+}
+.tok-bucket-item .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.tok-detail-card { max-height: none; }
+
+/* ---------- 抽屉：数据源分桶体积分布条 + 原文抽样预览 ---------- */
+
+.bucket-dist-box { max-height: none; padding: 11px 13px; }
+.bucket-dist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.bucket-bar {
+  display: flex;
+  width: 100%;
+  height: 12px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  gap: 1px;
+  margin-bottom: 10px;
+}
+.bucket-seg {
+  display: block;
+  height: 100%;
+  cursor: pointer;
+  transition: filter 0.14s ease;
+}
+.bucket-seg:hover { filter: brightness(1.25); }
+
+.bucket-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.bucket-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+.bucket-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.bucket-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent);
+  cursor: pointer;
+}
+.bucket-name:hover { text-decoration: underline; }
+.bucket-stat {
+  font-size: 11px;
+  white-space: nowrap;
+}
+.bucket-more { align-self: flex-start; margin-top: 4px; }
+
+.preview-panel { max-height: none; padding: 11px 13px; }
+.preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.preview-card {
+  background: rgba(16, 20, 28, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+}
+.preview-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.preview-file {
+  font-size: 11px;
+  word-break: break-all;
+}
+.preview-text {
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: #dce4f2;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+/* ---------- 响应式防溢出 ---------- */
+
+@media (max-width: 1240px) {
+  .lab-results.dual { grid-template-columns: minmax(0, 1fr); }
+  .lab-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 720px) {
+  .tok-bucket-grid { grid-template-columns: 1fr; }
+  .lab-field select { max-width: 100%; }
+  .bucket-row { flex-wrap: wrap; }
+}

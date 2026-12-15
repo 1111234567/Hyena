@@ -161,3 +161,62 @@ def test_snapshot_tok_train_no_progress(tmp_path, monkeypatch):
     assert job["type"] == "tok_train"
     assert job["progress"] is None
     assert job["metrics"] is None
+    assert snap["by_tok_train"]["bpe-x"] is job
+
+
+def test_snapshot_tok_train_with_progress(tmp_path, monkeypatch):
+    runs, derived, toks = _dirs(tmp_path)
+    tok = toks / "superbpe-64k"
+    tok.mkdir()
+    _write_job(tok, type="tok_train",
+               params={"corpus": ["A", "B"], "vocab_size": 65536,
+                       "superbpe_transition": 57344, "num_special": 256})
+    (tok / "progress.json").write_text(json.dumps({
+        "status": "stage2",
+        "stage": "stage2",
+        "stage_label": "阶段 2 · 跨词 SuperBPE",
+        "merges_done": 60000,
+        "total_merges": 65024,
+        "stage1_merges": 57088,
+        "stage2_merges": 7936,
+        "vocab_size": 65536,
+        "chars_read": 80_000_000,
+        "target_chars": 80_000_000,
+        "merges_per_sec": 125.5,
+        "elapsed_s": 420.0,
+        "eta_s": 40.0,
+        "compression_bpt": 4.21,
+        "updated_at": 1000.0,
+    }, ensure_ascii=False), encoding="utf-8")
+    _alive(monkeypatch)
+    snap = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
+    job = snap["jobs"][0]
+    assert job["type"] == "tok_train"
+    assert job["progress"]["done"] == 60000
+    assert job["progress"]["total"] == 65024
+    assert job["progress"]["fraction"] == pytest.approx(60000 / 65024)
+    assert job["progress"]["unit"] == "merges"
+    assert job["progress"]["stage"] == "stage2"
+    assert job["progress"]["stage_label"] == "阶段 2 · 跨词 SuperBPE"
+    assert job["progress"]["status"] == "stage2"
+    assert job["rate"] == pytest.approx(125.5)
+    assert job["eta_seconds"] == pytest.approx(40.0)
+    assert job["metrics"]["chars_read"] == 80_000_000
+    assert job["metrics"]["target_chars"] == 80_000_000
+    assert job["metrics"]["vocab_size"] == 65536
+    assert snap["by_tok_train"]["superbpe-64k"] is job
+
+    # reading 阶段 merges_done=0 时 fraction=None（前端展示语料读取进度条）
+    (tok / "progress.json").write_text(json.dumps({
+        "status": "reading",
+        "stage": "reading",
+        "stage_label": "读取语料",
+        "merges_done": 0,
+        "total_merges": 65024,
+        "chars_read": 20_000_000,
+        "target_chars": 80_000_000,
+        "vocab_size": 65536,
+    }, ensure_ascii=False), encoding="utf-8")
+    snap2 = activity.snapshot(runs_dir=runs, derived_dir=derived, tokenizer_dir=toks)
+    assert snap2["jobs"][0]["progress"]["fraction"] is None
+    assert snap2["jobs"][0]["metrics"]["chars_read"] == 20_000_000

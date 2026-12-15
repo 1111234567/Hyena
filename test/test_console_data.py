@@ -217,3 +217,183 @@ def test_resolve_derived_tokenizer(tmp_path):
     (d2 / "job.json").write_text(
         json.dumps({"params": {"tokenizer": str(sub)}}), encoding="utf-8")
     assert cd.resolve_derived_tokenizer(d2, tok_dir) == sub
+
+
+def test_describe_source_formats_buckets_and_cache(tmp_path):
+    import gzip
+
+    root = tmp_path / "omni"
+    b1 = root / "zh_fine"
+    b2 = root / "en_web"
+    b1.mkdir(parents=True)
+    b2.mkdir(parents=True)
+    (b1 / "a.jsonl").write_text(json.dumps({"text": "你好" * 200}) + "\n", encoding="utf-8")
+    with gzip.open(b2 / "b.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps({"text": "hello world"}) + "\n")
+    (b2 / "ignore.tmp").write_text("junk", encoding="utf-8")
+
+    src = {"name": "omni", "path": str(root)}
+    info = cd.describe_source(src)
+    assert info["exists"] is True
+    assert info["n_files"] == 2
+    assert info["formats"] == {"parquet": 0, "jsonl.gz": 1, "jsonl": 1}
+    assert [b["name"] for b in info["buckets"]] == ["zh_fine", "en_web"]
+    assert info["buckets"][0]["bytes"] >= info["buckets"][1]["bytes"]
+
+    # 新增文件触发目录 mtime 变化 → 自动刷新缓存
+    (b2 / "c.jsonl").write_text(json.dumps({"text": "x" * 5000}) + "\n", encoding="utf-8")
+    info2 = cd.describe_source(src)
+    assert info2["n_files"] == 3
+    assert info2["formats"]["jsonl"] == 2
+    assert info2["buckets"][0]["name"] == "en_web"
+
+
+def test_preview_source_buckets_and_truncation(tmp_path):
+    import gzip
+
+    root = tmp_path / "omni"
+    b1 = root / "bucket_a"
+    b2 = root / "bucket_b"
+    b1.mkdir(parents=True)
+    b2.mkdir(parents=True)
+    long_text = "甲" * 500
+    (b1 / "a.jsonl").write_text(
+        json.dumps({"text": long_text}, ensure_ascii=False) + "\n"
+        + json.dumps({"text": "第二条样本"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    with gzip.open(b2 / "b.jsonl.gz", "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps({"content": "English sample doc"}) + "\n")
+
+    src = {"name": "omni", "path": str(root)}
+    pv = cd.preview_source(src, limit=2)
+    assert pv["name"] == "omni"
+    assert len(pv["buckets"]) == 2
+    assert len(pv["samples"]) == 2
+    assert {s["bucket"] for s in pv["samples"]} == {"bucket_a", "bucket_b"}
+    assert all(len(s["text"]) <= 360 for s in pv["samples"])
+
+    pv_b1 = cd.preview_source(src, limit=5, bucket="bucket_a")
+    assert len(pv_b1["samples"]) == 2
+    assert all(s["bucket"] == "bucket_a" for s in pv_b1["samples"])
+    assert len(pv_b1["samples"][0]["text"]) == 360
+
+    with pytest.raises(ValueError):
+        cd.preview_source(src, bucket="../evil")
+    with pytest.raises(FileNotFoundError):
+        cd.preview_source(src, bucket="no-such-bucket")
+
+
+def test_scan_tokenizers_superbpe_and_running(tmp_path):
+    tok_root = tmp_path / "toks"
+    tok_root.mkdir()
+
+    # 1) v2 SuperBPE 就绪词表
+    sbpe = tok_root / "superbpe-64k"
+    sbpe.mkdir()
+    specials = ["<|bos|>", "<|eos|>", "<think>", "</think>"] + [f"<|ctrl_{i:03d}|>" for i in range(4, 30)]
+    merges = [[65, 66]] * 10
+    (sbpe / "tokenizer.json").write_text(json.dumps({
+        "version": 2,
+        "vocab_size": 256 + len(merges) + len(specials),
+        "bos_id": 256 + len(merges),
+        "superbpe_transition": 262,
+        "pattern": r"'(?i:[sdmt]|ll|ve|re)| ?[^\W\d_]+|\d| ?[^\w\s]+|\s*[\r\n]+|\s+(?!\S)|\s+|.",
+        "special_tokens": specials,
+        "merges": merges,
+    }), encoding="utf-8")
+
+    # 2) 正在训练中（尚无 tokenizer.json，有 progress.json）
+    running = tok_root / "train-live"
+    running.mkdir()
+    (running / "progress.json").write_text(json.dumps({
+        "status": "stage1",
+        "stage": "stage1",
+        "stage_label": "阶段 1 · 词内合并",
+        "merges_done": 1000,
+        "total_merges": 65024,
+        "stage1_merges": 57088,
+        "stage2_merges": 7936,
+        "vocab_size": 65536,
+    }, ensure_ascii=False), encoding="utf-8")
+
+    # 3) 已死进程残留（dead job.json + progress.json，无 tokenizer.json）→ 不误报 running
+    dead = tok_root / "aborted-tok"
+    dead.mkdir()
+    (dead / "job.json").write_text(json.dumps({"type": "tok_train", "pid": 99999999}), encoding="utf-8")
+    (dead / "progress.json").write_text(json.dumps({"status": "stage1", "merges_done": 10}), encoding="utf-8")
+
+    out = {t["name"]: t for t in cd.scan_tokenizers(tok_root)}
+    assert "aborted-tok" not in out
+
+    s = out["superbpe-64k"]
+    assert s["version"] == 2
+    assert s["is_superbpe"] is True
+    assert s["superbpe_transition"] == 262
+    assert s["n_stage1_merges"] == 6
+    assert s["n_stage2_merges"] == 4
+    assert s["n_special"] == 30
+    assert len(s["special_preview"]) == 24
+    assert s["special_preview"][0] == "<|bos|>"
+    assert s["single_digit_isolated"] is True
+    assert s["status"] == "ready"
+    assert s["progress"] is None
+
+    r = out["train-live"]
+    assert r["status"] == "running"
+    assert r["is_superbpe"] is True
+    assert r["progress"]["merges_done"] == 1000
+    assert r["vocab_size"] == 65536
+
+
+def test_inspect_tokenizer_real_and_superbpe_kinds(tmp_path, monkeypatch):
+    # 1) 真实 bpe-32k（v1，无 dropout 兼容 + 无损往返）
+    res = cd.inspect_tokenizer(TOK_DIR, "bpe-32k", "你好世界 12345")
+    assert res["name"] == "bpe-32k"
+    assert res["vocab_size"] == 32768
+    assert res["is_superbpe"] is False
+    assert res["n_special"] == 1
+    assert res["roundtrip_ok"] is True
+    assert res["bytes"] == len("你好世界 12345".encode("utf-8"))
+    assert res["n_tokens"] == len(res["tokens"])
+    assert res["bytes_per_token"] > 0
+    assert all(t["kind"] in ("byte", "stage1") for t in res["tokens"])
+
+    # 2) 模拟 v2 SuperBPE（支持 dropout + 四类 token kind 归类）
+    fake_dir = tmp_path / "fake-sbpe"
+    fake_dir.mkdir()
+    (fake_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    seen_dropout = []
+
+    class FakeSuperBPE:
+        vocab_size = 266
+        num_merges = 6
+        bos_id = 262
+        superbpe_transition = 260
+        special_tokens = ["<|bos|>", "<|eos|>", "<think>", "</think>"]
+        _id_bytes = (
+            [bytes([i]) for i in range(256)]
+            + [b"ab", b"cd", b"ef", b"gh", b"ab cd", b"ef gh"]
+            + [b"", b"", b"", b""]
+        )
+
+        def encode(self, text: str, *, dropout: float = 0.0):
+            seen_dropout.append(dropout)
+            return [65, 256, 260, 264]   # byte, stage1, stage2, special(<think>)
+
+        def decode(self, ids):
+            return "Aabab cd"
+
+    monkeypatch.setattr(cd, "_load_cached_bpe",
+                        lambda d: (FakeSuperBPE(), cd.threading.Lock()))
+    res2 = cd.inspect_tokenizer(fake_dir, "fake-sbpe", "Aabab cd", dropout=0.05)
+    assert seen_dropout == [0.05]
+    assert res2["is_superbpe"] is True
+    assert res2["superbpe_transition"] == 260
+    assert res2["n_special"] == 4
+    assert res2["roundtrip_ok"] is True
+    assert [t["kind"] for t in res2["tokens"]] == ["byte", "stage1", "stage2", "special"]
+    assert res2["tokens"][2]["text"] == "ab cd"
+    assert res2["tokens"][2]["n_bytes"] == 5
+    assert res2["tokens"][3]["text"] == "<think>"
+    assert res2["tokens"][3]["n_bytes"] == 0
