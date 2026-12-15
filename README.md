@@ -4,7 +4,7 @@
 
 ## 状态
 
-基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、检查点与续训、采样入口、测试与控制台；测试全绿（288 项），d4-100m / d12-200m / d12-10b（10B tokens，305,176 步，val bpb 0.9843）正式训练均已跑通完成（终版产物见 `runs/`）。另已完成自实现 byte-level BPE / 两阶段 SuperBPE 分词器与两版正式词表（`assets/tokenizer/bpe-32k/` 与 `assets/tokenizer/superbpe-64k/`：65,536 词表 / `t=57,344` 跨词合并 / 单数字隔离 / 256 原生控制槽 / BPE-Dropout / 100M 去官话多域语料训练），以及支持 `.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC 的批量编码工具（`src/tok_encode.py`，多进程，支持全核 `--pin`；可从控制台发起 / 停止 / 续编）。控制台为流程导航工作台（暗室仪表盘方案）：左侧四步导航（数据准备 / 词表 / 预训练 / 后训练）、顶部全局状态（磁盘 / 资源 / GPU / 通知铃铛）与「正在运行」活跃条（含词表训练分阶段进度）、主区支持数据源分桶占比与原文抽样预览、分词实验室（实时试切 + 双词表对比）及预训练记录 / 详情 / 对比视图（勾选 ≥2 个），右侧为训练队列栏；发起与低频管理走抽屉（含 64k SuperBPE 一键预设与多桶勾选）。数据供给为服务端推送（per-客户端消息序列 + 统一 gzip 管线——切页零请求、打开详情零请求、断线按缺口续推）。数据装载为文档流顺序切窗（零丢弃、位置精确恢复）；训练支持计划延长——修改 intent 的 total_tokens 后续训即为「追加接管段」（同一 run 继续训练）。
+基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、检查点与续训、采样入口、测试与控制台；`d4-100m` / `d12-200m` / `d12-10b`（10B tokens，305,176 步，val bpb 0.9843）正式训练均已跑通完成（终版产物见 `runs/`）。另已完成自实现 byte-level BPE / 两阶段 SuperBPE 分词器与两版正式词表（`assets/tokenizer/bpe-32k/` 与 `assets/tokenizer/superbpe-64k/`：65,536 词表 / `t=57,344` 跨词合并 / 单数字隔离 / 256 原生控制槽 / BPE-Dropout / 100M 去官话多域语料训练）、支持 `.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC 的批量编码工具（`src/tok_encode.py`，多进程 `--pin`），以及 **`Loop-Omni-∞ 50M` 本地代理全栈准备**（[configs/loop-omni-50m.json](configs/loop-omni-50m.json)：`(4,4,4)` 三明治 + 3:1 `KDA:MLA` + `4:1 GDLA` + 时间齐次 `InfiLoop` + 持久计划槽 `P_c` + `IsoExp 6/24 MoE` + `NorMuon` 与 `MLA MuonClip` + 零外依 `NVRTC CUDA C++ KDA` 核函数 [src/kda_nvrtc.py](src/kda_nvrtc.py)，并已产出 `268.5M` tokens 四域均衡编码分片 `data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f/`）。控制台为流程导航工作台（暗室仪表盘方案）：左侧四步导航、顶部全局状态与「正在运行」活跃条、数据源分桶占比与原文抽样预览、分词实验室（实时试切 + 双词表对比）及预训练记录 / 详情 / 对比视图；发起与低频管理走抽屉（已兼容 `loop_omni` 与 `normuon`）。测试全绿（302 项）。
 
 ## 结构
 
@@ -33,8 +33,12 @@
 # 测试
 .venv\Scripts\python -m pytest
 
-# 训练（冒烟配置；产物写到 runs/）
+# 训练（冒烟配置或 Loop-Omni-∞ 50M 本地代理；产物写到 runs/）
 .venv\Scripts\python -m src.train --config configs/smoke-d4.json
+.venv\Scripts\python -m src.train --config configs/loop-omni-50m.json
+
+# 生成 50M 四域均衡 SuperBPE-64k 编码分片（~268M tokens，来自 16 桶原生真实语料）
+.venv\Scripts\python scripts/prepare_50m_mix.py --workers 8
 
 # 续训 / 延长（从 run 目录最新检查点继续；意图从 run 目录的 intent.json 读取——
 # 修改 total_tokens 后续训即为计划延长：同一 run 追加接管段继续训练）

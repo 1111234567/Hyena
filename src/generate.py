@@ -95,6 +95,8 @@ def main(argv=None) -> None:
     assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
 
     model = build_model(cfg.model, compute_dtype=compute_dtype).to(device)
+    if hasattr(model, "set_bos_id"):
+        model.set_bos_id(tokenizer.bos_id)
     if cfg.train.compute == "fp8":
         if not supports_fp8(device):
             raise SystemExit(

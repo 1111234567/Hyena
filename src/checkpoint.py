@@ -139,9 +139,12 @@ def latest_checkpoint(run_dir: str | Path) -> Path | None:
 # ---------------------------------------------------------------------------
 
 # 已知「后期新增字段」的默认值：旧检查点的配置快照早于该字段引入时缺失，语义上
-# 等于该默认值（compute 引入前不存在 FP8 路径，即 bf16）。比较前在内存中补齐，
-# 不改文件、不掩盖真差异。
-_CONFIG_DEFAULTS = {"train": {"compute": "bf16"}}
+# 等于该默认值（compute 引入前即 bf16；arch/optimizer 引入前即 gpt/adamw）。比较前
+# 在内存中补齐，不改文件、不掩盖真差异。
+_CONFIG_DEFAULTS = {
+    "model": {"arch": "gpt", "loop_omni": None},
+    "train": {"compute": "bf16", "optimizer": "adamw"},
+}
 
 
 def _filled_saved_config(saved: dict) -> dict:

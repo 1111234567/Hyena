@@ -5,12 +5,12 @@ import { markStopped } from "./notify.js";
 
 const BLANK_TEMPLATE = {
   name: "my-exp",
-  model: { depth: 4, sequence_len: 512, aspect_ratio: 64, head_dim: 128, n_kv_heads: null },
+  model: { arch: "gpt", depth: 4, sequence_len: 512, aspect_ratio: 64, head_dim: 128, n_kv_heads: null },
   data: { kind: "byte", corpus: "assets/toy-corpus.txt", val_fraction: 0.05 },
   train: {
     total_tokens: 8388608, batch_tokens: 8192, micro_batch_size: 8, lr: 0.003,
     warmup_steps: 20, warmdown_ratio: 0.5, final_lr_frac: 0.05, grad_clip: 1.0,
-    weight_decay: 0.1, log_every: 20, seed: 0, compute: "bf16",
+    weight_decay: 0.1, log_every: 20, seed: 0, compute: "bf16", optimizer: "adamw",
   },
   eval: {
     eval_every: 100, eval_batches: 5, sample_every: 200,
@@ -22,11 +22,13 @@ const BLANK_TEMPLATE = {
 // 全表单字段规格：path（intent 点路径）/ 控件类型 / 分节 / 宽度。
 const FIELD_SPECS = [
   { path: "name", label: "名称", type: "text", section: "基本信息", span: 2 },
+  { path: "model.arch", label: "arch（架构）", type: "select", options: ["gpt", "loop_omni"], default: "gpt", section: "模型" },
   { path: "model.depth", label: "depth（深度）", type: "int", min: 1, section: "模型" },
   { path: "model.sequence_len", label: "sequence_len（序列长）", type: "int", min: 2, section: "模型" },
   { path: "model.aspect_ratio", label: "aspect_ratio", type: "int", min: 1, section: "模型" },
   { path: "model.head_dim", label: "head_dim", type: "int", min: 8, section: "模型" },
   { path: "model.n_kv_heads", label: "n_kv_heads（空=同头数）", type: "int-or-null", min: 1, section: "模型" },
+  { path: "model.loop_omni", label: "loop_omni 子配置（JSON；arch=gpt 时留空）", type: "json-or-null", section: "模型", span: 2 },
   { path: "data.kind", label: "分词种类", type: "select", options: ["byte", "bpe"], section: "数据" },
   { path: "data.corpus", label: "语料路径", type: "text", section: "数据", span: 2 },
   { path: "data.val_fraction", label: "val_fraction", type: "float", min: 0, max: 1, section: "数据" },
@@ -42,7 +44,8 @@ const FIELD_SPECS = [
   { path: "train.weight_decay", label: "weight_decay", type: "float", min: 0, section: "训练" },
   { path: "train.log_every", label: "log_every", type: "int", min: 1, section: "训练" },
   { path: "train.seed", label: "seed", type: "int", min: 0, section: "训练" },
-  { path: "train.compute", label: "compute（计算精度）", type: "select", options: ["bf16", "fp8"], section: "训练" },
+  { path: "train.compute", label: "compute（计算精度）", type: "select", options: ["bf16", "fp8"], default: "bf16", section: "训练" },
+  { path: "train.optimizer", label: "optimizer（优化器）", type: "select", options: ["adamw", "normuon"], default: "adamw", section: "训练" },
   { path: "eval.eval_every", label: "eval_every", type: "int", min: 1, section: "评估" },
   { path: "eval.eval_batches", label: "eval_batches（每批 8 行固定）", type: "int", min: 1, section: "评估" },
   { path: "eval.sample_every", label: "sample_every（-1=不采样）", type: "int", min: -1, section: "评估" },
@@ -214,6 +217,18 @@ function readForm(body) {
       if (!Number.isFinite(v)) throw new Error(`${spec.label} 必须是数字`);
     } else if (spec.type === "text-or-null") {
       v = raw === "" ? null : raw;
+    } else if (spec.type === "json-or-null") {
+      if (raw === "") {
+        continue;
+      }
+      try {
+        v = JSON.parse(raw);
+      } catch (e) {
+        throw new Error(`${spec.label} 不是合法 JSON：${e.message}`);
+      }
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        throw new Error(`${spec.label} 必须是 JSON 对象`);
+      }
     } else if (spec.type === "lines") {
       v = el.value.split("\n").map((s) => s.trim()).filter(Boolean);
       if (!v.length) throw new Error(`${spec.label} 不能为空（至少一行）`);
@@ -1707,7 +1722,7 @@ function buildForm(body) {
         op.textContent = o;
         el.appendChild(op);
       }
-    } else if (spec.type === "lines") {
+    } else if (spec.type === "lines" || spec.type === "json-or-null") {
       el = document.createElement("textarea");
       el.className = "prompts";
       el.spellcheck = false;
@@ -1731,9 +1746,11 @@ function fillForm(body, intent) {
   for (const spec of FIELD_SPECS) {
     const el = body.querySelector(`#${fieldId(spec)}`);
     if (!el) continue;
-    const v = getPath(intent, spec.path);
+    let v = getPath(intent, spec.path);
+    if (v === undefined && spec.default !== undefined) v = spec.default;
     if (v === undefined || v === null) el.value = "";
     else if (spec.type === "lines") el.value = (Array.isArray(v) ? v : [v]).join("\n");
+    else if (spec.type === "json-or-null") el.value = JSON.stringify(v, null, 2);
     else el.value = String(v);
   }
 }

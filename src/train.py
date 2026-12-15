@@ -78,6 +78,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     # ---- 模型与优化器 ----
     model = build_model(cfg.model, compute_dtype=compute_dtype).to(device)
+    if hasattr(model, "set_bos_id"):
+        model.set_bos_id(tokenizer.bos_id)
     if cfg.train.compute == "fp8":
         if not supports_fp8(device):
             raise RuntimeError(
@@ -193,6 +195,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 loss_acc += loss.detach()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
             optimizer.step()
+            if hasattr(model, "post_step"):
+                model.post_step()
             dt = timer.stop()
             loss_val = float(loss_acc) / accum
             tok_per_sec = cfg.train.batch_tokens / dt

@@ -34,6 +34,8 @@ class ModelConfig:
     n_embd: int                 # 推导：depth * aspect_ratio，向上对齐到 head_dim 的倍数
     n_head: int                 # 推导：n_embd // head_dim
     n_head_kv: int              # 推导：n_kv_heads 或 n_head
+    arch: str = "gpt"           # 架构："gpt"（既有基线）| "loop_omni"
+    loop_omni: dict | None = None
 
 
 @dataclass
@@ -62,6 +64,7 @@ class TrainConfig:
     num_steps: int              # = total_tokens // batch_tokens
     rows_per_batch: int         # = batch_tokens // sequence_len
     grad_accum_steps: int       # = rows_per_batch // micro_batch_size
+    optimizer: str = "adamw"    # 优化器："adamw" | "normuon"
 
 
 @dataclass
@@ -150,6 +153,66 @@ def load_config(path: str | Path) -> Config:
     return derive(intent)
 
 
+def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> dict:
+    """校验并补全 model.loop_omni 子配置（严格白名单，绝不静默吞掉未知字段）。"""
+    from .loop_omni import DEFAULT_LOOP_OMNI_PARAMS
+
+    if raw is None:
+        raw_dict: dict = {}
+    elif isinstance(raw, dict):
+        raw_dict = raw
+    else:
+        raise ConfigError("model.loop_omni 必须是 JSON 对象或 null")
+
+    _no_extra(raw_dict, set(DEFAULT_LOOP_OMNI_PARAMS), "model.loop_omni")
+    merged = {**DEFAULT_LOOP_OMNI_PARAMS, **raw_dict}
+
+    for k, default in DEFAULT_LOOP_OMNI_PARAMS.items():
+        val = merged[k]
+        if isinstance(default, bool):
+            if not isinstance(val, bool):
+                raise ConfigError(f"model.loop_omni: 字段 {k} 类型不正确（期望 bool）")
+        elif isinstance(default, int):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ConfigError(f"model.loop_omni: 字段 {k} 类型不正确（期望 int）")
+        elif isinstance(default, float):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ConfigError(f"model.loop_omni: 字段 {k} 类型不正确（期望 float）")
+            merged[k] = float(val)
+
+    _check(n_embd % 16 == 0, "loop_omni 要求 n_embd 必须是 16 的倍数", "model")
+    _check(head_dim % 16 == 0, "loop_omni 要求 head_dim 必须是 16 的倍数", "model")
+    _check(merged["prelude_layers"] >= 1, "prelude_layers 必须 >= 1", "model.loop_omni")
+    _check(merged["core_layers"] >= 1, "core_layers 必须 >= 1", "model.loop_omni")
+    _check(merged["coda_layers"] >= 1, "coda_layers 必须 >= 1", "model.loop_omni")
+    _check(
+        merged["prelude_layers"] + merged["core_layers"] + merged["coda_layers"] == depth,
+        f"prelude_layers + core_layers + coda_layers 必须等于 model.depth ({depth})",
+        "model.loop_omni",
+    )
+    _check(merged["loop_steps"] >= 1, "loop_steps 必须 >= 1", "model.loop_omni")
+    _check(merged["mla_every"] >= 1, "mla_every 必须 >= 1", "model.loop_omni")
+    _check(merged["mla_dc"] >= 16 and merged["mla_dc"] % 16 == 0, "mla_dc 必须是 >=16 的 16 倍数", "model.loop_omni")
+    _check(merged["mla_rope_dim"] >= 0 and merged["mla_rope_dim"] % 16 == 0, "mla_rope_dim 必须是 16 的倍数", "model.loop_omni")
+    _check(merged["gdla_group"] >= 1, "gdla_group 必须 >= 1", "model.loop_omni")
+    _check(merged["moe_shared"] >= 0, "moe_shared 必须 >= 0", "model.loop_omni")
+    _check(merged["moe_shared_dim"] >= 16 and merged["moe_shared_dim"] % 16 == 0, "moe_shared_dim 必须是 16 的倍数", "model.loop_omni")
+    _check(merged["moe_routed_dim"] >= 16 and merged["moe_routed_dim"] % 16 == 0, "moe_routed_dim 必须是 16 的倍数", "model.loop_omni")
+    _check(merged["moe_topk"] >= 1, "moe_topk 必须 >= 1", "model.loop_omni")
+    _check(merged["moe_routed_pc"] >= merged["moe_topk"], "moe_routed_pc 不能小于 moe_topk", "model.loop_omni")
+    _check(merged["moe_routed_core"] >= merged["moe_topk"], "moe_routed_core 不能小于 moe_topk", "model.loop_omni")
+    _check(merged["plan_chunk_size"] >= 1, "plan_chunk_size 必须 >= 1", "model.loop_omni")
+    _check(merged["plan_slots"] >= 1, "plan_slots 必须 >= 1", "model.loop_omni")
+    _check(merged["plan_dim"] >= 16 and merged["plan_dim"] % 16 == 0, "plan_dim 必须是 16 的倍数", "model.loop_omni")
+    _check(merged["mtp_weight"] >= 0.0, "mtp_weight 必须 >= 0", "model.loop_omni")
+    _check(merged["muon_clip_tau"] >= 0.0, "muon_clip_tau 必须 >= 0", "model.loop_omni")
+    _check(merged["router_bias_lr"] >= 0.0, "router_bias_lr 必须 >= 0", "model.loop_omni")
+    _check(0.0 < merged["core_lr_scale"] <= 2.0, "core_lr_scale 必须在 (0, 2] 范围内", "model.loop_omni")
+    _check(0.0 <= merged["infi_beta"] <= 1.0, "infi_beta 必须在 [0, 1] 范围内", "model.loop_omni")
+    _check(0.0 <= merged["tau_default"] <= 1.0, "tau_default 必须在 [0, 1] 范围内", "model.loop_omni")
+    return merged
+
+
 def derive(intent: dict) -> Config:
     """校验意图并推导完整配置。"""
     _no_extra(intent, {"name", "model", "data", "train", "eval", "checkpoint"}, "根")
@@ -157,12 +220,16 @@ def derive(intent: dict) -> Config:
 
     # ---- 模型段 ----
     m = _get(intent, "model", dict, "根")
-    _no_extra(m, {"depth", "sequence_len", "aspect_ratio", "head_dim", "n_kv_heads"}, "model")
+    _no_extra(m, {"depth", "sequence_len", "aspect_ratio", "head_dim", "n_kv_heads", "arch", "loop_omni"}, "model")
     depth = _get(m, "depth", int, "model")
     sequence_len = _get(m, "sequence_len", int, "model")
     aspect_ratio = _get(m, "aspect_ratio", int, "model")
     head_dim = _get(m, "head_dim", int, "model")
     n_kv_heads = _get_int_or_none(m, "n_kv_heads", "model")
+    arch = m.get("arch", "gpt")
+    if not isinstance(arch, str):
+        raise ConfigError(f"model: 字段 arch 类型不正确（期望 str，得到 {type(arch).__name__}）")
+    _check(arch in {"gpt", "loop_omni"}, f"arch 仅支持 gpt 或 loop_omni，得到 {arch}", "model")
     _check(depth >= 1, "depth 必须 >= 1", "model")
     _check(sequence_len >= 2, "sequence_len 必须 >= 2", "model")
     _check(aspect_ratio >= 1, "aspect_ratio 必须 >= 1", "model")
@@ -176,6 +243,12 @@ def derive(intent: dict) -> Config:
         _check(1 <= n_kv_heads <= n_head, f"n_kv_heads 必须在 [1, {n_head}] 范围内", "model")
         _check(n_head % n_kv_heads == 0, "n_head 必须是 n_kv_heads 的整数倍", "model")
         n_head_kv = n_kv_heads
+
+    if arch == "gpt":
+        _check(m.get("loop_omni") is None, "arch=gpt 时不接受 loop_omni 子配置", "model")
+        loop_omni = None
+    else:
+        loop_omni = _derive_loop_omni(m.get("loop_omni"), depth, n_embd, head_dim)
 
     # ---- 数据段 ----
     d = _get(intent, "data", dict, "根")
@@ -197,7 +270,8 @@ def derive(intent: dict) -> Config:
     t = _get(intent, "train", dict, "根")
     _no_extra(t, {"total_tokens", "batch_tokens", "micro_batch_size", "lr",
                   "warmup_steps", "warmdown_ratio", "final_lr_frac",
-                  "grad_clip", "weight_decay", "log_every", "seed", "compute"}, "train")
+                  "grad_clip", "weight_decay", "log_every", "seed", "compute",
+                  "optimizer"}, "train")
     total_tokens = _get(t, "total_tokens", int, "train")
     batch_tokens = _get(t, "batch_tokens", int, "train")
     micro_batch_size = _get(t, "micro_batch_size", int, "train")
@@ -212,8 +286,15 @@ def derive(intent: dict) -> Config:
     # compute 为后期新增字段：缺失（旧版本文档）按 bf16 解释——当时不存在 FP8 路径，
     # 语义确定；值非法仍报错（不静默兜底）。
     compute = t.get("compute", "bf16")
+    if not isinstance(compute, str):
+        raise ConfigError(f"train: 字段 compute 类型不正确（期望 str，得到 {type(compute).__name__}）")
     _check(compute in {"bf16", "fp8"},
            f"compute 仅支持 bf16 或 fp8，得到 {compute}", "train")
+    optimizer = t.get("optimizer", "adamw")
+    if not isinstance(optimizer, str):
+        raise ConfigError(f"train: 字段 optimizer 类型不正确（期望 str，得到 {type(optimizer).__name__}）")
+    _check(optimizer in {"adamw", "normuon"},
+           f"optimizer 仅支持 adamw 或 normuon，得到 {optimizer}", "train")
     _check(lr > 0.0, "lr 必须 > 0", "train")
     _check(0.0 < warmdown_ratio <= 1.0, "warmdown_ratio 必须在 (0, 1] 范围内", "train")
     _check(0.0 < final_lr_frac <= 1.0, "final_lr_frac 必须在 (0, 1] 范围内", "train")
@@ -256,6 +337,7 @@ def derive(intent: dict) -> Config:
             depth=depth, sequence_len=sequence_len, aspect_ratio=aspect_ratio,
             head_dim=head_dim, n_kv_heads=n_kv_heads, vocab_size=None,
             n_embd=n_embd, n_head=n_head, n_head_kv=n_head_kv,
+            arch=arch, loop_omni=loop_omni,
         ),
         data=DataConfig(kind=kind, corpus=corpus, val_fraction=val_fraction,
                         tokenizer_dir=tokenizer_dir),
@@ -266,6 +348,7 @@ def derive(intent: dict) -> Config:
             grad_clip=grad_clip, weight_decay=weight_decay, log_every=log_every,
             seed=seed, compute=compute, num_steps=num_steps,
             rows_per_batch=rows_per_batch, grad_accum_steps=grad_accum_steps,
+            optimizer=optimizer,
         ),
         eval=EvalConfig(
             eval_every=eval_every, eval_batches=eval_batches,

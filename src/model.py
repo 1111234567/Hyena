@@ -375,10 +375,16 @@ class GPT(nn.Module):
         return torch.cat([idx, add], dim=1)
 
 
-def build_model(model_cfg, compute_dtype: torch.dtype | None = None) -> GPT:
-    """由配置构造模型（契约入口）。"""
+def build_model(model_cfg, compute_dtype: torch.dtype | None = None) -> nn.Module:
+    """由配置构造模型（契约入口：按 arch 分派 GPT 基线或 Loop-Omni-∞）。"""
     if model_cfg.vocab_size is None:
         raise ValueError("model config 的 vocab_size 尚未注入（应由分词器提供）")
+    arch = getattr(model_cfg, "arch", "gpt")
+    if arch == "loop_omni":
+        from .loop_omni import build_loop_omni_model
+        return build_loop_omni_model(model_cfg, compute_dtype=compute_dtype)
+    if arch != "gpt":
+        raise ValueError(f"不支持的模型架构 arch={arch!r}（仅支持 'gpt' 或 'loop_omni'）")
     cfg = GPTConfig(
         sequence_len=model_cfg.sequence_len,
         vocab_size=model_cfg.vocab_size,
