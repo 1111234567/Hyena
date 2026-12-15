@@ -5,18 +5,24 @@
     python -m src.train --config <intent.json> --run-dir runs/<目录>   # 控制台启动路径
 
 停止协议：控制面（控制台）向 run 目录写入 stop.flag 请求停止；训练循环在步边界
-响应，正常收尾并记录终态事件 {"event": "exit", "reason": "done"|"stopped"|"error"}。
+响应，正常收尾并记录终态事件 {"event": "exit", "reason": "done"|"stopped"|"error"|"health_abort"}。
 """
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from dataclasses import replace
 import json
+import math
+import os
+from pathlib import Path
+import statistics
 import time
 import traceback
-from dataclasses import replace
-from pathlib import Path
+from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from .checkpoint import (assert_matches, checkpoint_name, latest_checkpoint,
                          load_checkpoint, restore_rng, save_checkpoint)
@@ -27,10 +33,262 @@ from .dataset import prepare_corpus
 from .evaluate import EVAL_BATCH_ROWS, evaluate_bpb, sample_and_save
 from .experiment import RunLogger, plan_run_dir
 from .model import build_model, enable_matmul_fp8
-from .optim import build_optimizer, lr_multiplier, set_lr
+from .optim import build_optimizer, format_optimizer_ledger, lr_multiplier, set_lr
 from .tokenizer import load_tokenizer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class HealthAbortError(RuntimeError):
+    """Tier-3 健康探针自动熔断异常（保存 abort 检查点并以 health_abort 非零退出）。"""
+
+    def __init__(
+        self,
+        step: int,
+        reasons: list[str],
+        stats: dict[str, Any] | None = None,
+        abort_checkpoint: Path | None = None,
+    ):
+        self.step = int(step)
+        self.reasons = list(reasons)
+        self.stats = dict(stats or {})
+        self.abort_checkpoint = abort_checkpoint
+        super().__init__(f"step {step} 触发健康熔断: {'; '.join(self.reasons)}")
+
+
+def evaluate_health_probe(
+    stats: dict[str, Any],
+    *,
+    step_done: int,
+    warmup_steps: int,
+    bias_clamp: float = 2.0,
+    loop_steps: int = 4,
+    progress: float = 0.0,
+    grad_high_streak: int = 0,
+) -> dict[str, Any]:
+    """按规格书 §5.4.2 规则判定结构健康状态（ok / warn / redline / critical）。"""
+    warnings: list[str] = []
+    redlines: list[str] = []
+    criticals: list[str] = []
+
+    loss_val = stats.get("loss")
+    if loss_val is not None and not math.isfinite(float(loss_val)):
+        criticals.append(f"loss={loss_val} (NaN/Inf)")
+
+    grad_norm = stats.get("grad_norm")
+    if grad_norm is not None:
+        gn = float(grad_norm)
+        if not math.isfinite(gn):
+            criticals.append(f"grad_norm={gn} (NaN/Inf)")
+        elif grad_high_streak >= 5:
+            redlines.append(f"grad_norm={gn:.2f} 连续 {grad_high_streak} 窗 > 15")
+        elif gn > 5.0:
+            warnings.append(f"grad_norm={gn:.2f} > 5.0")
+
+    loss_std_50 = stats.get("loss_std_50")
+    if loss_std_50 is not None:
+        ls = float(loss_std_50)
+        if ls > 0.80:
+            warnings.append(f"loss_std_50={ls:.3f} > 0.80 (疑似数据混排异常)")
+        elif ls > 0.50:
+            warnings.append(f"loss_std_50={ls:.3f} > 0.50")
+
+    # 1. 有界零初 AdaLN
+    f_s_mean = stats.get("film_scale_abs_mean")
+    f_s_max = stats.get("film_scale_abs_max")
+    f_sat = stats.get("film_sat_frac", 0.0)
+    if f_s_max is not None and float(f_s_max) > 1.0:
+        criticals.append(f"film_scale_abs_max={float(f_s_max):.4f} > 1.0")
+    elif (f_s_mean is not None and float(f_s_mean) > 0.40) or float(f_sat) > 0.30:
+        redlines.append(
+            f"film_scale 越线 (mean={f_s_mean}, sat_frac={float(f_sat):.3f})"
+        )
+    elif (f_s_mean is not None and float(f_s_mean) > 0.32) or (
+        f_s_max is not None and float(f_s_max) > 0.47
+    ):
+        warnings.append(f"film_scale 偏高 (mean={f_s_mean}, max={f_s_max})")
+
+    f_b_mean = stats.get("film_shift_abs_mean")
+    f_b_max = stats.get("film_shift_abs_max")
+    if f_b_max is not None and float(f_b_max) > 2.0:
+        criticals.append(f"film_shift_abs_max={float(f_b_max):.4f} > 2.0")
+    elif f_b_mean is not None and float(f_b_mean) > 0.40:
+        redlines.append(f"film_shift_abs_mean={float(f_b_mean):.4f} > 0.40")
+    elif f_b_mean is not None and float(f_b_mean) > 0.32:
+        warnings.append(f"film_shift_abs_mean={float(f_b_mean):.4f} > 0.32")
+
+    # 2. InfiLoop gamma_r
+    gamma_r = stats.get("infi_gamma_r")
+    s_abs_mean = float(stats.get("infi_s_abs_mean", 0.0))
+    if isinstance(gamma_r, (list, tuple)) and len(gamma_r) >= 1:
+        g1 = float(gamma_r[0])
+        if g1 < 0.999:
+            criticals.append(f"infi_gamma_r[0]={g1:.6f} < 0.999 (违反 D_0=0 硬锁)")
+        if len(gamma_r) >= 2:
+            g_tail = [float(x) for x in gamma_r[1:]]
+            g_tail_mean = sum(g_tail) / len(g_tail)
+            g_tail_min = min(g_tail)
+            if g_tail_mean < 0.05 or g_tail_min < 0.03:
+                redlines.append(
+                    f"infi_gamma_r 过低 (tail_mean={g_tail_mean:.4f}, tail_min={g_tail_min:.4f})"
+                )
+            elif g_tail_min < 0.08 or s_abs_mean > 1.7:
+                warnings.append(
+                    f"infi_gamma 偏紧 (tail_min={g_tail_min:.4f}, |s|_mean={s_abs_mean:.3f})"
+                )
+
+    # 3. Core 有效差分（仅 R >= 2 有意义）
+    core_rd = stats.get("core_rel_diff")
+    if loop_steps >= 2 and core_rd is not None:
+        crd = float(core_rd)
+        if crd < 0.015 or crd > 3.0:
+            criticals.append(f"core_rel_diff={crd:.5f} 越临界线 [0.015, 3.0]")
+        elif crd < 0.03:
+            redlines.append(f"core_rel_diff={crd:.5f} < 0.03 (Core 循环死锁风险)")
+        elif crd < 0.06 or crd > 2.0:
+            warnings.append(f"core_rel_diff={crd:.5f} 偏离健康区 [0.06, 2.0]")
+
+    # 4. 循环深度净收益（仅告警，不熔断）
+    delta_bpb = stats.get("loop_depth_delta_bpb")
+    if delta_bpb is not None and progress >= 0.30 and float(delta_bpb) <= 0.0:
+        warnings.append(f"loop_depth_delta_bpb={float(delta_bpb):.4f} <= 0 (30% 进度后无深度净收益)")
+
+    # 5. MoE 活跃度、最大负载与偏置幅值
+    moe_core_act = stats.get("moe_core_active_ratio")
+    moe_pc_act = stats.get("moe_pc_active_ratio")
+    moe_max_load = stats.get("moe_core_max_load")
+    moe_bias_max = stats.get("moe_bias_abs_max")
+    moe_win_toks = int(stats.get("moe_window_tokens", 32768))
+    has_moe_sample = (moe_win_toks >= 4096)
+
+    if moe_core_act is not None:
+        act_c = float(moe_core_act)
+        act_pc = float(moe_pc_act) if moe_pc_act is not None else 1.0
+        mload = float(moe_max_load) if moe_max_load is not None else 1.0
+        if has_moe_sample and (act_c < 0.70 or act_pc < 0.80 or mload > 10.0):
+            redlines.append(
+                f"MoE 活跃度/负载越红线 (core_act={act_c:.3f}, pc_act={act_pc:.3f}, max_load={mload:.2f}x)"
+            )
+        elif act_c < 0.80 or mload > 4.0:
+            warnings.append(
+                f"MoE 均衡告警 (core_act={act_c:.3f}, max_load={mload:.2f}x)"
+            )
+        if moe_bias_max is not None:
+            bmax = float(moe_bias_max)
+            if bmax >= 0.95 * bias_clamp and act_c < 0.80:
+                redlines.append(
+                    f"moe_bias_abs_max={bmax:.3f} 逼近上限 {bias_clamp} 且 active_ratio={act_c:.3f} < 0.80"
+                )
+            elif bmax > 1.20:
+                warnings.append(f"moe_bias_abs_max={bmax:.3f} > 1.20")
+
+    jacc = stats.get("moe_core_loop_jaccard")
+    if jacc is not None and progress >= 0.30 and float(jacc) > 0.55:
+        warnings.append(f"moe_core_loop_jaccard={float(jacc):.3f} > 0.55")
+
+    # 6. MLA Logit 峰值 & MuonClip 触发率
+    mla_peak = stats.get("mla_max_logit_peak")
+    clip_rate = stats.get("muon_clip_rate")
+    clip_win_steps = int(stats.get("muon_clip_window_steps", 100))
+    if mla_peak is not None and float(mla_peak) > 200.0:
+        criticals.append(f"mla_max_logit_peak={float(mla_peak):.2f} > 200")
+    elif clip_rate is not None and clip_win_steps >= 10 and float(clip_rate) > 0.20:
+        redlines.append(f"muon_clip_rate={float(clip_rate):.3f} > 0.20 (win={clip_win_steps} steps)")
+    elif (mla_peak is not None and float(mla_peak) > 90.0) or (
+        clip_rate is not None and float(clip_rate) > 0.10
+    ):
+        warnings.append(f"MLA 偏热 (peak={mla_peak}, clip_rate={clip_rate})")
+
+    # 7. GDLA 噪声门控均值
+    gdla_lam = stats.get("gdla_lambda_mean")
+    if gdla_lam is not None:
+        gl = float(gdla_lam)
+        if gl > 0.88:
+            redlines.append(f"gdla_lambda_mean={gl:.4f} > 0.88")
+        elif gl > 0.75:
+            warnings.append(f"gdla_lambda_mean={gl:.4f} > 0.75")
+
+    _ = step_done, warmup_steps
+    if criticals:
+        status = "critical"
+    elif redlines:
+        status = "redline"
+    elif warnings:
+        status = "warn"
+    else:
+        status = "ok"
+    return {
+        "status": status,
+        "warnings": warnings,
+        "redlines": redlines,
+        "criticals": criticals,
+    }
+
+
+def _check_mix_manifest_gate(derived_dir: Path | None, run: RunLogger) -> None:
+    """若语料目录下存在 mix_manifest.json，强制校验 gate_passed is True 才允许开训。"""
+    if derived_dir is None:
+        return
+    manifest_path = Path(derived_dir) / "mix_manifest.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"无法读取语料门禁清单 {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict) or manifest.get("gate_passed") is not True:
+        val = manifest.get("gate_passed") if isinstance(manifest, dict) else None
+        raise ValueError(
+            f"语料门禁未通过（mix_manifest.json 中 gate_passed={val!r}），拒绝开训: {manifest_path}"
+        )
+    run.log_line(f"[data] mix_manifest.json 门禁校验通过 (gate_passed=True): {manifest_path.name}")
+
+
+def _merge_env_json(env_path: Path, extra: dict[str, Any]) -> None:
+    """将启动期自检摘要（如 KDA 核信息）合并写入 env.json。"""
+    if not env_path.is_file():
+        return
+    try:
+        obj = json.loads(env_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(obj, dict):
+        return
+    obj.update(extra)
+    env_path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@torch.no_grad()
+def _eval_loop_depth_delta_bpb(
+    model,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    token_bytes: torch.Tensor,
+    r_full: int,
+) -> float | None:
+    """轻量对比 bpb(R=1) - bpb(R=r_full)（逐行前向防峰值显存膨胀）。"""
+    if r_full <= 1:
+        return None
+    was_training = model.training
+    model.eval()
+    try:
+        def _bpb_for(r: int) -> float:
+            tot_loss = torch.zeros((), device=token_bytes.device)
+            tot_bytes = torch.zeros((), device=token_bytes.device)
+            for i in range(x.size(0)):
+                logits, _ = model(x[i:i + 1], loop_steps=r)
+                loss_tok = F.cross_entropy(
+                    logits.float().reshape(-1, logits.size(-1)),
+                    y[i:i + 1].reshape(-1),
+                    reduction="none",
+                )
+                tot_loss += loss_tok.sum()
+                tot_bytes += token_bytes[y[i:i + 1].reshape(-1)].sum()
+            return float(tot_loss / (math.log(2.0) * tot_bytes.clamp_min(1.0)))
+
+        return round(_bpb_for(1) - _bpb_for(r_full), 6)
+    finally:
+        model.train(was_training)
 
 
 def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None,
@@ -62,6 +320,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     tokenizer = load_tokenizer(cfg.data.kind, tok_dir)
     cfg.model.vocab_size = tokenizer.vocab_size          # 装配期注入
     data = prepare_corpus(cfg.data, tokenizer, root)
+    _check_mix_manifest_gate(data.get("derived_dir"), run)
     if data["kind"] == "encoded":
         files = data["files"]
         train_stream = TokenStream(files, cfg.model.sequence_len, device,
@@ -88,6 +347,32 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             )
         enable_matmul_fp8(model)
     optimizer = build_optimizer(model, cfg.train)
+
+    # ---- KDA NVRTC 核自检（§6.4.3 零溢出门禁）----
+    if cfg.model.arch == "loop_omni" and device.type == "cuda" and cfg.model.head_dim in (64, 128):
+        try:
+            from .kda_nvrtc import get_kda_kernel_info
+            kda_info = get_kda_kernel_info(cfg.model.head_dim)
+            run.log_line(
+                f"[kda] sm={kda_info.get('sm')} bin={kda_info.get('bin_kind')} "
+                f"cache_hit={kda_info.get('cache_hit')} "
+                f"fwd_spill={kda_info.get('fwd_local_spill_bytes')}B "
+                f"bwd_spill={kda_info.get('bwd_local_spill_bytes')}B "
+                f"bwd_smem={kda_info.get('bwd_shared_bytes')}B"
+            )
+            if not resume:
+                _merge_env_json(run.run_dir / "env.json", {"kda_kernel": kda_info})
+            if kda_info.get("available") and (
+                int(kda_info.get("fwd_local_spill_bytes", 0)) > 0
+                or int(kda_info.get("bwd_local_spill_bytes", 0)) > 0
+            ):
+                raise RuntimeError(
+                    f"NVRTC KDA 核存在局部内存溢出（违反 §6.4.3 零溢出门禁）：{kda_info}"
+                )
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            run.log_line(f"[kda] NVRTC 核信息采集跳过：{exc!r}")
 
     total_steps = cfg.train.num_steps if max_steps is None else min(cfg.train.num_steps, max_steps)
     micro = cfg.train.micro_batch_size
@@ -130,6 +415,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     precision_note = "（矩阵乘 FP8 实验）" if cfg.train.compute == "fp8" else ""
     run.log_line(f"配置 {cfg.name} | 设备 {device} | 计算精度 {compute_dtype}{precision_note}")
     run.log_line(f"模型参数 {model.num_params():,}（推导基准 {model.num_scaling_params():,}）")
+    if cfg.train.optimizer == "normuon":
+        run.log_line(f"[optim] {format_optimizer_ledger(optimizer)}")
     run.log_line(f"数据 train {data['train_tokens']:,} / val {data['val_tokens']:,} token")
     run.log_line(f"训练 {total_steps} 步 × {cfg.train.batch_tokens} token"
                  f"（micro {micro} × 累积 {accum}）")
@@ -152,6 +439,14 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             return lr_multiplier(step, cfg.train)
 
     timer = Timer(device)
+    is_wddm_8gb = False
+    if device.type == "cuda":
+        total_vram_gib = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        is_wddm_8gb = (os.name == "nt" and total_vram_gib <= 9.0)
+
+    def _empty_cuda_cache() -> None:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     def do_eval(step: int) -> float:
         # 评估集大小 = eval_batches × EVAL_BATCH_ROWS（固定行数，与 micro 无关）
@@ -159,6 +454,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         bpb = evaluate_bpb(model, batches, token_bytes)
         run.log_line(f"[eval] step {step} | val bpb {bpb:.4f}")
         run.log_metrics({"event": "eval", "step": step, "val_bpb": bpb})
+        _empty_cuda_cache()
         return bpb
 
     def do_sample(step: int) -> None:
@@ -166,6 +462,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                                device, run.run_dir / "samples", step)
         run.log_line(f"[sample] step {step} -> {path.name}")
         run.log_metrics({"event": "sample", "step": step, "file": path.name})
+        _empty_cuda_cache()
 
     last_saved = start_step if resume else 0
 
@@ -178,6 +475,142 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         last_saved = step_done
         run.log_line(f"[ckpt] step {step_done} -> {path.name}")
         run.log_metrics({"event": "ckpt", "step": step_done, "file": path.name})
+        _empty_cuda_cache()
+
+    def abort_with_checkpoint(step_done: int, reasons: list[str], stats: dict[str, Any]) -> None:
+        """Tier-3 自动熔断：落盘 step_XXXXXX_abort.pt，写 health_abort 事件并抛 HealthAbortError。"""
+        nonlocal last_saved
+        abort_path = run.run_dir / "checkpoints" / f"step_{step_done:06d}_abort.pt"
+        try:
+            save_checkpoint(
+                abort_path, step=step_done, model=model, optimizer=optimizer,
+                data_state=train_stream.state(), cfg=cfg, tokenizer=tokenizer,
+            )
+            last_saved = step_done
+        except Exception as exc:
+            run.log_line(f"[health][ABORT] 熔断快照保存失败：{exc!r}")
+            abort_path = None
+        run.log_line(f"[health][ABORT] step {step_done} | {'; '.join(reasons)}")
+        run.log_metrics({
+            "event": "health_abort",
+            "step": step_done,
+            "reasons": reasons,
+            "checkpoint": abort_path.name if abort_path is not None else None,
+            "stats": stats,
+        })
+        _empty_cuda_cache()
+        raise HealthAbortError(step_done, reasons, stats=stats, abort_checkpoint=abort_path)
+
+    # ---- Tier-1 / Tier-2 滑动统计缓冲 ----
+    has_diag = hasattr(model, "diagnostic_stats")
+    has_step_stats = hasattr(model, "pop_step_stats")
+    loss_window: deque[float] = deque(maxlen=50)
+    tok_s_window: deque[float] = deque(maxlen=100)
+    # 近期 ~100 步 MLA 峰值与 MuonClip 触发窗口：(step_done, peak, triggers, steps)
+    mla_history: deque[tuple[int, float, int, int]] = deque(maxlen=128)
+    grad_high_streak = 0
+    consecutive_redlines = 0
+    wddm_warn_last_step = -1000
+
+    loop_omni_cfg = cfg.model.loop_omni or {}
+    bias_clamp_val = float(loop_omni_cfg.get("bias_clamp", 2.0))
+    loop_steps_val = int(loop_omni_cfg.get("loop_steps", 1))
+
+    def _window_mla_summary(cur_step: int) -> tuple[float, float, int]:
+        cutoff = cur_step - 100
+        peak = 0.0
+        trigs = 0
+        steps_cnt = 0
+        for st, pk, tr, sc in mla_history:
+            if st > cutoff:
+                peak = max(peak, pk)
+                trigs += tr
+                steps_cnt += sc
+        rate = (trigs / steps_cnt) if steps_cnt > 0 else 0.0
+        return peak, rate, steps_cnt
+
+    def _collect_tier1_mla(step_done: int) -> dict[str, float | int] | None:
+        if not has_step_stats:
+            return None
+        s = model.pop_step_stats()
+        mla_history.append((
+            step_done,
+            float(s["mla_max_logit_peak"]),
+            int(s["muon_clip_triggers"]),
+            int(s["muon_clip_steps"]),
+        ))
+        return s
+
+    def do_health_probe(step_done: int, loss_val: float, grad_norm_val: float) -> dict[str, Any]:
+        nonlocal consecutive_redlines
+        _collect_tier1_mla(step_done)
+
+        # 直接从 val_stream 取 2 行固定验证样本（不调 take_eval_batches，不干扰评估行契约）
+        val_stream.reset()
+        diag_x, diag_y = val_stream.next_batch(2)
+        stats = model.diagnostic_stats(diag_x, reset_moe_window=True)
+        delta_bpb = _eval_loop_depth_delta_bpb(model, diag_x, diag_y, token_bytes, loop_steps_val)
+        if delta_bpb is not None:
+            stats["loop_depth_delta_bpb"] = delta_bpb
+
+        win_peak, win_clip_rate, win_clip_steps = _window_mla_summary(step_done)
+        stats["mla_max_logit_peak"] = round(max(float(stats.get("mla_max_logit_peak", 0.0)), win_peak), 4)
+        if win_clip_steps > 0:
+            stats["muon_clip_rate"] = round(win_clip_rate, 6)
+        stats["muon_clip_window_steps"] = win_clip_steps
+        stats["grad_norm"] = round(grad_norm_val, 4)
+        stats["loss"] = round(loss_val, 6)
+        if len(loss_window) >= 20:
+            l_list = list(loss_window)
+            stats["loss_std_50"] = round(statistics.pstdev(l_list), 6)
+            jumps = sum(1 for a, b in zip(l_list, l_list[1:]) if abs(b - a) > 0.5)
+            stats["loss_jump_frac_50"] = round(jumps / max(1, len(l_list) - 1), 6)
+
+        progress = step_done / max(1, cfg.train.num_steps)
+        verdict = evaluate_health_probe(
+            stats,
+            step_done=step_done,
+            warmup_steps=cfg.train.warmup_steps,
+            bias_clamp=bias_clamp_val,
+            loop_steps=loop_steps_val,
+            progress=progress,
+            grad_high_streak=grad_high_streak,
+        )
+        status = verdict["status"]
+        record = {
+            "event": "health",
+            "step": step_done,
+            "status": status,
+            **stats,
+            "warnings": verdict["warnings"],
+            "redlines": verdict["redlines"],
+            "criticals": verdict["criticals"],
+        }
+        run.log_metrics(record)
+        run.log_line(
+            f"[health] step {step_done} | status={status} | "
+            f"core_rd={stats['core_rel_diff']:.3f} | "
+            f"film_s={stats['film_scale_abs_mean']:.3f}/{stats['film_scale_abs_max']:.3f} | "
+            f"gamma={stats['infi_gamma_r']} | "
+            f"moe_act={stats['moe_core_active_ratio']:.2f} bmax={stats['moe_bias_abs_max']:.3f} | "
+            f"mla_pk={stats['mla_max_logit_peak']:.1f} gdla={stats['gdla_lambda_mean']:.3f}"
+        )
+        _empty_cuda_cache()
+
+        if verdict["criticals"]:
+            abort_with_checkpoint(step_done, verdict["criticals"], stats)
+        if verdict["redlines"]:
+            if step_done >= cfg.train.warmup_steps:
+                consecutive_redlines += 1
+                if consecutive_redlines >= 2:
+                    abort_with_checkpoint(
+                        step_done,
+                        [f"连续 {consecutive_redlines} 次红线越界: " + "; ".join(verdict["redlines"])],
+                        stats,
+                    )
+        else:
+            consecutive_redlines = 0
+        return record
 
     final_bpb: float | None = None
     completed = start_step
@@ -193,7 +626,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 _, loss = model(x, y)
                 (loss / accum).backward()
                 loss_acc += loss.detach()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
+            grad_norm_val = float(grad_norm_t)
             optimizer.step()
             if hasattr(model, "post_step"):
                 model.post_step()
@@ -203,27 +637,99 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
             lr_now = max(g["lr"] for g in optimizer.param_groups)
             completed = step + 1
-            run.log_metrics({"event": "step", "step": step + 1, "loss": loss_val,
-                             "lr": lr_now, "tok_per_sec": tok_per_sec,
-                             "epoch": train_stream.epoch, "dt_s": dt})
-            if step % cfg.train.log_every == 0 or step == total_steps - 1:
-                run.log_line(f"step {step + 1}/{total_steps} | loss {loss_val:.4f} | "
+            step_record: dict[str, Any] = {
+                "event": "step",
+                "step": completed,
+                "loss": loss_val,
+                "lr": lr_now,
+                "tok_per_sec": tok_per_sec,
+                "epoch": train_stream.epoch,
+                "dt_s": dt,
+                "grad_norm": round(grad_norm_val, 4) if math.isfinite(grad_norm_val) else None,
+            }
+
+            # Tier-1 WDDM 显存监控（纯分配器查询，零同步）
+            if device.type == "cuda":
+                vram_alloc = torch.cuda.memory_allocated(device) / (1024 ** 3)
+                vram_res = torch.cuda.memory_reserved(device) / (1024 ** 3)
+                step_record["vram_alloc_gib"] = round(vram_alloc, 3)
+                step_record["vram_res_gib"] = round(vram_res, 3)
+                if is_wddm_8gb:
+                    if vram_res > 5.0:
+                        step_record["vram_warn"] = True
+                    med_tps = statistics.median(tok_s_window) if len(tok_s_window) >= 20 else None
+                    paging_risk = (vram_res > 5.5) or (
+                        med_tps is not None and vram_res > 5.2 and tok_per_sec < 0.70 * med_tps
+                    )
+                    if paging_risk:
+                        step_record["vram_warn"] = True
+                        step_record["wddm_paging_risk"] = True
+                        if completed - wddm_warn_last_step >= max(1, cfg.train.log_every):
+                            wddm_warn_last_step = completed
+                            run.log_line(
+                                f"[WDDM-PAGING-RISK] step {completed} | reserved={vram_res:.2f} GiB "
+                                f"alloc={vram_alloc:.2f} GiB | {tok_per_sec:,.0f} tok/s — 强制清理缓存"
+                            )
+                        _empty_cuda_cache()
+
+            if math.isfinite(loss_val):
+                loss_window.append(loss_val)
+            tok_s_window.append(tok_per_sec)
+
+            if math.isfinite(grad_norm_val) and grad_norm_val > 15.0:
+                grad_high_streak += 1
+            else:
+                grad_high_streak = 0
+
+            is_log_step = (step % cfg.train.log_every == 0 or step == total_steps - 1)
+            if is_log_step and has_step_stats:
+                s1 = _collect_tier1_mla(completed)
+                if s1 is not None:
+                    step_record["mla_max_logit_peak"] = round(float(s1["mla_max_logit_peak"]), 3)
+                    step_record["muon_clip_triggers"] = int(s1["muon_clip_triggers"])
+                    if float(s1["mla_max_logit_peak"]) > 200.0:
+                        run.log_metrics(step_record)
+                        abort_with_checkpoint(
+                            completed,
+                            [f"mla_max_logit_peak={float(s1['mla_max_logit_peak']):.2f} > 200"],
+                            {"mla_max_logit_peak": float(s1["mla_max_logit_peak"]), "loss": loss_val},
+                        )
+
+            run.log_metrics(step_record)
+            if is_log_step:
+                run.log_line(f"step {completed}/{total_steps} | loss {loss_val:.4f} | "
                              f"lr {lr_now:.2e} | {tok_per_sec:,.0f} tok/s")
+
+            # Tier-1 致命数值熔断（NaN/Inf 立即落盘退出）
+            if not math.isfinite(loss_val) or not math.isfinite(grad_norm_val):
+                abort_with_checkpoint(
+                    completed,
+                    [f"数值溢出 loss={loss_val}, grad_norm={grad_norm_val}"],
+                    {"loss": loss_val, "grad_norm": grad_norm_val},
+                )
 
             if run.stop_requested():
                 stopped = True
                 run.log_line("收到停止请求，提前收尾")
                 break
 
-            if (step + 1) % cfg.eval.eval_every == 0 or step == total_steps - 1:
-                final_bpb = do_eval(step + 1)
+            did_eval = False
+            if completed % cfg.eval.eval_every == 0 or step == total_steps - 1:
+                final_bpb = do_eval(completed)
+                did_eval = True
+
+            # Tier-2 健康探针：warmup_steps 首次 + eval_every（及末步）执行
+            is_warmup_probe = (cfg.train.warmup_steps > 0 and completed == cfg.train.warmup_steps)
+            if has_diag and (did_eval or is_warmup_probe):
+                do_health_probe(completed, loss_val, grad_norm_val)
+
             if (cfg.checkpoint.save_every > 0
-                    and (step + 1) % cfg.checkpoint.save_every == 0
-                    and step + 1 > last_saved):
-                save_step(step + 1)
+                    and completed % cfg.checkpoint.save_every == 0
+                    and completed > last_saved):
+                save_step(completed)
             if cfg.eval.sample_every > 0 and (
-                    (step + 1) % cfg.eval.sample_every == 0 or step == total_steps - 1):
-                do_sample(step + 1)
+                    completed % cfg.eval.sample_every == 0 or step == total_steps - 1):
+                do_sample(completed)
     finally:
         # 收尾检查点：正常完成 / 停止 / 异常均尽力保存（失败不影响退出流程）
         if completed > last_saved:
@@ -248,6 +754,15 @@ def _read_intent(path: Path) -> dict | None:
     return obj if isinstance(obj, dict) else None
 
 
+def _apply_cuda_memory_fraction(device: torch.device, fraction: float | None) -> int | None:
+    """在独立 CLI 进程对 CUDA 设备启用显存上限（兼容无 index 的 torch.device('cuda')）。"""
+    if device.type != "cuda" or fraction is None or not (0.0 < fraction <= 1.0):
+        return None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    torch.cuda.set_per_process_memory_fraction(fraction, device=dev_idx)
+    return int(dev_idx)
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="训练入口")
     parser.add_argument("--config", default=None,
@@ -261,6 +776,12 @@ def main(argv=None) -> None:
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--max-steps", type=int, default=None,
                         help="截断步数（冒烟用；缺省跑完配置全部步数）")
+    parser.add_argument(
+        "--cuda-mem-fraction",
+        type=float,
+        default=(0.75 if os.name == "nt" else 0.0),
+        help="独立 CLI 进程 CUDA 显存上限比例（Windows WDDM 默认 0.75 防静默换页；<=0 关闭）",
+    )
     args = parser.parse_args(argv)
     t_started = time.time()          # 进程启动时刻：用于区分陈旧停止标记与用户新请求
 
@@ -300,10 +821,19 @@ def main(argv=None) -> None:
     reason = "done"
     try:
         device = pick_device(args.device)
+        dev_idx = _apply_cuda_memory_fraction(device, args.cuda_mem_fraction)
+        if dev_idx is not None:
+            run.log_line(
+                f"[cuda] 独立训练进程显存上限已锁定 device=cuda:{dev_idx} fraction={args.cuda_mem_fraction:.2f}"
+            )
         result = run_training(cfg, run, device=device, max_steps=args.max_steps,
                               resume=args.resume)
         if result["stopped"]:
             reason = "stopped"
+    except HealthAbortError as exc:
+        reason = "health_abort"
+        run.log_line(f"健康探针熔断退出：{exc}")
+        raise SystemExit(2) from exc
     except KeyboardInterrupt:
         reason = "stopped"
         run.log_line("收到键盘中断（Ctrl+C），收尾退出")

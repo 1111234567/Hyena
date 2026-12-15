@@ -23,7 +23,7 @@
       "moe_routed_dim": 256,
       "moe_topk": 2,
       "tie_embeddings": true,
-      "use_plan_slots": true,
+      "use_plan_slots": false,
       "plan_chunk_size": 32,
       "plan_slots": 4,
       "plan_dim": 64,
@@ -31,11 +31,17 @@
       "mtp_weight": 0.1,
       "grad_checkpoint": false,
       "muon_clip_tau": 100.0,
-      "router_bias_lr": 0.001,
+      "router_bias_lr": 0.002,
       "core_lr_scale": 0.5,
       "stars_weight": 0.0,
       "infi_beta": 0.9,
-      "tau_default": 0.5
+      "tau_default": 0.5,
+      "adamw_lr_scale": 0.125,
+      "adamw_embed_scale": 0.125,
+      "adamw_eps": 1e-08,
+      "bias_clamp": 2.0,
+      "rope_base": 10000.0,
+      "core_nope_alternating": true
     }
   },
   "data": {
@@ -49,7 +55,7 @@
     "batch_tokens": 32768,
     "micro_batch_size": 2,
     "lr": 0.008,
-    "warmup_steps": 200,
+    "warmup_steps": 300,
     "warmdown_ratio": 0.2,
     "final_lr_frac": 0.01,
     "grad_clip": 1.0,
@@ -61,7 +67,7 @@
   },
   "eval": {
     "eval_every": 400,
-    "eval_batches": 16,
+    "eval_batches": 32,
     "sample_every": 800,
     "sample_prompts": [
       "关于量子计算的本质，核心在于",
