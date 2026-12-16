@@ -1,7 +1,7 @@
 # Loop-Omni-∞ 8.3B-A1.3B（50B 原生真实世界版）统一工程规格书
 
 > **文档地位（唯一真源）**：本文档将下一代全模态循环架构的完整推演、前沿调研、硬件实测、50M 实训排雷与全栈系统精算收口为**仓库内单一权威规划规格书**，已解决前序 9 份阶段草稿及实训审计中的全部口径演进与冲突（历史专项附卷目录见文末第八节）。
-> **当前状态**：**50M 全栈落地与 Round-1 实训验真完成，Round-2 几何外推 + 无阈值 VoI + 全深度完整反向配置已就绪待跑（8.3B 目标规格锁版）**（第 6.3 节第 2 批代码修复与第 3 批全栈 NVRTC / 批量 NorMuon / WDDM CUDAGraph 加速已全量合入并通过 `loop-omni-50m-20261215-161533` 6,400 步全流程实训验真；Round-2 峰值=1 几何递减 + 无阈值 VoI 元认知 + 全深度 `R∈[1,16]` 完整精确反向配置 [`configs/loop-omni-50m-extrap.json`](../configs/loop-omni-50m-extrap.json) 已通过 `R=16` 极限压测与 8 步真机冒烟验真待全训；`0.4B-Total / MoE-2B-A0.4B` 云端消融门禁与多模态前端待后续阶段推进；现网已落地基线与现状见 [`../model-training.md`](../model-training.md)）。
+> **当前状态**：**50M 首轮 v1 完训归档、`Loop-Omni v2`（Arm 7b 极简纯核）深度审计、11 组受控 GPU 消融、架构/系统/前端精简重构与独立 QA 全口径验收已完成，待跑 50M v2 6,400 步全训（8.3B 远期规划同步纳入 50M 实证修订）**（第 6.3 节第 1–3 批修复与全栈 NVRTC/NorMuon/CUDAGraph 加速已通过首轮 `loop-omni-50m-20261215-161533` 6,400 步完训归档；在首版 Round-2 于第 400 步触发 `STARS` 奇点熔断后，经三路深度审查与 11 组 GPU 消融实证，**`Loop-Omni v2`（Arm 7b 极简纯核）**全面胜出：`src/loop_omni.py` `2,288 → 1,304 行 (-43.0%)`，50M `51,478,244` 参 / 301 键，采用收缩锚点 `0.5*(h+e)` + `InfiLoop` + 单相 `IsoExpMoE`（软地板差分路由 + `tot>=4*N_r` 护栏）+ 纯净 MLA（`muon_clip_tau=0` 热路径短路），彻底删除 `STARS` / `AdaLN+6D u_r` / `3-Phase` / `MLA-Read-Gate` / 在线 `VoI`；**`PlanSlots` / `MTP` / `4:1 GDLA` / `VoI`（及 `Loop-Zoom` / `DMS`）明确改为后置校准（独立工具 [`scripts/calibrate_voi.py`](../scripts/calibrate_voi.py)）或 `0.4B+` 阶段验证项，不再堆在 50M 主干中**；配置与 WebUI 精简为 22 项，[`configs/loop-omni-50m-extrap.json`](../configs/loop-omni-50m-extrap.json) 定稿峰值=1 `R ∈ [1, 8]`（`decay=0.75, E[R]=3.11`）100% 命中 `CUDAGraph`，并通过 `607 passed (123.72s)` 与 12 步真机 GPU 冒烟〔稳态 `2.021 GiB` / 峰 `2.168 GiB` / 加权 `~22.8k tok/s` / `R=1..24` 外推平稳〕；现网基线与现状见 [`../model-training.md`](../model-training.md)）。
 
 ---
 
@@ -18,10 +18,10 @@
 | :--- | :--- |
 | **模型代号与参数** | **`Loop-Omni-∞ 8.3B-A1.3B`** — 总唯一参 **`8.361B`**（`8,361,141,150`，不含可选计划槽为 `8.358B`），单 Core 步活跃 **`~1.30B`**（标称 $R=4$ 展开 40 层，推理无界 $r\in[1,\infty)$） |
 | **骨干拓扑** | `(4, 8, 4)` + **`1L Dense SwiGLU KDA-MTP (D=1)`**；**`3:1 KDA : MLA`**（12 层 KDA + 4 层唯一解耦 MLA：`L3/L11` Partial-TMRoPE、`L7/L15` NoPE），$d=2048, H=16, d_h=128, d_c=512, d_r=64$ |
-| **MoE 专家配置** | **`Iso-Exposure 24/96`**（Prelude/Coda `1 共享(1536)+24 路由(1280)`；Core `1 共享(1536)+96 路由(1280)`）；`sigmoid(logits)` 加偏置 + 真物理 3-Phase；预训固定 `Top-4`（50B 下每专家精确等曝光 `8.33B` tok），后训 **`DTop-p k ∈ [0, 8]`** |
-| **词表与全模态** | **`64k SuperBPE (V=65,536, t=57,344, uint16)`**（修单数字 `r"\|\d"` + 5% BPE-Dropout + 末 256 控制槽）；原生 `63M` Omni-In（`VisionOmniStem` + `Mimi RVQ-1` 语义流 + `18M Stem-EMA SIGReg JEPA`）+ 独立 `150M` 全双工 Talker |
-| **上下文与注意力** | **原生 `1M`（端侧叠 `DMS` 推 `4M`）**；读侧 **`Loop-Zoom NSA-MLA`（`B1=64, B2=512`）+ 因子化 `4:1 GDLA` 潜空间去噪 + `Post-SDPA Gate` + Core 专属 `MLA-Read-Gate`**；无 post-$W_Q$/post-$W_{UK}$ Norm；后训末段可选 1.5k 步页对齐 **`DMS`** |
-| **无界深度与动态规划** | 时间齐次 `InfiLoop`（$D_0 \equiv 0$ + `2.0·tanh(raw/2.0)` 双保险）+ 正交重注入 + **有界零初 AdaLN（块内归一化支路）** + 晚步 `STARS`（作用于 $J_{\text{core},r}$）+ **`Prelude-Anchored` 块级并行计划槽 $P_c$（`use_plan_slots` 独立开关）** + **Prefill 事前元认知预算头** + `SV-Halt` / `~2M` $\hat{E}_\psi$ + **`O-Backtrack` 正交回滚 & 高熵 `M=2/4→2` 潜搜索** |
+| **MoE 专家配置** | **`Iso-Exposure 24/96`**（Prelude/Coda `1 共享(1536)+24 路由(1280)`；Core `1 共享(1536)+96 路由(1280)`）；`sigmoid(logits)` 加**单相零均值偏置**（`tot>=4*N_r` 护栏 + 零参软地板 `delta_h` 路由；*50M v2 实证已否决 3-Phase 硬切换*）；预训固定 `Top-4`（50B 下每专家精确等曝光 `8.33B` tok），后训 **`DTop-p k ∈ [0, 8]`** |
+| **词表与全模态** | **`64k SuperBPE (V=65,536, t=57,344, uint16)`**（修单数字 `r"\|\d"` + 5% BPE-Dropout + 末 256 控制槽）；原生 `63M` Omni-In（`VisionOmniStem` + `Mimi RVQ-1` 语义流 + `18M Stem-EMA SIGReg JEPA`）+ 独立 `150M` 全双工 Talker（*`0.4B+` 阶段接入*） |
+| **上下文与注意力** | **原生 `1M`（端侧叠 `DMS` 推 `4M`）**；纯净 MLA + `Post-SDPA Gate`（无 post-$W_Q$/post-$W_{UK}$ Norm）；读侧 **`Loop-Zoom NSA-MLA`（`B1=64, B2=512`）+ 因子化 `4:1 GDLA`** 归 **`0.4B+ @ 8k–32k` 阶段门禁**，后训末段可选 1.5k 步页对齐 **`DMS`**（*50M v2 实证永久删除被 `post_attn_norm` 抵消的 `MLA-Read-Gate`*） |
+| **无界深度与动态规划** | 时间齐次双稳态纯核：**收缩锚点 `0.5*(h+e)` + `InfiLoop` 双保险**（$D_0 \equiv 0$ + `2.0·tanh(raw/2.0)`，*50M v2 实证已取代正交投影并否决 `AdaLN+6D u_r` 与 `STARS`*）；**`VoI`（`SV-Halt`/`E_ψ`）改为完训后独立冻结主干校准**（[`scripts/calibrate_voi.py`](../scripts/calibrate_voi.py)）；**`Prelude-Anchored` 计划槽 $P_c$、`1L KDA-MTP`、Prefill 事前预算头与 `O-Backtrack`** 全部后置或归 `0.4B+` 阶段门禁，不再堆入 50M 主干 |
 | **主力训练硬件与 50B 账单** | **`AutoDL 4× H800 SXM`**（`320G`，**`2.0 天 / ¥1,711–¥2,058`** 50B 预训）或 **`4× 6000D` / `8× 5090`**（`5.6 天 / ~¥3,000–¥3,650`）+ 免费 **`Colab AI Ultra 2,000 CU/月`** 补刀后训/消融 |
 | **本机 8GB `4060 Ti` 日用表现** | WDDM 净可用 `6.91 GiB`：`Marlin-W4 + KV4` 满血 **`1M` 仅占 `6.08 GiB`（余 `+0.82 GiB`）@ `262–285 tok/s`**；叠后训 `DMS` 可一键切换 **1M 全无损 `KV8`（`5.95 GiB`）** 或 **`4M` 超长上下文（`~290 tok/s`）** |
 
@@ -45,12 +45,12 @@ flowchart LR
     end
 
     subgraph CORE["时间齐次无界 Core (8层: 6 KDA + L7 NoPE / L11 TMRoPE MLA, 96E MoE)"]
-        INJ["正交锚点重注入 + 6D u_r + 零初计划槽注入\n+ 有界零初 AdaLN (0.5·tanh, 块内归一化支路)"]
+        INJ["收缩锚点重注入 0.5*(h+e) + 零参软地板 Δh 路由\n(0.4B+ 可选零初计划槽注入; 已删 AdaLN/6D u_r)"]
         KDA["6L KDA (FP32 态 6 MiB 驻留 L2, 多尺度 1D a_bias)\nDecode 影子步只读 / 停机原子提交"]
-        MLA["2L Loop-Zoom NSA-MLA + 因子化 4:1 GDLA\n无 post-W_Q/W_UK Norm + Core 专属 MLA-Read-Gate + 4 档变焦"]
-        MOE["8L IsoExp 96E MoE (sigmoid+零均值偏置, 预训 Top-4 / 后训 DTop-p)\n真物理 3-Phase 偏置 + 96B 不应期迹"]
-        INF["InfiLoop 双保险 (D_0=0, 2·tanh) + STARS(J_core) + SV-Halt / ~2M E_ψ"]
-        BT["O-Backtrack 正交回滚 (Step-0 仅埋 +512 参)\n高熵 10-15% 词触发 M=2 / 4→2 潜分支"]
+        MLA["2L 纯净 MLA + Post-SDPA Gate (无 post-W_Q/W_UK Norm)\n(0.4B+@8k+ 门禁: Loop-Zoom NSA-MLA + 4:1 GDLA)"]
+        MOE["8L IsoExp 96E MoE (sigmoid+单相零均值偏置, tot>=4*N_r 护栏)\n预训 Top-4 / 后训 DTop-p (+ 后训 96B 不应期迹)"]
+        INF["InfiLoop 双保险 (D_0=0, 2·tanh) + 后训独立校准 VoI/SV-Halt/E_ψ"]
+        BT["O-Backtrack 正交回滚 (后训阶段解锁)\n高熵 10-15% 词触发 M=2 / 4→2 潜分支"]
     end
 
     subgraph CODA["Coda (4层: L12-L14 KDA + L15 MLA-NoPE, 24E MoE) + 原生加速"]
@@ -63,7 +63,7 @@ flowchart LR
     VIS & AUD -.-> JEPA
     P_BLK --> PLAN & BUD & INJ
     JEPA -.->|"e_world"| PLAN
-    PLAN -.->|"零初残差 / AdaLN 条件 (Internal RL)"| INJ
+    PLAN -.->|"零初残差注入 (0.4B+ 门禁 / Internal RL)"| INJ
     BUD -.->|"τ_auto"| INJ
     INJ --> KDA --> MLA --> MOE --> INF --> BT
     BT -.->|"r=2..∞ 继续/回滚换轨"| INJ
@@ -77,34 +77,34 @@ flowchart LR
 | 组件模块 | 参数量 | 占比 | 备注与优化器归属（详见 §5.2.1） |
 | :--- | :---: | :---: | :--- |
 | **基础骨架 `MoE-Loop-8.3B`** (`(4,8,4)` 3:1 + `IsoExp 24/96` + `63M` Omni-In + `44M` 1L Dense SwiGLU MTP) | `8,344,500,000` | `99.801%` | 主干白名单 2D/3D 权重走 `NorMuon`；Embed / 路由控制 / Norm·Bias·Conv 走 `C-AdamW` |
-| **+ `Loop-Omni-∞` 无界核**（有界零初 AdaLN `film_net` + `InfiLoop` + `SV-Halt` + `~2M` $\hat{E}_\psi$ + 3-Phase 路由） | `+4,457,000` | `+0.053%` | 全部控制头强锁 `adamw_ctrl`，静态显存 `< +0.04 GiB` |
-| **+ 因子化 `4:1 GDLA` 潜空间去噪**（4 层 MLA 各增 4 个因子化共享噪声头 `w_q2_nope + w_uk2` + `w_q2_rope` + $\lambda_h$） | `+6,422,528` | `+0.077%` | 精确核算 $4d(n_{\text{noise}}d_h)+4d_c(n_{\text{noise}}d_h)+2d(n_{\text{noise}}d_r)+4dH$；**`0 B` KV 增量**，保 $W_{UK}/W_{UV}$ 吸收 |
-| **+ `Loop-Zoom NSA-MLA` + 休眠 `DMS`**（L1/L2 金字塔 + 三路门 + 变焦控 + `8.2k` DMS） | `+2,269,000` | `+0.027%` | 控头归 `adamw_ctrl`；1M 金字塔元数据仅 `+40.5 MiB` |
-| **+ `Prelude-Anchored` 持久计划槽 $P_c$**（`C_p=64, M_p=8, d_p=256`，瓶颈分解 `2d → d_p → M_p·d_p`） | `+2,960,000` | `+0.035%` | 归 `adamw_ctrl`；`use_plan_slots` 独立开关，需过 `0.4B-Total @ 2B tok (32k)` 门禁（原未瓶颈粗估 `+2.63M`） |
-| **+ Prefill 事前元认知预算头** + **`O-Backtrack` (6D $\mathbf{u}_r$) & Core 专属 `MLA-Read-Gate`** | `+532,622` | `+0.006%` | `O-Backtrack` 仅 `+512` 参、`MLA-Read-Gate` `+4,110` 参（2 层 Core MLA 各 `2048+6+1`） |
-| **★ 暂定锁版总唯一参数** | **`8,361,141,150`** | **`100.000%`** | **`8.361B` 总参 / `~1.30B` 单步活跃（总增量仅 `+0.199%`！）** |
+| **+ `Loop-Omni-∞` 无界核与后训决策头**（`InfiLoop` + 独立后训 `SV-Halt` / `~2M` $\hat{E}_\psi$；*50M v2 已删 `film_net` 与 3-Phase*） | `~+2.1M` *(初版含 `film_net` `+4.46M`)* | `~+0.025%` | 预训期仅保留 `InfiLoop`（`adamw_ctrl`）；`VoI`/`SV-Halt`/`E_ψ` 归 `PT-2a` 独立后训 |
+| **+ 因子化 `4:1 GDLA` 潜空间去噪**（`0.4B+@8k+` 门禁项，4 层 MLA 各增 4 个因子化共享噪声头 `w_q2_nope + w_uk2` + `w_q2_rope` + $\lambda_h$） | `+6,422,528` | `+0.077%` | 精确核算 $4d(n_{\text{noise}}d_h)+4d_c(n_{\text{noise}}d_h)+2d(n_{\text{noise}}d_r)+4dH$；**`0 B` KV 增量**，保 $W_{UK}/W_{UV}$ 吸收 |
+| **+ `Loop-Zoom NSA-MLA` + 休眠 `DMS`**（`0.4B+` 门禁项 / 后训 `DMS`） | `+2,269,000` | `+0.027%` | 控头归 `adamw_ctrl`；1M 金字塔元数据仅 `+40.5 MiB` |
+| **+ `Prelude-Anchored` 持久计划槽 $P_c$**（`0.4B+` 门禁项：`C_p=64, M_p=8, d_p=256`，瓶颈分解 `2d → d_p → M_p·d_p`） | `+2,960,000` | `+0.035%` | 归 `adamw_ctrl`；不再编入 50M 主干，需过 `0.4B-Total @ 2B tok (32k)` 门禁 |
+| **+ Prefill 事前元认知预算头**（`PT-2a` 独立后训；*原 `6D u_r` 与 `MLA-Read-Gate` 已实证否决删除*） | `~+0.53M` | `~+0.006%` | 后训独立冻结主干校准，零污染预训练主循环 |
+| **★ 远期 8.3B 全功能上限总唯一参数** | **`~8.359B`** *(初版 `8.361B`)* | **`100.000%`** | **`~8.36B` 总参 / `~1.30B` 单步活跃（实际按 `0.4B+` 门禁逐项裁留）** |
 
 ### 2.2 全家族四档精确同构缩放对照表（`50M / 0.4B-Total / MoE-2B-A0.4B / 8.3B-A1.3B`）
 
-*(统一采用 `64k SuperBPE (V=65,536)`、因子化 `4:1 GDLA`、`prelude_norm`、瓶颈 `PreludePlanSlots` 精确核算；全矩阵/专家维度严格 16 对齐且 $d_h \in \{64, 128\}$ 满足 `F.grouped_mm` 对齐与 NVRTC KDA 零溢出硬门禁)*
+*(统一采用 `64k SuperBPE (V=65,536)`、`prelude_norm`、全矩阵/专家维度严格 16 对齐且 $d_h \in \{64, 128\}$ 满足 `F.grouped_mm` 对齐与 NVRTC KDA 零溢出硬门禁；`50M` 列已更新为实证定版的 **Loop-Omni v2 Arm 7b 极简纯核**，`PlanSlots` / `MTP` / `4:1 GDLA` / `VoI` 统一后置或归 `0.4B+` 阶段门禁)*
 
-| 维度 | `50M` 本地代理 (`4060 Ti 8GB`) | `0.4B-Total` 轻门禁 (`1×5090`, `~¥112/10B`) | `MoE-2B-A0.4B` 半宽同构 (`8×5090`, `~¥180–360/10B`) | `8.3B-A1.3B` 旗舰 (`4×H800 SXM`) |
+| 维度 | `50M` 本地代理 v2 (`4060 Ti 8GB`) | `0.4B-Total` 轻门禁 (`1×5090`, `~¥112/10B`) | `MoE-2B-A0.4B` 半宽同构 (`8×5090`, `~¥180–360/10B`) | `8.3B-A1.3B` 旗舰 (`4×H800 SXM`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **骨干拓扑 / $N_{\text{eff}}(R=4)$** | `(4,4,4)` / `24` | `(4,8,4)` / `40` | `(4,8,4)` / `40` *(与 8.3B 同深)* | `(4,8,4)` / `40` |
 | **MLA 层与 RoPE/NoPE** | `L3(R), L7(R), L11(N)` | `L3(R), L7(N), L11(R), L15(N)` | `L3(R), L7(N), L11(R), L15(N)` | `L3(R), L7(N), L11(R), L15(N)` |
 | **$d / H / d_h / d_c / d_r$** | `256 / 4 / 64 / 128 / 32` | `512 / 8 / 64 / 192 / 32` | `1024 / 16 / 64 / 256 / 32` *(精确 1/2× 宽)* | `2048 / 16 / 128 / 512 / 64` |
-| **4:1 GDLA ($n_{\text{noise}}$) & `d_film`** | `1` / `128` | `2` / `128` | `4` / `192` | `4` / `256` |
-| **IsoExp MoE (共享 / PC / Core / Top-k)** | `1×256` / `6×256` / `24×256` / `k=2` | `1×384` / `12×416` / `48×416` / `k=4` | `1×768` / `24×640` / `96×640` / `k=4` | `1×1536` / `24×1280` / `96×1280` / `k=4` |
+| **4:1 GDLA / `AdaLN`** | **均移除** *(GDLA 归 `0.4B+@8k+` 复测)* | `GDLA n_noise=2` *(独立门禁)* / 无 AdaLN | `GDLA n_noise=4` *(依 0.4B 门禁)* / 无 AdaLN | `GDLA n_noise=4` *(依 0.4B 门禁)* / 无 AdaLN |
+| **IsoExp MoE (共享 / PC / Core / Top-k)** | `1×256` / `6×256` / `24×256` / `k=2`（单相） | `1×384` / `12×416` / `48×416` / `k=4` | `1×768` / `24×640` / `96×640` / `k=4` | `1×1536` / `24×1280` / `96×1280` / `k=4` |
 | **`tie_embeddings` & 嵌入账** | **`True`** (`wte=16.78M`, 省 `16.78M`) | `False` (`wte+lm=67.11M`) | `False` (`wte+lm=134.22M`) | `False` (`wte+lm=268.44M`) |
-| **计划槽 $P_c$ (`C_p, M_p, d_p`)** | 独立开关（默认 **OFF**；开 `32,4,64` 仅 `+103k`） | **正式门禁靶标** (`64,8,128`, `+542k`) | (`64,8,192`, `+1.48M`) | (`64,8,256`, `+2.96M` 瓶颈) |
-| **总唯一参 / 非嵌入参** | **`51.67M` / `34.90M`** *(plan=ON: `51.78M`)* | **`405.4M` / `371.9M`** | **`2.145B` / `2.078B`** | **`8.361B` / `8.227B`** *(含 Omni 63M+MTP 44M)* |
-| **单 Core 步活跃参 *(含头/不含 `wte`)*** | `28.08M` / `11.30M` | `139.6M` / `106.0M` | **`383.4M`** / `316.3M` | **`~1.30B`** / `~1.16B` |
-| **$R=4$ 等效算力参 *(不含 `wte`)*** | `22.94M` | `214.8M` | `691.0M` | `~2.55B` |
+| **计划槽 $P_c$ / `MTP` / `VoI`** | **已移出 50M 主干**（VoI 走后训 `calibrate_voi.py` 514 参） | **正式门禁靶标** (`P_c: 64,8,128`, `+542k`) | (`64,8,192`, `+1.48M`, 依 0.4B 门禁) | (`64,8,256`, `+2.96M` 瓶颈, 依 0.4B 门禁) |
+| **总唯一参 / 非嵌入参** | **`51.48M` (`51,478,244`, 301 键) / `34.70M`** *(v1 归档 `51.67M`)* | **`405.4M` / `371.9M`** *(含可选门禁项)* | **`2.145B` / `2.078B`** | **`8.361B` / `8.227B`** *(含 Omni 63M+MTP 44M)* |
+| **单 Core 步活跃参 *(含头/不含 `wte`)*** | `27.93M` / `11.15M` | `139.6M` / `106.0M` | **`383.4M`** / `316.3M` | **`~1.30B`** / `~1.16B` |
+| **$R=4$ 等效算力参 *(不含 `wte`)*** | `22.74M` | `214.8M` | `691.0M` | `~2.55B` |
 | **Peri-LN $\beta_{\text{DL}}$ / `router_bias_lr`** | `0.0722` / **`0.002`** | `0.0559` / **`0.001`** | `0.0559` / **`0.001`** | `0.0559` / **`0.001`** *(S3 末 10% 归 `0`)* |
 
 - **四档分工与硬约束说明**：
-  1. **`50M` 强制 `tie_embeddings=True`**：因 `V=65,536` 若不绑定权重，双嵌入将占 `33.55M`（超半数总参）；绑定后嵌入仅 `16.78M`，保留 `34.90M` 充沛非嵌入容量供本地 `RegMix` 与机制排雷。
-  2. **`use_plan_slots` 独立消融开关**：正式去留门禁锚定在 **`0.4B-Total @ 2B tok (32k)`**（`ΔBPB <= -0.004` 保留，否则剥离）；`50M` 代理默认关闭作为纯净无界循环基线，亦可开启验证机制与 C3 零泄漏单测（仅增 `+103k` 参）。
+  1. **`50M` 强制 `tie_embeddings=True` 且执行 Arm 7b 极简纯核**：因 `V=65,536` 若不绑定权重，双嵌入将占 `33.55M`（超半数总参）；绑定后嵌入仅 `16.78M`，保留 `34.70M` 充沛非嵌入容量供本地 `RegMix` 与机制排雷。
+  2. **功能解耦与阶段化门禁边界**：`PreludePlanSlots`、`1L KDA-MTP`、`4:1 GDLA`、`Loop-Zoom` 与 `DMS` 不再堆入 50M 主干，全部归 `0.4B-Total` 及以上长上下文阶段逐项门禁验证（`P_c` 门禁在 `0.4B-Total @ 2B tok (32k)` 要求 `ΔBPB <= -0.004`，`4:1 GDLA` 归 `0.4B+ @ 8k–32k` 长上下文检索复测）；`VoI` 决策头彻底解耦出预训练主循环，改为冻结主干独立后训校准（[`scripts/calibrate_voi.py`](../scripts/calibrate_voi.py)）。
   3. **`0.4B-Total` vs `MoE-2B-A0.4B` 职责互补**：`0.4B-Total`（`d=512`）承担单卡 `5090` 极速低成本单变量门禁（`P_c / GDLA / RVQ-1 / ReLU²`）；`MoE-2B-A0.4B`（`d=1024`, 精确半宽同深）承担 `CompleteP (m_W=4)` 坐标校验与多卡缩放核验，两档各司其职、无双重口径。
 
 ---
@@ -124,6 +124,7 @@ $$q_{\text{abs},g}^{(2)} = q_{\text{nope},g}^{(2)} W_{UK,g}^{(2)\top} = \big(x W
 $$\text{scale} = \frac{1}{\sqrt{d_h + d_r}}\qquad \Big(\text{NoPE 层 } d_r = 0 \implies \frac{1}{\sqrt{d_h}};\quad \text{严禁使用 PyTorch 默认 } \frac{1}{\sqrt{d_c + d_r}}\Big)$$
 
    - **RoPE / NoPE 交替硬规则**：`(4,8,4)` 架构（`0.4B-Total / MoE-2B-A0.4B / 8.3B-A1.3B`）按全局 MLA 序偶走 RoPE、奇走 NoPE，精确锁死 **`L3(Partial-TMRoPE) / L7(NoPE) / L11(Partial-TMRoPE) / L15(NoPE)`**（严禁仅 Coda 末层设 NoPE 导致 `L7` 退化）；`(4,4,4)` `50M` 仅 3 层 MLA 例外保持 `L3(RoPE) / L7(RoPE) / L11(NoPE)`。
+   - **50M v2 实证修订（`4:1 GDLA` 与 `MuonClip`）**：11 组 GPU 消融（Arm 7b vs 7a，见 §6.3）证实 50M@1k 短上下文下移除 `4:1 GDLA` 反而全深度更优、吞吐 `+6.3%` 且 MLA logit 峰降 37%（`11.64 → 7.30`），故 `4:1 GDLA` 已移出 50M 主干，保留上述因子化规格作 **`0.4B+ @ 8k–32k` 长上下文检索门禁项**；`MuonClip` 保留为扩展保险丝，且当 `muon_clip_tau <= 0`（50M 默认 `0.0`）热路径彻底短路，零 $O(T^2)$ 物化。
 
 2. **KDA 通道衰减、`L2-norm` 与因果 `dwconv` 规范**：
    - **`a_bias` 多尺度 1D 初始化**：严禁全通道统一常值初始化（如 `2.0` 半衰期仅 `5.5 tok`），强制采用跨通道对数间距初始化 `linspace(1.0, 5.0, d_h)`（半衰期覆 `2.2–103 tok`；`8.3B` 长文可放宽至 `+6.0` 覆 `~280 tok`），并以 **1D `(H * d_h,)`** 存储、强制归入 `adamw_nodcy`（杜绝 2D 偏置在 `H=16` 时漏入 `NorMuon`）。
@@ -134,56 +135,36 @@ $$\text{scale} = \frac{1}{\sqrt{d_h + d_r}}\qquad \Big(\text{NoPE 层 } d_r = 0 
    - 全网采用 `scale = init_scale + w`（`w` 零初，归 `adamw_nodcy`）：常规前置 Norm 锚 `1.0`，Peri-LN 后置 Norm 锚 DeepLoop 缩放 $\beta_{\text{DL}} = 1/\sqrt{8 N_{\text{eff}}}$，防止 Weight Decay 将残差增益拉爆 25×。
    - **强制 `prelude_norm`**：Prelude 出口必须经 `prelude_norm = AnchorRMSNorm(d, init_scale=1.0)` 输出锚点 $e$（杜绝因 `wte` `std=0.02` 导致入 Core 信号 RMS 仅 `~0.205`、与 DeepLoop $\beta_{\text{DL}}$ 推导假设失配 5×）。
 
-4. **`IsoExp MoE` 路由（DeepSeek-V3 `sigmoid(logits)` 加偏置 + 零均值钳位 + 真物理 3-Phase）**：
-   - 路由输入拼入 $\operatorname{RMSNorm}(\Delta h^{(r)})$，**全路由计算锁死 FP32 精度孤岛**；**严禁向无界 raw `logits` 加偏置**，必须先经 `sigmoid` 压缩至 `(0, 1)` 再加偏置与外置不应期惩罚：
+4. **`IsoExp MoE` 路由（DeepSeek-V3 `sigmoid(logits)` 加偏置 + 零均值钳位 + 单相护栏〔50M v2 实证定版〕）**：
+   - **50M v2 实证修订（取代 `3-Phase` 硬切换与 `AnchorRMSNorm(delta_h)`）**：实证审计（§6.3）表明原 `rho < 0.15` 3-Phase 偏置被 `InfiLoop` 机械饿死 Phase 1（`0.00%`）且小样本 `sign()` 放大稀疏 Phase 2 噪声 3–13×；4 组消融一致证实统一为**单相 1D `expert_bias[N_r]`** 可将 MoE 最大负载从 `4.88x → 3.08x`、路由熵从 `0.813 → 0.907`。Core 路由拼接改用**零参软地板相对差分**（收敛期平滑归零，消除 `AnchorRMSNorm(eps=1e-6)` 放大极小噪声）并加设无分支 `tot >= 4 * N_r` 偏置更新护栏：
 
-$$s_{i,t} = \sigma(\text{logit}_{i,t}) \in (0, 1),\qquad \tilde{s}_{i,t} = s_{i,t} + b_i^{(p)} + b_{i,t}^{\text{ext}}$$
+$$\widehat{\Delta h} = \frac{\Delta h}{\sqrt{\operatorname{RMS}(\Delta h)^2 + 0.05^2}},\qquad s_{i,t} = \sigma(\text{logit}_{i,t}) \in (0, 1),\qquad \tilde{s}_{i,t} = s_{i,t} + b_i$$
 
 $$\mathcal{T}_t = \operatorname{TopK}\!\big(\{\tilde{s}_{j,t}\}_{j=1}^{N_r},\, K\big),\qquad g_{i,t} = \frac{s_{i,t}\cdot\mathbb{I}[i\in\mathcal{T}_t]}{\sum_{j\in\mathcal{T}_t} s_{j,t} + \varepsilon}$$
 
-   - 因 $s_{i,t}\in(0,1)$ 跨度严格 `< 1.0`，只要偏置差 $\Delta b \ge 1.0$ 必然唤醒任意 0 命中专家，且 `O-Backtrack` 外置不应期惩罚 $b^{\text{ext}}\in[-1.5,-0.5]$ 落在统一 `[0,1]` 量纲。
-   - **无分支零同步、零均值防漂移、钳位偏置更新**（多卡先 `all_reduce(SUM)` 计数，绝不调 `.item()`）：
+   - **无分支零同步、零均值防漂移、带样本门槛的钳位偏置更新**（多卡先 `all_reduce(SUM)` 计数，绝不调 `.item()`）：
 
-$$b^{(p)} \leftarrow b^{(p)} + \mathbb{I}\!\Big[\sum_j c_j^{(p)} > 0\Big]\cdot \eta_b \cdot \operatorname{sign}\!\big(\bar{c}^{(p)} - c^{(p)}\big)$$
+$$b \leftarrow b + \mathbb{I}\!\Big[\sum_j c_j \ge 4 N_r\Big]\cdot \eta_b \cdot \operatorname{sign}\!\big(\bar{c} - c\big),\qquad b \leftarrow \operatorname{clamp}\!\Big(b - \frac{1}{N_r}\sum_{j=1}^{N_r} b_j,\; -B_{\max},\; +B_{\max}\Big),\quad B_{\max} = 2.0$$
 
-$$b^{(p)} \leftarrow \operatorname{clamp}\!\Big(b^{(p)} - \frac{1}{N_r}\sum_{j=1}^{N_r} b_j^{(p)},\; -B_{\max},\; +B_{\max}\Big),\qquad B_{\max} = 2.0$$
+   - 去均值保持 `TopK` 严格不变且杜绝全体偏置顶天花板；`router_bias_lr`（$\eta_b$）档位锁死：**`50M` 用 `0.002`**，**`0.4B-Total / MoE-2B-A0.4B / 8.3B-A1.3B` 用 `0.001`**，且 **S3 退火末 10% 归 `0.0`** 冻结路由稳态收口。*(注：原 `3-Phase` 与 `96B` 不应期迹已从预训主干否决/后置至 RLVR `O-Backtrack` 阶段；`0.4B-Total` 保留等参 `1.5×` 宽 `ReLU²` vs `SwiGLU` 可选 A/B。)*
 
-   - 去均值保持 `TopK` 严格不变且杜绝全体偏置顶天花板；`router_bias_lr`（$\eta_b$）档位锁死：**`50M` 用 `0.002`**（短训 500 步可跨 `1.0` 全满程），**`0.4B-Total / MoE-2B-A0.4B / 8.3B-A1.3B` 用 `0.001`**，且 **S3 退火末 10% 归 `0.0`** 冻结路由稳态收口。
-   - **时间齐次真物理 3-Phase 偏置**（**严禁偷窥总步数 $R$ 做 `r == R - 1` 分相！**）：纯局部状态、零 `.item()` per-token 物理相：
+### 3.2 `Loop-Omni-∞` 无界时间齐次自治核（50M v2 实证定版：收缩锚点 `0.5*(h+e)` + `InfiLoop` 双稳态纯核）
 
-$$p_{t,r} = \begin{cases} 0\ (\text{初态}), & b_{\text{init}} = 1\ (r=1) \\ 2\ (\text{收敛}), & b_{\text{init}} = 0 \land \rho_{r-1} < \rho_{\text{conv}}\ (\rho_{\text{conv}}=0.15) \\ 1\ (\text{演进}), & \text{otherwise} \end{cases}$$
+> [!IMPORTANT]
+> **50M v2 实证架构定版（Arm 7b 极简双稳态纯核，见 §6.3 11 组 GPU 消融）**：
+> 1. **收缩锚点取代正交投影**：原正交投影 $P_e^\perp(h)+e$ 对正交工作区 $h_\perp$ 零阻尼，实测导致 $\|h_\perp\|$ 跨深循环单调膨胀（`6.33→20.05`）并诱发外推退化；**改用收缩锚点 $\tilde{h}_{r-1} = \frac{1}{2}(h_{r-1} + e)$** 对平行与正交分量同步施加 $0.5\times$ Banach 收缩，将 $\|h_\perp\|/\|e\|$ 精确锁定在有界不动点 `~0.53`，`R=4→16→24(OOD)` 外推几乎零漂移（`-0.0005 / -0.0001`）。
+> 2. **`InfiLoop` 实证不可替代**：Arm 4 去除 `InfiLoop` 直接结构爆炸（`R=24: 2.9515`, `h⊥/e=6.80`），因此 **`0.5*(h+e)` + `InfiLoop`（$D_0 \equiv 0, 2\tanh(\tilde{s}_r/2)$）** 是无界循环的唯二正交定海神针。
+> 3. **永久否决项**：`6D u_r + 有界 AdaLN (film_net)`（含死维度 `tau`/`bt`、借 `gamma_prev` 偷渡步索引过拟合固定深度、拖慢 `12.7%`）与 **`STARS` 轨迹差分谱正则**（Step-0 已发散 + Top-k 非 Lipschitz 奇点 + 单边 `detach` 压死 Core 致第 400 步熔断）均已实证证伪并从主干彻底删除。
 
-   - 路由查表 `b_tok = expert_bias[p_tok]`、计数用纯张量 `bincount(p_tok * N_r + flat_idx, minlength=3*N_r).view(3, N_r)`，配合每 token **`96 B` 短时不应期迹 $m_t^{(r)}$**（监控相邻轮专家 Jaccard `< 40%`），100% 静态张量形状且训推无界外推严格等价。*(注：`0.4B-Total` 可选 A/B：等参 `1.5×` 宽 `ReLU²` vs `SwiGLU`。)*
+给定 Prelude 经 `prelude_norm` 输出的不可变语义锚点 $e = \operatorname{AnchorRMSNorm}_{1.0}(\operatorname{Prelude}(x_t))$（初始化 $h_0=e, D_0 \equiv 0, \Delta h_0=0$），每步 $r=1,2,\dots$ 执行严格相同的极简自治算子（零步索引 $\phi(r)$、零外部条件 MLP）：
 
-### 3.2 `Loop-Omni-∞` 无界时间齐次自治核（有界零初 AdaLN + `InfiLoop` 双保险 + `STARS` 修正）
+1. **收缩锚点重注入（Banach 有界吸引球）与零参软地板差分路由**：
 
-给定 Prelude 经 `prelude_norm` 输出的不可变语义锚点 $e = \operatorname{AnchorRMSNorm}_{1.0}(\operatorname{Prelude}(x_t))$（初始化 $h_0=e, D_0 \equiv 0, \Delta h_0=0$），每步 $r=1,2,\dots$ 执行严格相同的自治算子（零步索引 $\phi(r)$）：
+$$\tilde{h}_{r-1} = \frac{1}{2}\big(h_{r-1} + e\big),\qquad \widehat{\Delta h}_{r-1} = \frac{\Delta h_{r-1}}{\sqrt{\operatorname{RMS}(\Delta h_{r-1})^2 + 0.05^2}}$$
 
-1. **正交锚点重注入与 6D 步级状态向量**：
+   随后 $x^{(0)} = \tilde{h}_{r-1}$ 经 Core 内 $L_{\text{core}}$ 层标准 Peri-LN 块（无任何 AdaLN 调制、无 `MLA-Read-Gate`）前向输出 $z_r = x^{(L_{\text{core}})}$，其中 MoE 路由消费 $[u_{\text{mlp}}^{(l)};\,\widehat{\Delta h}_{r-1}]$。
 
-$$\tilde{h}_{r-1} = \left(h_{r-1} - \frac{\langle h_{r-1}, e\rangle}{\|e\|_2^2 + \varepsilon}e\right) + e,\qquad \mathbf{u}_r = \Big[b_{\text{init}},\; \operatorname{clamp}\!\big(\log(\rho_{r-1} + 10^{-4}),\, -6.0,\, +2.0\big),\; \kappa_{r-1},\; \gamma_{r-1},\; \tau,\; b_{\text{bt}}\Big] \in \mathbb{R}^6$$
-
-   对 $\log(\rho_{r-1} + 10^{-4})$ 显式钳位至 `[-6.0, +2.0]`，防止收敛期极小 $\rho_{r-1}$ 主导条件 MLP 输入。
-
-2. **有界零初 AdaLN（彻底取代无界残差 FiLM；`film_net` 强锁 `adamw_ctrl`，严禁入 `NorMuon`）**：
-   - 步级条件编码（FP32，每 Core 步 $r$ 算一次）与末层严格零初始化（$W_{\text{film},2}=0, b_{\text{film},2}=0$）有界调制生成：
-
-$$\mathbf{z}_{\text{in}, r} = \big[\mathbf{u}_r;\; \operatorname{AnchorRMSNorm}(\Delta h_{r-1});\; \operatorname{AnchorRMSNorm}(\mathbf{p}_r)\big] \in \mathbb{R}^{6 + d + d_p}$$
-
-$$(\hat{\alpha}_r, \hat{\beta}_r) = \operatorname{chunk}_2\!\big(W_{\text{film},2}\operatorname{SiLU}(W_{\text{film},1}\mathbf{z}_{\text{in},r} + b_{\text{film},1}) + b_{\text{film},2}\big) \in \mathbb{R}^d \times \mathbb{R}^d$$
-
-$$\alpha_r = c_{\text{film}}\tanh(\hat{\alpha}_r),\qquad \beta_r = c_{\text{film}}\tanh(\hat{\beta}_r),\qquad c_{\text{film}} = 0.5$$
-
-   - 数学硬界保证 $1 + \alpha_r \in (0.5, 1.5)$（严格正值，永不翻号或坍塌）、$\beta_r \in (-0.5, +0.5)$、Step-0 精确恒等（$\alpha_r=\beta_r=0$）。
-   - **唯一合法注入位置（铁律：严禁直接乘加到未归一化残差主干 $h_{\text{in}}$！）**：从 $x^{(0)} = \tilde{h}_{r-1}^{\text{plan}} = \tilde{h}_{r-1} + \Delta_{\text{plan}}$ 起，仅作用于 Core 内每个块 $l=1,\dots,L_{\text{core}}$ 的**归一化子层输入支路**：
-
-$$u_{\text{attn}}^{(l)} = \operatorname{PreAttnNorm}^{(l)}(x^{(l-1)}) \odot (1 + \alpha_r) + \beta_r,\qquad x^{(l-\frac{1}{2})} = x^{(l-1)} + \operatorname{PostAttnNorm}^{(l)}\!\big(\operatorname{Attn}^{(l)}(u_{\text{attn}}^{(l)})\big)$$
-
-$$u_{\text{mlp}}^{(l)} = \operatorname{PreMLPNorm}^{(l)}(x^{(l-\frac{1}{2})}) \odot (1 + \alpha_r) + \beta_r,\qquad x^{(l)} = x^{(l-\frac{1}{2})} + \operatorname{PostMLPNorm}^{(l)}\!\big(\operatorname{MoE}^{(l)}(u_{\text{mlp}}^{(l)};\,\dots)\big),\qquad z_r = x^{(L_{\text{core}})}$$
-
-   - 性质：$\|u\|_{\text{RMS}} \le 1.5 \cdot 1.0 + 0.5 = 2.0$；残差主干 $x^{(0)} \to z_r$ 仅叠加 Peri-LN $\beta_{\text{DL}}$ 增量，完整保护正交锚点 $e$ 方向与模长。
-
-3. **`InfiLoop` 双保险防懒惰旁路死锁（全 FP32）**：
+2. **`InfiLoop` 双保险防懒惰旁路死锁（全 FP32，Arm 4 实证不可替代）**：
    - **保险 1（硬锁 $D_0 \equiv 0$）**：严禁初始化 `D_0 = 1`；由 $D_0 = 0 \implies D_1 = e_1 > 0 \implies \gamma_1 \equiv 1.0, h_1 = z_1$，第 1 轮无条件必通（代码实现 $r=1$ 直接置 `gamma_1 = 1, D_1 = e_1`，消除 `+1e-6` 泄漏且保留 $s_1$ 经 $D_1$ 传给 $r \ge 2$ 的梯度）。由此对任意 $r \ge 2$ 满足平移不变性 $\gamma_r = \big(1 + \sum_{j=1}^{r-1}\beta^{r-j} e^{s_j - s_r}\big)^{-1}$，全局压低打分在数学上无法旁路循环。
    - **保险 2（Gemma-2 风格平滑软上限 + 零偏置打分器）**：
 
@@ -191,7 +172,7 @@ $$\tilde{s}_r = w_{\text{infi}}^\top \operatorname{AnchorRMSNorm}(z_r)\qquad \bi
 
 $$s_r = S_{\max}\tanh\!\left(\frac{\tilde{s}_r}{S_{\max}}\right),\qquad S_{\max} = 2.0,\qquad e_r = \exp(s_r) \in (0.1353,\, 7.3891)$$
 
-$$D_r = \beta D_{r-1} + e_r\ (\beta=0.9),\qquad \gamma_r = \frac{e_r}{D_r},\qquad h_r = h_{r-1} + \gamma_r(z_r - h_{r-1})$$
+$$D_r = \beta D_{r-1} + e_r\ (\beta=0.9),\qquad \gamma_r = \frac{e_r}{D_r},\qquad h_r = h_{r-1} + \gamma_r(z_r - h_{r-1}),\qquad \Delta h_r = h_r - h_{r-1}$$
 
    - 相比硬 `clamp(-10,10)` 与 `S_max*tanh(raw)`，原点斜率保持 $1.0$、抗饱和线性区宽 $2\times$、全 FP32 下 $D_r \in [0.135, 73.89]$ 永不上下溢，且满足梯度不灭定理：$\frac{\partial \gamma_r}{\partial \tilde{s}_r} = \gamma_r(1-\gamma_r)\operatorname{sech}^2(\tilde{s}_r / S_{\max}) > 0\;\forall\,\tilde{s}_r \in \mathbb{R}$。
    - **$\gamma_r$ 精确上下界与稳态参考表（$S_{\max}=2.0,\ \beta=0.9$）**：
@@ -204,26 +185,20 @@ $$D_r = \beta D_{r-1} + e_r\ (\beta=0.9),\qquad \gamma_r = \frac{e_r}{D_r},\qqua
 | **$r=4$** | `0.00745` | `0.29078` | `0.95724` |
 | **$r=8 / 16 / \infty$** | `0.00389 / 0.00256 / 0.00203` | `0.17558 / 0.12274 / 0.10000` | `0.92081 / 0.88425 / 0.85849` |
 
-4. **晚步 `STARS` 谱正则修正**：
-   - 正交重注入算子 $P_e^\perp(h)+e$ 雅可比严格非扩张（$\|P_e^\perp\|_2 = 1$）；由于步进雅可比 $J_{\text{step},r} = \frac{\partial h_r}{\partial h_{r-1}} \approx (1-\gamma_r)I + \gamma_r J_{\text{core},r}$ 在稳态 $\gamma_\infty=0.10$ 时会对健康 $J_{\text{core}}$ 造成假性超限，晚步 `STARS` **必须施加在 Core 算子雅可比 $J_{\text{core},r} = \frac{\partial z_r}{\partial h_{r-1}}$ 上**：
-
-$$\mathcal{L}_{\text{STARS}} = \max\!\big(0,\; \hat{\sigma}_{\max}(J_{\text{core},r}) - 0.92\big)^2$$
-
-   - 由 Weyl 不等式自动保证对任意 $\gamma_r\in(0,1]$ 有 $\sigma_{\max}(J_{\text{step},r}) \le 1 - 0.08\,\gamma_r < 1$（Krasnoselskii-Mann 严格压缩收敛），前步近等距演进、解出后锁定稳定吸引子。
-
-5. **KDA 影子步、MLA 原地槽与协议 ② 衔接**：
+3. **KDA 影子步、MLA 原地槽与协议 ② 衔接（长程推理/云端阶段）**：
    - 思考中（$r < r_t^\star$）KDA 只读不可变 $S_{t-1}^\star$（`6.00 MiB` FP32 锁死 4060 Ti L2），停机（$r = r_t^\star$）原子 rank-1 提交；MLA 原地覆写当前槽位 `t_cur`，每 token 永远只占 **1 槽**；训练态逐轮序列 KDA/MLA 与推理态只读终态 $S_{t-1}^\star$ 之间的分布间隙由 **`§5.3`「协议 ② 两遍终态对齐」** 闭合。
 
-### 3.3 自适应压缩与去噪注意力（`Loop-Zoom NSA-MLA` + 因子化 `4:1 GDLA` + 后训页对齐 `DMS`）
+### 3.3 自适应压缩与去噪注意力（`0.4B+` 长上下文门禁项：`Loop-Zoom NSA-MLA` + `4:1 GDLA` + 后训页对齐 `DMS`）
+*(注：本节各项均为 `0.4B+ @ 8k–1M` 阶段验证或后训选项，不再堆入 50M 短上下文主干；其中原 `MLA-Read-Gate` 已被 50M v2 审计证伪并永久废弃。)*
 1. **两级潜金字塔（`B1=64`, `B2=512`）+ 2 语义槽 / 2 高通锚点槽**：把 $c_{kv}\in\mathbb{R}^{512}$ 分 4 个 128 维子空间——2 槽平滑压叙事，2 槽对块内残差 $\Delta c_i = c_{kv,i} - \bar{c}_{\text{blk}}$ 做**高通尖峰池化**防止数字/实体被均值淹没；Step-0 零初始化退化为均值池化。
 2. **Pre-RoPE 3D TMRoPE 质心池化**：对 `L3/L11` 维护 `17 KiB` 环缓暂存旋转前 $\hat{k}_{r,i}$，块闭合时池化未旋转键与 3D 质心 $\bar{\mathbf{p}}_m$ 再施一次 `UnifiedTMRoPE3D`（保高频通道 100% 范数，杜绝直接平均旋转键导致 98.4% 抵消）。
-3. **因子化 `4:1 GDLA` 潜空间减法去噪 + 单 $W_{UV}$ 三路 `softmax` 融合 + Core 专属 `MLA-Read-Gate`**：
+3. **因子化 `4:1 GDLA` 潜空间减法去噪 + 单 $W_{UV}$ 三路 `softmax` 融合（`0.4B+@8k+` 门禁）**：
    - 4 层 MLA 各增 4 个因子化共享噪声头 $Q_2$（`w_q2_nope + w_uk2`，统一缩放 $\text{scale}=1/\sqrt{d_h + d_r}$）；**`w_lambda` 温和冷启 `-2.0`**（$W_\lambda = 0$ 或 $\mathcal{N}(0, 0.02)$，$b_{\lambda,h} = -2.0 \implies \sigma(\lambda_h)|_{\text{Step-0}} \approx 11.92\%$，保留 88% 主信号且保证 $Q_2/W_\lambda$ 获非零梯度；整层归 `adamw_ctrl`）。
    - 三路分支（`cmp` 历史 L2 加 `Zero-Floor` 清长尾噪底、`slc` 选中 L1 原块、`win` 最近 512 因果窗）先在 512 维潜空间完成减法去噪与 `softmax` 凸组合门控 $g_h^b = \operatorname{softmax}_b(W_{\text{br},h}x + b_{\text{br}})$（冷启 C12 非对称偏置 `(+1.0, +0.5, -0.5)` $\to (0.556, 0.337, 0.124)$ 保方差），**仅调一次 $W_{UV}$** 再接外部乘法 `Post-SDPA Gate`：
 
 $$o_{c,h}^b = \operatorname{SDPA}\!\big(q_{\text{abs},h}^{(1)}, C_{kv}^b\big) - \sigma(\lambda_h(x))\cdot\operatorname{SDPA}\!\big(q_{\text{abs},\lfloor h/4\rfloor}^{(2)}, C_{kv}^b\big),\qquad o_h = \sigma(g_h(x))\odot\Big(\sum_{b\in\{\text{cmp,slc,win}\}} g_h^b o_{c,h}^b\Big)W_{UV,h}$$
 
-   - **Core 专属 `MLA-Read-Gate (+4,110 参)`**：仅挂在 **Core MLA 层**（`L7 / L11`，`50M` 为 `L7`），为 token+$\mathbf{u}_r$ 条件标量门 $g_{\text{read}}^{(l)} = \sigma\!\big(w_{\text{read}}^{(l)\top}[\operatorname{RMSNorm}(x);\mathbf{u}_r] + b_{\text{read}}^{(l)}\big)$（$w_{\text{read}}=0, b_{\text{read}}=+2.0 \to 0.881$，权重归 `adamw_ctrl`、偏置归 `adamw_nodcy`）；Prelude `L3` 与 Coda `L15` **不挂**，硬保 Coda `L15` $\ge$ Gear 1 逐字保真。
+   - **~~Core 专属 `MLA-Read-Gate`~~（已实证证伪并永久删除）**：经对首轮 `step_006400.pt` 数学分析与 CPU 零重训干预（见 §6.3），正标量 `read_gate` 线性穿透无偏置 `wo` 后直接被 `post_attn_norm`（`AnchorRMSNorm`）的尺度不变性抵消，常态零作用、异常期反而钻 `eps=1e-6` 空子，已永久从全系列架构中移除。
 4. **`Mean+Max` 专头防淹没路由 + 4 档静态变焦桶**：跨头打分 $s_m = 0.5\cdot\text{Mean}_h(p_{h,m}) + 0.5\cdot\max_h(p_{h,m})$，漏斗 Top-16 L2 → 128 L1 → `Twilight` 对齐 **4 静态硬件桶 `K_slc ∈ {0, 16, 32, 48}`**（外加步级休眠 `Gear -1` 跳读保写）；Coda `L15` 硬保底 $\ge$ Gear 1；`4k` 预训走 `cuDNN 9` 稠密单路（`opt4k`），`16k+` 切三路。
 5. **后训可选页对齐写驱逐（`PT-2c` 1,500 步 `DMS`）**：**严禁在 50B 预训练开启！** 仅在后训用 2.5h 蒸馏出层共享 16-对齐分桶（`len_m ∈ {0,16,32,64}`）延迟驱逐（`W_delay=512–2,048`），硬保护 `<zoom_obs>/<frame_s>/高熵锚点`，跨层差分保真（`L3/L7` 高压、`L11/L15` 护槽）。
 
@@ -238,14 +213,14 @@ $$o_{c,h}^b = \operatorname{SDPA}\!\big(q_{\text{abs},h}^{(1)}, C_{kv}^b\big) - 
 
 $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorRMSNorm}_{1.0}\!\big(\operatorname{pool\_proj}(P_c^{\text{arb}})\big),\qquad \Delta_{\text{plan}}[c,i] = m^{\text{read}}_{c,i}\cdot\tanh(\lambda_{\text{plan}})\cdot\operatorname{AnchorRMSNorm}_{\beta_{\text{DL}}}\!\big(W_{\text{out}}\mathbf{p}_{\text{tok}}[c,i]\big)$$
 
-   - **独立消融开关边界**：`use_plan_slots` 作为独立开关；正式去留门禁定在 **`0.4B-Total @ 2B tok (32k)`**（`ΔBPB <= -0.004` 保留，否则永久剥离）；`50M` 代理默认关闭做纯净基线，亦可开启验证机制与 C3 零泄漏（仅 `+103k` 参）。
-2. **双闭环元认知控制**：Prefill 末块挂 `<1M` 事前预算头输出 $\hat{\tau}_{\text{auto}}$ 与 4D 资源先验，与事中 `SV-Halt`（多步前瞻 VoC 标签）+ `~2M` 能量头 $\hat{E}_\psi$ 协同驱动 **4D 弹性算力面（潜深 $r$ × MoE 宽 $k\in[0,8]$ × 注意力变焦 Gear × CoT 长度 $L$）**。
+   - **独立阶段边界（已移出 50M 主干）**：`PreludePlanSlots` 不再编入 50M 主干代码与配置，正式去留门禁定在 **`0.4B-Total @ 2B tok (32k)`**（`ΔBPB <= -0.004` 保留，否则永久剥离）。
+2. **后置双闭环元认知控制（`PT-2a` 独立校准，零拖累预训）**：50M v2 审计证实预训早中期在线训练 `VoI` 纯学噪音且拖慢 `+30.5%`，故将 `VoI` 彻底解耦为完训后冻结主干的独立校准工具 [`scripts/calibrate_voi.py`](../scripts/calibrate_voi.py)（`VoIHead(d_model)` 在 50M 仅 514 参，~2 分钟即可拟合边际收益 $\Delta L_t = L_{R-1,t} - L_{R,t}$ 与停机概率 $P(\Delta L_t \le 0)$ 并原子落盘 `<ckpt>.voi.pt`）；`8.3B` 阶段则在 `PT-2a` 同步冻结校准 `SV-Halt` / `~2M` $\hat{E}_\psi$ / Prefill 事前预算头，协同驱动 **4D 弹性算力面（潜深 $r$ × MoE 宽 $k\in[0,8]$ × 注意力变焦 Gear × CoT 长度 $L$）**。
 3. **`O-Backtrack` 正交回滚 & 稀疏高熵潜搜索**：后训 `Latent-PRM` 校准 $\hat{E}_\psi$ 后解锁；连续 2 步能量反升或震荡 $\kappa_r<-0.5$ 时，Gram-Schmidt 正交入库坏方向、回滚 `InfiLoop` 至最优快照并把失败专家叠入 **`96 B` 不应期迹**确定性换轨（**0 字节 KV/KDA 回滚税**）；仅对 `10%–15%` 高熵分叉词触发 `M=2`（端侧日用）/ `M=4→2`（端侧深思 & 云端 `B=512` RLVR）潜分支 + 出口 Top-2 `1L KDA-MTP` 弱决胜（$\lambda_{\text{mtp}}\le 0.1$）。
 
 ### 3.5 原生 `63M` 全模态前端与 `1L KDA-MTP (D=1)`
 - **视觉**：`41M VisionOmniStem`（0-`.item()` GPU 融合 `GOP-95%` + `TimeChat-Online` 块级差分 + `OmniZip` 听音剪画 + `VisionZip` 语义槽），密排 OCR/小字由零增参 `<vzoom>` 无损放大原片回查。
 - **音频**：`22M AudioOmniStem`（`12.5 Hz / 80 ms`），**主干仅吃 `Mimi RVQ-1` 纯语义码本 + 韵律摘要**，`RVQ 2–8` 声学波形下放独立 `150M` 全双工 Talker（细微声学靠 `<azoom>` 按需全码本回查）。
-- **世界模型与投机**：`18M Stem-EMA SIGReg JEPA`（`+0.35%` FLOPs，训练防 Stem 欠拟合 / 推理做 $e^{\text{world}}$ 物理惊奇触发器）；**`1L KDA-MTP (D=1, 预算 44M，8.3B d_ff=2560 实算 45.1M)` 强制采用 `1L KDA + Dense SwiGLU`**（**严禁套用 MoE 块**，否则 8.3B 暴涨 5× 至 `227.7M`），配 FP8 草稿头 + KDA 快照回放无损校验 + 遇 `targets[:, t] == BOS` 时严格清零跨文档 `out_h` 边界（或掩去该步 MTP 损）。
+- **世界模型与投机（`0.4B+ / 8.3B` 阶段接入，已移出 50M 主干）**：`18M Stem-EMA SIGReg JEPA`（`+0.35%` FLOPs，训练防 Stem 欠拟合 / 推理做 $e^{\text{world}}$ 物理惊奇触发器）；**`1L KDA-MTP (D=1, 预算 44M，8.3B d_ff=2560 实算 45.1M)` 强制采用 `1L KDA + Dense SwiGLU`**（**严禁套用 MoE 块**，否则 8.3B 暴涨 5× 至 `227.7M`），配 FP8 草稿头 + KDA 快照回放无损校验 + 遇 `targets[:, t] == BOS` 时严格清零跨文档 `out_h` 边界（或掩去该步 MTP 损）。
 
 ---
 
@@ -264,8 +239,8 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 | **C9–C10** | **同源 `shared_blockwise` FP8 / 训推零漂移门禁** | 训练与 RLVR 两端严守同源 MXFP8/Blockwise 核，单测锁死 `check_rollout_train_logp_parity()` 满足 `\|Δlogp\| < 0.03` |
 | **C11–C12** | **`PyramidCacheLayout` / 非对称与 `w_lambda` 冷启** | KV 结构预留 L1/L2 句柄与 `17 KiB` Pre-RoPE 环缓；三路 `softmax` 门控偏置硬锁 `(b_win=+1.0, b_slc=+0.5, b_cmp=-0.5)` + `L_route / L_gate-floor`；`4:1 GDLA` `w_lambda` 偏置硬锁 `-2.0`（$\sigma(-2.0) \approx 11.92\%$） |
 | **C13–C14** | **静态 4 桶 `R3-Full` 回放 / 休眠写侧 `DMS`** | 锁死 `K_slc∈{0,16,32,48}` 静态桶；Rollout 导出 `exit_depth (1B) + u_in_t* + expert_id + zoom_gear (2b) + keep_mask (1b)`；`dms_mode="off"` 休眠 |
-| **C15** | **6D $\mathbf{u}_r$ 回溯钩 + Core 专属 `MLA-Read-Gate`** | Step-0 预埋 `+512` 参 $b_{\text{bt}}$（$\log(\rho+10^{-4})$ 钳位 `[-6, +2]`）、暴露 `router_bias_ext` 与 `e_world`；`MLA-Read-Gate (+4,110 参)` 仅挂 Core MLA 层（`L7/L11`），初始 $w=0, b=+2.0$（$\sigma(+2.0)\approx 0.881$） |
-| **C16** | **计划槽 $P_c$ 与事前预算头独立开关** | `use_plan_slots` 独立消融开关（默认正式门禁定在 `0.4B-Total @ 2B tok (32k)`；`50M` 默认关闭，可选开启验机制仅 `+103k` 参）；预留 Prefill 事前预算头接口 |
+| **C15** | **~~6D $\mathbf{u}_r$ + `MLA-Read-Gate`~~ → 收缩锚点 + 软地板差分路由（v2 实证修订）** | 原 `6D u_r`/`film_net` 与 `MLA-Read-Gate` 已由 50M v2 实证证伪并永久删除；主干锁死 `0.5*(h+e)` + `InfiLoop` + 单相软地板 $\widehat{\Delta h}$；`O-Backtrack` / `router_bias_ext` 后置至 RLVR 阶段 |
+| **C16** | **计划槽 $P_c$、`MTP`、`GDLA` 与 `VoI` 阶段解耦契约** | `PreludePlanSlots`、`1L KDA-MTP`、`4:1 GDLA` 不再堆入 50M 主干，改归 `0.4B-Total` 及以上阶段门禁验证；`VoI` 与 Prefill 事前预算头改走完训后冻结主干独立校准（[`scripts/calibrate_voi.py`](../scripts/calibrate_voi.py)） |
 
 ### 4.2 `0.4B-Total / MoE-2B-A0.4B` 门禁验收与早停止损线（先验证、再烧 50B 正式预算）
 在正式开训 `8.3B (50B)` 前，先用本地 `4060 Ti`（`50M/150M` 跑 `CompleteP` 坐标校验 + 35h `RegMix`）与 `AutoDL RTX 5090`（单卡 `0.4B-Total / 10B ~¥112` 做极速消融、8 卡 `MoE-2B-A0.4B / 10B ~¥180–360` 做半宽 `CompleteP` 核验）完成全部关键单变量门禁：
@@ -325,29 +300,28 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 | :--- | :--- | :---: | :---: | :--- |
 | **`muon_pc`** | `NorMuon + CWD` | `1.0` | `0.1` | 仅限 `prelude.*`、`coda.*`、`mtp_block.*`、`mtp_proj`（及未来 `Omni-In` 骨干 Linear）中 `ndim ∈ {2,3}` 且命中主干白名单的权重 |
 | **`muon_core`** | `NorMuon + CWD` | `core_lr_scale` | `0.1` | 同上主干白名单，但路径属 `core.*` |
-| **`adamw_embed`** | `C-AdamW` | `adamw_embed_scale` | `0.0` | `isinstance(m, nn.Embedding)` 或名称含 `wte / wpe / lm_head / embed`（`tie_embeddings=True` 自动去重） |
-| **`adamw_ctrl`** | `C-AdamW + 轻 CWD` | `adamw_lr_scale` *(Core 子项可再×`core_lr_scale`)* | `0.01` | **2D 控制/门控/路由/计划黑名单**（严禁入 `NorMuon`）：`router`、`film_net`（整模块权重）、`plan_slots`（整 `PreludePlanSlots` 权重）、`infi_scorer`、`halt_head`、`energy_head`、`budget_head`、`w_beta`、`w_lambda`、`mla_read_gate` 线性权重、以及未来 `zoom_* / dms_* / pyramid_*` 控头 |
-| **`adamw_nodcy`** | `C-AdamW` | `adamw_lr_scale` | `0.0` | **Norm / Bias / Conv / 0D-1D 黑名单**：所有 `AnchorRMSNorm / RMSNorm / LayerNorm`；所有 `*.bias` 及末段含 `bias`（显式捕获 1D/2D `a_bias`、`alpha_bias`、`mla_read_gate.bias`）；所有 `Conv` / `q_conv/k_conv/v_conv`；所有 `ndim < 2` 标量/向量参数（如 `lambda_plan`） |
+| **`adamw_embed`** | `Fused AdamW` | `adamw_lr_scale` *(大档可独立设 `embed_scale`)* | `0.0` | `isinstance(m, nn.Embedding)` 或名称含 `wte / wpe / lm_head / embed`（`tie_embeddings=True` 自动去重） |
+| **`adamw_ctrl`** | `Fused AdamW` *(CUDA 直走 `_fused_adamw_`)* | `adamw_lr_scale` | `0.01` | **2D 控制/门控/路由黑名单**（严禁入 `NorMuon`）：50M v2 精简为 `router`、`infi_scorer`、`w_beta`（仅 22 张量 / `70,912` 参）；`0.4B+` 阶段扩展项（`plan_slots`、`w_lambda`、后训独立头等）同样归入此黑名单 |
+| **`adamw_nodcy`** | `Fused AdamW` | `adamw_lr_scale` | `0.0` | **Norm / Bias / Conv / 0D-1D 黑名单**：所有 `AnchorRMSNorm / RMSNorm / LayerNorm`；所有 `*.bias` 及末段含 `bias`（显式捕获 1D `a_bias`、`alpha_bias`）；所有 `Conv` / `q_conv/k_conv/v_conv`；所有 `ndim < 2` 标量/向量参数 |
 
 - **`NorMuon` 强制白名单硬断言**（在 `build_optimizer` 末尾执行，凡落入 `muon_pc / muon_core` 的参数末段叶子名不在以下集合直接 `raise ValueError` 阻断启动）：
-  - `MUON_ALLOWED_LEAVES = {"wq.weight", "wk.weight", "wv.weight", "wo.weight", "w_a1.weight", "w_a2.weight", "wg1.weight", "wg2.weight", "w_dkv.weight", "w_q_nope.weight", "w_uk.weight", "w_uv.weight", "w_q2_nope.weight", "w_uk2.weight", "w_q_rope.weight", "w_q2_rope.weight", "w_gate.weight", "w_s_gate.weight", "w_s_up.weight", "w_s_down.weight", "moe.w_gate", "moe.w_up", "moe.w_down", "mtp_proj.weight"}`
-  - 未来新增 Dense SwiGLU / `Omni-In` 主干 Linear 权重须显式注册白名单叶名，严禁绕过断言；启动日志必须打印 5 组精确张量数与参数量清账（总和与 `§2.2` 唯一总参严格一致，杜绝任一控制参数漏入 `NorMuon`）。
+  - 50M v2 现行 `MUON_ALLOWED_LEAVES = {"wq.weight", "wk.weight", "wv.weight", "wo.weight", "w_a1.weight", "w_a2.weight", "wg1.weight", "wg2.weight", "w_dkv.weight", "w_q_nope.weight", "w_uk.weight", "w_uv.weight", "w_q_rope.weight", "w_gate.weight", "w_s_gate.weight", "w_s_up.weight", "w_s_down.weight", "moe.w_gate", "moe.w_up", "moe.w_down"}`
+  - 未来 `0.4B+` 阶段若接入 `4:1 GDLA` / `MTP` / `Omni-In` 主干 Linear 权重，须显式注册白名单叶名，严禁绕过断言；启动日志必须打印 5 组精确张量数与参数量清账（总和与 `§2.2` 唯一总参严格一致，杜绝任一控制参数漏入 `NorMuon`）。
 
 - **全家族四档 CompleteP ($\alpha=1$) + WSD 实操超参缩放表**：以 `50M`（$d_0=256, N_{\text{eff},0}=24$）为基准，宽度倍率 $m_W=d/256$、深度倍率 $m_L=N_{\text{eff}}/24$；`NorMuon` 谱范数自动满足宽度不变性，`C-AdamW` 控制组遵循 CompleteP $\eta \propto m_W^{-1}$ 且 `adamw_eps` 严格按 $(m_W \cdot m_L)^{-1}$ 同步缩放：
 
-| 超参维度 | `50M` 本地代理 (`4060 Ti 8GB`) | `0.4B-Total` 轻门禁 (`1×5090`) | `MoE-2B-A0.4B` 半宽同构 (`8×5090 / 1×H800`) | `8.3B-A1.3B` 主力 (`4×H800 SXM` / `8×5090`) |
+| 超参维度 | `50M` 本地代理 v2 (`4060 Ti 8GB`) | `0.4B-Total` 轻门禁 (`1×5090`) | `MoE-2B-A0.4B` 半宽同构 (`8×5090 / 1×H800`) | `8.3B-A1.3B` 主力 (`4×H800 SXM` / `8×5090`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **骨干 / $d$ / $N_{\text{eff}}$ ($m_W, m_L$)** | `(4,4,4)` $d=256, N_{\text{eff}}=24$ (`1×, 1×`) | `(4,8,4)` $d=512, N_{\text{eff}}=40$ (`2×, 1.67×`) | `(4,8,4)` $d=1024, N_{\text{eff}}=40$ (`4×, 1.67×`) | `(4,8,4)` $d=2048, N_{\text{eff}}=40$ (`8×, 1.67×`) |
-| **总参 / 单步活跃参 / 预算** | `51.67M` *(plan=ON: `51.78M`)* / `28.08M` / `200M–1B` tok | `405.4M` / `139.6M` / `2B–10B` tok | `2.145B` / `383.4M` / `10B` tok | `8.361B` / `~1.30B` / `50B` tok |
+| **总参 / 单步活跃参 / 预算** | `51.48M` (`51,478,244`, 301 键) / `27.93M` / `209.7M` tok | `405.4M` / `139.6M` / `2B–10B` tok | `2.145B` / `383.4M` / `10B` tok | `8.361B` / `~1.30B` / `50B` tok |
 | **序列长 $T$ & 全局批 $B_{\text{tok}}$** | `T=1024`, `B=32k` | `T=4096` *(门禁含 `32k`)*, `B=128k–256k` | `T=4096`, `B=256k` | `S1: T=4096`, **`128k(2B)→256k(8B)→512k(40B)`**；`S2/S3: 16k→1M` |
-| **单卡微批 & 梯度累积** | `micro=2` (`2k`), **`accum=16`** | `micro=4` (`16k`), `accum=8–16` | `micro=4` (`16k`), `accum=16/N_gpu` | 锁单卡 `B_tok=16k` (`4×4k` / `1×16k`)；`4×H800`: **`accum=2→4→8`**；`8×5090`: **`1→2→4`** |
-| **$\eta_{\text{muon}}$ (`muon_pc`)** | `0.006 – 0.008` | `0.008` | `0.008 – 0.010` | `0.010 – 0.012`（`128k→512k` 温和跟批） |
+| **单卡微批 & 梯度累积** | **`micro=8` (`8k`), `accum=4` (`gc=True`)** | `micro=4` (`16k`), `accum=8–16` | `micro=4` (`16k`), `accum=16/N_gpu` | 锁单卡 `B_tok=16k` (`4×4k` / `1×16k`)；`4×H800`: **`accum=2→4→8`**；`8×5090`: **`1→2→4`** |
+| **$\eta_{\text{muon}}$ (`muon_pc`)** | `0.008` | `0.008` | `0.008 – 0.010` | `0.010 – 0.012`（`128k→512k` 温和跟批） |
 | **`core_lr_scale`** | `0.50` ($1/\sqrt{R}$, $R=4$) | `0.50`（$R>4$ 取 $\min(0.5, 1/\sqrt{R_{\text{eff}}})$） | `0.50` | `0.50`（Hybrid 90/10 仍守 `0.50`） |
-| **`adamw_lr_scale` (`ctrl/nodcy`)** | `0.10 – 0.125` (`0.8e-3 – 1.0e-3`) | `0.06 – 0.075` (`4.8e-4 – 6.0e-4`) | `0.035 – 0.04` (`3.0e-4 – 4.0e-4`) | `0.02 – 0.025` (`2.0e-4 – 3.0e-4`) |
-| **`adamw_embed_scale`** | `0.125` (`1.0e-3`, **`tied`**) | `0.08 – 0.10` (`6.4e-4 – 8.0e-4`, untied) | `0.06 – 0.08` (`6.0e-4`, untied) | `0.03 – 0.04` (`3.0e-4 – 4.0e-4`, untied) |
+| **`adamw_lr_scale` (`embed/ctrl/nodcy`)** | `0.125` (`1.0e-3`, 内部常量统一三组) | `0.06 – 0.075` (`4.8e-4 – 6.0e-4`) | `0.035 – 0.04` (`3.0e-4 – 4.0e-4`) | `0.02 – 0.025` (`2.0e-4 – 3.0e-4`) |
 | **`adamw_eps` (CompleteP 同步)** | **`1e-8`** | **`3e-9`** | **`2e-9`** | **`1e-9`** |
-| **WSD 调度 + 退火 + 融合** | `Warmup 300` → `Stable 75%` → `1-sqrt 20%` (`η_min=0.01` 或 `0`) | `Warmup 500` → `Stable 70%` → `Mid 15% (0.5×)` → `1-sqrt 15%→0` | 同左 + `CPU-EMA(0.999)` | `S1 0–70% Stable` → `S2 70–85% 0.5×` → `S3 85–100% 1-sqrt→0` + `WSD-S` 断点 + 末 `5–8 ckpt Souping` |
-| **梯度裁剪 & `router_bias_lr`** | `grad_clip=1.0`, **`bias_lr=0.002`**（sigmoid 偏置钳位 `[-2, 2]`） | `grad_clip=1.0`, **`bias_lr=0.001`** | `grad_clip=1.0`, **`bias_lr=0.001`** | `grad_clip=1.0`, **`bias_lr=0.001`**（**S3 末 10% 归 `0`** 冻结路由） |
+| **WSD 调度 + 退火 + 融合** | `Warmup 300` → `Stable 75%` → `1-sqrt 20%` (`η_min=0.01`) | `Warmup 500` → `Stable 70%` → `Mid 15% (0.5×)` → `1-sqrt 15%→0` | 同左 + `CPU-EMA(0.999)` | `S1 0–70% Stable` → `S2 70–85% 0.5×` → `S3 85–100% 1-sqrt→0` + `WSD-S` 断点 + 末 `5–8 ckpt Souping` |
+| **梯度裁剪 & `router_bias_lr`** | `grad_clip=1.0`, **`bias_lr=0.002`**（单相 sigmoid 偏置钳位 `[-2, 2]` + `tot>=4*N_r`） | `grad_clip=1.0`, **`bias_lr=0.001`** | `grad_clip=1.0`, **`bias_lr=0.001`** | `grad_clip=1.0`, **`bias_lr=0.001`**（**S3 末 10% 归 `0`** 冻结路由） |
 
 ### 5.3 五轴防崩盘解锁课程与纯客观 Omni-RLVR
 1. **S1 (`4k`)**：仅开 `MoE (固定 k=4)` + `Loop (R=1→2→4→Hybrid 90/10，10% 重尾随机 TBPTT 70% k=2 / 30% k=4，90% 主体死守 Full BPTT)` + `Omni Stem (前 5% 高 LR 暖身)`；锁死 `Loop-Zoom` 稠密单路、`DTop-p` 关、`SV-Halt` 冻、`DMS` 关。
@@ -360,31 +334,30 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 
 ### 5.4 训练期结构健康探针与异常熔断机制
 
-#### 5.4.1 三层低开销探测架构（彻底杜绝上千步后人工拆包才发现结构死锁）
+#### 5.4.1 三层低开销探测架构（Loop-Omni v2 精简清理版）
 1. **Tier-1（步级零同步 GPU 累计 → 每 `log_every` 步读出，额外开销 `< 0.1%`）**：
-   - `grad_norm`（直接记录 `clip_grad_norm_` 返回值，零额外算力）、`mla_max_logit_peak`（GPU 标量 max 缓冲，覆盖 $Q_1$ 与 $Q_2$）、`muon_clip_triggers`（GPU 计数缓冲）、`moe_counts` 窗口快照、`vram_alloc_gib / vram_res_gib`（纯分配器查询零同步）、滑动 50 步 `loss_std` 与 $\lvert\Delta\text{loss}\rvert > 0.5$ 占比。
-2. **Tier-2（评估期结构探针 → 首次固定在 `step = warmup_steps`，之后每 `eval_every` 步在 1–2 个固定验证批上 `no_grad` 执行）**：
-   - 写入 `metrics.jsonl` 事件 `{"event": "health", "step": ..., ...}` 与 `stdout.log` 摘要行 `[health]`；
-   - 含轻量对比项：在 2 条验证样本上加测 `bpb(R=1)` vs `bpb(R=4)`，核验循环深度净收益 $\Delta\text{bpb} = \text{bpb}_{R=1} - \text{bpb}_{R=4}$。
-3. **Tier-3（自动熔断早停器）**：
+   - `grad_norm`（直接记录 `clip_grad_norm_` 返回值，零额外算力）、**`step_record['loop_steps']`**（补记每步真实随机深度 $R$）、**`grad_high_frac_50`**（50 步滑窗内 `grad_norm > 15` 占比，修复随机深度下浅步插花掩盖深步连炸的盲区）、`mla_max_logit_peak`（`muon_clip_tau > 0` 时追踪）与 `muon_clip_triggers`、`moe_counts` 窗口快照、`vram_alloc_gib / vram_res_gib`（纯分配器查询零同步）、滑动 50 步 `loss_std` 与 $\lvert\Delta\text{loss}\rvert > 0.5$ 占比。
+2. **Tier-2（评估期结构探针 → 首次固定在 `step = warmup_steps`，之后每 `eval_every` 步在固定验证批上 `no_grad` 执行）**：
+   - 写入 `metrics.jsonl` 事件 `{"event": "health", "step": ..., ...}` 与 `stdout.log` 精简单行 `[health]`（精确对接 `LoopOmniModel.diagnostic_stats` 14 键，已修复先 `diagnostic_stats` 再 `step_window_stats(reset=True)` 清零的时序 Bug 及 `mla_history` 跨桶边界统计）；
+   - 同步观测多深度曲线：`loop_depth_delta_bpb`（`bpb(1) - bpb(R)`）、`loop_extrap_delta_bpb`（`bpb(R) - bpb(2R)`）与 **`loop_extrap16_delta_bpb`**（`bpb(R) - bpb(4R)`），以及正交工作区稳态指标 **`h_orth_ratio`**（$\|h_\perp\| / \|e\|$）。
+3. **Tier-3（自动熔断早停器 — 已在 Round-2 v1 第 400 步实战救命止损）**：
    - **`CRITICAL`（单次触发立即熔断）**：写 `health_abort` 事件 → 原子落盘 `step_XXXXXX_abort.pt` 供事后解剖 → 非零退出码、`exit` 记 `reason="health_abort"`；
    - **`REDLINE`（`step >= warmup_steps` 后连续 2 次探针越线即熔断）**：防单批随机抖动误杀，确保最迟在 400–800 步内自动止损。
 
-#### 5.4.2 探针字段、正常健康区间与红线熔断阈值总表
+#### 5.4.2 探针字段、正常健康区间与红线熔断阈值总表（v2 现行口径）
+*(注：随 v2 精简重构，已删除过时假告警 `film_scale_*` / `film_shift_*` / `stars_*` / `gdla_lambda_mean` / `mla_read_gate` / `plan_lambda_abs` / `voi_*`。)*
 
 | 探针指标（JSON 字段名） | 定义与采样位置 | 正常健康区间 | 黄线告警 | 红线熔断线（自动停跑） |
 | :--- | :--- | :---: | :---: | :--- |
-| **`film_scale_abs_mean` / `_max`** | 有界零初 AdaLN 生效 $\lvert\alpha_r\rvert$ 均值/峰值 | 均值 `0.01–0.25`；峰值 `< 0.45` | 均值 `> 0.32` 或峰值 `> 0.47` | **`CRITICAL`: `max > 1.0`**；有界 `0.5·tanh` 下 **`REDLINE`: `mean > 0.40` 或 $\text{sat\_frac}(\lvert\text{raw}\rvert > 3) > 30\%$** |
-| **`film_shift_abs_mean` / `_max`** | 有界零初 AdaLN 生效 $\lvert\beta_r\rvert$ 均值/峰值 | 均值 `0.01–0.25`；峰值 `< 0.45` | 均值 `> 0.32` | **`CRITICAL`: `max > 2.0`**；有界下 **`REDLINE`: `mean > 0.40`** |
 | **`infi_gamma_r`** (`[g1..gR]`) | `InfiLoop` 各轮平均 $\gamma_r$（$D_0 \equiv 0, \beta=0.9$） | `g1≡1.0`；`g2: 0.25–0.70`；`g3: 0.18–0.55`；`g4: 0.12–0.45` | 任一 `g_{r≥2} < 0.08` 或 $\lvert s_r\rvert$ 均值 `> 1.7` | **`CRITICAL`: `g1 < 0.999`**；**`REDLINE`: `mean(g_{2..R}) < 0.05` 或任一 `g_{r≥2} < 0.03`** |
 | **`core_rel_diff`** | $\lVert h_{\text{core\_final}} - h_{\text{loop1}}\rVert_2 / (\lVert h_{\text{loop1}}\rVert_2 + 10^{-6})$ | **`0.10 – 1.20`**（稳态 `0.15–0.60`）；且 `rel_diff(e→h1) ≥ 0.10` | `< 0.06` 或 `> 2.0` | **`CRITICAL`: `< 0.015` 或 `> 3.0`**；**`REDLINE`: `< 0.03`**（Core 循环死锁！） |
-| **`loop_depth_delta_bpb`** | `bpb(R=1) - bpb(R=4)`（25% 进度后核验） | `> +0.005`（深度净降损） | `<= 0.0`（超过 30% 进度仍无增益） | 仅告警/供门禁否决，不强制早停 |
-| **`moe_core_active_ratio`** | Core 各层/各 Phase 活跃专家占比（`cnt > 0` 于 `≥32k` tok 窗） | **`85% – 100%`**（有效负载熵 $H/\log N_r \ge 0.85$） | 任一层 `< 80%` 或 `max_load > 4.0×` | **`REDLINE`: 任一 Core 层 `< 70%`**（或任一 PC 层 `< 80%`）；`max_load > 10×` |
-| **`moe_bias_abs_max`** | Prelude/Coda 与 Core 各层 $\max \lvert b_i^{(p)}\rvert$ | `< 0.50`（`sigmoid+bias`，钳位 `[-2, 2]`） | `> 1.20` | **`REDLINE`: `>= 0.95 * B_max`（`1.90`）且同步 `active_ratio < 80%`** |
-| **`moe_core_loop_jaccard`** | 相邻循环 $r \leftrightarrow r+1$ 同 token Top-k 专家 Jaccard | **`< 40%`**（收敛后） | `> 55%`（超过 30% 进度） | 告警提示排查 `delta_h_norm` 路由退化 |
-| **`mla_max_logit_peak`** / **`muon_clip_rate`** | 全 MLA 层（含 $Q_1$ 与共享噪声头 $Q_2$）最大 pre-softmax logit & 触发率 | `max_logit ∈ [15, 75]`；`clip_rate < 5%` | `max_logit > 90` 或 `clip_rate > 10%` | **`CRITICAL`: `max_logit > 200`**；**`REDLINE`: 100 步窗内 `clip_rate > 20%`** |
-| **`gdla_lambda_mean`** / **`plan_lambda_abs`** | $\text{mean}(\sigma(w_\lambda))$（冷启 `-2.0 → 0.119`） / $\lvert\tanh(\lambda_{\text{plan}})\rvert$ | $\lambda \in [0.05, 0.55]$；`plan` 平滑抬升 | $\lambda > 0.75$（噪声支路过强） | **`REDLINE`: $\lambda > 0.88$** |
-| **`grad_norm`** / **`loss_std_50`** | 预裁剪 L2 梯度范数 / 50 步训练损标准差 | `grad ∈ [0.2, 3.0]`；`loss_std < 0.35`（$\lvert\Delta\text{loss}\rvert>0.5$ 率 `< 2%`） | `grad > 5.0`；`loss_std > 0.50` | **`CRITICAL`: `NaN/Inf`**；**`REDLINE`: `grad > 15` 连续 5 窗**；`loss_std > 0.80` 判数据混排故障 |
+| **`h_orth_ratio`** | 终态正交工作区相对范数 $\lVert h_\perp\rVert_2 / \lVert e\rVert_2$ | **`0.15 – 1.20`**（v2 收缩锚点不动点 `~0.53`） | `> 2.5` | 仅告警，用于早期捕捉外推状态膨胀 |
+| **`loop_depth_delta_bpb`** / **`loop_extrap_delta_bpb`** / **`loop_extrap16_delta_bpb`** | `bpb(1)-bpb(R)` / `bpb(R)-bpb(2R)` / `bpb(R)-bpb(4R)` | 深度净降损 `> +0.005`；外推零显著回弹 | `loop_depth_delta_bpb <= 0.0`（30% 进度后） | 仅告警/供门禁否决，不强制早停 |
+| **`moe_core_active_ratio`** | Core/PC 各层单相活跃专家占比（`cnt > 0` 于 `≥4096` tok 窗） | **`85% – 100%`**（有效负载熵 $H/\log N_r \ge 0.85$） | 任一层 `< 80%` 或 `max_load > 4.0×`（**`warmup_steps` 内豁免 `>4.0×` warn**） | **`REDLINE`: 任一 Core 层 `< 70%`**（或任一 PC 层 `< 80%`）；`max_load > 10×`（warmup 期仍保留） |
+| **`moe_bias_abs_max`** | Prelude/Coda 与 Core 各层 $\max \lvert b_i\rvert$ | `< 0.50`（单相 `sigmoid+bias`，钳位 `[-2, 2]`） | `> 1.20` | **`REDLINE`: `>= 0.95 * B_max`（`1.90`）且同步 `active_ratio < 80%`** |
+| **`moe_core_loop_jaccard`** | 相邻循环 $r \leftrightarrow r+1$ 同 token Top-k 专家 Jaccard | **`0.40 – 0.65`** | **`> 0.85`**（超过 30% 进度） | 告警提示排查软地板 `delta_h` 路由僵化 |
+| **`mla_max_logit_peak`** / **`muon_clip_rate`** | 全 MLA 层最大 pre-softmax logit & 触发率（`tau=0` 时仅探针期记录） | `max_logit ∈ [1, 75]`；`clip_rate < 5%` | `max_logit > 90` 或 `clip_rate > 10%` | **`CRITICAL`: `max_logit > 200`**；**`REDLINE`: 100 步窗内 `clip_rate > 20%`** |
+| **`grad_norm`** / **`grad_high_frac_50`** / **`loss_std_50`** | 预裁剪 L2 梯度范数 / 50 步滑窗 `grad_norm>15` 占比 / 50 步损标准差 | `grad ∈ [0.2, 3.0]`；`frac_50 == 0`；`loss_std < 0.35` | `grad > 5.0`；`loss_std > 0.50`（`>0.80` 疑混排异常） | **`CRITICAL`: `NaN/Inf` 或 `grad_high_frac_50 >= 0.25`**；**`REDLINE`: `grad_high_frac_50 >= 0.10`** |
 
 ---
 
@@ -406,7 +379,7 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 | **★ 本地 `RTX 4060 Ti 8GB` (`6.91 GiB` WDDM)** | 常驻 `0 CU` | 仅电费 `¥0.156/h` | `50M/150M` `CompleteP`/`RegMix` + 单测 + 最终日用 **`1M KV4 (6.08G @ 262–285 t/s)`** / **`1M KV8 (5.95G)`** / **`4M KV4 (~290 t/s)`** |
 | **✖ 明确淘汰 / 禁碰** | — | — | AutoDL **`H20-NVLink`**（同价慢 6.6× 巨坑）、`A800/A100/V100/MTT`、Colab `L4/v5e-1`、单芯 `v6e-1`（8.3B 物理 OOM）、自购二手 `MI210`（1 张卡钱够租 `4× H800` 训 5–10 轮！） |
 
-### 6.3 仓库代码修复、全栈内核加速落地与 50M Round-1 实训验真
+### 6.3 仓库代码演进、50M Round-1 完训归档与 Loop-Omni v2（Arm 7b 极简纯核）实证重构
 
 #### 第 1 批已知旧代码 Bug（✅ 已全部修复并通过 271 项回归测试）
 1. ~~[`src/optim.py`](../src/optim.py#L23-L38)~~：**已修复** — 改为按 `nn.Embedding` 实例 + `embed/lm_head/wte/wpe` 匹配，词嵌入彻底归入无衰减嵌入组；
@@ -448,12 +421,33 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 | **$R=6$（未见深度）** | `1.3492` | `-0.1934` | `+0.0158` | 稳定零发散，轻微过冲延续 |
 | **$R=8$（未见深度）** | `1.3705` | `-0.1721` | `+0.0371` | 稳定零发散，过冲渐显 |
 
-  - **外推轻微回弹根因定位**：Round-1 全程固定训练深度 `R=4` 且 `stars_weight=0`，导致 Core `MLA-Read-Gate` 在第 1–3 轮仅保持约 `~0.05`、到第 4 轮才抬升至 `0.19`，而在未见过的 `R=5..8` 轮继续漂移至 `0.36 → 0.49` 引发轻微过冲（为后续随机循环深度与晚步 `STARS` 谱正则门禁提供了精确基线）。
+  - **外推轻微回弹根因订正（诚实更正前版误判）**：前版文档曾误将首轮 `R=5..8` 轻微过冲归因于 `mla_read_gate` 漂移；后续对 `step_006400.pt` 的 CPU 零重训干预实证直接证伪了该假说——`mla_read_gate` 作为正标量经无偏置 `wo` 后直接被 `post_attn_norm`（`AnchorRMSNorm`, `eps=1e-6`）尺度不变性数学抵消（强锁 `rg=1.0` 与 `rg=0.04` 相差 25× 仅改变 CE `0.0001`，`rg=1.0` 的 `4.8520 / 4.9913` 甚至略优于原训练态 `4.8538 / 4.9940`）。**实测证实的真实三元根因**：① 原正交投影 $P_e^\perp(h)+e$ 对正交工作区零阻尼，导致 $\|h_\perp\|$ 跨 `r=1..8` 单调膨胀 **`6.33 → 7.87 → 10.15 → 13.41 (R=4) → 15.66 → 17.43 → 18.86 → 20.05 (R=8)`**（而 $\|e\|=12.23$ 锁死，Coda 仅适配 `R=4` 的 $\|h_\perp\|/\|e\|\approx 1.10$ 分布）；② `InfiLoop` 为对抗 $1/r$ 衰减在训练深度内推高 `raw_s`，到未见 `r=5..8` 撞上 `2·tanh` 上限（`p95=+4.07`）骤降回 `0.25`；③ `film_net` 经 `u_r[3]=gamma_prev` 隐式偷渡步索引过拟合到 `R=4`（零化 `film_net` 反令 `R=1` 降损 `5.4115 → 5.3778`）。
 
-#### 50M Round-2 (`configs/loop-omni-50m-extrap.json`) 几何外推 + 无阈值 VoI + 全深度完整反向就绪与真机冒烟验真（待跑正式 6,400 步全训）
-- **定稿设计（无平均轮数锁死 · 纯边缘收益 VoI · 全深度完整反向）**：[`configs/loop-omni-50m-extrap.json`](../configs/loop-omni-50m-extrap.json) 完整沿用 Round-1 模型规模、四域均衡分片、`209,715,200 tokens` 预算、`seed=0` 与 `micro_batch_size=8 + grad_checkpoint=true`，启用三项协同机制：① **峰值=1 无记忆几何递减陪练分布**（`loop_train_min=1, loop_train_max=16, loop_train_decay=0.78, E[R]=4.24`，`R=9..16` 深尾占 `12.1%`，严格时间齐次）；② **全深度 `R ∈ [1, 16]` 100% 完整精确反向 + 晚步 `STARS=0.01`**（实测停用深尾 `bptt_steps=8` 截断可避免 `Prelude` 梯度坍缩 79×、`Core` 跌 3.6×，改以非嵌套 Core 前/后壳分段重计算 + 重算期 `record_stats` 屏蔽消双倍计数 + 深尾 `R > 8` 复用共享 `MemPool` 控制显存，`bptt_steps` 仅保留作超深可选安全阀默认关闭；`STARS` 作用于 `r >= 2`、`threshold=0.92`）；③ **无阈值 VoI 元认知决策头监督**（`voi_weight=0.1`，[`src/loop_omni.py`](../src/loop_omni.py) `compute_voi_loss` 以 `no_grad` 主干产出 `h_{R-1}` 与 $\Delta L_t = L_{R-1,t} - L_{R,t}$，仅对 `energy_head` / `halt_head` 反向，预测连续收益与 $P(\Delta L_t \le 0)$）。
-- **多 `R` 共享池 `CUDAGraph` 与全链配套**：[`src/train.py`](../src/train.py) `_CudaGraphMicroStep` 对热门深度 `R <= 8` 共享同一 `MemPool` 按需捕获/复放（仅首次捕获锁死预紧缩 `p.grad`），低频深尾 `R > 8` 在 `capture_stream` 上复用同一 `self.pool` 跑完整反向 eager（避免默认池双份激活显存而不另建图、不破坏旧图指针）；Tier-2 健康探针同步记录 `loop_extrap_delta_bpb`、`stars_ratio_mean/max` 与 `voi_halt_acc`/`voi_gain_corr`；[`src/config.py`](../src/config.py) 扩展至 38 项纯 Python 白名单、[`src/checkpoint.py`](../src/checkpoint.py) 内存补齐缺失默认兼容旧快照（实测 `step_006400.pt` 对 [`configs/loop-omni-50m.json`](../configs/loop-omni-50m.json) `assert_matches == []`）、[`webui/train-drawer.js`](../webui/train-drawer.js) 同步 38 项结构化与 JSON 表单。
-- **极限压测与 8 步真机 GPU 冒烟实测（`RTX 4060 Ti 8GB`，`B=8, T=1024, accum=4`，验后已清临时目录）**：全捕获 `R=1..8` 后叠跑 `R=16 accum=4` 完整反向耗时 `6.663s`、峰值仅 `pk_alloc=1.930 / pk_res=2.566 GiB`（回切 `R=4` 复放 `16,749 → 16,674 tok/s` 零掉速）；8 步冒烟（`--max-steps 8`）全核 `sm=sm_89 bin=cubin ckpt_step=8 fwd_spill=0B bwd_spill=0B red_spill=0B`（`bwd_smem=22784B, 4blks/SM`）；同池成功捕获并复放 `loop_steps=1/3/4/5` 且第 7 步深尾 `R>8` 同池完整反向后无回退；全流程峰值 `vram_res_gib=2.590 GiB`（`vram_alloc_gib=0.688 GiB`）；8 步 `loss 11.1376 → 11.1266`、热身后（step 3–8）吞吐 **`8,148–34,026 tok/s`**（步均值 `18,857 tok/s`，含构图开销总计 `15,320 tok/s`）；step 8 `[eval] val_bpb=3.9788`、`[health] status=ok`、`stars_r=1.184/1.758`、`extrap_dbpb=+0.0002`、`voi_acc=0.496`、`voi_corr=+0.013`、`moe_window_tokens=1,146,880`（精确 1:1 计次，待跑正式 6,400 步全训）。
+#### 50M `Loop-Omni v2`（Arm 7b 极简纯核）深度审查、11 组 GPU 消融、精简重构与 QA 验收（待跑 6,400 步全训）
+- **触发背景（Round-2 v1 第 400 步健康熔断复盘）**：首版 Round-2 实验（`runs/loop-omni-50m-extrap-20261216-121904`，废档已清理）在同时开启 `STARS` + 在线 `VoI` + `R∈[1,16]` 后，于第 400 步被 Tier-3 探针自动熔断止损（`core_rd=0.031`、`film_scale` 饱和 `86%–99.5%`、MoE 冻结 `10.36x`）。三路深度审查锁定：① `STARS` 在随机初始化 Step-0 即结构性发散（`1.129 → 1.585`），因离散 Top-k MoE 跳变叠加 `InfiLoop` 分母 $1/r$ 产生 $O(r)$ 奇点与 $O(1/\Delta h^2)$ 梯度爆炸，单边 `detach` 直接压死 Core；② `3-Phase MoE` 被 `InfiLoop` 饿死 Phase 1（`0.00%`）且小样本 `sign()` 放大稀疏噪声 3–13×；③ 在线 `VoI` 早中期纯学噪音（`voi_acc=0.471–0.501`、`corr=-0.100~-0.033`）且拖慢 `+30.5%`；④ `MuonClip` 跨 6,800 步 0 触发却每微步白跑 $O(T^2)$ 物化。
+- **11 组受控 GPU 消融矩阵（`RTX 4060 Ti 8GB`，同 `seed=0` 初值 `max_abs_diff=0` / 同 50M 语料 / 同随机深度 `R∈[1,16]`, `decay=0.78` / `B=16, T=256, gc=True, 300 步 = 1.23M tok/组`，固定 `32,768` tok 测 `R=1..24`）**：
+
+| Arm 消融变体 | 相对参量 | `tok/s` | `R=4` | `R=16` | `R=24(OOD)` | `4→16` / `16→24` | `h⊥/e (1/4/16/24)` | MoE `maxLoad` / 熵 |
+| :--- | ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Arm 0 Baseline (v1 去 STARS/VoI)** | `+0` | `10,257` | `2.8006` | `2.8067` | `2.8147` | `-0.0061 / -0.0080` | `.30/.45/.79/1.01` | `4.88x` / `.813` |
+| **Arm 1 `-AdaLN (+6D u_r)`** | `-99,712` | **`11,561`** | `2.8024` | `2.8083` | `2.8166` | `-0.0059 / -0.0083` | `.30/.43/.74/0.95` | `4.79x` / `.823` |
+| **Arm 2 `-3PhaseMoE`（单相）** | `+0` | `10,564` | `2.8037` | `2.8069` | `2.8131` | `-0.0032 / -0.0063` | `.29/.43/.74/0.96` | **`3.23x`** / **`.930`** |
+| **Arm 3 `-ReadGate`** | `-263` | `10,749` | `2.8091` | `2.8171` | `2.8268` | `-0.0080 / -0.0096` | `.28/.42/.74/0.95` | `5.64x` / `.789` |
+| **Arm 4 `-InfiLoop`（惨烈反证）** | `-512` | `10,747` | `2.8272` | **`2.9055`** | **`2.9515`** | **`-0.0784 / -0.0460`** | **`.40/1.43/4.75/6.80`** | `4.94x` / `.708` |
+| **Arm 5 `-GDLA` (ortho 基)** | `-93,196` | `10,741` | `2.8069` | `2.8124` | `2.8197` | `-0.0054 / -0.0073` | `.28/.44/.74/0.94` | `4.72x` / `.784` |
+| **Arm 6a 收缩锚点 `0.5*(h+e)`** | `+0` | `8,827`* | `2.7985` | `2.7987` | `2.7985` | **`-0.0002 / +0.0002`** | **`.29/.43/.53/0.55`** | `4.86x` / `.820` |
+| **Arm 6b `Anchor=NONE`** | `+0` | `9,907` | `2.8045` | `2.8084` | `2.8110` | `-0.0039 / -0.0026` | `.29/.58/1.05/1.28` | `5.20x` / `.809` |
+| **Arm 7a 极简+`0.5*(h+e)`+GDLA** | `-99,975` | `10,719` | `2.8043` | `2.8045` | `2.8046` | `-0.0003 / -0.0001` | `.29/.44/.54/0.56` | `3.23x` / `.900` |
+| **★ Arm 7b 极简+`0.5*(h+e)`-GDLA** | **`-193,171`** | **`11,395`** | **`2.7964`** | **`2.7969`** | **`2.7970`** | **`-0.0005 / -0.0001`** | **`.29/.42/.52/0.53`** | **`3.08x` / `.907`** |
+| **Arm 7c 极简+`ortho`+GDLA** | `-99,975` | `10,553` | `2.8047` | `2.8124` | `2.8220` | `-0.0077 / -0.0097` | `.29/.42/.73/0.94` | `3.82x` / `.910` |
+
+  *(注：Arm 6a 期间受短暂桌面波动拖慢；同 `0.5*(h+e)` 在 Arm 7a/7b 实测 `10,719 / 11,395 tok/s`。**Arm 7b 七冠胜出**：`R=24 OOD` 领先 Arm 0 **`-0.0177 bpb`**，`16→24` 漂移仅 **`-0.0001`**，`h⊥/e` 精确锁死不动点 **`0.53`**，MoE 负载 `4.88x → 3.08x`，吞吐 **`+11.1%`**，MLA logit 峰由 `11.64 → 7.30 (-37%)`。)*
+
+- **Loop-Omni v2 精简重构落盘总账（已全量合入）**：
+  1. **架构与优化器瘦身（[`src/loop_omni.py`](../src/loop_omni.py), [`src/optim.py`](../src/optim.py)）**：`src/loop_omni.py` 从 **`2,288 → 1,304 行 (-43.0%)`**，50M 参数 **`51,478,244`**（非嵌入 `34,701,028`，`state_dict` **301 键**，`adamw_ctrl` 仅 22 张量 / `70,912` 参）；落位收缩锚点 `0.5*(h+e)` + `InfiLoop` + 单相 `IsoExpMoE`（零参软地板 `_soft_floor_delta_h` + `tot >= 4*N_r` 护栏）+ 纯净 MLA（`muon_clip_tau=0` 热路径短路零 $O(T^2)$ 物化），彻底移除 `STARS` / `AdaLN+6D u_r` / `3-Phase` / `MLA-Read-Gate` / `4:1 GDLA` / 在线 `VoI` / 休眠 `PlanSlots` & `MTP` & `bptt_steps`；`optim.py` 删死前缀、统一 `adamw_lr_scale` 并让 CUDA `adamw_ctrl (wd=0.01)` 直走 `torch._fused_adamw_`；
+  2. **独立后训 VoI 校准（[`scripts/calibrate_voi.py`](../scripts/calibrate_voi.py) 新建 280 行）**：主干冻结后 ~2 分钟拟合 514 参 `VoIHead`（`energy_head` 257 + `halt_head` 257）并原子落盘 `<ckpt>.voi.pt`，零拖累预训练；
+  3. **22 项配置/前端与探针大清理（[`src/config.py`](../src/config.py), [`src/train.py`](../src/train.py), [`src/evaluate.py`](../src/evaluate.py), [`webui/train-drawer.js`](../webui/train-drawer.js)）**：白名单与前端由 **`38 项 → 22 项`**（克隆历史 run 自动滤除旧 v1 键）；[`configs/loop-omni-50m-extrap.json`](../configs/loop-omni-50m-extrap.json) 定稿**峰值=1 几何递减 `R ∈ [1, 8]`（`decay=0.75, E[R]=3.11`）** 100% 命中共享池 `CUDAGraph`；`evaluate_bpb` 支持可选 `loop_steps` 多深度透传；`train.py` 补记 `step_record['loop_steps']`，新增等效层数归一化 WDDM 与 `[WDDM-EXT-CONTENTION]` 外部抢占检测，全面清理过时假告警并新增 `h_orth_ratio`、`loop_extrap16_delta_bpb`、`grad_high_frac_50`；
+  4. **独立 QA 验收与 12 步真机 GPU 实测（`RTX 4060 Ti 8GB`, `B=8, T=1024, accum=4`）**：全库 **`607 passed (123.72s)`**、19 个 `webui/*.js` 0 语法错、历史 34 键归档 run 看板与对比 API 实测 `200` 零报错；12 步真机冒烟全核 **`0B spill`**（`sm_89 cubin, ckpt_step=8, bwd_smem=22784B, 4blks/SM`），稳态显存 **`2.021 GiB`**（峰 **`2.168 GiB`**，`alloc=0.671–0.676 GiB`），`R=1..8` 全部 8 张共享池 `CUDAGraph` 100% 捕获零回退（复放 `R=1: 36,506 → R=4: 19,644 → R=8: 12,147 tok/s`，加权 **`~22.8k tok/s`**，6,400 步全训约 **`~2.5h`**），step 12 `[health] status=ok`（`h_orth_ratio=0.2465`, `moe_window_tokens=1,638,400` 精确 1:1），`R=1..24` 推理外推显存平稳 `1.150 GiB`、`h_orth_ratio` 单调有界收敛（`0.1729 → 0.2465 → 0.2770 → 0.3033 → 0.3157`），`calibrate_voi.py` 实机通过（514 参 `weights_only=True`）。
 
 ### 6.4 本地 `RTX 4060 Ti 8GB` WDDM 显存安全区、无同步 `grouped_mm` 与 NVRTC `.cubin` 运维细则
 
@@ -462,21 +456,21 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 - **三级显存红线与强制工程护栏**：
   - **绿区（常态目标）**：`memory_reserved() <= 5.0 GiB`（为 WDDM 桌面与临时峰值留足 `~1.9 GiB` 硬缓冲）；
   - **黄区告警**：`5.0 – 5.5 GiB` → `metrics.jsonl` 标 `vram_warn=True`，并在 `do_eval / do_sample / save_step` 返回前自动触发 `torch.cuda.empty_cache()` 回收临时峰值碎片；
-  - **换页红线**：`reserved > 5.5 GiB`（或吞吐相对前 100 步中位数骤降 `> 30%` 且 `reserved > 5.2 GiB`）→ 输出 `[WDDM-PAGING-RISK]` 并强制清理缓存/提示降档。
+  - **换页红线与外部抢占区分（`_assess_wddm_step`）**：`reserved > 5.5 GiB` 或按等效层数 `P + C*R + D` 归一化速率骤降 `> 30%` 且 `reserved > 5.2 GiB` → 输出 `[WDDM-PAGING-RISK]`；若本进程 `reserved <= 5.0 GiB` 但单步耗时突发 `dt_s > max(30.0, 10.0 * med_dt)` → 记录 `ext_gpu_contention=True` 与 `[WDDM-EXT-CONTENTION]`（准确区分外部桌面/其他进程抢显存停顿与自身换页）。
 - **Windows WDDM 专属环境硬约束**：
   - **仅限独立 `src.train` 进程初始化阶段启用 `torch.cuda.set_per_process_memory_fraction(0.75)`**（硬封顶 `6.0 GiB`，宁可暴露真实 OOM 绝不静默换页慢跑；严禁在通用模型模块导入期全局调用，避免干扰 `pytest` 共享进程）；
   - 分配器配置采用 **`PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128,garbage_collection_threshold:0.8`**（**严禁**照搬 Linux 的 `expandable_segments:True`，Windows WDDM 不支持）；
   - `evaluate_bpb` 坚持单行前向（绝不物化整批 `[B, T, 65536]` logits）；检查点加载/保存严守 `map_location="cpu"` 与逐张量 `.cpu()`。
 
 #### 6.4.2 50M 微批与 `grad_checkpoint` 显存甜点决策矩阵（NVRTC + WDDM `CUDAGraph` 实测）
-- **50M 精确显存账**：静态基座约 **`~1.05 GiB`**（FP32 权重 `208 MB` + 梯度 `208 MB` + `NorMuon/C-AdamW` 状态 `278 MB` [省去骨干二阶矩 `~139 MB`] + CUDA 上下文/workspace `~350 MB`）；结合 NVRTC 融合算子与共享 `MemPool` `CUDAGraph` 后，`micro=8 + grad_checkpoint=true` 仅占 **`2.30 GiB`**（`peak_alloc 1.61 GiB`），彻底免疫日常桌面显存波动。
+- **50M v2 精确显存账**：静态基座约 **`~1.05 GiB`**（FP32 权重 `206 MB` + 梯度 `206 MB` + `NorMuon/Fused AdamW` 状态 `275 MB` [省去骨干二阶矩 `~139 MB`] + CUDA 上下文/workspace `~350 MB`）；结合 NVRTC 融合算子、v2 极简纯核与共享 `MemPool` `CUDAGraph` 后，`micro=8 + grad_checkpoint=true` 稳态显存仅 **`2.021 GiB`**（峰值 **`2.168 GiB`**），彻底免疫日常桌面显存波动。
 
 | 本地实验场景 | 推荐配置 | 全程 `max_reserved` | 稳态吞吐预期 | `grad_checkpoint` 取舍 |
 | :--- | :--- | :---: | :---: | :--- |
-| **`50M` 默认抗换页甜点（[`configs/loop-omni-50m.json`](../configs/loop-omni-50m.json)）** | **`micro=8, accum=4, ckpt=8, CG`** | **`~2.30 GiB`** *(免疫桌面波动)* | **`16,500–18,500 tok/s`** | **`True`（默认甜点：零换页风险 + 3.1× 提速）** |
-| **`50M` 极限吞吐档（空桌面独享显存）** | `micro=4, accum=8, ckpt=8, CG` | `~4.54 GiB` *(稳守 ≤5.0G)* | `~20,287 tok/s` | `False`（`--micro-batch-size 4 --no-grad-checkpoint`） |
-| **`50M` 原配置直续训兼容档** | `micro=2, accum=16, ckpt=16, CG` | `~2.90 GiB` | `~15,200–17,100 tok/s` | `False`（零改旧配置一键享 ~3× 提速） |
-| **`50M` 长上下文 / 深循环（`T=2048–4096` 或 `R=8`）** | `micro=1–2, accum=16–32` | `~2.6–4.2 GiB` | 稳态无换页 | **`True`**（必开，优先仅重算 `Core`） |
+| **`50M` v2 几何外推甜点（[`configs/loop-omni-50m-extrap.json`](../configs/loop-omni-50m-extrap.json)）** | **`micro=8, accum=4, ckpt=8, CG, R∈[1,8] decay=0.75`** | **稳态 `2.021` / 峰 `2.168 GiB`** *(100% 命中图)* | **加权 `~22.8k tok/s`**（6,400 步约 **`~2.5h`**） | **`True`（默认甜点：全 8 图共享池零换页）** |
+| **`50M` v2 固定 `R=4` 甜点（[`configs/loop-omni-50m.json`](../configs/loop-omni-50m.json)）** | **`micro=8, accum=4, ckpt=8, CG, R=4`** | **`~2.02 GiB`** *(免疫桌面波动)* | **`~19,644 tok/s`**（`R=1..8: 36.5k→12.1k`） | **`True`（默认甜点：零换页风险 + 高吞吐）** |
+| **`50M` 极限吞吐档（空桌面独享显存）** | `micro=4, accum=8, ckpt=8, CG` | `~4.54 GiB` *(稳守 ≤5.0G)* | `~20k+ tok/s` | `False`（`--micro-batch-size 4 --no-grad-checkpoint`） |
+| **`50M` 长上下文 / 超深循环（`T=2048–4096` 或 `R>8`）** | `micro=1–2, accum=16–32` | `~2.6–4.2 GiB` | 稳态无换页 | **`True`**（必开，优先仅重算 `Core`） |
 | **`150M` `AutoScale` 代理（`d=512, T=1024`）** | `micro=1–2, accum=16–32` | `~4.1 / 4.9 GiB` | 稳态无换页 | **`True`（必开，优先仅重算 `Core`）** |
 | **`50M` 错配（`micro>=4, no AC, 无 CG/NVRTC`）** | **严禁** | `> 6.5 GiB` | 必触发 WDDM 换页/OOM | — |
 
@@ -484,20 +478,20 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 1. **全链路零 `.item()` 同步与零同步 NVRTC TensorCore MoE（[`src/moe_nvrtc.py`](../src/moe_nvrtc.py) & [`src/fused_ops_nvrtc.py`](../src/fused_ops_nvrtc.py)）**：
    - **MoE CUDA BF16 改走零同步 NVRTC TensorCore `mma.sync` 核（[`src/moe_nvrtc.py`](../src/moe_nvrtc.py)）**：`expert_counts_and_offsets` 使用 `scatter_add_ + cumsum` 彻底取代 `torch.bincount`（消除每层 DtoH 同步）；前/反向采用 PTX 内联 `mma.sync.aligned.m16n8k16` Grouped BF16 GEMM（直接消费原生 `[E, out, in]` FP32 主权重，无需重排转置，兼容 `M_e=0` 空专家与任意非 16 对齐行块）配合融合 SwiGLU 核（`fused_swiglu` / `grouped_swiglu_nvrtc`）；
    - **Core 核心算子全量 NVRTC 融合（[`src/fused_ops_nvrtc.py`](../src/fused_ops_nvrtc.py)）**：`fused_cross_entropy_linear`（分块 GEMM + 原地在线 Softmax CE）、`fused_causal_dwconv_k4_silu`（C3 掩码寄存器滑窗）与 `fused_anchor_rmsnorm`（支持可选 AdaLN 融合），50M 全微步前/反向实现 `DtoH = 0`；
-   - **消除 `post_step()` 隐藏的 23 次每步同步**：`MLAAttention.apply_muon_clip` 废除 `if not bool(over.any().item()):`，改无分支 GPU 原地缩放 + GPU 计数累加器（仅在 `log_every` 读出）；`IsoExpMoE.update_bias` 废除 `if float(tot.item()) > 0.0:`，改纯张量 `active = (tot > 0).to(cnt.dtype)` 无分支偏置更新。
+   - **消除 `post_step()` 隐藏同步与热路径短路**：`MLAAttention` 在 `muon_clip_tau <= 0`（50M v2 默认 `0.0`）时热路径直接跳过 `_track_max_logit` 与 `apply_muon_clip()`（零 $O(T^2)$ 物化），开启时仍走无分支 GPU 原地缩放；`IsoExpMoE.update_bias` 采用纯张量无分支 `active = (tot >= 4 * N_r).to(cnt.dtype)` 门槛更新，杜绝小样本全幅随机游走。
 2. **NVRTC KDA 原生 `.cubin` 缓存与零溢出硬门禁（[`src/kda_nvrtc.py`](../src/kda_nvrtc.py)）**：
    - **启动强制自检并写入 `env.json`**：调用 `get_kda_kernel_info(head_dim)`，硬验收：
      - `bin_kind == "cubin"`（确认原生 SASS：`4060 Ti` 为 `sm_89`，`H800` 为 `sm_90`，`5090/6000D` 为 `sm_120`，杜绝静默降级 `.ptx` JIT）；
      - **`fwd_local_spill_bytes == 0` 且 `bwd_local_spill_bytes == 0`**（全栈 `kda_nvrtc` / `moe_nvrtc` / `fused_ops_nvrtc` 均强制零局部内存溢出）；
      - `bwd_shared_bytes <= 49,152`（48 KiB 静态 SMEM 上限，v2 核支持 `float2` 合并载入与可配分块 `CKPT_STEP=8/16`：`D=64, CKPT_STEP=8` 在 `sm_89` 仅 22,784 B SMEM 实现 `4 blks/SM` 单波跑满；`CKPT_STEP=16` 为 45,568 B / `2 blks/SM`；`D=128, CKPT_STEP=8` 为 45,312 B / `2 blks/SM`，全系列零溢出）；
-   - **缓存与全库回归运维**：建议持久化配置 `NVRTC_CACHE_DIR`（避免 Windows `%TEMP%` 清理触发冷编）；SHA-256 键绑定 `nvrtc_version + torch.version.cuda + sm + flags + source` + `*.{pid}.tmp` 原子替换；`NVRTC_DISABLE_CACHE=1` 仅限核单测调试禁用；双路径（NVRTC vs Eager FP32）前/反向最大误差回归红线 `< 1e-4`。当前全库回归实测 **`607 passed`**（30 个 `test/test_*.py`，`142.18s`，0 失败 / 0 跳过，覆盖上述全部 NVRTC 核、WDDM 多 `R` 共享池 `CUDAGraph`、Loop-Omni 架构与无阈值 VoI 决策、数据门禁与控制台后端）。
+   - **缓存与全库回归运维**：建议持久化配置 `NVRTC_CACHE_DIR`（避免 Windows `%TEMP%` 清理触发冷编）；SHA-256 键绑定 `nvrtc_version + torch.version.cuda + sm + flags + source` + `*.{pid}.tmp` 原子替换；`NVRTC_DISABLE_CACHE=1` 仅限核单测调试禁用；双路径（NVRTC vs Eager FP32）前/反向最大误差回归红线 `< 1e-4`。当前全库回归实测 **`607 passed`**（30 个 `test/test_*.py`，`123.72s`，0 失败 / 0 跳过；19 个 `webui/*.js` 0 语法错误，覆盖上述全部 NVRTC 核、WDDM 多 `R` 共享池 `CUDAGraph`、Loop-Omni v2 Arm 7b 极简纯核、独立后训 `scripts/calibrate_voi.py`、数据门禁与控制台后端）。
 
 ---
 
 ## 七、坚决否决清单（反缝合怪永久防火墙）
 
-- **架构类**：双套大网 `HRM` / 整稿 `TRM` / PrefixLM `HRM-Text`；拆散 8 层 Core 做宏算子路由或 `2×4L` 切换（`JSR>1` 爆炸 + `4× H800` 反慢 `+22%`）；逐 token 跳层 / 非因果 `MoD`；闭环 Core 串行慢规划器（`+1,673%`）；在主残差流 $h_r$ 插硬 VQ 或极窄低秩瓶（破坏叠加 BFS）；对未归一化残差主干直接做无界 FiLM 乘加；`InfiLoop` 初始化 $D_0=1$ 或硬 `clamp` 打分；对 `STARS` 施加步进雅可比 $J_{\text{step}}$ 而非 $J_{\text{core}}$；按头驱逐 `DMC/DuoAttention/Ada-KV`（MLA 共享 $c_{kv}$ 省 0 字节）；把 `Titans/Infini/MTLA` 叠在 MLA 上；`H-Net/BLT` 字节分块；步索引 $\phi(r)$；任何 post-$W_{UK}$ Norm 或 post-$W_Q$ Norm（破坏 `MuonClip` 缩放）；向无界 raw `logits` 加 MoE 偏置或偷窥总步数 $R$ 做 3-Phase；`1L KDA-MTP` 复用 MoE 块；`MTP >= 2`。
-- **训练与系统类**：预训期 `RPT`（`55×–546×` 算力）；预训期不可逆写驱逐；主体步截断 `TBPTT` 或 `k=1` JFB；裸 `GRPO/DAPO` 跑 MoE-Loop；无条件线性 CoT 长度惩罚；预训期 `NVFP4/1.58-bit`；全网手写 Tier-C Mega-Kernel；端侧 8GB 跑 `M=8` 潜分支；优化器脆弱维度阈值分组（如 `min(shape) < 16`）；桶级大块顺序写数据或不切块超长文档直接入训；Windows WDDM 下开启 `expandable_segments:True` 或跳过显存红线放任静默换页。
+- **架构类**：双套大网 `HRM` / 整稿 `TRM` / PrefixLM `HRM-Text`；拆散 8 层 Core 做宏算子路由或 `2×4L` 切换（`JSR>1` 爆炸 + `4× H800` 反慢 `+22%`）；逐 token 跳层 / 非因果 `MoD`；闭环 Core 串行慢规划器（`+1,673%`）；在主残差流 $h_r$ 插硬 VQ 或极窄低秩瓶（破坏叠加 BFS）；对未归一化残差主干直接做无界 FiLM 乘加；**`AdaLN (film_net) + 6D u_r`（`gamma_prev` 偷渡步索引 + 死维度 + 拖慢 `12.7%`，50M v2 实证删除）**；**无阻尼正交投影 $P_e^\perp(h)+e$（放任 $\|h_\perp\|$ 膨胀，已被收缩锚点 `0.5*(h+e)` 全面取代）**；`InfiLoop` 初始化 $D_0=1$ 或硬 `clamp` 打分；**`STARS` 轨迹差分谱正则（Step-0 已发散 + Top-k 非 Lipschitz 奇点 + 单边 `detach` 压死 Core，50M 实证致 400 步熔断已永久删除）**；**`MLA-Read-Gate` 正标量门接 `post_attn_norm`（尺度不变性数学抵消，已永久删除）**；按头驱逐 `DMC/DuoAttention/Ada-KV`（MLA 共享 $c_{kv}$ 省 0 字节）；把 `Titans/Infini/MTLA` 叠在 MLA 上；`H-Net/BLT` 字节分块；步索引 $\phi(r)$；任何 post-$W_{UK}$ Norm 或 post-$W_Q$ Norm（破坏 `MuonClip` 缩放）；向无界 raw `logits` 加 MoE 偏置、偷窥总步数 $R$ 或 **`rho<0.15` 硬阈值 3-Phase MoE（被 `InfiLoop` 饿死 Phase 1 并放大稀疏噪声，已统一为单相 + `tot>=4*N_r` 护栏）**；在 50M 短上下文主干中强塞休眠 `PlanSlots` / `MTP` / `4:1 GDLA`；`1L KDA-MTP` 复用 MoE 块；`MTP >= 2`。
+- **训练与系统类**：预训期 `RPT`（`55×–546×` 算力）；**预训热路径在线跑 `VoI`（早中期纯学噪音且拖慢 `+30.5%`，已改为冻结主干独立后训 `scripts/calibrate_voi.py`）**；**`muon_clip_tau=0` 仍执行 $O(T^2)$ $QK^\top$ 追踪**；预训期不可逆写驱逐；主体步截断 `TBPTT` 或 `k=1` JFB；裸 `GRPO/DAPO` 跑 MoE-Loop；无条件线性 CoT 长度惩罚；预训期 `NVFP4/1.58-bit`；全网手写 Tier-C Mega-Kernel；端侧 8GB 跑 `M=8` 潜分支；优化器脆弱维度阈值分组（如 `min(shape) < 16`）；桶级大块顺序写数据或不切块超长文档直接入训；Windows WDDM 下开启 `expandable_segments:True`、未按等效层数归一化随机深度速率检测、或跳过显存红线放任静默换页。
 
 ---
 

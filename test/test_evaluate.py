@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 from src.evaluate import evaluate_bpb
@@ -65,3 +66,45 @@ def test_byte_weighting():
     bpb = evaluate_bpb(model, [(x, y)], token_bytes)
     # 手算：(ln4 + ln4) / (ln2 × (1 + 3)) = (4·ln2) / (4·ln2) = 1.0
     assert abs(bpb - 1.0) < 1e-5, bpb
+
+
+class _LoopAwareModel(torch.nn.Module):
+    """按 loop_steps 返回不同 logits 的桩模型，用于校验 evaluate_bpb 的透传契约。"""
+
+    def __init__(self, logits_by_r: dict[int | None, torch.Tensor]):
+        super().__init__()
+        self._logits_by_r = logits_by_r
+        self.seen_loop_steps: list[int | None] = []
+
+    def forward(self, idx, *, loop_steps: int | None = None):
+        self.seen_loop_steps.append(loop_steps)
+        return self._logits_by_r[loop_steps], None
+
+
+def test_evaluate_bpb_loop_steps_passthrough():
+    """loop_steps=None 时不传参数（兼容 GPT）；非 None 时逐行透传 loop_steps；<=0 报错。"""
+    vocab = 4
+    x = torch.zeros(2, 2, dtype=torch.long)
+    y = torch.tensor([[0, 1], [1, 0]])
+    token_bytes = torch.ones(vocab)
+
+    uniform = torch.zeros(1, 2, vocab)
+    # 偏置 logits：对目标 0/1 给更大 logit，使 R=8 与 R=None 明确区分
+    biased_row = torch.tensor([0.0, math.log(2.0), 0.0, 0.0])
+    biased = biased_row.view(1, 1, vocab).expand(1, 2, vocab).contiguous()
+
+    model = _LoopAwareModel({None: uniform, 8: biased})
+
+    bpb_default = evaluate_bpb(model, [(x, y)], token_bytes)
+    assert abs(bpb_default - 2.0) < 1e-5
+    assert model.seen_loop_steps == [None, None]
+
+    model.seen_loop_steps.clear()
+    bpb_r8 = evaluate_bpb(model, [(x, y)], token_bytes, loop_steps=8)
+    # softmax([0, ln2, 0, 0]) = [0.2, 0.4, 0.2, 0.2] -> 每行 target {0,1} 损失 -ln(0.2)-ln(0.4) = ln(5)+ln(2.5)
+    expected_r8 = (math.log(5.0) + math.log(2.5)) / (2.0 * math.log(2.0))
+    assert abs(bpb_r8 - expected_r8) < 1e-5, (bpb_r8, expected_r8)
+    assert model.seen_loop_steps == [8, 8]
+
+    with pytest.raises(ValueError, match="loop_steps"):
+        evaluate_bpb(model, [(x, y)], token_bytes, loop_steps=0)

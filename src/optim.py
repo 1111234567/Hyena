@@ -6,12 +6,12 @@
         二维及以上参数                        → 矩阵组（权重衰减 = 配置值）
         其余（一维 / 标量）                   → 标量组（无权重衰减）
 
-    NorMuon 模式（cfg.optimizer == "normuon"，严格遵循规格书 §5.2.1 五组白/黑名单契约）：
-        muon_pc      : Prelude/Coda/MTP 骨干白名单 2D/3D 权重 → Polar Express + NorMuon + CWD (wd=cfg.weight_decay)
+    NorMuon 模式（cfg.optimizer == "normuon"，五组白/黑名单契约）：
+        muon_pc      : Prelude/Coda 骨干白名单 2D/3D 权重     → Polar Express + NorMuon + CWD (wd=cfg.weight_decay)
         muon_core    : Core 骨干白名单 2D/3D 权重             → 同上（lr * core_lr_scale）
-        adamw_embed  : Embedding / wte / wpe / lm_head        → C-AdamW（lr * adamw_embed_scale, wd=0.0）
-        adamw_ctrl   : 2D 控制/门控/路由/计划黑名单权重       → C-AdamW + 轻 CWD（lr * adamw_lr_scale, wd=0.01）
-        adamw_nodcy  : Norm / Bias / Conv / 0D-1D 黑名单      → C-AdamW（lr * adamw_lr_scale, wd=0.0）
+        adamw_embed  : Embedding / wte / wpe / lm_head        → Fused AdamW（lr * adamw_lr_scale, wd=0.0）
+        adamw_ctrl   : 2D 控制/门控/路由黑名单权重            → Fused AdamW（lr * adamw_lr_scale, wd=0.01）
+        adamw_nodcy  : Norm / Bias / Conv / 0D-1D 黑名单      → Fused AdamW（lr * adamw_lr_scale, wd=0.0）
     并在装配末尾执行 MUON_ALLOWED_LEAVES 硬断言，杜绝任何控制/偏置/卷积参数漏入 NorMuon。
 
 学习率调度：线性预热 → 峰值 → 线性衰减到 final_lr_frac。
@@ -25,24 +25,19 @@ import torch.nn as nn
 
 from .config import TrainConfig
 
-# §5.2.1 NorMuon 强制白名单叶子名（按参数全名末两段匹配，如 "wq.weight" / "moe.w_gate" / "mtp_proj.weight"）
+# NorMuon 强制白名单叶子名（按参数全名末两段匹配，如 "wq.weight" / "moe.w_gate"）
 MUON_ALLOWED_LEAVES: frozenset[str] = frozenset({
     "wq.weight", "wk.weight", "wv.weight", "wo.weight",
     "w_a1.weight", "w_a2.weight", "wg1.weight", "wg2.weight",
     "w_dkv.weight", "w_q_nope.weight", "w_uk.weight", "w_uv.weight",
-    "w_q2_nope.weight", "w_uk2.weight", "w_q_rope.weight", "w_q2_rope.weight",
-    "w_gate.weight",
+    "w_q_rope.weight", "w_gate.weight",
     "w_s_gate.weight", "w_s_up.weight", "w_s_down.weight",
     "moe.w_gate", "moe.w_up", "moe.w_down",
-    "mtp_proj.weight",
 })
 
 _CTRL_EXACT_SEGMENTS: frozenset[str] = frozenset({
-    "router", "film_net", "plan_slots", "infi_scorer",
-    "halt_head", "energy_head", "budget_head",
-    "w_beta", "w_lambda", "mla_read_gate",
+    "router", "infi_scorer", "w_beta",
 })
-_CTRL_PREFIXES: tuple[str, ...] = ("zoom_", "dms_", "pyramid_")
 _CONV_SEGMENTS: frozenset[str] = frozenset({"q_conv", "k_conv", "v_conv"})
 
 
@@ -330,8 +325,8 @@ class NorMuon(torch.optim.Optimizer):
                     _apply_cwd_update_(sub_ps, sub_upds, lr=lr, wd=wd, p_dtype=p_dtype)
                 del upd_views, subgroups, o_f
 
-        # Pass 3：AdamW 组：wd==0.0 在 CUDA fp32 上走 torch._fused_adamw_（保持 state["step"] 为 Python int），
-        # wd>0.0（adamw_ctrl Cautious Weight Decay）与 CPU/非 fp32 走 _foreach 向量化。
+        # Pass 3：AdamW 组：CUDA fp32 统一走 torch._fused_adamw_(..., weight_decay=wd)
+        #（保持 state["step"] 为 Python int），CPU/非 fp32/非连续回退 _foreach 标准解耦权重衰减。
         has_fused_adamw = hasattr(torch, "_fused_adamw_")
         step_tensor_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
 
@@ -362,7 +357,6 @@ class NorMuon(torch.optim.Optimizer):
 
                 can_fuse = (
                     has_fused_adamw
-                    and wd == 0.0
                     and p.is_cuda
                     and p.dtype == torch.float32
                     and g.dtype == torch.float32
@@ -415,7 +409,7 @@ class NorMuon(torch.optim.Optimizer):
                     lr=lr,
                     beta1=b1,
                     beta2=b2,
-                    weight_decay=0.0,
+                    weight_decay=wd,
                     eps=eps,
                     maximize=False,
                     grad_scale=None,
@@ -436,7 +430,18 @@ class NorMuon(torch.optim.Optimizer):
                 torch._foreach_add_(denom, eps)
                 upds = torch._foreach_div(m_hat, denom)
                 del m_hat, denom
-                _apply_cwd_update_(ps, upds, lr=lr, wd=wd, p_dtype=p_dtype)
+                if p_dtype == torch.float32:
+                    p_fs = [p.data for p in ps]
+                    if wd > 0.0:
+                        torch._foreach_mul_(p_fs, 1.0 - lr * wd)
+                    torch._foreach_add_(p_fs, upds, alpha=-lr)
+                else:
+                    p_datas = [p.data for p in ps]
+                    p_fs = [d.float() for d in p_datas]
+                    if wd > 0.0:
+                        torch._foreach_mul_(p_fs, 1.0 - lr * wd)
+                    torch._foreach_add_(p_fs, upds, alpha=-lr)
+                    torch._foreach_copy_(p_datas, p_fs)
                 del upds
         return loss
 
@@ -497,7 +502,6 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
     m_cfg = getattr(model, "cfg", None)
     core_scale = float(getattr(m_cfg, "core_lr_scale", 0.5)) if m_cfg is not None else 0.5
     adamw_lr_scale = float(getattr(m_cfg, "adamw_lr_scale", 0.125)) if m_cfg is not None else 0.125
-    adamw_embed_scale = float(getattr(m_cfg, "adamw_embed_scale", 0.125)) if m_cfg is not None else 0.125
     adamw_eps = float(getattr(m_cfg, "adamw_eps", 1e-8)) if m_cfg is not None else 1e-8
 
     norm_param_ids = {
@@ -547,8 +551,8 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
             adamw_nodcy.append(p)
             continue
 
-        # 3. 2D 控制 / 门控 / 路由 / 计划黑名单 → adamw_ctrl (wd=0.01)
-        if any(seg in _CTRL_EXACT_SEGMENTS or seg.startswith(_CTRL_PREFIXES) for seg in parts):
+        # 3. 2D 控制 / 门控 / 路由黑名单 → adamw_ctrl (wd=0.01)
+        if any(seg in _CTRL_EXACT_SEGMENTS for seg in parts):
             adamw_ctrl.append(p)
             continue
 
@@ -571,8 +575,7 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
             + ", ".join(disallowed)
         )
 
-    embed_lr = cfg.lr * adamw_embed_scale
-    ctrl_lr = cfg.lr * adamw_lr_scale
+    adamw_lr = cfg.lr * adamw_lr_scale
     param_groups = [
         {
             "name": "muon_pc",
@@ -593,8 +596,8 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
         {
             "name": "adamw_embed",
             "params": adamw_embed,
-            "lr": embed_lr,
-            "base_lr": embed_lr,
+            "lr": adamw_lr,
+            "base_lr": adamw_lr,
             "weight_decay": 0.0,
             "adamw_eps": adamw_eps,
             "kind": "adamw",
@@ -602,8 +605,8 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
         {
             "name": "adamw_ctrl",
             "params": adamw_ctrl,
-            "lr": ctrl_lr,
-            "base_lr": ctrl_lr,
+            "lr": adamw_lr,
+            "base_lr": adamw_lr,
             "weight_decay": 0.01,
             "adamw_eps": adamw_eps,
             "kind": "adamw",
@@ -611,8 +614,8 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
         {
             "name": "adamw_nodcy",
             "params": adamw_nodcy,
-            "lr": ctrl_lr,
-            "base_lr": ctrl_lr,
+            "lr": adamw_lr,
+            "base_lr": adamw_lr,
             "weight_decay": 0.0,
             "adamw_eps": adamw_eps,
             "kind": "adamw",

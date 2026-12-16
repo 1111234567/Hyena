@@ -1,6 +1,7 @@
 """训练链路测试：单批过拟合、端到端微跑、终态事件与停止协议（集成）。"""
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import os
@@ -17,7 +18,13 @@ from src.config import ModelConfig, derive
 from src.evaluate import EVAL_BATCH_ROWS
 from src.experiment import RunLogger
 from src.model import build_model
-from src.train import _CudaGraphMicroStep, _apply_micro_batch_override, run_training
+from src.train import (
+    _CudaGraphMicroStep,
+    _apply_micro_batch_override,
+    _assess_wddm_step,
+    evaluate_health_probe,
+    run_training,
+)
 
 
 def _mini_model():
@@ -287,9 +294,9 @@ def test_cuda_graph_training_matches_eager_and_fallback(tmp_path, monkeypatch):
             "loop_omni": {
                 "prelude_layers": 2, "core_layers": 2, "coda_layers": 2,
                 "loop_steps": 2, "mla_every": 2, "mla_dc": 32, "mla_rope_dim": 16,
-                "gdla_group": 2, "moe_shared": 1, "moe_shared_dim": 64,
+                "moe_shared": 1, "moe_shared_dim": 64,
                 "moe_routed_pc": 4, "moe_routed_core": 8, "moe_routed_dim": 64,
-                "moe_topk": 2, "use_plan_slots": False, "use_mtp": False,
+                "moe_topk": 2,
             },
         },
         "data": {"kind": "byte", "corpus": str(corpus), "val_fraction": 0.2},
@@ -355,11 +362,10 @@ def _loop_omni_extrap_intent(corpus_path: str, *, total_tokens: int = 1536, micr
             "loop_omni": {
                 "prelude_layers": 2, "core_layers": 2, "coda_layers": 2,
                 "loop_steps": 3, "loop_train_min": 2, "loop_train_max": 4,
-                "stars_weight": 0.01,
                 "mla_every": 2, "mla_dc": 32, "mla_rope_dim": 16,
-                "gdla_group": 2, "moe_shared": 1, "moe_shared_dim": 64,
+                "moe_shared": 1, "moe_shared_dim": 64,
                 "moe_routed_pc": 4, "moe_routed_core": 8, "moe_routed_dim": 64,
-                "moe_topk": 2, "use_plan_slots": False, "use_mtp": False,
+                "moe_topk": 2,
             },
         },
         "data": {"kind": "byte", "corpus": corpus_path, "val_fraction": 0.2},
@@ -374,8 +380,8 @@ def _loop_omni_extrap_intent(corpus_path: str, *, total_tokens: int = 1536, micr
     }
 
 
-def test_loop_omni_random_depth_stars_end_to_end_and_resume_bitwise(tmp_path, monkeypatch):
-    """端到端校验 loop_train_min=2, loop_train_max=4, stars_weight=0.01 与 --resume 位级等价。"""
+def test_loop_omni_random_depth_end_to_end_and_resume_bitwise(tmp_path, monkeypatch):
+    """端到端校验 loop_train_min=2, loop_train_max=4、step_record['loop_steps'] 落盘、v2 健康探针及 --resume 位级等价。"""
     monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
     corpus = _write_corpus(tmp_path)
     intent = _loop_omni_extrap_intent(str(corpus), total_tokens=1536, micro=2)
@@ -397,16 +403,28 @@ def test_loop_omni_random_depth_stars_end_to_end_and_resume_bitwise(tmp_path, mo
     ])
 
     stdout_txt = (run_ref / "stdout.log").read_text(encoding="utf-8")
-    assert "[2, 4]" in stdout_txt and "stars_weight=0.01" in stdout_txt
-    assert "stars_r=" in stdout_txt and "extrap_dbpb=" in stdout_txt
+    assert "[2, 4]" in stdout_txt and "muon_clip_tau=" in stdout_txt
+    assert "h_orth=" in stdout_txt and "dbpb(1->R/R->2R/R->4R)=" in stdout_txt
+    for removed in ("stars_r=", "film_s=", "gdla=", "voi_acc="):
+        assert removed not in stdout_txt
 
-    health_evs = [m for m in _read_metrics(run_ref) if m.get("event") == "health"]
+    metrics_ref = _read_metrics(run_ref)
+    step_evs_ref = [m for m in metrics_ref if m.get("event") == "step"]
+    assert len(step_evs_ref) == 6
+    assert all(isinstance(m.get("loop_steps"), int) and 2 <= m["loop_steps"] <= 4 for m in step_evs_ref)
+
+    health_evs = [m for m in metrics_ref if m.get("event") == "health"]
     assert health_evs
-    assert "loop_extrap_delta_bpb" in health_evs[-1]
-    assert isinstance(health_evs[-1]["stars_ratio_mean"], float)
-    assert isinstance(health_evs[-1]["stars_ratio_max"], float)
+    last_h = health_evs[-1]
+    assert "loop_depth_delta_bpb" in last_h
+    assert "loop_extrap_delta_bpb" in last_h
+    assert "loop_extrap16_delta_bpb" in last_h
+    assert "h_orth_ratio" in last_h and isinstance(last_h["h_orth_ratio"], float)
+    assert "grad_high_frac_50" in last_h
+    for removed_k in ("film_scale_abs_mean", "gdla_lambda_mean", "stars_ratio_mean", "voi_halt_acc"):
+        assert removed_k not in last_h
 
-    losses_ref = [m["loss"] for m in _read_metrics(run_ref) if m.get("event") == "step"]
+    losses_ref = [m["loss"] for m in step_evs_ref]
     losses_res = [m["loss"] for m in _read_metrics(run_res) if m.get("event") == "step"]
     assert len(losses_ref) == 6 and len(losses_res) == 6
     for l_ref, l_res in zip(losses_ref, losses_res):
@@ -421,16 +439,20 @@ def test_loop_omni_random_depth_stars_end_to_end_and_resume_bitwise(tmp_path, mo
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
 def test_cuda_graph_multi_r_shared_pool_matches_eager(tmp_path, monkeypatch):
-    """CUDA 下校验多 R 共享 MemPool _CudaGraphMicroStep 捕获/复放（不二次紧缩梯度）及端到端等价。"""
+    """CUDA 下校验 R∈[1,8] 几何采样全命中共享 MemPool CUDAGraph（不二次紧缩梯度）及端到端等价。"""
     monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
     corpus = _write_corpus(tmp_path)
     intent = _loop_omni_extrap_intent(str(corpus), total_tokens=2048, micro=4)
+    intent["model"]["loop_omni"]["loop_steps"] = 4
+    intent["model"]["loop_omni"]["loop_train_min"] = 1
+    intent["model"]["loop_omni"]["loop_train_max"] = 8
+    intent["model"]["loop_omni"]["loop_train_decay"] = 0.75
     intent["eval"]["eval_every"] = 1000
     intent["checkpoint"]["save_every"] = -1
     intent_path = tmp_path / "cg_multi_r.json"
     intent_path.write_text(json.dumps(intent), encoding="utf-8")
 
-    # 1. 单元级校验多 R 共享 MemPool 与 p.grad 地址锁定
+    # 1. 单元级校验 R=1..8 全部命中共享 MemPool 且 p.grad 地址锁定
     device = torch.device("cuda")
     cfg = derive(intent)
     cfg.model.vocab_size = 257
@@ -438,12 +460,14 @@ def test_cuda_graph_multi_r_shared_pool_matches_eager(tmp_path, monkeypatch):
     opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
     cg = _CudaGraphMicroStep(
         m, device=device, target_shape=(4, 32), accum=2, enabled=True, warmup_steps=2,
+        max_graph_loop_steps=8,
     )
     x = torch.randint(0, 257, (4, 32), device=device)
     y = torch.randint(0, 257, (4, 32), device=device)
     loss_acc = torch.zeros((), dtype=torch.float32, device=device)
     try:
-        for step_idx, r_val in enumerate((2, 4, 2, 4, 3)):
+        seq_r = (2, 4, 1, 2, 3, 4, 5, 6, 7, 8, 4, 1)
+        for step_idx, r_val in enumerate(seq_r):
             opt.zero_grad(set_to_none=cg.zero_grad_set_to_none)
             loss_acc.zero_()
             if step_idx == 3:
@@ -452,14 +476,14 @@ def test_cuda_graph_multi_r_shared_pool_matches_eager(tmp_path, monkeypatch):
             for mb in range(2):
                 cg.run_micro_step(x, y, loss_acc, step_index=step_idx, mb_index=mb, loop_steps=r_val)
             if step_idx == 2:
-                assert set(cg.graphs) == {2}
+                assert set(cg.graphs) == {1}
             if step_idx == 3:
-                assert set(cg.graphs) == {2, 4}
+                assert set(cg.graphs) == {1, 2}
                 assert cg.pool is pool_before
                 grad_ptrs_after = {n: p.grad.data_ptr() for n, p in m.named_parameters() if p.grad is not None}
                 assert grad_ptrs_after == grad_ptrs_before
             cg.run_optimizer_and_post_step(opt, m.post_step)
-        assert set(cg.graphs) == {2, 3, 4} and cg.is_captured
+        assert set(cg.graphs) == set(range(1, 9)) and cg.is_captured
         cg.pause()
         assert cg.graphs == {} and cg.pool is None and not cg.is_captured
         assert cg.static_x is None and cg.static_y is None and cg._loss_acc_ptr is None
@@ -468,7 +492,7 @@ def test_cuda_graph_multi_r_shared_pool_matches_eager(tmp_path, monkeypatch):
         del m, opt, x, y, loss_acc
         torch.cuda.empty_cache()
 
-    # 2. 端到端 8 步训练：多 R CUDAGraph vs eager 数值等价
+    # 2. 端到端 8 步训练：R∈[1,8] 几何采样 CUDAGraph vs eager 数值等价且 loop_steps 落盘
     run_eager = tmp_path / "runs" / "multi-r-eager"
     train_mod.main([
         "--config", str(intent_path), "--run-dir", str(run_eager),
@@ -481,74 +505,75 @@ def test_cuda_graph_multi_r_shared_pool_matches_eager(tmp_path, monkeypatch):
     ])
     cg_log = (run_cg / "stdout.log").read_text(encoding="utf-8")
     assert "[cuda-graph] 已捕获训练微步图 loop_steps=" in cg_log
-    losses_e = [m["loss"] for m in _read_metrics(run_eager) if m.get("event") == "step"]
-    losses_c = [m["loss"] for m in _read_metrics(run_cg) if m.get("event") == "step"]
-    assert len(losses_e) == 8 and len(losses_c) == 8
-    for le, lc in zip(losses_e, losses_c):
-        assert abs(le - lc) < 5e-3, f"eager={le} vs cg={lc}"
+    steps_e = [m for m in _read_metrics(run_eager) if m.get("event") == "step"]
+    steps_c = [m for m in _read_metrics(run_cg) if m.get("event") == "step"]
+    assert len(steps_e) == 8 and len(steps_c) == 8
+    assert [m["loop_steps"] for m in steps_e] == [m["loop_steps"] for m in steps_c]
+    assert all(1 <= m["loop_steps"] <= 8 for m in steps_c)
+    for se, sc in zip(steps_e, steps_c):
+        assert abs(se["loss"] - sc["loss"]) < 5e-3, f"eager={se['loss']} vs cg={sc['loss']}"
 
 
-def test_geometric_loop_probs_voi_end_to_end_and_resume_bitwise(tmp_path, monkeypatch):
-    """验证峰值=1 几何递减 probs + 无阈值 VoI 训练（决策头真实更新 & health 指标）及 --resume 位级等价。"""
-    probs = train_mod._build_geometric_loop_probs(1, 16, 0.78)
-    assert probs.shape == (16,)
+def test_geometric_loop_probs_end_to_end_and_resume_bitwise(tmp_path, monkeypatch):
+    """验证峰值=1 几何递减 R∈[1,8] (decay=0.75) 分布、step_record['loop_steps'] 及 --resume 位级等价。"""
+    probs = train_mod._build_geometric_loop_probs(1, 8, 0.75)
+    assert probs.shape == (8,)
     assert float(probs.sum().item()) == pytest.approx(1.0, abs=1e-12)
     assert int(torch.argmax(probs).item()) == 0  # 峰值精确在 R=1
     for a, b in zip(probs.tolist(), probs[1:].tolist()):
-        assert (b / a) == pytest.approx(0.78, rel=1e-12)
-    r_axis = torch.arange(1, 17, dtype=torch.float64)
+        assert (b / a) == pytest.approx(0.75, rel=1e-12)
+    r_axis = torch.arange(1, 9, dtype=torch.float64)
     mean_r = float((r_axis * probs).sum().item())
-    assert 4.20 <= mean_r <= 4.30
-    assert float(probs[8:].sum().item()) == pytest.approx(0.1213, abs=0.005)
+    assert 3.05 <= mean_r <= 3.25
 
     monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
     corpus = _write_corpus(tmp_path)
     intent = _loop_omni_extrap_intent(str(corpus), total_tokens=1536, micro=2)
     intent["model"]["loop_omni"]["loop_steps"] = 4
     intent["model"]["loop_omni"]["loop_train_min"] = 1
-    intent["model"]["loop_omni"]["loop_train_max"] = 12
-    intent["model"]["loop_omni"]["loop_train_decay"] = 0.78
-    intent["model"]["loop_omni"]["voi_weight"] = 0.1
-    intent_path = tmp_path / "geom_voi_intent.json"
+    intent["model"]["loop_omni"]["loop_train_max"] = 8
+    intent["model"]["loop_omni"]["loop_train_decay"] = 0.75
+    intent_path = tmp_path / "geom_intent.json"
     intent_path.write_text(json.dumps(intent), encoding="utf-8")
 
-    run_ref = tmp_path / "runs" / "gv-ref"
+    run_ref = tmp_path / "runs" / "geom-ref"
     train_mod.main(["--config", str(intent_path), "--run-dir", str(run_ref), "--device", "cpu"])
 
-    run_res = tmp_path / "runs" / "gv-res"
+    run_res = tmp_path / "runs" / "geom-res"
     train_mod.main([
         "--config", str(intent_path), "--run-dir", str(run_res), "--device", "cpu", "--max-steps", "3",
     ])
     train_mod.main(["--run-dir", str(run_res), "--device", "cpu", "--resume"])
 
     stdout_txt = (run_ref / "stdout.log").read_text(encoding="utf-8")
-    assert "峰值=1 几何递减 [1, 12]" in stdout_txt and "decay=0.78" in stdout_txt
-    assert "voi_weight=0.1" in stdout_txt
-    assert "voi_acc=" in stdout_txt and "voi_corr=" in stdout_txt
+    assert "峰值=1 几何递减 [1, 8]" in stdout_txt and "decay=0.75" in stdout_txt
 
-    health_evs = [m for m in _read_metrics(run_ref) if m.get("event") == "health"]
+    metrics_ref = _read_metrics(run_ref)
+    steps_ref = [m for m in metrics_ref if m.get("event") == "step"]
+    steps_res = [m for m in _read_metrics(run_res) if m.get("event") == "step"]
+    assert len(steps_ref) == 6 and len(steps_res) == 6
+    assert [m["loop_steps"] for m in steps_ref] == [m["loop_steps"] for m in steps_res]
+    assert all(1 <= m["loop_steps"] <= 8 for m in steps_ref)
+
+    health_evs = [m for m in metrics_ref if m.get("event") == "health"]
     assert health_evs
-    assert "voi_halt_acc" in health_evs[-1] and "voi_gain_corr" in health_evs[-1]
-    assert "voi_loss" in health_evs[-1] and "voi_mean_delta" in health_evs[-1]
+    assert "loop_depth_delta_bpb" in health_evs[-1]
+    assert "loop_extrap_delta_bpb" in health_evs[-1]
+    assert "loop_extrap16_delta_bpb" in health_evs[-1]
+    assert "h_orth_ratio" in health_evs[-1]
 
-    losses_ref = [m["loss"] for m in _read_metrics(run_ref) if m.get("event") == "step"]
-    losses_res = [m["loss"] for m in _read_metrics(run_res) if m.get("event") == "step"]
-    assert len(losses_ref) == 6 and len(losses_res) == 6
-    for l_ref, l_res in zip(losses_ref, losses_res):
-        assert l_ref == pytest.approx(l_res, abs=1e-7)
+    for s_ref, s_res in zip(steps_ref, steps_res):
+        assert s_ref["loss"] == pytest.approx(s_res["loss"], abs=1e-7)
 
-    ck_3 = load_checkpoint(run_res / "checkpoints" / "step_000003.pt")
     ck_ref = load_checkpoint(run_ref / "checkpoints" / "step_000006.pt")
     ck_res = load_checkpoint(run_res / "checkpoints" / "step_000006.pt")
-    assert not torch.equal(ck_3["model"]["energy_head.weight"], ck_ref["model"]["energy_head.weight"])
-    assert not torch.equal(ck_3["model"]["halt_head.weight"], ck_ref["model"]["halt_head.weight"])
     for k, v in ck_ref["model"].items():
         assert torch.equal(v, ck_res["model"][k]), k
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
 def test_cuda_graph_hot_cache_and_deep_tail_eager_interleave():
-    """CUDA 下校验 R=4(捕获) -> R=12(完整反向+共享 MemPool eager) -> R=4(复放) 与外部 VoI 反向无缝共存。"""
+    """CUDA 下校验 R=4(捕获) -> R=8(同池捕获) -> R=12(超热区共享 MemPool eager 兜底) -> R=4(复放)。"""
     device = torch.device("cuda")
     intent = _loop_omni_extrap_intent("assets/toy-corpus.txt", total_tokens=2048, micro=4)
     cfg = derive(intent)
@@ -562,30 +587,187 @@ def test_cuda_graph_hot_cache_and_deep_tail_eager_interleave():
     x = torch.randint(0, 257, (4, 32), device=device)
     y = torch.randint(0, 257, (4, 32), device=device)
     loss_acc = torch.zeros((), dtype=torch.float32, device=device)
-    e_w0 = m.energy_head.weight.detach().clone()
     try:
-        # Step 0: eager warmup; Step 1: 捕获 R=4; Step 2: 深尾 R=12 完整反向共享池 eager; Step 3: 复放 R=4
-        for step_idx, r_val in enumerate((4, 4, 12, 4)):
+        # Step 0: eager warmup; Step 1: 捕获 R=4; Step 2: 捕获 R=8; Step 3: 深尾 R=12 共享池 eager; Step 4: 复放 R=4
+        for step_idx, r_val in enumerate((4, 4, 8, 12, 4)):
             opt.zero_grad(set_to_none=cg.zero_grad_set_to_none)
             loss_acc.zero_()
             cg.run_micro_step(
-                x, y, loss_acc, step_index=step_idx, mb_index=0, loop_steps=r_val, bptt_steps=None,
+                x, y, loss_acc, step_index=step_idx, mb_index=0, loop_steps=r_val,
             )
-            voi_loss, _ = m.compute_voi_loss(x[:1], y[:1], loop_steps=r_val, return_metrics=False)
-            (0.1 * voi_loss).backward()
-            assert torch.isfinite(loss_acc) and torch.isfinite(voi_loss)
+            assert torch.isfinite(loss_acc)
             if step_idx == 1:
                 grad_ptrs = {n: p.grad.data_ptr() for n, p in m.named_parameters() if p.grad is not None}
+                pool_ref = cg.pool
             if step_idx >= 2:
                 assert {n: p.grad.data_ptr() for n, p in m.named_parameters() if p.grad is not None} == grad_ptrs
-                assert 4 in cg.graphs and 12 not in cg.graphs
+                assert cg.pool is pool_ref
+            if step_idx >= 3:
+                assert {4, 8}.issubset(cg.graphs) and 12 not in cg.graphs
             for p in m.parameters():
                 if p.grad is not None:
                     assert torch.isfinite(p.grad).all()
             cg.run_optimizer_and_post_step(opt, m.post_step)
-        assert not torch.equal(m.energy_head.weight.detach(), e_w0)
     finally:
         cg.close()
         del m, opt, x, y, loss_acc
         torch.cuda.empty_cache()
+
+
+def test_evaluate_health_probe_v2_rules():
+    """验证 Loop-Omni v2 健康探针全部规则：jaccard>0.85、50 步高梯度占比、warmup 豁免与 h_orth_ratio。"""
+    ok_stats = {
+        "infi_gamma_r": [1.0, 0.50, 0.35, 0.28],
+        "infi_s_abs_mean": 0.45,
+        "core_rel_diff": 0.20,
+        "prelude_to_loop1_rel_diff": 0.35,
+        "h_orth_ratio": 0.53,
+        "moe_core_active_ratio": 1.0,
+        "moe_pc_active_ratio": 1.0,
+        "moe_core_max_load": 2.5,
+        "moe_core_entropy_norm": 0.91,
+        "moe_window_tokens": 32768,
+        "moe_bias_abs_max": 0.25,
+        "moe_core_loop_jaccard": 0.62,
+        "mla_max_logit_peak": 12.0,
+        "muon_clip_rate": 0.0,
+        "muon_clip_window_steps": 100,
+        "loop_depth_delta_bpb": 0.05,
+        "grad_norm": 1.2,
+        "loss": 3.5,
+    }
+    assert evaluate_health_probe(ok_stats, step_done=400, warmup_steps=300, progress=0.5)["status"] == "ok"
+
+    # 1. Jaccard 阈值放宽至 > 0.85：0.62 / 0.85 均 ok，0.86 才 warn
+    assert evaluate_health_probe(
+        {**ok_stats, "moe_core_loop_jaccard": 0.85}, step_done=400, warmup_steps=300, progress=0.5
+    )["status"] == "ok"
+    v_jacc = evaluate_health_probe(
+        {**ok_stats, "moe_core_loop_jaccard": 0.86}, step_done=400, warmup_steps=300, progress=0.5
+    )
+    assert v_jacc["status"] == "warn" and any("jaccard" in w for w in v_jacc["warnings"])
+
+    # 2. 50 步滑窗高梯度占比：>=0.10 redline / >=0.25 critical（即便当步 grad_norm 正常也不被浅步掩盖）
+    assert evaluate_health_probe(
+        ok_stats, step_done=400, warmup_steps=300, grad_high_frac_50=0.08
+    )["status"] == "ok"
+    v_gr = evaluate_health_probe(
+        ok_stats, step_done=400, warmup_steps=300, grad_high_frac_50=0.10
+    )
+    assert v_gr["status"] == "redline" and any("grad_high_frac_50" in r for r in v_gr["redlines"])
+    v_gc = evaluate_health_probe(
+        ok_stats, step_done=400, warmup_steps=300, grad_high_frac_50=0.25
+    )
+    assert v_gc["status"] == "critical" and any("grad_high_frac_50" in c for c in v_gc["criticals"])
+
+    # 3. warmup 期内豁免 moe_core_max_load > 4.0x warn，但保留 > 10.0x 红线；warmup 后恢复 > 4.0x warn
+    warm_load = {**ok_stats, "moe_core_max_load": 5.0}
+    assert evaluate_health_probe(warm_load, step_done=300, warmup_steps=300)["status"] == "ok"
+    assert evaluate_health_probe(warm_load, step_done=301, warmup_steps=300)["status"] == "warn"
+    severe_load = {**ok_stats, "moe_core_max_load": 10.5}
+    assert evaluate_health_probe(severe_load, step_done=300, warmup_steps=300)["status"] == "redline"
+
+    # 4. h_orth_ratio > 2.5 触发 warn
+    assert evaluate_health_probe(
+        {**ok_stats, "h_orth_ratio": 2.5}, step_done=400, warmup_steps=300
+    )["status"] == "ok"
+    v_orth = evaluate_health_probe(
+        {**ok_stats, "h_orth_ratio": 2.6}, step_done=400, warmup_steps=300
+    )
+    assert v_orth["status"] == "warn" and any("h_orth_ratio" in w for w in v_orth["warnings"])
+
+    # 5. 已移除机制的旧字段不再触发死告警
+    legacy_noise = {
+        **ok_stats,
+        "film_scale_abs_max": 0.99,
+        "film_sat_frac": 0.99,
+        "gdla_lambda_mean": 0.99,
+        "stars_ratio_mean": 9.9,
+    }
+    assert evaluate_health_probe(legacy_noise, step_done=400, warmup_steps=300)["status"] == "ok"
+
+
+def test_wddm_step_assessment_normalized_and_ext_contention():
+    """验证 WDDM 慢步检测按等效层数 P+C*R+D 归一化，并区分外部抢显存与本进程换页。"""
+    norm_tps_win: deque[float] = deque(maxlen=100)
+    dt_layer_win: deque[float] = deque(maxlen=100)
+    # 模拟 25 步稳定训练：每等效层耗时 0.1s，batch=32768
+    for r in [1, 2, 4, 8, 3] * 5:
+        eff_l = 4 + 4 * r + 4
+        dt_s = 0.1 * eff_l
+        tps = 32768.0 / dt_s
+        norm_tps_win.append(tps * eff_l)
+        dt_layer_win.append(dt_s / eff_l)
+
+    # 1. R=8 (L_eff=40, dt=4.0s) 虽然原始 tok/s 只有 R=1 的 30%，但按层归一化正常 -> vram=5.3 不误报换页
+    r8_ok = _assess_wddm_step(
+        dt_s=4.0, tok_per_sec=32768.0 / 4.0, eff_layers=40, vram_res_gib=5.3,
+        norm_tps_window=norm_tps_win, dt_per_layer_window=dt_layer_win,
+    )
+    assert r8_ok["vram_warn"] is True
+    assert r8_ok["wddm_paging_risk"] is False
+    assert r8_ok["ext_gpu_contention"] is False
+
+    # 2. 同 R=8 真掉速至 2× 耗时 (norm_tps=50% < 70%) 且 vram=5.3 -> 触发本进程换页风险
+    r8_slow = _assess_wddm_step(
+        dt_s=8.0, tok_per_sec=32768.0 / 8.0, eff_layers=40, vram_res_gib=5.3,
+        norm_tps_window=norm_tps_win, dt_per_layer_window=dt_layer_win,
+    )
+    assert r8_slow["wddm_paging_risk"] is True
+    assert r8_slow["ext_gpu_contention"] is False
+
+    # 3. 外部桌面软件抢显存：本进程 vram=2.6 <= 5.0，但 R=4 (med_dt=2.4s) 卡死 45s (> max(30, 24))
+    ext = _assess_wddm_step(
+        dt_s=45.0, tok_per_sec=32768.0 / 45.0, eff_layers=24, vram_res_gib=2.6,
+        norm_tps_window=norm_tps_win, dt_per_layer_window=dt_layer_win,
+    )
+    assert ext["ext_gpu_contention"] is True
+    assert ext["wddm_paging_risk"] is False
+    assert ext["vram_warn"] is False
+
+
+def test_health_probe_calls_diagnostic_stats_before_clearing_mla_window(tmp_path, monkeypatch):
+    """验证 do_health_probe 先调 diagnostic_stats 读未清零 MLA 窗口，再 pop/reset，修复时序 bug。"""
+    corpus = _write_corpus(tmp_path)
+    intent = _loop_omni_extrap_intent(str(corpus), total_tokens=512, micro=2)
+    intent["model"]["loop_omni"]["loop_train_min"] = 0
+    intent["model"]["loop_omni"]["loop_train_max"] = 0
+    intent["model"]["loop_omni"]["muon_clip_tau"] = 100.0
+    intent["train"]["log_every"] = 100
+    intent["train"]["warmup_steps"] = 2
+    intent["eval"]["eval_every"] = 100
+    cfg = derive(intent)
+
+    events_order: list[str] = []
+    real_build = train_mod.build_model
+
+    def _wrapped_build(model_cfg, compute_dtype=None):
+        m = real_build(model_cfg, compute_dtype=compute_dtype)
+        orig_diag = m.diagnostic_stats
+        pop_name = "step_window_stats" if hasattr(m, "step_window_stats") else "pop_step_stats"
+        orig_pop = getattr(m, pop_name)
+
+        def _spy_diag(*args, **kwargs):
+            events_order.append("diagnostic_stats")
+            return orig_diag(*args, **kwargs)
+
+        def _spy_pop(*args, **kwargs):
+            events_order.append("clear_mla_window")
+            return orig_pop(*args, **kwargs)
+
+        monkeypatch.setattr(m, "diagnostic_stats", _spy_diag)
+        monkeypatch.setattr(m, pop_name, _spy_pop)
+        return m
+
+    monkeypatch.setattr(train_mod, "build_model", _wrapped_build)
+    run = RunLogger.create(tmp_path / "runs", "probe-order")
+    try:
+        run_training(cfg, run, device=torch.device("cpu"), max_steps=2, project_root=tmp_path)
+    finally:
+        run.close()
+
+    assert "diagnostic_stats" in events_order
+    # 在最后一次探针（step=2, warmup probe）前，先发生 diagnostic_stats，再发生 clear_mla_window
+    d_idx = events_order.index("diagnostic_stats")
+    assert events_order[d_idx:d_idx + 2] == ["diagnostic_stats", "clear_mla_window"], events_order
 

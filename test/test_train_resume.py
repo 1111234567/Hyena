@@ -292,10 +292,9 @@ def test_resume_switch_micro_batch_and_grad_checkpoint_cli(tmp_path, monkeypatch
             "loop_omni": {
                 "prelude_layers": 2, "core_layers": 2, "coda_layers": 2,
                 "loop_steps": 2, "mla_every": 2, "mla_dc": 32, "mla_rope_dim": 16,
-                "gdla_group": 2, "moe_shared": 1, "moe_shared_dim": 64,
+                "moe_shared": 1, "moe_shared_dim": 64,
                 "moe_routed_pc": 4, "moe_routed_core": 8, "moe_routed_dim": 64,
-                "moe_topk": 2, "use_plan_slots": False, "use_mtp": False,
-                "grad_checkpoint": False,
+                "moe_topk": 2, "grad_checkpoint": False,
             },
         },
         "data": {"kind": "byte", "corpus": str(corpus), "val_fraction": 0.2},

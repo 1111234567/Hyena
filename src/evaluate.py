@@ -28,20 +28,33 @@ SAMPLE_NO_REPEAT_NGRAM_SIZE = 3
 
 
 @torch.no_grad()
-def evaluate_bpb(model, batches, token_bytes: torch.Tensor) -> float:
+def evaluate_bpb(
+    model,
+    batches,
+    token_bytes: torch.Tensor,
+    loop_steps: int | None = None,
+) -> float:
     """在给定批次上计算 bpb。token_bytes 为每个 token id 的字节数张量（已就位）。
 
     前向按「行」分块（行间相互独立）：单行前向的输出分数矩阵（[序列长, 词表]）
     远小于整批，评估的显存峰值随之从「整批」降到「单行」。bpb 是全部位置的
     总量之比，与分块方式无关——评估结果不变，但不再为一次评估把显存池撑大
     （2026-10-03 实测：整批前向的峰值会把训练显存池从约 3.7GB 扩到约 7.3GB）。
+    loop_steps 非 None 时透传给模型前向（供 Loop-Omni 多深度评估；GPT 传 None 兼容）。
     """
+    if loop_steps is not None:
+        loop_steps = int(loop_steps)
+        if loop_steps < 1:
+            raise ValueError(f"evaluate_bpb: loop_steps 必须 >= 1，得到 {loop_steps}")
     model.eval()
     total_loss = torch.zeros((), device=token_bytes.device)
     total_bytes = torch.zeros((), device=token_bytes.device)
     for x, y in batches:
         for i in range(x.size(0)):
-            logits, _ = model(x[i:i + 1])                   # 行级前向
+            if loop_steps is not None:
+                logits, _ = model(x[i:i + 1], loop_steps=loop_steps)   # 行级多深度前向
+            else:
+                logits, _ = model(x[i:i + 1])                          # 行级前向
             loss_tok = F.cross_entropy(
                 logits.float().reshape(-1, logits.size(-1)),
                 y[i:i + 1].reshape(-1), reduction="none",

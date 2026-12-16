@@ -255,8 +255,6 @@ def _make_loop_omni_cfg(
     loop_train_min: int = 0,
     loop_train_max: int = 0,
     loop_train_decay: float = 0.0,
-    voi_weight: float = 0.0,
-    stars_weight: float = 0.0,
 ) -> object:
     intent = {
         "name": "ckpt-loop-omni-test",
@@ -269,10 +267,8 @@ def _make_loop_omni_cfg(
                 "loop_train_min": loop_train_min,
                 "loop_train_max": loop_train_max,
                 "loop_train_decay": loop_train_decay,
-                "voi_weight": voi_weight,
-                "stars_weight": stars_weight,
                 "mla_every": 1, "mla_dc": 16, "mla_rope_dim": 16,
-                "gdla_group": 1, "moe_shared": 1, "moe_shared_dim": 16,
+                "moe_shared": 1, "moe_shared_dim": 16,
                 "moe_routed_pc": 2, "moe_routed_core": 2, "moe_routed_dim": 16,
                 "moe_topk": 1, "grad_checkpoint": grad_checkpoint,
             },
@@ -373,33 +369,32 @@ def test_assert_matches_exec_equiv_rejects_lock_mismatch():
 
 
 def test_assert_matches_loop_omni_added_defaults_and_rejects_mismatch():
-    """旧 loop_omni 快照缺失 loop_train_min/max/decay/voi_weight 时：匹配 0 组通过，匹配外推配置拒绝。"""
+    """旧 v2 loop_omni 快照缺失 loop_train_min/max/decay 时：匹配 0/0/0.0 通过，匹配外推配置拒绝；v1 归档快照亦拒绝。"""
     tok = load_tokenizer("byte")
     cfg_00 = _make_loop_omni_cfg(
-        loop_steps=4, loop_train_min=0, loop_train_max=0, loop_train_decay=0.0, voi_weight=0.0
+        loop_steps=4, loop_train_min=0, loop_train_max=0, loop_train_decay=0.0
     )
     cfg_00.model.vocab_size = tok.vocab_size
     payload = {
         "config": config_to_dict(cfg_00),
         "tokenizer": {"kind": "byte", "vocab_size": tok.vocab_size, "fingerprint": str(tok.fingerprint)},
     }
-    # 模拟 Round-1 / a69f76e 旧快照：删除新增键
-    for k in ("loop_train_min", "loop_train_max", "loop_train_decay", "voi_weight"):
+    # 模拟缺失随机深度新增键的快照：内存补齐 0/0/0.0 不改原字典
+    for k in ("loop_train_min", "loop_train_max", "loop_train_decay"):
         del payload["config"]["model"]["loop_omni"][k]
 
     assert assert_matches(payload, cfg=cfg_00, tokenizer=tok) == []
-    # 原快照字典不得被就地修改
-    for k in ("loop_train_min", "loop_train_max", "loop_train_decay", "voi_weight"):
+    for k in ("loop_train_min", "loop_train_max", "loop_train_decay"):
         assert k not in payload["config"]["model"]["loop_omni"]
 
     cfg_decay = _make_loop_omni_cfg(
-        loop_steps=4, loop_train_min=1, loop_train_max=16, loop_train_decay=0.78, voi_weight=0.1
+        loop_steps=4, loop_train_min=1, loop_train_max=8, loop_train_decay=0.75
     )
     cfg_decay.model.vocab_size = tok.vocab_size
     with pytest.raises(ValueError, match="loop_train_decay"):
         assert_matches(payload, cfg=cfg_decay, tokenizer=tok)
 
-    # 若本地存在 Round-1 6400 步检查点，同步验真兼容 0/0/0.0 且拒绝 extrap 配置
+    # 若本地存在归档的 Round-1 (v1) 检查点，v2 22 项配置必须显式拒绝（防止误载不兼容权重）
     root = Path(__file__).resolve().parents[1]
     ckpt_6400 = root / "runs" / "loop-omni-50m-20261215-161533" / "checkpoints" / "step_006400.pt"
     if ckpt_6400.is_file():
@@ -407,9 +402,5 @@ def test_assert_matches_loop_omni_added_defaults_and_rejects_mismatch():
         tok_64k = load_tokenizer("bpe", root / "assets" / "tokenizer" / "superbpe-64k")
         cfg_base = load_config(root / "configs" / "loop-omni-50m.json")
         cfg_base.model.vocab_size = tok_64k.vocab_size
-        assert assert_matches(real_payload, cfg=cfg_base, tokenizer=tok_64k) == []
-
-        cfg_extrap = load_config(root / "configs" / "loop-omni-50m-extrap.json")
-        cfg_extrap.model.vocab_size = tok_64k.vocab_size
-        with pytest.raises(ValueError, match="loop_train_decay"):
-            assert_matches(real_payload, cfg=cfg_extrap, tokenizer=tok_64k)
+        with pytest.raises(ValueError, match="不一致"):
+            assert_matches(real_payload, cfg=cfg_base, tokenizer=tok_64k)

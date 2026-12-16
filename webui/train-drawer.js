@@ -23,7 +23,7 @@ const BLANK_TEMPLATE = {
   checkpoint: { save_every: -1 },
 };
 
-// 与 src/config.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（38 项白名单）
+// 与 src/config.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（22 项白名单）
 const DEFAULT_LOOP_OMNI = {
   prelude_layers: 4,
   core_layers: 4,
@@ -32,11 +32,9 @@ const DEFAULT_LOOP_OMNI = {
   loop_train_min: 0,
   loop_train_max: 0,
   loop_train_decay: 0.0,
-  voi_weight: 0.0,
   mla_every: 4,
   mla_dc: 128,
   mla_rope_dim: 32,
-  gdla_group: 4,
   moe_shared: 1,
   moe_shared_dim: 256,
   moe_routed_pc: 6,
@@ -44,25 +42,11 @@ const DEFAULT_LOOP_OMNI = {
   moe_routed_dim: 256,
   moe_topk: 2,
   tie_embeddings: true,
-  use_plan_slots: false,
-  plan_chunk_size: 32,
-  plan_slots: 4,
-  plan_dim: 64,
-  use_mtp: false,
-  mtp_weight: 0.1,
   grad_checkpoint: false,
-  muon_clip_tau: 100.0,
+  muon_clip_tau: 0.0,
   router_bias_lr: 0.002,
   core_lr_scale: 0.5,
-  stars_weight: 0.0,
   infi_beta: 0.9,
-  tau_default: 0.5,
-  adamw_lr_scale: 0.125,
-  adamw_embed_scale: 0.125,
-  adamw_eps: 1e-8,
-  bias_clamp: 2.0,
-  rope_base: 10000.0,
-  core_nope_alternating: true,
 };
 
 const LOOP_OMNI_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI));
@@ -75,20 +59,17 @@ const LOOP_CORE_NUM_FIELDS = [
   { key: "loop_train_min", label: "随机深度下界 (loop_train_min，0=关)", type: "int", min: 0 },
   { key: "loop_train_max", label: "随机深度上界 (loop_train_max，0=关)", type: "int", min: 0 },
   { key: "loop_train_decay", label: "几何衰减率 λ (loop_train_decay，0=均匀)", type: "float", min: 0, max: 0.99, step: 0.02 },
-  { key: "voi_weight", label: "VoI 决策头权重 (voi_weight，0=关)", type: "float", min: 0, step: 0.05 },
-  { key: "stars_weight", label: "晚步 STARS 权重 (stars_weight)", type: "float", min: 0, step: 0.005 },
+  { key: "infi_beta", label: "InfiLoop 衰减 β (infi_beta)", type: "float", min: 0.0001, max: 1, step: 0.05 },
   { key: "mla_every", label: "MLA 间隔 (mla_every)", type: "int", min: 1 },
   { key: "mla_dc", label: "MLA 压缩维 (mla_dc，16 倍数)", type: "int", min: 16, step: 16 },
   { key: "moe_topk", label: "MoE Top-K (moe_topk)", type: "int", min: 1 },
   { key: "moe_routed_pc", label: "P/C 路由专家数 (moe_routed_pc)", type: "int", min: 1 },
   { key: "moe_routed_core", label: "Core 路由专家数 (moe_routed_core)", type: "int", min: 1 },
-  { key: "core_lr_scale", label: "Core 学习率倍率 (core_lr_scale)", type: "float", min: 0.0001, max: 2 },
+  { key: "core_lr_scale", label: "Core 学习率倍率 (core_lr_scale)", type: "float", min: 0.0001, max: 2, step: 0.1 },
 ];
 
 const LOOP_CORE_BOOL_FIELDS = [
   { key: "tie_embeddings", label: "共享词嵌入 (tie_embeddings)" },
-  { key: "use_plan_slots", label: "Plan Slots (use_plan_slots)" },
-  { key: "use_mtp", label: "多步预测 (use_mtp)" },
   { key: "grad_checkpoint", label: "激活重计算 (grad_checkpoint)" },
 ];
 
@@ -815,7 +796,7 @@ function buildLoopOmniSection() {
   const adv = document.createElement("details");
   adv.id = "d-loop-adv";
   const sum = document.createElement("summary");
-  sum.textContent = "Loop-Omni 高级参数 JSON（完整 38 项微调）";
+  sum.textContent = "Loop-Omni 高级参数 JSON（完整 22 项微调）";
   adv.appendChild(sum);
 
   const tools = document.createElement("div");
@@ -1031,7 +1012,13 @@ function fillForm(body, state, intent) {
   const arch = getPath(intent, "model.arch") || "gpt";
   const lo = getPath(intent, "model.loop_omni");
   if (arch === "loop_omni") {
-    state.loopOmni = { ...DEFAULT_LOOP_OMNI, ...(lo && typeof lo === "object" ? lo : {}) };
+    const picked = {};
+    if (lo && typeof lo === "object") {
+      for (const k of Object.keys(lo)) {
+        if (LOOP_OMNI_ALLOWED_KEYS.has(k)) picked[k] = lo[k];
+      }
+    }
+    state.loopOmni = { ...DEFAULT_LOOP_OMNI, ...picked };
     state.loopJsonError = null;
     populateLoopOmniUI(body, state);
   } else {
@@ -1180,6 +1167,31 @@ function readForm(body, state) {
         );
       }
     }
+    const jsonTa = body.querySelector("#d-loop-json");
+    if (!Number.isInteger(lo.mla_rope_dim) || lo.mla_rope_dim < 0 || lo.mla_rope_dim % 16 !== 0) {
+      throw makeFieldErr("mla_rope_dim 必须是 >= 0 的 16 倍数", jsonTa);
+    }
+    if (!Number.isInteger(lo.moe_shared) || lo.moe_shared < 0) {
+      throw makeFieldErr("moe_shared 必须是 >= 0 的整数", jsonTa);
+    }
+    if (!Number.isInteger(lo.moe_shared_dim) || lo.moe_shared_dim < 16 || lo.moe_shared_dim % 16 !== 0) {
+      throw makeFieldErr("moe_shared_dim 必须是 >= 16 的 16 倍数", jsonTa);
+    }
+    if (!Number.isInteger(lo.moe_routed_dim) || lo.moe_routed_dim < 16 || lo.moe_routed_dim % 16 !== 0) {
+      throw makeFieldErr("moe_routed_dim 必须是 >= 16 的 16 倍数", jsonTa);
+    }
+    if (typeof lo.muon_clip_tau !== "number" || !Number.isFinite(lo.muon_clip_tau) || lo.muon_clip_tau < 0) {
+      throw makeFieldErr("muon_clip_tau 必须 >= 0", jsonTa);
+    }
+    if (typeof lo.router_bias_lr !== "number" || !Number.isFinite(lo.router_bias_lr) || lo.router_bias_lr < 0) {
+      throw makeFieldErr("router_bias_lr 必须 >= 0", jsonTa);
+    }
+    if (typeof lo.core_lr_scale !== "number" || !Number.isFinite(lo.core_lr_scale) || lo.core_lr_scale <= 0 || lo.core_lr_scale > 2) {
+      throw makeFieldErr("core_lr_scale 必须在 (0, 2] 范围内", body.querySelector("#d-lo-core_lr_scale"));
+    }
+    if (typeof lo.infi_beta !== "number" || !Number.isFinite(lo.infi_beta) || lo.infi_beta <= 0 || lo.infi_beta > 1) {
+      throw makeFieldErr("infi_beta 必须在 (0, 1] 范围内", body.querySelector("#d-lo-infi_beta"));
+    }
     intent.model.loop_omni = lo;
   }
 
@@ -1228,7 +1240,6 @@ function updateHintsAndJson(body, state) {
     const loMin = Number(body.querySelector("#d-lo-loop_train_min")?.value);
     const loMax = Number(body.querySelector("#d-lo-loop_train_max")?.value);
     const loDecay = Number(body.querySelector("#d-lo-loop_train_decay")?.value);
-    const loVoi = Number(body.querySelector("#d-lo-voi_weight")?.value);
     const depth = Number(body.querySelector("#d-f-model-depth")?.value);
     if (Number.isInteger(p) && Number.isInteger(c) && Number.isInteger(d) && Number.isInteger(steps)) {
       const sum = p + c + d;
@@ -1244,8 +1255,7 @@ function updateHintsAndJson(body, state) {
           ? ` · 训练随机 R∈[${loMin}, ${loMax}]`
           : " · ⚠ 须满足 1 <= loop_train_min <= loop_steps <= loop_train_max";
       }
-      const voiNote = (Number.isFinite(loVoi) && loVoi > 0) ? ` · VoI=${loVoi}` : "";
-      loHint.textContent = `拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 等效展开 ${eff} 层${randNote}${voiNote}`;
+      loHint.textContent = `拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 等效展开 ${eff} 层${randNote}`;
     } else {
       loHint.textContent = "";
     }

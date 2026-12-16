@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
@@ -22,11 +23,9 @@ DEFAULT_LOOP_OMNI_PARAMS: dict[str, Any] = {
     "loop_train_min": 0,
     "loop_train_max": 0,
     "loop_train_decay": 0.0,
-    "voi_weight": 0.0,
     "mla_every": 4,
     "mla_dc": 128,
     "mla_rope_dim": 32,
-    "gdla_group": 4,
     "moe_shared": 1,
     "moe_shared_dim": 256,
     "moe_routed_pc": 6,
@@ -34,25 +33,11 @@ DEFAULT_LOOP_OMNI_PARAMS: dict[str, Any] = {
     "moe_routed_dim": 256,
     "moe_topk": 2,
     "tie_embeddings": True,
-    "use_plan_slots": False,
-    "plan_chunk_size": 32,
-    "plan_slots": 4,
-    "plan_dim": 64,
-    "use_mtp": False,
-    "mtp_weight": 0.1,
     "grad_checkpoint": False,
-    "muon_clip_tau": 100.0,
+    "muon_clip_tau": 0.0,
     "router_bias_lr": 0.002,
     "core_lr_scale": 0.5,
-    "stars_weight": 0.0,
     "infi_beta": 0.9,
-    "tau_default": 0.5,
-    "adamw_lr_scale": 0.125,
-    "adamw_embed_scale": 0.125,
-    "adamw_eps": 1e-08,
-    "bias_clamp": 2.0,
-    "rope_base": 10000.0,
-    "core_nope_alternating": True,
 }
 
 
@@ -219,7 +204,10 @@ def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> di
         elif isinstance(default, float):
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ConfigError(f"model.loop_omni: 字段 {k} 类型不正确（期望 float）")
-            merged[k] = float(val)
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise ConfigError(f"model.loop_omni: 字段 {k} 必须是有限浮点数")
+            merged[k] = fval
 
     _check(n_embd % 16 == 0, "loop_omni 要求 n_embd 必须是 16 的倍数", "model")
     _check(head_dim % 16 == 0, "loop_omni 要求 head_dim 必须是 16 的倍数", "model")
@@ -235,7 +223,6 @@ def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> di
     _check(merged["loop_train_min"] >= 0, "loop_train_min 必须 >= 0", "model.loop_omni")
     _check(merged["loop_train_max"] >= 0, "loop_train_max 必须 >= 0", "model.loop_omni")
     _check(0.0 <= merged["loop_train_decay"] < 1.0, "loop_train_decay 必须在 [0, 1) 范围内", "model.loop_omni")
-    _check(merged["voi_weight"] >= 0.0, "voi_weight 必须 >= 0", "model.loop_omni")
     if merged["loop_train_min"] > 0 or merged["loop_train_max"] > 0:
         _check(
             1 <= merged["loop_train_min"] <= merged["loop_steps"] <= merged["loop_train_max"],
@@ -252,24 +239,17 @@ def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> di
         )
     _check(merged["mla_every"] >= 1, "mla_every 必须 >= 1", "model.loop_omni")
     _check(merged["mla_dc"] >= 16 and merged["mla_dc"] % 16 == 0, "mla_dc 必须是 >=16 的 16 倍数", "model.loop_omni")
-    _check(merged["mla_rope_dim"] >= 0 and merged["mla_rope_dim"] % 16 == 0, "mla_rope_dim 必须是 16 的倍数", "model.loop_omni")
-    _check(merged["gdla_group"] >= 1, "gdla_group 必须 >= 1", "model.loop_omni")
+    _check(merged["mla_rope_dim"] >= 0 and merged["mla_rope_dim"] % 16 == 0, "mla_rope_dim 必须是 >=0 的 16 倍数", "model.loop_omni")
     _check(merged["moe_shared"] >= 0, "moe_shared 必须 >= 0", "model.loop_omni")
-    _check(merged["moe_shared_dim"] >= 16 and merged["moe_shared_dim"] % 16 == 0, "moe_shared_dim 必须是 16 的倍数", "model.loop_omni")
-    _check(merged["moe_routed_dim"] >= 16 and merged["moe_routed_dim"] % 16 == 0, "moe_routed_dim 必须是 16 的倍数", "model.loop_omni")
+    _check(merged["moe_shared_dim"] >= 16 and merged["moe_shared_dim"] % 16 == 0, "moe_shared_dim 必须是 >=16 的 16 倍数", "model.loop_omni")
+    _check(merged["moe_routed_dim"] >= 16 and merged["moe_routed_dim"] % 16 == 0, "moe_routed_dim 必须是 >=16 的 16 倍数", "model.loop_omni")
     _check(merged["moe_topk"] >= 1, "moe_topk 必须 >= 1", "model.loop_omni")
     _check(merged["moe_routed_pc"] >= merged["moe_topk"], "moe_routed_pc 不能小于 moe_topk", "model.loop_omni")
     _check(merged["moe_routed_core"] >= merged["moe_topk"], "moe_routed_core 不能小于 moe_topk", "model.loop_omni")
-    _check(merged["plan_chunk_size"] >= 1, "plan_chunk_size 必须 >= 1", "model.loop_omni")
-    _check(merged["plan_slots"] >= 1, "plan_slots 必须 >= 1", "model.loop_omni")
-    _check(merged["plan_dim"] >= 16 and merged["plan_dim"] % 16 == 0, "plan_dim 必须是 16 的倍数", "model.loop_omni")
-    _check(merged["mtp_weight"] >= 0.0, "mtp_weight 必须 >= 0", "model.loop_omni")
-    _check(merged["stars_weight"] >= 0.0, "stars_weight 必须 >= 0", "model.loop_omni")
     _check(merged["muon_clip_tau"] >= 0.0, "muon_clip_tau 必须 >= 0", "model.loop_omni")
     _check(merged["router_bias_lr"] >= 0.0, "router_bias_lr 必须 >= 0", "model.loop_omni")
     _check(0.0 < merged["core_lr_scale"] <= 2.0, "core_lr_scale 必须在 (0, 2] 范围内", "model.loop_omni")
-    _check(0.0 <= merged["infi_beta"] <= 1.0, "infi_beta 必须在 [0, 1] 范围内", "model.loop_omni")
-    _check(0.0 <= merged["tau_default"] <= 1.0, "tau_default 必须在 [0, 1] 范围内", "model.loop_omni")
+    _check(0.0 < merged["infi_beta"] <= 1.0, "infi_beta 必须在 (0, 1] 范围内", "model.loop_omni")
     return merged
 
 

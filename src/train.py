@@ -23,7 +23,6 @@ import traceback
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from .checkpoint import (assert_matches, checkpoint_name, latest_checkpoint,
                          load_checkpoint, restore_rng, save_checkpoint)
@@ -65,9 +64,9 @@ def evaluate_health_probe(
     bias_clamp: float = 2.0,
     loop_steps: int = 4,
     progress: float = 0.0,
-    grad_high_streak: int = 0,
+    grad_high_frac_50: float | None = None,
 ) -> dict[str, Any]:
-    """按规格书 §5.4.2 规则判定结构健康状态（ok / warn / redline / critical）。"""
+    """按 Loop-Omni v2 健康探针规则判定结构状态（ok / warn / redline / critical）。"""
     warnings: list[str] = []
     redlines: list[str] = []
     criticals: list[str] = []
@@ -76,15 +75,36 @@ def evaluate_health_probe(
     if loss_val is not None and not math.isfinite(float(loss_val)):
         criticals.append(f"loss={loss_val} (NaN/Inf)")
 
+    # 1. 梯度范数与 50 步滑窗高梯度占比（防随机深度下浅步插花掩盖深步连炸）
     grad_norm = stats.get("grad_norm")
+    gh_frac = float(
+        grad_high_frac_50
+        if grad_high_frac_50 is not None
+        else stats.get("grad_high_frac_50", 0.0)
+    )
+    gh_win_steps = int(stats.get("grad_high_window_steps", 50))
     if grad_norm is not None:
         gn = float(grad_norm)
         if not math.isfinite(gn):
             criticals.append(f"grad_norm={gn} (NaN/Inf)")
-        elif grad_high_streak >= 5:
-            redlines.append(f"grad_norm={gn:.2f} 连续 {grad_high_streak} 窗 > 15")
+        elif gh_win_steps >= 10 and gh_frac >= 0.25:
+            criticals.append(
+                f"grad_high_frac_50={gh_frac:.2f} >= 0.25 (近{gh_win_steps}步 grad_norm>15 占比越严重线)"
+            )
+        elif gh_win_steps >= 10 and gh_frac >= 0.10:
+            redlines.append(
+                f"grad_high_frac_50={gh_frac:.2f} >= 0.10 (近{gh_win_steps}步 grad_norm>15 占比越红线)"
+            )
         elif gn > 5.0:
             warnings.append(f"grad_norm={gn:.2f} > 5.0")
+    elif gh_win_steps >= 10 and gh_frac >= 0.25:
+        criticals.append(
+            f"grad_high_frac_50={gh_frac:.2f} >= 0.25 (近{gh_win_steps}步 grad_norm>15 占比越严重线)"
+        )
+    elif gh_win_steps >= 10 and gh_frac >= 0.10:
+        redlines.append(
+            f"grad_high_frac_50={gh_frac:.2f} >= 0.10 (近{gh_win_steps}步 grad_norm>15 占比越红线)"
+        )
 
     loss_std_50 = stats.get("loss_std_50")
     if loss_std_50 is not None:
@@ -93,30 +113,6 @@ def evaluate_health_probe(
             warnings.append(f"loss_std_50={ls:.3f} > 0.80 (疑似数据混排异常)")
         elif ls > 0.50:
             warnings.append(f"loss_std_50={ls:.3f} > 0.50")
-
-    # 1. 有界零初 AdaLN
-    f_s_mean = stats.get("film_scale_abs_mean")
-    f_s_max = stats.get("film_scale_abs_max")
-    f_sat = stats.get("film_sat_frac", 0.0)
-    if f_s_max is not None and float(f_s_max) > 1.0:
-        criticals.append(f"film_scale_abs_max={float(f_s_max):.4f} > 1.0")
-    elif (f_s_mean is not None and float(f_s_mean) > 0.40) or float(f_sat) > 0.30:
-        redlines.append(
-            f"film_scale 越线 (mean={f_s_mean}, sat_frac={float(f_sat):.3f})"
-        )
-    elif (f_s_mean is not None and float(f_s_mean) > 0.32) or (
-        f_s_max is not None and float(f_s_max) > 0.47
-    ):
-        warnings.append(f"film_scale 偏高 (mean={f_s_mean}, max={f_s_max})")
-
-    f_b_mean = stats.get("film_shift_abs_mean")
-    f_b_max = stats.get("film_shift_abs_max")
-    if f_b_max is not None and float(f_b_max) > 2.0:
-        criticals.append(f"film_shift_abs_max={float(f_b_max):.4f} > 2.0")
-    elif f_b_mean is not None and float(f_b_mean) > 0.40:
-        redlines.append(f"film_shift_abs_mean={float(f_b_mean):.4f} > 0.40")
-    elif f_b_mean is not None and float(f_b_mean) > 0.32:
-        warnings.append(f"film_shift_abs_mean={float(f_b_mean):.4f} > 0.32")
 
     # 2. InfiLoop gamma_r
     gamma_r = stats.get("infi_gamma_r")
@@ -138,7 +134,7 @@ def evaluate_health_probe(
                     f"infi_gamma 偏紧 (tail_min={g_tail_min:.4f}, |s|_mean={s_abs_mean:.3f})"
                 )
 
-    # 3. Core 有效差分（仅 R >= 2 有意义）
+    # 3. Core 有效差分（仅 R >= 2 有意义）与正交工作区稳态指标 h_orth_ratio
     core_rd = stats.get("core_rel_diff")
     if loop_steps >= 2 and core_rd is not None:
         crd = float(core_rd)
@@ -149,18 +145,23 @@ def evaluate_health_probe(
         elif crd < 0.06 or crd > 2.0:
             warnings.append(f"core_rel_diff={crd:.5f} 偏离健康区 [0.06, 2.0]")
 
+    h_orth = stats.get("h_orth_ratio")
+    if h_orth is not None and float(h_orth) > 2.5:
+        warnings.append(f"h_orth_ratio={float(h_orth):.3f} > 2.5 (正交工作区范数偏高)")
+
     # 4. 循环深度净收益（仅告警，不熔断）
     delta_bpb = stats.get("loop_depth_delta_bpb")
     if delta_bpb is not None and progress >= 0.30 and float(delta_bpb) <= 0.0:
         warnings.append(f"loop_depth_delta_bpb={float(delta_bpb):.4f} <= 0 (30% 进度后无深度净收益)")
 
-    # 5. MoE 活跃度、最大负载与偏置幅值
+    # 5. MoE 活跃度、最大负载与偏置幅值（warmup 期内豁免 max_load > 4.0x warn，保留 > 10.0x 红线）
+    in_warmup = warmup_steps > 0 and step_done <= warmup_steps
     moe_core_act = stats.get("moe_core_active_ratio")
     moe_pc_act = stats.get("moe_pc_active_ratio")
     moe_max_load = stats.get("moe_core_max_load")
     moe_bias_max = stats.get("moe_bias_abs_max")
     moe_win_toks = int(stats.get("moe_window_tokens", 32768))
-    has_moe_sample = (moe_win_toks >= 4096)
+    has_moe_sample = moe_win_toks >= 4096
 
     if moe_core_act is not None:
         act_c = float(moe_core_act)
@@ -170,7 +171,7 @@ def evaluate_health_probe(
             redlines.append(
                 f"MoE 活跃度/负载越红线 (core_act={act_c:.3f}, pc_act={act_pc:.3f}, max_load={mload:.2f}x)"
             )
-        elif act_c < 0.80 or mload > 4.0:
+        elif act_c < 0.80 or (not in_warmup and mload > 4.0):
             warnings.append(
                 f"MoE 均衡告警 (core_act={act_c:.3f}, max_load={mload:.2f}x)"
             )
@@ -184,8 +185,8 @@ def evaluate_health_probe(
                 warnings.append(f"moe_bias_abs_max={bmax:.3f} > 1.20")
 
     jacc = stats.get("moe_core_loop_jaccard")
-    if jacc is not None and progress >= 0.30 and float(jacc) > 0.55:
-        warnings.append(f"moe_core_loop_jaccard={float(jacc):.3f} > 0.55")
+    if jacc is not None and progress >= 0.30 and float(jacc) > 0.85:
+        warnings.append(f"moe_core_loop_jaccard={float(jacc):.3f} > 0.85")
 
     # 6. MLA Logit 峰值 & MuonClip 触发率
     mla_peak = stats.get("mla_max_logit_peak")
@@ -200,16 +201,6 @@ def evaluate_health_probe(
     ):
         warnings.append(f"MLA 偏热 (peak={mla_peak}, clip_rate={clip_rate})")
 
-    # 7. GDLA 噪声门控均值
-    gdla_lam = stats.get("gdla_lambda_mean")
-    if gdla_lam is not None:
-        gl = float(gdla_lam)
-        if gl > 0.88:
-            redlines.append(f"gdla_lambda_mean={gl:.4f} > 0.88")
-        elif gl > 0.75:
-            warnings.append(f"gdla_lambda_mean={gl:.4f} > 0.75")
-
-    _ = step_done, warmup_steps
     if criticals:
         status = "critical"
     elif redlines:
@@ -260,37 +251,62 @@ def _merge_env_json(env_path: Path, extra: dict[str, Any]) -> None:
 
 
 @torch.no_grad()
-def _eval_loop_bpb_delta(
+def _eval_loop_bpb_at_depths(
     model,
     x: torch.Tensor,
     y: torch.Tensor,
     token_bytes: torch.Tensor,
-    r_low: int,
-    r_high: int,
-) -> float | None:
-    """轻量对比 bpb(R=r_low) - bpb(R=r_high)（逐行前向防峰值显存膨胀）。"""
-    if r_low < 1 or r_high <= r_low:
-        return None
+    depths: tuple[int, ...],
+) -> dict[int, float]:
+    """轻量评估多个循环深度 R 下的 bpb（逐行前向防峰值显存膨胀，结束后恢复 train/eval 模式）。"""
     was_training = model.training
-    model.eval()
+    out: dict[int, float] = {}
     try:
-        def _bpb_for(r: int) -> float:
-            tot_loss = torch.zeros((), device=token_bytes.device)
-            tot_bytes = torch.zeros((), device=token_bytes.device)
-            for i in range(x.size(0)):
-                logits, _ = model(x[i:i + 1], loop_steps=r)
-                loss_tok = F.cross_entropy(
-                    logits.float().reshape(-1, logits.size(-1)),
-                    y[i:i + 1].reshape(-1),
-                    reduction="none",
-                )
-                tot_loss += loss_tok.sum()
-                tot_bytes += token_bytes[y[i:i + 1].reshape(-1)].sum()
-            return float(tot_loss / (math.log(2.0) * tot_bytes.clamp_min(1.0)))
-
-        return round(_bpb_for(r_low) - _bpb_for(r_high), 6)
+        for r in dict.fromkeys(int(d) for d in depths if int(d) >= 1):
+            out[r] = evaluate_bpb(model, [(x, y)], token_bytes, loop_steps=r)
     finally:
         model.train(was_training)
+    return out
+
+
+def _assess_wddm_step(
+    *,
+    dt_s: float,
+    tok_per_sec: float,
+    eff_layers: int,
+    vram_res_gib: float,
+    norm_tps_window: deque[float],
+    dt_per_layer_window: deque[float],
+) -> dict[str, Any]:
+    """按等效层数 P + C * R + D 归一化判定 WDDM 自身换页风险与外部桌面抢显存停顿。"""
+    eff_l = max(1, int(eff_layers))
+    norm_tps = float(tok_per_sec) * eff_l
+    dt_per_layer = float(dt_s) / eff_l
+    med_norm_tps = statistics.median(norm_tps_window) if len(norm_tps_window) >= 20 else None
+    med_dt = (
+        statistics.median(dt_per_layer_window) * eff_l
+        if len(dt_per_layer_window) >= 20
+        else None
+    )
+    vram_warn = vram_res_gib > 5.0
+    paging_risk = (vram_res_gib > 5.5) or (
+        med_norm_tps is not None
+        and vram_res_gib > 5.2
+        and norm_tps < 0.70 * med_norm_tps
+    )
+    ext_gpu_contention = (
+        med_dt is not None
+        and vram_res_gib <= 5.0
+        and dt_s > max(30.0, 10.0 * med_dt)
+    )
+    return {
+        "vram_warn": bool(vram_warn or paging_risk),
+        "wddm_paging_risk": bool(paging_risk),
+        "ext_gpu_contention": bool(ext_gpu_contention),
+        "norm_tps": norm_tps,
+        "dt_per_layer": dt_per_layer,
+        "med_dt": med_dt,
+    }
 
 
 def _apply_micro_batch_override(cfg: Config, micro_batch_size: int | None) -> Config:
@@ -345,7 +361,7 @@ class _CudaGraphMicroStep:
     - 使用 `capture_error_mode="thread_local"` 避免后台 `AsyncCudaPrefetcher` 线程在独立
       `copy_stream` 上执行异步 H2D 时误触全局捕获冲突；
     - 多微步 `grad_accum` 逐微步 `static_x/y.copy_(..., non_blocking=True); graph.replay()`，
-      累加 `p.grad`、`loss_acc`、MLA `_max_logit` 与 MoE `_phase_counts/_window_counts` 与 eager
+      累加 `p.grad`、`loss_acc`、MLA `_max_logit` 与 MoE `_step_counts/_window_counts` 与 eager
       严格等价，且单次 replay 耗时极短（<< 0.5s），绝不触碰 WDDM 2s TDR；
     - CPU / `--no-cuda-graph` / FP8 / 非目标 shape / 捕获异常时自动无缝回退 eager。
     """
@@ -406,14 +422,11 @@ class _CudaGraphMicroStep:
         loss_acc: torch.Tensor,
         *,
         loop_steps: int | None = None,
-        bptt_steps: int | None = None,
     ) -> None:
-        kw: dict[str, Any] = {}
         if loop_steps is not None:
-            kw["loop_steps"] = loop_steps
-        if bptt_steps is not None:
-            kw["bptt_steps"] = bptt_steps
-        _, loss = self.model(x, y, **kw)
+            _, loss = self.model(x, y, loop_steps=loop_steps)
+        else:
+            _, loss = self.model(x, y)
         (loss / self.accum).backward()
         loss_acc.add_(loss.detach())
         del loss
@@ -443,7 +456,6 @@ class _CudaGraphMicroStep:
         step_index: int,
         mb_index: int = 0,
         loop_steps: int | None = None,
-        bptt_steps: int | None = None,
     ) -> None:
         shape_ok = (tuple(x.shape) == self.target_shape and tuple(y.shape) == self.target_shape)
         graph_allowed = not (
@@ -466,17 +478,17 @@ class _CudaGraphMicroStep:
             x.record_stream(self.capture_stream)
             y.record_stream(self.capture_stream)
             with torch.cuda.stream(self.capture_stream), torch.cuda.use_mem_pool(self.pool):
-                self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             cur.wait_stream(self.capture_stream)
             return
         if not self.enabled or self.failed or not shape_ok or not graph_allowed:
-            self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+            self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             return
 
         graph = self.graphs.get(loop_steps)
         if graph is not None:
             if loss_acc.data_ptr() != self._loss_acc_ptr:
-                self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
                 return
             assert self.static_x is not None and self.static_y is not None
             self.static_x.copy_(x, non_blocking=True)
@@ -491,14 +503,14 @@ class _CudaGraphMicroStep:
             x.record_stream(self.capture_stream)
             y.record_stream(self.capture_stream)
             with torch.cuda.stream(self.capture_stream):
-                self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             cur.wait_stream(self.capture_stream)
             return
 
         self._warmed_up = True
         # 仅在步首微批（p.grad 为全零）执行捕获，防止中途覆盖已累加梯度
         if mb_index != 0:
-            self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+            self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             return
 
         # 致命内存红线：仅在首次捕获任何图前执行一次梯度紧缩、静态张量与共享 MemPool 创建；
@@ -512,7 +524,7 @@ class _CudaGraphMicroStep:
             gc.collect()
         else:
             if loss_acc.data_ptr() != self._loss_acc_ptr:
-                self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
                 return
             assert self.static_x is not None and self.static_y is not None
             self.static_x.copy_(x, non_blocking=True)
@@ -527,12 +539,10 @@ class _CudaGraphMicroStep:
             if self.pool is not None:
                 graph_kwargs["pool"] = self.pool
             with torch.cuda.graph(graph, **graph_kwargs):
-                kw: dict[str, Any] = {}
                 if loop_steps is not None:
-                    kw["loop_steps"] = loop_steps
-                if bptt_steps is not None:
-                    kw["bptt_steps"] = bptt_steps
-                _, g_loss = self.model(self.static_x, self.static_y, **kw)
+                    _, g_loss = self.model(self.static_x, self.static_y, loop_steps=loop_steps)
+                else:
+                    _, g_loss = self.model(self.static_x, self.static_y)
                 (g_loss / self.accum).backward()
                 loss_acc.add_(g_loss.detach())
                 del g_loss
@@ -555,7 +565,7 @@ class _CudaGraphMicroStep:
             except Exception:
                 pass
             # 捕获失败时原微批未实际执行计算，立即走 eager 补跑保证零丢批
-            self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+            self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             return
 
         # 捕获本身仅录制不执行：立即复放完成当前微批
@@ -750,13 +760,15 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             run.log_metrics({"event": "extend", "step": start_step, "diffs": plan_diffs})
 
     loop_omni_cfg = cfg.model.loop_omni or {}
-    bias_clamp_val = float(loop_omni_cfg.get("bias_clamp", 2.0))
+    bias_clamp_val = float(getattr(getattr(model, "cfg", None), "bias_clamp", 2.0))
+    prelude_layers_val = int(loop_omni_cfg.get("prelude_layers", 4))
+    core_layers_val = int(loop_omni_cfg.get("core_layers", 4))
+    coda_layers_val = int(loop_omni_cfg.get("coda_layers", 4))
     loop_steps_val = int(loop_omni_cfg.get("loop_steps", 1))
     loop_train_min = int(loop_omni_cfg.get("loop_train_min", 0))
     loop_train_max = int(loop_omni_cfg.get("loop_train_max", 0))
     loop_train_decay = float(loop_omni_cfg.get("loop_train_decay", 0.0))
-    stars_weight_val = float(loop_omni_cfg.get("stars_weight", 0.0))
-    voi_weight_val = float(loop_omni_cfg.get("voi_weight", 0.0))
+    muon_clip_tau_val = float(loop_omni_cfg.get("muon_clip_tau", 0.0))
     use_random_loop_steps = bool(
         cfg.model.arch == "loop_omni"
         and loop_train_min > 0
@@ -785,7 +797,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             loop_desc = f"随机循环 [{loop_train_min}, {loop_train_max}] (基准 {loop_steps_val})"
         else:
             loop_desc = f"固定循环 {loop_steps_val}"
-        run.log_line(f"[loop_omni] {loop_desc} | stars_weight={stars_weight_val} | voi_weight={voi_weight_val}")
+        run.log_line(f"[loop_omni] {loop_desc} | muon_clip_tau={muon_clip_tau_val}")
     run.log_line(f"数据 train {data['train_tokens']:,} / val {data['val_tokens']:,} token")
     run.log_line(f"训练 {total_steps} 步 × {cfg.train.batch_tokens} token"
                  f"（micro {micro} × 累积 {accum}）")
@@ -872,70 +884,74 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     # ---- Tier-1 / Tier-2 滑动统计缓冲 ----
     has_diag = hasattr(model, "diagnostic_stats")
-    has_step_stats = hasattr(model, "pop_step_stats")
+    has_step_stats = hasattr(model, "step_window_stats") or hasattr(model, "pop_step_stats")
     loss_window: deque[float] = deque(maxlen=50)
-    tok_s_window: deque[float] = deque(maxlen=100)
-    # 近期 ~100 步 MLA 峰值与 MuonClip 触发窗口：(step_done, peak, triggers, steps)
-    mla_history: deque[tuple[int, float, int, int]] = deque(maxlen=128)
-    grad_high_streak = 0
+    grad_high_window: deque[int] = deque(maxlen=50)
+    norm_tps_window: deque[float] = deque(maxlen=100)
+    dt_per_layer_window: deque[float] = deque(maxlen=100)
+    # 近期 ~100 步 MLA 峰值与 MuonClip 触发窗口：(prev_step_done, step_done, peak, triggers, steps)
+    mla_history: deque[tuple[int, int, float, int, int]] = deque(maxlen=128)
+    mla_last_pop_step = start_step
     consecutive_redlines = 0
     wddm_warn_last_step = -1000
 
     def _window_mla_summary(cur_step: int) -> tuple[float, float, int]:
         cutoff = cur_step - 100
+        matched = [row for row in mla_history if row[0] >= cutoff and row[1] <= cur_step]
+        if not matched:
+            matched = [row for row in mla_history if row[1] > cutoff and row[1] <= cur_step]
         peak = 0.0
         trigs = 0
         steps_cnt = 0
-        for st, pk, tr, sc in mla_history:
-            if st > cutoff:
-                peak = max(peak, pk)
-                trigs += tr
-                steps_cnt += sc
+        for _, _, pk, tr, sc in matched:
+            peak = max(peak, pk)
+            trigs += tr
+            steps_cnt += sc
         rate = (trigs / steps_cnt) if steps_cnt > 0 else 0.0
         return peak, rate, steps_cnt
 
     def _collect_tier1_mla(step_done: int) -> dict[str, float | int] | None:
+        nonlocal mla_last_pop_step
         if not has_step_stats:
             return None
-        s = model.pop_step_stats()
+        if hasattr(model, "step_window_stats"):
+            s = model.step_window_stats(reset=True)
+        else:
+            s = model.pop_step_stats()
         mla_history.append((
+            mla_last_pop_step,
             step_done,
             float(s["mla_max_logit_peak"]),
             int(s["muon_clip_triggers"]),
             int(s["muon_clip_steps"]),
         ))
+        mla_last_pop_step = step_done
         return s
 
     def do_health_probe(step_done: int, loss_val: float, grad_norm_val: float) -> dict[str, Any]:
         nonlocal consecutive_redlines
-        _collect_tier1_mla(step_done)
 
         # 直接从 val_stream 取 2 行固定验证样本（不调 take_eval_batches，不干扰评估行契约）
         val_stream.reset()
         diag_x, diag_y = val_stream.next_batch(2)
+        # 关键时序：先调 diagnostic_stats 读取未清零的训练期 MLA 窗口统计，再由 _collect_tier1_mla 归档清零
         stats = model.diagnostic_stats(diag_x, reset_moe_window=True)
-        delta_bpb = _eval_loop_bpb_delta(model, diag_x, diag_y, token_bytes, 1, loop_steps_val)
+        _collect_tier1_mla(step_done)
+
+        # 多深度 bpb 增益与 2×/4× 外推观测（如 R=1->4, R=4->8, R=4->16）
+        r_base = max(1, loop_steps_val)
+        r_2x = 2 * r_base
+        r_4x = 4 * r_base
+        bpbs = _eval_loop_bpb_at_depths(
+            model, diag_x, diag_y, token_bytes, (1, r_base, r_2x, r_4x)
+        )
+        delta_bpb = round(bpbs[1] - bpbs[r_base], 6) if r_base > 1 else None
+        extrap_delta_bpb = round(bpbs[r_base] - bpbs[r_2x], 6)
+        extrap16_delta_bpb = round(bpbs[r_base] - bpbs[r_4x], 6)
         if delta_bpb is not None:
             stats["loop_depth_delta_bpb"] = delta_bpb
-        extrap_delta_bpb = _eval_loop_bpb_delta(
-            model, diag_x, diag_y, token_bytes, loop_steps_val, loop_steps_val + 2
-        )
-        if extrap_delta_bpb is not None:
-            stats["loop_extrap_delta_bpb"] = extrap_delta_bpb
-
-        if voi_weight_val > 0.0 and loop_steps_val >= 2 and hasattr(model, "compute_voi_loss"):
-            was_training_voi = model.training
-            model.eval()
-            try:
-                with torch.no_grad():
-                    _, voi_metrics = model.compute_voi_loss(
-                        diag_x, diag_y, loop_steps=loop_steps_val, return_metrics=True
-                    )
-            finally:
-                model.train(was_training_voi)
-            if voi_metrics:
-                for vk, vv in voi_metrics.items():
-                    stats[vk] = round(float(vv), 6)
+        stats["loop_extrap_delta_bpb"] = extrap_delta_bpb
+        stats["loop_extrap16_delta_bpb"] = extrap16_delta_bpb
 
         win_peak, win_clip_rate, win_clip_steps = _window_mla_summary(step_done)
         stats["mla_max_logit_peak"] = round(max(float(stats.get("mla_max_logit_peak", 0.0)), win_peak), 4)
@@ -944,6 +960,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         stats["muon_clip_window_steps"] = win_clip_steps
         stats["grad_norm"] = round(grad_norm_val, 4)
         stats["loss"] = round(loss_val, 6)
+        grad_high_frac = (
+            sum(grad_high_window) / len(grad_high_window)
+            if grad_high_window
+            else 0.0
+        )
+        stats["grad_high_frac_50"] = round(grad_high_frac, 6)
+        stats["grad_high_window_steps"] = len(grad_high_window)
         if len(loss_window) >= 20:
             l_list = list(loss_window)
             stats["loss_std_50"] = round(statistics.pstdev(l_list), 6)
@@ -958,7 +981,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             bias_clamp=bias_clamp_val,
             loop_steps=loop_steps_val,
             progress=progress,
-            grad_high_streak=grad_high_streak,
+            grad_high_frac_50=grad_high_frac,
         )
         status = verdict["status"]
         record = {
@@ -971,29 +994,21 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             "criticals": verdict["criticals"],
         }
         run.log_metrics(record)
-        stars_m = stats.get("stars_ratio_mean")
-        stars_x = stats.get("stars_ratio_max")
-        stars_str = (
-            f"{stars_m:.3f}/{stars_x:.3f}"
-            if stars_m is not None and stars_x is not None
-            else "n/a"
-        )
-        extrap_str = f"{extrap_delta_bpb:+.4f}" if extrap_delta_bpb is not None else "n/a"
-        voi_acc_v = stats.get("voi_halt_acc")
-        voi_corr_v = stats.get("voi_gain_corr")
-        voi_str = (
-            f" | voi_acc={voi_acc_v:.3f} voi_corr={voi_corr_v:+.3f}"
-            if voi_acc_v is not None and voi_corr_v is not None
-            else ""
-        )
+        h_orth_v = stats.get("h_orth_ratio")
+        h_orth_str = f"{float(h_orth_v):.3f}" if h_orth_v is not None else "n/a"
+        depth_str = f"{delta_bpb:+.4f}" if delta_bpb is not None else "n/a"
+        extrap_str = f"{extrap_delta_bpb:+.4f}"
+        extrap16_str = f"{extrap16_delta_bpb:+.4f}"
         run.log_line(
             f"[health] step {step_done} | status={status} | "
-            f"core_rd={stats['core_rel_diff']:.3f} | "
-            f"film_s={stats['film_scale_abs_mean']:.3f}/{stats['film_scale_abs_max']:.3f} | "
-            f"gamma={stats['infi_gamma_r']} | "
-            f"moe_act={stats['moe_core_active_ratio']:.2f} bmax={stats['moe_bias_abs_max']:.3f} | "
-            f"mla_pk={stats['mla_max_logit_peak']:.1f} gdla={stats['gdla_lambda_mean']:.3f} | "
-            f"stars_r={stars_str} extrap_dbpb={extrap_str}{voi_str}"
+            f"core_rd={float(stats.get('core_rel_diff', 0.0)):.3f} h_orth={h_orth_str} | "
+            f"gamma={stats.get('infi_gamma_r', [])} | "
+            f"moe_act={float(stats.get('moe_core_active_ratio', 0.0)):.2f} "
+            f"mload={float(stats.get('moe_core_max_load', 0.0)):.2f}x "
+            f"bmax={float(stats.get('moe_bias_abs_max', 0.0)):.3f} "
+            f"jacc={float(stats.get('moe_core_loop_jaccard', 0.0)):.2f} | "
+            f"mla_pk={float(stats.get('mla_max_logit_peak', 0.0)):.1f} | "
+            f"dbpb(1->R/R->2R/R->4R)={depth_str}/{extrap_str}/{extrap16_str}"
         )
         _empty_cuda_cache()
 
@@ -1047,33 +1062,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 step_loop_steps = int(torch.randint(loop_train_min, loop_train_max + 1, (1,)).item())
             else:
                 step_loop_steps = None
-            # 全深度 R ∈ [1, 16] 默认跑 100% 完整精确反向（靠分段非嵌套重计算 + 共享 MemPool 控显存）；
-            # bptt_steps 接口仅保留作未来超深可选安全阀。
-            step_bptt_steps = None
-            last_x = None
-            last_y = None
             for mb_idx in range(accum):
                 x, y = prefetcher.next_batch(micro)
-                last_x, last_y = x, y
                 cg_runner.run_micro_step(
                     x, y, loss_acc,
                     step_index=step_in_run, mb_index=mb_idx,
-                    loop_steps=step_loop_steps, bptt_steps=step_bptt_steps,
+                    loop_steps=step_loop_steps,
                 )
-            if (
-                cfg.model.arch == "loop_omni"
-                and voi_weight_val > 0.0
-                and last_x is not None
-                and last_y is not None
-                and hasattr(model, "compute_voi_loss")
-            ):
-                eff_r = step_loop_steps if step_loop_steps is not None else loop_steps_val
-                voi_r = max(2, eff_r) if step == 0 else eff_r
-                if voi_r >= 2:
-                    voi_loss, _ = model.compute_voi_loss(
-                        last_x[:1], last_y[:1], loop_steps=voi_r, return_metrics=False
-                    )
-                    (voi_weight_val * voi_loss).backward()
             grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
             cg_runner.run_optimizer_and_post_step(optimizer, post_step_fn)
             dt = timer.stop()
@@ -1094,40 +1089,55 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 "dt_s": dt,
                 "grad_norm": round(grad_norm_val, 4) if math.isfinite(grad_norm_val) else None,
             }
+            if cfg.model.arch == "loop_omni":
+                eff_r = step_loop_steps if step_loop_steps is not None else loop_steps_val
+                step_record["loop_steps"] = eff_r
+                eff_layers = prelude_layers_val + core_layers_val * eff_r + coda_layers_val
+            else:
+                eff_layers = cfg.model.depth
 
-            # Tier-1 WDDM 显存监控（纯分配器查询，零同步）
+            # Tier-1 WDDM 显存与外部抢占监控（纯分配器查询，按等效层数归一化）
             if device.type == "cuda":
                 vram_alloc = torch.cuda.memory_allocated(device) / (1024 ** 3)
                 vram_res = torch.cuda.memory_reserved(device) / (1024 ** 3)
                 step_record["vram_alloc_gib"] = round(vram_alloc, 3)
                 step_record["vram_res_gib"] = round(vram_res, 3)
                 if is_wddm_8gb:
-                    if vram_res > 5.0:
-                        step_record["vram_warn"] = True
-                    med_tps = statistics.median(tok_s_window) if len(tok_s_window) >= 20 else None
-                    paging_risk = (vram_res > 5.5) or (
-                        med_tps is not None and vram_res > 5.2 and tok_per_sec < 0.70 * med_tps
+                    wddm = _assess_wddm_step(
+                        dt_s=dt,
+                        tok_per_sec=tok_per_sec,
+                        eff_layers=eff_layers,
+                        vram_res_gib=vram_res,
+                        norm_tps_window=norm_tps_window,
+                        dt_per_layer_window=dt_per_layer_window,
                     )
-                    if paging_risk:
+                    if wddm["vram_warn"]:
                         step_record["vram_warn"] = True
+                    if wddm["wddm_paging_risk"]:
                         step_record["wddm_paging_risk"] = True
                         if completed - wddm_warn_last_step >= max(1, cfg.train.log_every):
                             wddm_warn_last_step = completed
                             run.log_line(
                                 f"[WDDM-PAGING-RISK] step {completed} | reserved={vram_res:.2f} GiB "
-                                f"alloc={vram_alloc:.2f} GiB | {tok_per_sec:,.0f} tok/s — 强制清理缓存"
+                                f"alloc={vram_alloc:.2f} GiB | L_eff={eff_layers} {tok_per_sec:,.0f} tok/s — 强制清理缓存"
                             )
                         cg_runner.pause()
                         _empty_cuda_cache()
+                    if wddm["ext_gpu_contention"]:
+                        step_record["ext_gpu_contention"] = True
+                        run.log_line(
+                            f"[WDDM-EXT-CONTENTION] step {completed} | dt={dt:.1f}s "
+                            f"(med≈{wddm['med_dt']:.2f}s, L_eff={eff_layers}) | "
+                            f"reserved={vram_res:.2f} GiB alloc={vram_alloc:.2f} GiB — 外部进程抢占 GPU/显存"
+                        )
+                    else:
+                        norm_tps_window.append(wddm["norm_tps"])
+                        dt_per_layer_window.append(wddm["dt_per_layer"])
 
             if math.isfinite(loss_val):
                 loss_window.append(loss_val)
-            tok_s_window.append(tok_per_sec)
-
-            if math.isfinite(grad_norm_val) and grad_norm_val > 15.0:
-                grad_high_streak += 1
-            else:
-                grad_high_streak = 0
+            if math.isfinite(grad_norm_val):
+                grad_high_window.append(1 if grad_norm_val > 15.0 else 0)
 
             is_log_step = (step % cfg.train.log_every == 0 or step == total_steps - 1)
             if is_log_step and has_step_stats:

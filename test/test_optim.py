@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""优化器参数分组测试：确保 wte / nn.Embedding / lm_head 全部归入无衰减嵌入组。"""
+"""优化器参数分组与 NorMuon / Fused AdamW 数值等价回归测试。"""
 from __future__ import annotations
 
 import copy
@@ -9,17 +9,18 @@ import pytest
 import torch
 import torch.nn as nn
 
+import src.optim as optim_mod
 from src.config import ModelConfig, TrainConfig
 from src.model import build_model
 from src.optim import NorMuon, _polar_express_5, _polar_express_5_batched, build_optimizer
 
 
-def _train_cfg() -> TrainConfig:
+def _train_cfg(optimizer: str = "adamw", lr: float = 1e-3) -> TrainConfig:
     return TrainConfig(
         total_tokens=1024, batch_tokens=256, micro_batch_size=2,
-        lr=1e-3, warmup_steps=1, warmdown_ratio=0.5, final_lr_frac=0.1,
+        lr=lr, warmup_steps=1, warmdown_ratio=0.5, final_lr_frac=0.1,
         grad_clip=1.0, weight_decay=0.1, log_every=1, seed=0, compute="bf16",
-        num_steps=4, rows_per_batch=8, grad_accum_steps=4,
+        num_steps=4, rows_per_batch=8, grad_accum_steps=4, optimizer=optimizer,
     )
 
 
@@ -64,12 +65,47 @@ def test_custom_embedding_module_routed_to_embed_group():
     assert id(net.proj.bias) in scalar_ids
 
 
+def test_dead_ctrl_prefixes_removed_and_unified_adamw_lr_scale():
+    """验证死前缀 _CTRL_PREFIXES 已移除，且 adamw 三组统一使用 adamw_lr_scale。"""
+    assert not hasattr(optim_mod, "_CTRL_PREFIXES")
+
+    class RogueZoomNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wte = nn.Embedding(16, 16)
+            self.zoom_proj = nn.Linear(16, 16, bias=False)
+
+    # 旧死前缀 zoom_* 不再静默落入 adamw_ctrl，必须触发 MUON_ALLOWED_LEAVES 硬断言
+    with pytest.raises(ValueError, match="白名单硬断言"):
+        build_optimizer(RogueZoomNet(), _train_cfg(optimizer="normuon", lr=0.01))
+
+    mc = ModelConfig(
+        depth=6, sequence_len=32, aspect_ratio=32, head_dim=32,
+        n_kv_heads=None, vocab_size=64, n_embd=64, n_head=2, n_head_kv=2,
+        arch="loop_omni",
+        loop_omni={
+            "prelude_layers": 2, "core_layers": 2, "coda_layers": 2,
+            "loop_steps": 2, "mla_every": 2, "mla_dc": 32, "mla_rope_dim": 16,
+            "moe_shared": 1, "moe_shared_dim": 64, "moe_routed_pc": 4,
+            "moe_routed_core": 8, "moe_routed_dim": 64, "moe_topk": 2,
+            "tie_embeddings": False, "core_lr_scale": 0.5,
+        },
+    )
+    m = build_model(mc, compute_dtype=torch.float32)
+    m.cfg.adamw_lr_scale = 0.1
+    opt = build_optimizer(m, _train_cfg(optimizer="normuon", lr=0.01))
+    by_name = {g["name"]: g for g in opt.param_groups}
+    assert by_name["adamw_embed"]["base_lr"] == pytest.approx(0.001)
+    assert by_name["adamw_ctrl"]["base_lr"] == pytest.approx(0.001)
+    assert by_name["adamw_nodcy"]["base_lr"] == pytest.approx(0.001)
+
+
 # ---------------------------------------------------------------------------
-# NorMuon 批量化 Polar Express / 融合 AdamW / CWD 严格等价与状态契约测试
+# NorMuon 批量化 Polar Express / 融合 AdamW (wd>=0) / CWD 严格等价与状态契约测试
 # ---------------------------------------------------------------------------
 
 def _reference_normuon_step(opt: NorMuon) -> None:
-    """原逐参数循环参考实现（用于校验批量化 / fused / _foreach 严格数学等价）。"""
+    """逐参数循环参考实现（Muon 组 CWD；AdamW 组标准解耦权重衰减，对齐 _fused_adamw_）。"""
     with torch.no_grad():
         for group in opt.param_groups:
             lr = float(group["lr"])
@@ -141,8 +177,7 @@ def _reference_normuon_step(opt: NorMuon) -> None:
 
                     p_f = p.data.float()
                     if wd > 0.0:
-                        mask = (upd * p_f) > 0.0
-                        p_f.add_(-lr * wd * p_f * mask.to(torch.float32))
+                        p_f.mul_(1.0 - lr * wd)
                     p_f.add_(upd, alpha=-lr)
                     p.data.copy_(p_f.to(dtype=p.dtype))
 
@@ -168,7 +203,7 @@ def test_polar_express_5_batched_matches_single(dev_name: str):
 
 @pytest.mark.parametrize("dev_name", _available_devices())
 def test_normuon_five_group_equivalence_and_state_contract(dev_name: str):
-    """5 组 NorMuon（含 3D 专家展开、休眠/零梯度/非连续梯度、CWD 与 fused AdamW）逐位等价且状态键/int step 完全兼容。"""
+    """5 组 NorMuon（含 3D 专家展开、休眠/零梯度/非连续梯度、Muon CWD 与 fused AdamW wd>0）逐位等价且状态键/int step 完全兼容。"""
     dev = torch.device(dev_name)
 
     def _build_five_groups():
@@ -257,7 +292,6 @@ def test_normuon_five_group_equivalence_and_state_contract(dev_name: str):
     sd_fast = opt_fast.state_dict()
     sd_ref = opt_ref.state_dict()
     assert list(sd_fast["state"].keys()) == list(sd_ref["state"].keys())
-    # 验证 state_dict 续训往返（深拷贝模拟磁盘 save/load 隔离引用）：加载后再走一步仍逐位对齐
     g_res = _build_five_groups()
     for gr, gf in zip(g_res, g_fast):
         for pr, pf in zip(gr["params"], gf["params"]):
@@ -278,26 +312,67 @@ def test_normuon_five_group_equivalence_and_state_contract(dev_name: str):
 
 
 @pytest.mark.parametrize("dev_name", _available_devices())
-def test_adamw_ctrl_preserves_cautious_weight_decay(dev_name: str):
-    """严防偷换 Cautious Weight Decay：当 upd * p <= 0 时权重衰减必须被掩码关闭。"""
+def test_adamw_ctrl_fused_wd_parity(dev_name: str, monkeypatch):
+    """验证 adamw_ctrl (wd>0) 与标准解耦 torch.optim.AdamW 逐位对拍，且 CUDA 上直走 torch._fused_adamw_。"""
     dev = torch.device(dev_name)
-    # p > 0 且 g < 0 => upd < 0 => upd * p < 0 => CWD 掩码为 0（不施加 wd）
-    # p > 0 且 g > 0 => upd > 0 => upd * p > 0 => CWD 掩码为 1（施加 -lr * wd * p）
-    p_neg = nn.Parameter(torch.tensor([[2.0, 2.0]], device=dev, dtype=torch.float32))
-    p_pos = nn.Parameter(torch.tensor([[2.0, 2.0]], device=dev, dtype=torch.float32))
-    lr = 0.1
-    wd = 0.5
-    opt = NorMuon(
-        [{"name": "adamw_ctrl", "params": [p_neg, p_pos], "lr": lr, "base_lr": lr,
+    torch.manual_seed(123)
+    w0 = torch.randn(16, 32, device=dev, dtype=torch.float32)
+    p_nm = nn.Parameter(w0.clone())
+    p_ref = nn.Parameter(w0.clone())
+
+    lr, wd = 0.05, 0.2
+    opt_nm = NorMuon(
+        [{"name": "adamw_ctrl", "params": [p_nm], "lr": lr, "base_lr": lr,
           "weight_decay": wd, "kind": "adamw"}],
         lr=lr, weight_decay=wd,
     )
-    p_neg.grad = torch.tensor([[-1.0, -1.0]], device=dev, dtype=torch.float32)
-    p_pos.grad = torch.tensor([[1.0, 1.0]], device=dev, dtype=torch.float32)
+    opt_ref = torch.optim.AdamW([p_ref], lr=lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=wd)
+
+    fused_wds: list[float] = []
+    if dev.type == "cuda" and hasattr(torch, "_fused_adamw_"):
+        orig_fused = torch._fused_adamw_
+
+        def _spy_fused(*args, **kwargs):
+            fused_wds.append(float(kwargs.get("weight_decay", 0.0)))
+            return orig_fused(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "_fused_adamw_", _spy_fused)
+
+    for step_i in range(4):
+        torch.manual_seed(700 + step_i)
+        g = torch.randn_like(w0)
+        p_nm.grad = g.clone()
+        p_ref.grad = g.clone()
+        opt_nm.step()
+        opt_ref.step()
+
+    assert (p_nm - p_ref).abs().max().item() < 1e-6
+    if dev.type == "cuda" and hasattr(torch, "_fused_adamw_"):
+        assert fused_wds == [wd] * 4, f"CUDA adamw_ctrl (wd>0) 未命中 torch._fused_adamw_: {fused_wds}"
+
+
+@pytest.mark.parametrize("dev_name", _available_devices())
+def test_muon_preserves_cautious_weight_decay(dev_name: str):
+    """验证 Muon 骨干组仍严格保持 Cautious Weight Decay（upd * p <= 0 时不施加衰减）。"""
+    dev = torch.device(dev_name)
+    eye = torch.eye(4, device=dev, dtype=torch.float32)
+    p_neg = nn.Parameter(2.0 * eye.clone())
+    p_pos = nn.Parameter(2.0 * eye.clone())
+    lr, wd = 0.1, 0.5
+    opt = NorMuon(
+        [{"name": "muon_pc", "params": [p_neg, p_pos], "lr": lr, "base_lr": lr,
+          "weight_decay": wd, "kind": "muon"}],
+        lr=lr, weight_decay=wd,
+    )
+    # 梯度为 ∓I 时，正交化与行方差归一后的更新 upd 也严格沿 ∓I 方向：
+    # p_neg 对角元 upd<0 且 p>0 -> CWD 掩码=0（不衰减）；p_pos 对角元 upd>0 且 p>0 -> CWD 掩码=1（施加衰减）。
+    p_neg.grad = -eye.clone()
+    p_pos.grad = eye.clone()
     opt.step()
 
-    # 第 1 步 g=±1 时 m_hat/sqrt(v_hat)≈±1.0：
-    # p_neg: upd ≈ -1.0, mask=0 => p ≈ 2.0 - lr * (-1.0) = 2.1（若错用标准 AdamW 会衰减到 2.0）
-    assert abs(p_neg[0, 0].item() - 2.1) < 1e-5
-    # p_pos: upd ≈ +1.0, mask=1 => p ≈ 2.0 - lr * wd * 2.0 - lr * 1.0 = 1.8
-    assert abs(p_pos[0, 0].item() - 1.8) < 1e-5
+    diag_neg = torch.diagonal(p_neg).mean().item()
+    diag_pos = torch.diagonal(p_pos).mean().item()
+    # 若无 CWD（标准解耦衰减），diag_neg - 2.0 应比 2.0 - diag_pos 小 2 * lr * wd * 2.0 = 0.2
+    # 有 CWD 时：diag_neg = 2.0 + lr * u，diag_pos = 2.0 - lr * wd * 2.0 - lr * u，二者之和 = 4.0 - lr * wd * 2.0
+    assert diag_neg > 2.0
+    assert abs((diag_neg + diag_pos) - (4.0 - lr * wd * 2.0)) < 1e-4

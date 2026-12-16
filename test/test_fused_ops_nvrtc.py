@@ -393,7 +393,7 @@ def test_dwconv_cuda_matches_eager_and_loop_omni(
 
 @requires_cuda
 def test_dwconv_cuda_exact_parity_with_loop_omni_kda():
-    """直接对账 src.loop_omni.KDAAttention._causal_dwconv + F.silu 与 C3 跨文档零泄漏。"""
+    """直接对账纯 PyTorch C3 因果 k=4 dwconv + F.silu 与 KDAAttention.q_conv 及跨文档零泄漏。"""
     device = torch.device("cuda")
     torch.manual_seed(55)
     cfg = LoopOmniConfig(sequence_len=128, vocab_size=256, n_embd=64, n_head=2, head_dim=32)
@@ -408,6 +408,18 @@ def test_dwconv_cuda_exact_parity_with_loop_omni_kda():
     rmask[1, 1] = True
     rmask[1, 33] = True
 
+    def _ref_causal_dwconv_k4_c3(x_in: torch.Tensor, w_in: torch.Tensor, r_in: torch.Tensor) -> torch.Tensor:
+        wt = w_in.squeeze(1).to(dtype=x_in.dtype)  # [D, 4]
+        r = r_in.to(dtype=torch.bool)
+        y = x_in * wt[:, 3].view(1, 1, D)
+        k1 = ~r[:, 1:]
+        y = y + F.pad(x_in[:, :-1] * k1.unsqueeze(-1).to(x_in.dtype) * wt[:, 2].view(1, 1, D), (0, 0, 1, 0))
+        k2 = k1[:, 1:] & (~r[:, 1:-1])
+        y = y + F.pad(x_in[:, :-2] * k2.unsqueeze(-1).to(x_in.dtype) * wt[:, 1].view(1, 1, D), (0, 0, 2, 0))
+        k3 = k2[:, 1:] & (~r[:, 1:-2])
+        y = y + F.pad(x_in[:, :-3] * k3.unsqueeze(-1).to(x_in.dtype) * wt[:, 0].view(1, 1, D), (0, 0, 3, 0))
+        return y
+
     x = torch.randn(B, T, D, device=device, dtype=torch.float32)
     g = torch.randn_like(x)
 
@@ -417,7 +429,7 @@ def test_dwconv_cuda_exact_parity_with_loop_omni_kda():
     (y_fused * g).sum().backward()
 
     x2 = x.clone().requires_grad_(True)
-    y_ref = F.silu(kda._causal_dwconv(x2, kda.q_conv, reset_mask=rmask))
+    y_ref = F.silu(_ref_causal_dwconv_k4_c3(x2, kda.q_conv, rmask))
     (y_ref * g).sum().backward()
 
     assert torch.allclose(y_fused, y_ref, atol=1e-5, rtol=1e-5)

@@ -137,10 +137,12 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
         "import sys, src.dashboard, src.config\n"
         "cfg = src.config.load_config('configs/loop-omni-50m.json')\n"
         "assert cfg.model.arch == 'loop_omni'\n"
+        "assert len(cfg.model.loop_omni) == 22\n"
+        "assert cfg.model.loop_omni['muon_clip_tau'] == 0.0\n"
         "cfg2 = src.config.load_config('configs/loop-omni-50m-extrap.json')\n"
         "assert cfg2.model.loop_omni['loop_train_min'] == 1\n"
-        "assert cfg2.model.loop_omni['loop_train_decay'] == 0.78\n"
-        "assert cfg2.model.loop_omni['voi_weight'] == 0.1\n"
+        "assert cfg2.model.loop_omni['loop_train_max'] == 8\n"
+        "assert cfg2.model.loop_omni['loop_train_decay'] == 0.75\n"
         "assert 'torch' not in sys.modules, f'unexpected torch import: {list(k for k in sys.modules if k.startswith(\"torch\"))}'\n"
     )
     proc = subprocess.run(
@@ -153,44 +155,106 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"
 
 
-def test_loop_omni_random_depth_and_stars_config_validation():
-    """校验 DEFAULT_LOOP_OMNI_PARAMS (38 项)、50M extrap 几何递减+VoI 配置及非法拒绝。"""
-    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 38
+def test_loop_omni_v2_config_whitelist_and_boundary_validation():
+    """校验 DEFAULT_LOOP_OMNI_PARAMS (22 项)、50M 配置、WebUI 同步与全部 22 项边界校验。"""
+    expected_keys = {
+        "prelude_layers", "core_layers", "coda_layers",
+        "loop_steps", "loop_train_min", "loop_train_max", "loop_train_decay",
+        "mla_every", "mla_dc", "mla_rope_dim",
+        "moe_shared", "moe_shared_dim", "moe_routed_pc", "moe_routed_core",
+        "moe_routed_dim", "moe_topk",
+        "tie_embeddings", "grad_checkpoint",
+        "muon_clip_tau", "router_bias_lr", "core_lr_scale", "infi_beta",
+    }
+    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 22
+    assert set(DEFAULT_LOOP_OMNI_PARAMS) == expected_keys
     assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_min"] == 0
     assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_max"] == 0
     assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_decay"] == 0.0
-    assert DEFAULT_LOOP_OMNI_PARAMS["voi_weight"] == 0.0
+    assert DEFAULT_LOOP_OMNI_PARAMS["muon_clip_tau"] == 0.0
+    assert DEFAULT_LOOP_OMNI_PARAMS["router_bias_lr"] == pytest.approx(0.002)
+    assert DEFAULT_LOOP_OMNI_PARAMS["core_lr_scale"] == pytest.approx(0.5)
+    assert DEFAULT_LOOP_OMNI_PARAMS["infi_beta"] == pytest.approx(0.9)
 
     root = Path(__file__).resolve().parents[1]
+    raw_base = json.loads((root / "configs" / "loop-omni-50m.json").read_text(encoding="utf-8"))
+    raw_extrap = json.loads((root / "configs" / "loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
+    assert set(raw_base["model"]["loop_omni"]) == expected_keys
+    assert set(raw_extrap["model"]["loop_omni"]) == expected_keys
+
     base_cfg = load_config(root / "configs" / "loop-omni-50m.json")
+    assert base_cfg.model.loop_omni["loop_steps"] == 4
     assert base_cfg.model.loop_omni["loop_train_min"] == 0
     assert base_cfg.model.loop_omni["loop_train_max"] == 0
     assert base_cfg.model.loop_omni["loop_train_decay"] == pytest.approx(0.0)
-    assert base_cfg.model.loop_omni["voi_weight"] == pytest.approx(0.0)
-    assert base_cfg.model.loop_omni["stars_weight"] == pytest.approx(0.0)
+    assert base_cfg.model.loop_omni["grad_checkpoint"] is True
+    assert base_cfg.model.loop_omni["muon_clip_tau"] == pytest.approx(0.0)
 
     extrap_cfg = load_config(root / "configs" / "loop-omni-50m-extrap.json")
     assert extrap_cfg.name == "loop-omni-50m-extrap"
     assert extrap_cfg.model.loop_omni["loop_steps"] == 4
     assert extrap_cfg.model.loop_omni["loop_train_min"] == 1
-    assert extrap_cfg.model.loop_omni["loop_train_max"] == 16
-    assert extrap_cfg.model.loop_omni["loop_train_decay"] == pytest.approx(0.78)
-    assert extrap_cfg.model.loop_omni["stars_weight"] == pytest.approx(0.01)
-    assert extrap_cfg.model.loop_omni["voi_weight"] == pytest.approx(0.1)
+    assert extrap_cfg.model.loop_omni["loop_train_max"] == 8
+    assert extrap_cfg.model.loop_omni["loop_train_decay"] == pytest.approx(0.75)
+    assert extrap_cfg.model.loop_omni["grad_checkpoint"] is True
+    assert extrap_cfg.model.loop_omni["muon_clip_tau"] == pytest.approx(0.0)
     assert extrap_cfg.train.total_tokens == base_cfg.train.total_tokens
     assert extrap_cfg.train.micro_batch_size == base_cfg.train.micro_batch_size
     assert extrap_cfg.train.seed == base_cfg.train.seed
 
-    raw_base = json.loads((root / "configs" / "loop-omni-50m.json").read_text(encoding="utf-8"))
+    # WebUI DEFAULT_LOOP_OMNI 与后端 22 项白名单完全同步
+    drawer_js = (root / "webui" / "train-drawer.js").read_text(encoding="utf-8")
+    start_marker = "const DEFAULT_LOOP_OMNI = {"
+    s_idx = drawer_js.index(start_marker) + len(start_marker)
+    e_idx = drawer_js.index("};", s_idx)
+    js_keys = {
+        ln.split(":", 1)[0].strip()
+        for ln in drawer_js[s_idx:e_idx].splitlines()
+        if ":" in ln and not ln.strip().startswith("//")
+    }
+    assert js_keys == expected_keys
 
-    # 边界合法：均匀下 min == loop_steps == max
-    eq_case = json.loads(json.dumps(raw_base))
-    eq_case["model"]["loop_omni"]["loop_train_min"] = 4
-    eq_case["model"]["loop_omni"]["loop_train_max"] = 4
-    derive(eq_case)
+    # 已砍掉的 v1 字段一律被严格白名单拒绝
+    for legacy_key, legacy_val in (
+        ("gdla_group", 4),
+        ("use_plan_slots", False),
+        ("plan_chunk_size", 32),
+        ("plan_slots", 4),
+        ("plan_dim", 64),
+        ("use_mtp", False),
+        ("mtp_weight", 0.1),
+        ("stars_weight", 0.0),
+        ("voi_weight", 0.0),
+        ("tau_default", 0.5),
+        ("adamw_lr_scale", 0.125),
+        ("adamw_embed_scale", 0.125),
+        ("adamw_eps", 1e-8),
+        ("bias_clamp", 2.0),
+        ("rope_base", 10000.0),
+        ("core_nope_alternating", True),
+    ):
+        bad = json.loads(json.dumps(raw_base))
+        bad["model"]["loop_omni"][legacy_key] = legacy_val
+        with pytest.raises(ConfigError, match="未知字段"):
+            derive(bad)
 
-    # 非法区间与非法值均须抛出 ConfigError
+    # 边界合法用例
+    for patch in (
+        {"loop_train_min": 4, "loop_train_max": 4, "loop_train_decay": 0.0},
+        {"mla_rope_dim": 0, "moe_shared": 0, "muon_clip_tau": 0.0, "router_bias_lr": 0.0},
+        {"core_lr_scale": 2.0, "infi_beta": 1.0, "muon_clip_tau": 100},
+    ):
+        ok = json.loads(json.dumps(raw_base))
+        ok["model"]["loop_omni"].update(patch)
+        derive(ok)
+
+    # 全部 22 项非法值与越界均须抛出 ConfigError
     invalid_cases = [
+        {"prelude_layers": 0, "core_layers": 8},
+        {"core_layers": 0, "coda_layers": 8},
+        {"coda_layers": 0, "prelude_layers": 8},
+        {"prelude_layers": 5},  # 层数之和 != depth(12)
+        {"loop_steps": 0},
         {"loop_train_min": 5, "loop_train_max": 6},   # min > loop_steps(4)
         {"loop_train_min": 2, "loop_train_max": 3},   # max < loop_steps(4)
         {"loop_train_min": 0, "loop_train_max": 6},   # 仅设置 max -> min=0 违反 >=1
@@ -201,11 +265,35 @@ def test_loop_omni_random_depth_and_stars_config_validation():
         {"loop_train_decay": -0.1},
         {"loop_train_decay": 1.0},   # 必须 < 1.0
         {"loop_train_decay": True},
-        {"loop_train_decay": 0.78},  # 未设置 [min, max]
-        {"loop_train_min": 4, "loop_train_max": 4, "loop_train_decay": 0.78},  # min == max 不构成分布
-        {"voi_weight": -0.05},
-        {"voi_weight": True},
-        {"stars_weight": -0.01},
+        {"loop_train_decay": float("nan")},
+        {"loop_train_decay": 0.75},  # 未设置 [min, max]
+        {"loop_train_min": 4, "loop_train_max": 4, "loop_train_decay": 0.75},  # min == max 不构成分布
+        {"mla_every": 0},
+        {"mla_dc": 0},
+        {"mla_dc": 24},
+        {"mla_rope_dim": -16},
+        {"mla_rope_dim": 24},
+        {"moe_shared": -1},
+        {"moe_shared_dim": 0},
+        {"moe_shared_dim": 24},
+        {"moe_routed_dim": 0},
+        {"moe_routed_dim": 24},
+        {"moe_topk": 0},
+        {"moe_routed_pc": 1, "moe_topk": 2},
+        {"moe_routed_core": 1, "moe_topk": 2},
+        {"tie_embeddings": 1},
+        {"grad_checkpoint": "true"},
+        {"muon_clip_tau": -1.0},
+        {"muon_clip_tau": float("inf")},
+        {"muon_clip_tau": True},
+        {"router_bias_lr": -0.001},
+        {"router_bias_lr": float("nan")},
+        {"core_lr_scale": 0.0},
+        {"core_lr_scale": -0.5},
+        {"core_lr_scale": 2.1},
+        {"infi_beta": 0.0},          # 必须严格 > 0
+        {"infi_beta": -0.1},
+        {"infi_beta": 1.01},
     ]
     for patch in invalid_cases:
         bad = json.loads(json.dumps(raw_base))

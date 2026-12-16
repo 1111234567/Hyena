@@ -149,7 +149,6 @@ _LOOP_OMNI_ADDED_DEFAULTS = {
     "loop_train_min": 0,
     "loop_train_max": 0,
     "loop_train_decay": 0.0,
-    "voi_weight": 0.0,
 }
 
 
