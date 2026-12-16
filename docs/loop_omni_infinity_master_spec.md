@@ -1,7 +1,7 @@
 # Loop-Omni-∞ 8.3B-A1.3B（50B 原生真实世界版）统一工程规格书
 
 > **文档地位（唯一真源）**：本文档将下一代全模态循环架构的完整推演、前沿调研、硬件实测、50M 实训排雷与全栈系统精算收口为**仓库内单一权威规划规格书**，已解决前序 9 份阶段草稿及实训审计中的全部口径演进与冲突（历史专项附卷目录见文末第八节）。
-> **当前状态**：**50M 全栈落地与 Round-1 实训验真完成（8.3B 目标规格锁版）**（第 6.3 节第 2 批代码修复与第 3 批全栈 NVRTC / 批量 NorMuon / WDDM CUDAGraph 加速已全量合入并通过 `loop-omni-50m-20261215-161533` 6,400 步全流程实训验真；`0.4B-Total / MoE-2B-A0.4B` 云端消融门禁与多模态前端待后续阶段推进；现网已落地基线与现状见 [`../model-training.md`](../model-training.md)）。
+> **当前状态**：**50M 全栈落地与 Round-1 实训验真完成，Round-2 外推实验配置已就绪待跑（8.3B 目标规格锁版）**（第 6.3 节第 2 批代码修复与第 3 批全栈 NVRTC / 批量 NorMuon / WDDM CUDAGraph 加速已全量合入并通过 `loop-omni-50m-20261215-161533` 6,400 步全流程实训验真；Round-2 外推配置 [`configs/loop-omni-50m-extrap.json`](../configs/loop-omni-50m-extrap.json) 与多 `R` 共享池 `CUDAGraph` 已就绪待跑；`0.4B-Total / MoE-2B-A0.4B` 云端消融门禁与多模态前端待后续阶段推进；现网已落地基线与现状见 [`../model-training.md`](../model-training.md)）。
 
 ---
 
@@ -450,6 +450,11 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 
   - **外推轻微回弹根因定位**：Round-1 全程固定训练深度 `R=4` 且 `stars_weight=0`，导致 Core `MLA-Read-Gate` 在第 1–3 轮仅保持约 `~0.05`、到第 4 轮才抬升至 `0.19`，而在未见过的 `R=5..8` 轮继续漂移至 `0.36 → 0.49` 引发轻微过冲（为后续随机循环深度与晚步 `STARS` 谱正则门禁提供了精确基线）。
 
+#### 50M Round-2 (`configs/loop-omni-50m-extrap.json`) 外推实验就绪与 6 步真机冒烟验真（待跑正式 6,400 步全训）
+- **严格单因子对照设计**：[`configs/loop-omni-50m-extrap.json`](../configs/loop-omni-50m-extrap.json) 完整沿用 Round-1 模型规模、四域均衡分片、`209,715,200 tokens` 预算、`seed=0` 与 `micro_batch_size=8 + grad_checkpoint=true`，仅开启两项外推机制：**每步均匀随机循环深度 `R_step ∈ [2, 6]`**（`loop_train_min=2`、`loop_train_max=6`、`loop_steps=4`，期望均值仍为 `4`，由步前 CPU RNG 采样保证 `--resume` 位级等价）与 **晚步 `STARS=0.01`**（`R >= 3` 时自第 3 轮 `r >= 3` 起作用于未经 `InfiLoop` 混合的 Core 原始输出 `z_r`，按 `||z_r - sg(z_{r-1})||_2 / max(||sg(Δh_{r-1})||_2, 1e-3)` 施加 `threshold=0.92` 铰链平方惩罚，零二阶导、零额外前向且不反传至 `z_{r-1}` / `Δh_{r-1}`）。
+- **多 `R` 共享池 `CUDAGraph` 与全链配套**：[`src/train.py`](../src/train.py) `_CudaGraphMicroStep` 按 `loop_steps` 键值管理多 `R` 共享池 `graphs`（仅首次捕获锁死预紧缩 `p.grad` 与 `MemPool`，后续新 `R_step` 直接同池按需捕获并跳过重复紧缩），Tier-2 健康探针新增 `loop_extrap_delta_bpb = bpb(R) - bpb(R+2)` 与 `stars_ratio_mean/max`；[`src/config.py`](../src/config.py) 扩展至 36 项白名单、[`src/checkpoint.py`](../src/checkpoint.py) 内存补齐旧快照 `loop_train_min/max = 0` 兼容 Round-1 续训（实测 `step_006400.pt` 对 [`configs/loop-omni-50m.json`](../configs/loop-omni-50m.json) `assert_matches == []`）、[`webui/train-drawer.js`](../webui/train-drawer.js) 同步 36 项结构化与 JSON 表单（暴露 `loop_train_min`、`loop_train_max`、`stars_weight`）。
+- **6 步真机 GPU 冒烟实测（`RTX 4060 Ti 8GB`，`--max-steps 6`，验完已清临时目录）**：全核 `sm=sm_89 bin=cubin ckpt_step=8 fwd_spill=0B bwd_spill=0B red_spill=0B`（`bwd_smem=22784B, 4blks/SM`）；1–6 步采样 `R = [3, 2, 3, 3, 4, 2]`，热身后同池成功捕获并复放 `loop_steps=3 / 4 / 2`（零回退）；峰值 `vram_res_gib=2.18 GiB`（`vram_alloc_gib=0.677 GiB`）；6 步 `loss 11.1376 → 11.1124`、`grad_norm 3.1957–3.8960`；热身后（step 3–6）吞吐 **`16,599–23,683 tok/s`**（均值 `19,639 tok/s`，step 4 `R=3` 纯复放 `22,005 tok/s`，6,400 步全训预估约 `3.0–3.3h`）；step 6 `[eval] val_bpb=3.9824`、`[health] status=ok`、`stars_ratio_mean=1.18558 / max=1.85383`、`loop_extrap_delta_bpb=+0.000118`（待跑正式 6,400 步全训）。
+
 ### 6.4 本地 `RTX 4060 Ti 8GB` WDDM 显存安全区、无同步 `grouped_mm` 与 NVRTC `.cubin` 运维细则
 
 #### 6.4.1 WDDM 显存安全区与隐性换页防线
@@ -485,7 +490,7 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
      - `bin_kind == "cubin"`（确认原生 SASS：`4060 Ti` 为 `sm_89`，`H800` 为 `sm_90`，`5090/6000D` 为 `sm_120`，杜绝静默降级 `.ptx` JIT）；
      - **`fwd_local_spill_bytes == 0` 且 `bwd_local_spill_bytes == 0`**（全栈 `kda_nvrtc` / `moe_nvrtc` / `fused_ops_nvrtc` 均强制零局部内存溢出）；
      - `bwd_shared_bytes <= 49,152`（48 KiB 静态 SMEM 上限，v2 核支持 `float2` 合并载入与可配分块 `CKPT_STEP=8/16`：`D=64, CKPT_STEP=8` 在 `sm_89` 仅 22,784 B SMEM 实现 `4 blks/SM` 单波跑满；`CKPT_STEP=16` 为 45,568 B / `2 blks/SM`；`D=128, CKPT_STEP=8` 为 45,312 B / `2 blks/SM`，全系列零溢出）；
-   - **缓存与全库回归运维**：建议持久化配置 `NVRTC_CACHE_DIR`（避免 Windows `%TEMP%` 清理触发冷编）；SHA-256 键绑定 `nvrtc_version + torch.version.cuda + sm + flags + source` + `*.{pid}.tmp` 原子替换；`NVRTC_DISABLE_CACHE=1` 仅限核单测调试禁用；双路径（NVRTC vs Eager FP32）前/反向最大误差回归红线 `< 1e-4`。当前全库回归实测 **`598 passed`**（30 个 `test/test_*.py`，0 失败 / 0 跳过，覆盖上述全部 NVRTC 核、WDDM `CUDAGraph`、Loop-Omni 架构、数据门禁与控制台后端）。
+   - **缓存与全库回归运维**：建议持久化配置 `NVRTC_CACHE_DIR`（避免 Windows `%TEMP%` 清理触发冷编）；SHA-256 键绑定 `nvrtc_version + torch.version.cuda + sm + flags + source` + `*.{pid}.tmp` 原子替换；`NVRTC_DISABLE_CACHE=1` 仅限核单测调试禁用；双路径（NVRTC vs Eager FP32）前/反向最大误差回归红线 `< 1e-4`。当前全库回归实测 **`603 passed`**（30 个 `test/test_*.py`，`112.97s`，0 失败 / 0 跳过，覆盖上述全部 NVRTC 核、WDDM 多 `R` 共享池 `CUDAGraph`、Loop-Omni 架构、数据门禁与控制台后端）。
 
 ---
 

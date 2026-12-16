@@ -12,11 +12,12 @@ import pytest
 import torch
 
 import src.train as train_mod
+from src.checkpoint import load_checkpoint
 from src.config import ModelConfig, derive
 from src.evaluate import EVAL_BATCH_ROWS
 from src.experiment import RunLogger
 from src.model import build_model
-from src.train import _apply_micro_batch_override, run_training
+from src.train import _CudaGraphMicroStep, _apply_micro_batch_override, run_training
 
 
 def _mini_model():
@@ -339,4 +340,150 @@ def test_cuda_graph_training_matches_eager_and_fallback(tmp_path, monkeypatch):
     assert len(losses_fb) == 4
     for le, lfb in zip(losses_e, losses_fb):
         assert abs(le - lfb) < 5e-3, f"eager={le} vs fallback={lfb}"
+
+
+def _loop_omni_extrap_intent(corpus_path: str, *, total_tokens: int = 1536, micro: int = 2) -> dict:
+    return {
+        "name": "omni-extrap-smoke",
+        "model": {
+            "arch": "loop_omni",
+            "depth": 6,
+            "sequence_len": 32,
+            "aspect_ratio": 32,
+            "head_dim": 32,
+            "n_kv_heads": None,
+            "loop_omni": {
+                "prelude_layers": 2, "core_layers": 2, "coda_layers": 2,
+                "loop_steps": 3, "loop_train_min": 2, "loop_train_max": 4,
+                "stars_weight": 0.01,
+                "mla_every": 2, "mla_dc": 32, "mla_rope_dim": 16,
+                "gdla_group": 2, "moe_shared": 1, "moe_shared_dim": 64,
+                "moe_routed_pc": 4, "moe_routed_core": 8, "moe_routed_dim": 64,
+                "moe_topk": 2, "use_plan_slots": False, "use_mtp": False,
+            },
+        },
+        "data": {"kind": "byte", "corpus": corpus_path, "val_fraction": 0.2},
+        "train": {
+            "total_tokens": total_tokens, "batch_tokens": 256, "micro_batch_size": micro,
+            "lr": 0.005, "warmup_steps": 1, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
+            "grad_clip": 1.0, "weight_decay": 0.1, "log_every": 1, "seed": 0,
+            "compute": "bf16", "optimizer": "normuon",
+        },
+        "eval": {"eval_every": 3, "eval_batches": 1, "sample_every": -1, "sample_prompts": ["a"]},
+        "checkpoint": {"save_every": 3},
+    }
+
+
+def test_loop_omni_random_depth_stars_end_to_end_and_resume_bitwise(tmp_path, monkeypatch):
+    """端到端校验 loop_train_min=2, loop_train_max=4, stars_weight=0.01 与 --resume 位级等价。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent = _loop_omni_extrap_intent(str(corpus), total_tokens=1536, micro=2)
+    intent_path = tmp_path / "extrap_intent.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+    run_ref = tmp_path / "runs" / "extrap-ref"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_ref), "--device", "cpu",
+    ])
+
+    run_res = tmp_path / "runs" / "extrap-res"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_res),
+        "--device", "cpu", "--max-steps", "3",
+    ])
+    train_mod.main([
+        "--run-dir", str(run_res), "--device", "cpu", "--resume",
+    ])
+
+    stdout_txt = (run_ref / "stdout.log").read_text(encoding="utf-8")
+    assert "[2, 4]" in stdout_txt and "stars_weight=0.01" in stdout_txt
+    assert "stars_r=" in stdout_txt and "extrap_dbpb=" in stdout_txt
+
+    health_evs = [m for m in _read_metrics(run_ref) if m.get("event") == "health"]
+    assert health_evs
+    assert "loop_extrap_delta_bpb" in health_evs[-1]
+    assert isinstance(health_evs[-1]["stars_ratio_mean"], float)
+    assert isinstance(health_evs[-1]["stars_ratio_max"], float)
+
+    losses_ref = [m["loss"] for m in _read_metrics(run_ref) if m.get("event") == "step"]
+    losses_res = [m["loss"] for m in _read_metrics(run_res) if m.get("event") == "step"]
+    assert len(losses_ref) == 6 and len(losses_res) == 6
+    for l_ref, l_res in zip(losses_ref, losses_res):
+        assert l_ref == pytest.approx(l_res, abs=1e-7)
+
+    ck_ref = load_checkpoint(run_ref / "checkpoints" / "step_000006.pt")
+    ck_res = load_checkpoint(run_res / "checkpoints" / "step_000006.pt")
+    assert ck_ref["data_state"] == ck_res["data_state"]
+    for k, v in ck_ref["model"].items():
+        assert torch.equal(v, ck_res["model"][k]), k
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
+def test_cuda_graph_multi_r_shared_pool_matches_eager(tmp_path, monkeypatch):
+    """CUDA 下校验多 R 共享 MemPool _CudaGraphMicroStep 捕获/复放（不二次紧缩梯度）及端到端等价。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent = _loop_omni_extrap_intent(str(corpus), total_tokens=2048, micro=4)
+    intent["eval"]["eval_every"] = 1000
+    intent["checkpoint"]["save_every"] = -1
+    intent_path = tmp_path / "cg_multi_r.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+    # 1. 单元级校验多 R 共享 MemPool 与 p.grad 地址锁定
+    device = torch.device("cuda")
+    cfg = derive(intent)
+    cfg.model.vocab_size = 257
+    m = build_model(cfg.model, compute_dtype=torch.bfloat16).to(device)
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    cg = _CudaGraphMicroStep(
+        m, device=device, target_shape=(4, 32), accum=2, enabled=True, warmup_steps=2,
+    )
+    x = torch.randint(0, 257, (4, 32), device=device)
+    y = torch.randint(0, 257, (4, 32), device=device)
+    loss_acc = torch.zeros((), dtype=torch.float32, device=device)
+    try:
+        for step_idx, r_val in enumerate((2, 4, 2, 4, 3)):
+            opt.zero_grad(set_to_none=cg.zero_grad_set_to_none)
+            loss_acc.zero_()
+            if step_idx == 3:
+                grad_ptrs_before = {n: p.grad.data_ptr() for n, p in m.named_parameters() if p.grad is not None}
+                pool_before = cg.pool
+            for mb in range(2):
+                cg.run_micro_step(x, y, loss_acc, step_index=step_idx, mb_index=mb, loop_steps=r_val)
+            if step_idx == 2:
+                assert set(cg.graphs) == {2}
+            if step_idx == 3:
+                assert set(cg.graphs) == {2, 4}
+                assert cg.pool is pool_before
+                grad_ptrs_after = {n: p.grad.data_ptr() for n, p in m.named_parameters() if p.grad is not None}
+                assert grad_ptrs_after == grad_ptrs_before
+            cg.run_optimizer_and_post_step(opt, m.post_step)
+        assert set(cg.graphs) == {2, 3, 4} and cg.is_captured
+        cg.pause()
+        assert cg.graphs == {} and cg.pool is None and not cg.is_captured
+        assert cg.static_x is None and cg.static_y is None and cg._loss_acc_ptr is None
+    finally:
+        cg.close()
+        del m, opt, x, y, loss_acc
+        torch.cuda.empty_cache()
+
+    # 2. 端到端 8 步训练：多 R CUDAGraph vs eager 数值等价
+    run_eager = tmp_path / "runs" / "multi-r-eager"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_eager),
+        "--device", "cuda", "--max-steps", "8", "--no-cuda-graph", "--cuda-mem-fraction", "0",
+    ])
+    run_cg = tmp_path / "runs" / "multi-r-cg"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_cg),
+        "--device", "cuda", "--max-steps", "8", "--cuda-mem-fraction", "0",
+    ])
+    cg_log = (run_cg / "stdout.log").read_text(encoding="utf-8")
+    assert "[cuda-graph] 已捕获训练微步图 loop_steps=" in cg_log
+    losses_e = [m["loss"] for m in _read_metrics(run_eager) if m.get("event") == "step"]
+    losses_c = [m["loss"] for m in _read_metrics(run_cg) if m.get("event") == "step"]
+    assert len(losses_e) == 8 and len(losses_c) == 8
+    for le, lc in zip(losses_e, losses_c):
+        assert abs(le - lc) < 5e-3, f"eager={le} vs cg={lc}"
 

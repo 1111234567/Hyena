@@ -145,6 +145,10 @@ _CONFIG_DEFAULTS = {
     "model": {"arch": "gpt", "loop_omni": None},
     "train": {"compute": "bf16", "optimizer": "adamw"},
 }
+_LOOP_OMNI_ADDED_DEFAULTS = {
+    "loop_train_min": 0,
+    "loop_train_max": 0,
+}
 
 
 def _filled_saved_config(saved: dict) -> dict:
@@ -154,6 +158,8 @@ def _filled_saved_config(saved: dict) -> dict:
         sec = out.get(section)
         if isinstance(sec, dict):
             out[section] = {**defaults, **sec}
+    if isinstance(out.get("model"), dict) and isinstance(out["model"].get("loop_omni"), dict):
+        out["model"]["loop_omni"] = {**_LOOP_OMNI_ADDED_DEFAULTS, **out["model"]["loop_omni"]}
     return out
 
 

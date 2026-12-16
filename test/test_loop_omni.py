@@ -1155,3 +1155,161 @@ def test_wave2_fused_ops_and_mla_optimizations_equivalence():
             out.sum().backward()
             assert xm.grad is not None and torch.isfinite(xm.grad).all()
 
+
+def test_late_stars_regularization_and_diagnostic_stats():
+    """校验晚步 STARS 正则：6 元组不变、ratio<=0.92 零惩罚、R>=3 有限梯度且不反传至 z_prev/dh_prev、探针字段。"""
+    torch.manual_seed(0)
+    # 1. LoopOmniConfig 校验
+    with pytest.raises(ValueError, match="loop_train_min"):
+        LoopOmniConfig(
+            sequence_len=32, vocab_size=64, n_embd=64, n_head=2, head_dim=32,
+            loop_steps=4, loop_train_min=5, loop_train_max=6,
+        )
+    with pytest.raises(ValueError, match="stars_weight"):
+        LoopOmniConfig(
+            sequence_len=32, vocab_size=64, n_embd=64, n_head=2, head_dim=32,
+            stars_weight=-0.1,
+        )
+
+    # 2. _forward_core_step 保持 6 元组返回值不变，并支持 _z_out 抽取 z_cur
+    mc = _small_loop_omni_cfg(seq_len=16, vocab_size=64, loop_steps=4, use_mtp=False, stars_weight=0.05)
+    m = build_model(mc, compute_dtype=torch.float32).eval()
+    B, T, d = 2, 16, 64
+    h = torch.randn(B, T, d)
+    e = torch.randn(B, T, d)
+    delta = torch.zeros_like(h)
+    rho = torch.ones(B, T, 1)
+    kappa = torch.zeros(B, T, 1)
+    gamma = torch.ones(B, T, 1)
+    D = torch.zeros(B, T, 1)
+    z_box: list[torch.Tensor] = []
+    ret = m._forward_core_step(
+        h, e, delta, rho, kappa, gamma, D,
+        is_first=True,
+        phase=torch.zeros((B, T), dtype=torch.long),
+        tau=0.5, backtrack_flag=0.0,
+        plan_res=None, plan_ctx=None,
+        attn_mask=None, reset_mask=None, router_bias_ext=None,
+        _z_out=z_box,
+    )
+    assert isinstance(ret, tuple) and len(ret) == 6
+    assert len(z_box) == 1 and z_box[0].shape == (B, T, d)
+
+    # 3. diagnostic_stats 含 stars_ratio_mean/max（R<3 为 None，R>=3 为有限数值）
+    idx = torch.randint(0, 64, (2, 16))
+    y = torch.randint(0, 64, (2, 16))
+    stats_r2 = m.diagnostic_stats(idx, loop_steps=2)
+    assert "stars_ratio_mean" in stats_r2 and stats_r2["stars_ratio_mean"] is None
+    assert "stars_ratio_max" in stats_r2 and stats_r2["stars_ratio_max"] is None
+    stats_r4 = m.diagnostic_stats(idx, loop_steps=4)
+    assert isinstance(stats_r4["stars_ratio_mean"], float)
+    assert isinstance(stats_r4["stars_ratio_max"], float)
+    assert stats_r4["stars_ratio_max"] >= stats_r4["stars_ratio_mean"] >= 0.0
+
+    # 4. R < 3 时 stars_weight 不产生额外惩罚
+    m.train()
+    m.cfg.stars_weight = 0.0
+    _, loss_r2_base = m(idx, y, loop_steps=2)
+    m.cfg.stars_weight = 10.0
+    _, loss_r2_stars = m(idx, y, loop_steps=2)
+    assert torch.allclose(loss_r2_stars, loss_r2_base, atol=1e-7)
+
+    # 5. ratio <= 0.92 时惩罚严格为 0（覆盖 zero 退化与非零收缩两种情况）
+    m_contract = build_model(mc, compute_dtype=torch.float32)
+    with torch.no_grad():
+        for blk in m_contract.core:
+            blk.attn.wo.weight.zero_()
+            blk.moe.w_s_down.weight.zero_()
+            blk.moe.w_down.zero_()
+    diag_c = m_contract.diagnostic_stats(idx, loop_steps=3)
+    assert diag_c["stars_ratio_max"] is not None and diag_c["stars_ratio_max"] <= 0.92
+    m_contract.train()
+    m_contract.cfg.stars_weight = 0.0
+    _, l_c0 = m_contract(idx, y, loop_steps=3)
+    m_contract.cfg.stars_weight = 10.0
+    _, l_c1 = m_contract(idx, y, loop_steps=3)
+    assert torch.allclose(l_c1, l_c0, atol=1e-7)
+
+    # 非零收缩（0 < ratio <= 0.92）：构造明确收缩步验证 ReLU(ratio - 0.92) == 0
+    m_sub = build_model(mc, compute_dtype=torch.float32)
+
+    def _contracting_step(h, e_anchor, delta_h, rho_prev, kappa_prev, gamma_prev, D_state, **kw):
+        z_out = kw.pop("_z_out", None)
+        z = e_anchor + 0.5 * (h - e_anchor) if not kw.get("is_first") else e_anchor + 0.2 * torch.sin(e_anchor)
+        if z_out is not None:
+            z_out.append(z)
+        h_new = z
+        new_delta = h_new - h
+        return h_new, new_delta, rho_prev, kappa_prev, gamma_prev, D_state
+
+    m_sub._forward_core_step = _contracting_step  # type: ignore[method-assign]
+    diag_sub = m_sub.diagnostic_stats(idx, loop_steps=4)
+    assert 0.1 < diag_sub["stars_ratio_max"] <= 0.92
+    m_sub.train()
+    m_sub.cfg.stars_weight = 0.0
+    _, l_s0 = m_sub(idx, y, loop_steps=4)
+    m_sub.cfg.stars_weight = 10.0
+    _, l_s1 = m_sub(idx, y, loop_steps=4)
+    assert torch.allclose(l_s1, l_s0, atol=1e-7)
+
+    # 6. ratio > 0.92 时 R>=3 产生有限惩罚与有限梯度，且 STARS 不反传至 z_prev / dh_prev
+    m_exp = build_model(mc, compute_dtype=torch.float32)
+    with torch.no_grad():
+        for blk in m_exp.core:
+            blk.attn.wo.weight.mul_(5.0)
+            blk.moe.w_s_down.weight.mul_(5.0)
+            blk.moe.w_down.mul_(5.0)
+            # 切断 delta_h_norm 经 Core 进入前向的旁路，单独验证 STARS 对 dh_prev 的 detach 阻断
+            blk.moe.router.weight[:, d:].zero_()
+        m_exp.film_net[-1].weight.zero_()
+        m_exp.film_net[-1].bias.zero_()
+    diag_e = m_exp.diagnostic_stats(idx, loop_steps=4)
+    assert diag_e["stars_ratio_max"] is not None and diag_e["stars_ratio_max"] > 0.92
+
+    m_exp.train()
+    m_exp.cfg.stars_weight = 0.0
+    _, l_e0 = m_exp(idx, y, loop_steps=4)
+    m_exp.cfg.stars_weight = 2.0
+    _, l_e1 = m_exp(idx, y, loop_steps=4)
+    assert float(l_e1.item()) > float(l_e0.item())
+
+    orig_step = m_exp._forward_core_step
+    probes: list[tuple[torch.Tensor, torch.Tensor]] = []
+    step_counter = {"r": 0}
+
+    def _probe_step(*args, _z_out=None, **kwargs):
+        r_cur = step_counter["r"]
+        step_counter["r"] += 1
+        local_z: list[torch.Tensor] = []
+        out = orig_step(*args, _z_out=local_z, **kwargs)
+        if _z_out is not None:
+            if r_cur == 1:
+                z_probe = local_z[0].detach().requires_grad_(True)
+                dh_probe = out[1].detach().requires_grad_(True)
+                probes.append((z_probe, dh_probe))
+                _z_out.append(z_probe)
+                return (out[0], dh_probe, *out[2:])
+            _z_out.extend(local_z)
+        return out
+
+    m_exp._forward_core_step = _probe_step  # type: ignore[method-assign]
+    m_exp.zero_grad(set_to_none=True)
+    _, loss_probe = m_exp(idx, y, loop_steps=3)
+    assert torch.isfinite(loss_probe)
+    loss_probe.backward()
+    assert len(probes) == 1
+    z_probe, dh_probe = probes[0]
+    assert z_probe.grad is None
+    assert dh_probe.grad is None or torch.equal(dh_probe.grad, torch.zeros_like(dh_probe))
+    core_grads_stars = [p.grad.detach().clone() for p in m_exp.core.parameters() if p.grad is not None]
+    assert core_grads_stars and all(torch.isfinite(g).all() for g in core_grads_stars)
+
+    # 对比关闭 STARS 时 Core 梯度确实发生变化，证明惩罚项梯度直达 Core 而非恒零
+    m_exp._forward_core_step = orig_step  # type: ignore[method-assign]
+    m_exp.cfg.stars_weight = 0.0
+    m_exp.zero_grad(set_to_none=True)
+    _, loss_no_stars = m_exp(idx, y, loop_steps=3)
+    loss_no_stars.backward()
+    core_grads_base = [p.grad.detach().clone() for p in m_exp.core.parameters() if p.grad is not None]
+    assert any(not torch.allclose(gs, gb) for gs, gb in zip(core_grads_stars, core_grads_base))
+

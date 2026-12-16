@@ -260,15 +260,16 @@ def _merge_env_json(env_path: Path, extra: dict[str, Any]) -> None:
 
 
 @torch.no_grad()
-def _eval_loop_depth_delta_bpb(
+def _eval_loop_bpb_delta(
     model,
     x: torch.Tensor,
     y: torch.Tensor,
     token_bytes: torch.Tensor,
-    r_full: int,
+    r_low: int,
+    r_high: int,
 ) -> float | None:
-    """轻量对比 bpb(R=1) - bpb(R=r_full)（逐行前向防峰值显存膨胀）。"""
-    if r_full <= 1:
+    """轻量对比 bpb(R=r_low) - bpb(R=r_high)（逐行前向防峰值显存膨胀）。"""
+    if r_low < 1 or r_high <= r_low:
         return None
     was_training = model.training
     model.eval()
@@ -287,7 +288,7 @@ def _eval_loop_depth_delta_bpb(
                 tot_bytes += token_bytes[y[i:i + 1].reshape(-1)].sum()
             return float(tot_loss / (math.log(2.0) * tot_bytes.clamp_min(1.0)))
 
-        return round(_bpb_for(1) - _bpb_for(r_full), 6)
+        return round(_bpb_for(r_low) - _bpb_for(r_high), 6)
     finally:
         model.train(was_training)
 
@@ -376,25 +377,36 @@ class _CudaGraphMicroStep:
             and hasattr(torch.cuda, "use_mem_pool")
         )
         self.pool: Any = None
-        self.graph: torch.cuda.CUDAGraph | None = None
+        self.graphs: dict[int | None, torch.cuda.CUDAGraph] = {}
         self.static_x: torch.Tensor | None = None
         self.static_y: torch.Tensor | None = None
         self._loss_acc_ptr: int | None = None
         self._warmed_up = False
         self._capture_count = 0
+        self._logged_loop_steps: set[int | None] = set()
         self.failed = False
 
     @property
     def is_captured(self) -> bool:
-        return self.graph is not None
+        return bool(self.graphs)
 
     @property
     def zero_grad_set_to_none(self) -> bool:
         # 启用且未失败时固定 p.grad 地址（set_to_none=False）供 CUDAGraph 原地累加梯度
         return not (self.enabled and not self.failed)
 
-    def _run_eager(self, x: torch.Tensor, y: torch.Tensor, loss_acc: torch.Tensor) -> None:
-        _, loss = self.model(x, y)
+    def _run_eager(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        loss_acc: torch.Tensor,
+        *,
+        loop_steps: int | None = None,
+    ) -> None:
+        if loop_steps is not None:
+            _, loss = self.model(x, y, loop_steps=loop_steps)
+        else:
+            _, loss = self.model(x, y)
         (loss / self.accum).backward()
         loss_acc.add_(loss.detach())
         del loss
@@ -423,20 +435,22 @@ class _CudaGraphMicroStep:
         *,
         step_index: int,
         mb_index: int = 0,
+        loop_steps: int | None = None,
     ) -> None:
         shape_ok = (tuple(x.shape) == self.target_shape and tuple(y.shape) == self.target_shape)
         if not self.enabled or self.failed or not shape_ok:
-            self._run_eager(x, y, loss_acc)
+            self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             return
 
-        if self.graph is not None:
+        graph = self.graphs.get(loop_steps)
+        if graph is not None:
             if loss_acc.data_ptr() != self._loss_acc_ptr:
-                self._run_eager(x, y, loss_acc)
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
                 return
             assert self.static_x is not None and self.static_y is not None
             self.static_x.copy_(x, non_blocking=True)
             self.static_y.copy_(y, non_blocking=True)
-            self.graph.replay()
+            graph.replay()
             return
 
         assert self.capture_stream is not None
@@ -446,49 +460,60 @@ class _CudaGraphMicroStep:
             x.record_stream(self.capture_stream)
             y.record_stream(self.capture_stream)
             with torch.cuda.stream(self.capture_stream):
-                self._run_eager(x, y, loss_acc)
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             cur.wait_stream(self.capture_stream)
             return
 
         self._warmed_up = True
-        # 仅在步首微批（p.grad 为全零）执行紧缩与捕获，防止中途覆盖已累加梯度
+        # 仅在步首微批（p.grad 为全零）执行捕获，防止中途覆盖已累加梯度
         if mb_index != 0:
-            self._run_eager(x, y, loss_acc)
+            self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             return
 
-        self._compact_active_grads()
-        self.static_x = x.detach().clone()
-        self.static_y = y.detach().clone()
-        self._loss_acc_ptr = int(loss_acc.data_ptr())
-        gc.collect()
+        # 致命内存红线：仅在首次捕获任何图前执行一次梯度紧缩、静态张量与共享 MemPool 创建；
+        # 后续遇到新 loop_steps 绝不再调用 _compact_active_grads()，防止旧图内 p.grad 地址失效。
+        if not self.graphs:
+            self._compact_active_grads()
+            self.static_x = x.detach().clone()
+            self.static_y = y.detach().clone()
+            self._loss_acc_ptr = int(loss_acc.data_ptr())
+            self.pool = torch.cuda.MemPool() if self._supports_mem_pool else None
+            gc.collect()
+        else:
+            if loss_acc.data_ptr() != self._loss_acc_ptr:
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
+                return
+            assert self.static_x is not None and self.static_y is not None
+            self.static_x.copy_(x, non_blocking=True)
+            self.static_y.copy_(y, non_blocking=True)
+
         graph = torch.cuda.CUDAGraph()
-        pool = torch.cuda.MemPool() if self._supports_mem_pool else None
         try:
             graph_kwargs: dict[str, Any] = {
                 "stream": self.capture_stream,
                 "capture_error_mode": "thread_local",
             }
-            if pool is not None:
-                graph_kwargs["pool"] = pool
+            if self.pool is not None:
+                graph_kwargs["pool"] = self.pool
             with torch.cuda.graph(graph, **graph_kwargs):
-                _, g_loss = self.model(self.static_x, self.static_y)
+                if loop_steps is not None:
+                    _, g_loss = self.model(self.static_x, self.static_y, loop_steps=loop_steps)
+                else:
+                    _, g_loss = self.model(self.static_x, self.static_y)
                 (g_loss / self.accum).backward()
                 loss_acc.add_(g_loss.detach())
                 del g_loss
-            self.graph = graph
-            self.pool = pool
+            self.graphs[loop_steps] = graph
             self._capture_count += 1
-            if self.run is not None and self._capture_count == 1:
+            if self.run is not None and loop_steps not in self._logged_loop_steps:
+                self._logged_loop_steps.add(loop_steps)
+                loop_tag = f" loop_steps={loop_steps}" if loop_steps is not None else ""
                 self.run.log_line(
-                    f"[cuda-graph] 已捕获训练微步图 shape={self.target_shape} accum={self.accum}"
+                    f"[cuda-graph] 已捕获训练微步图{loop_tag} shape={self.target_shape} accum={self.accum}"
                 )
         except Exception as exc:
             self.failed = True
-            self.graph = None
-            self.pool = None
-            self.static_x = None
-            self.static_y = None
-            self._loss_acc_ptr = None
+            self.pause()
             if self.run is not None:
                 self.run.log_line(f"[cuda-graph] 捕获失败，自动回退 eager：{exc!r}")
             try:
@@ -497,15 +522,15 @@ class _CudaGraphMicroStep:
             except Exception:
                 pass
             # 捕获失败时原微批未实际执行计算，立即走 eager 补跑保证零丢批
-            self._run_eager(x, y, loss_acc)
+            self._run_eager(x, y, loss_acc, loop_steps=loop_steps)
             return
 
         # 捕获本身仅录制不执行：立即复放完成当前微批
-        self.graph.replay()
+        graph.replay()
 
     def run_optimizer_and_post_step(self, optimizer, post_step_fn=None) -> None:
         """在图就绪时于同流共享 MemPool 内执行 optimizer.step() + post_step()，避免默认池双份峰值。"""
-        if self.graph is not None and self.pool is not None and self.capture_stream is not None:
+        if bool(self.graphs) and self.pool is not None and self.capture_stream is not None:
             cur = torch.cuda.current_stream(self.device)
             self.capture_stream.wait_stream(cur)
             with torch.cuda.stream(self.capture_stream), torch.cuda.use_mem_pool(self.pool):
@@ -520,13 +545,13 @@ class _CudaGraphMicroStep:
 
     def pause(self) -> None:
         """在评估/健康探针/采样前临时释放图私有显存池（保留预热态，下步首微批即时重捕）。"""
-        had_graph = self.graph is not None or self.pool is not None
-        if self.graph is not None:
+        had_graph = bool(self.graphs) or self.pool is not None
+        for g in self.graphs.values():
             try:
-                self.graph.reset()
+                g.reset()
             except Exception:
                 pass
-            self.graph = None
+        self.graphs.clear()
         self.pool = None
         self.static_x = None
         self.static_y = None
@@ -684,11 +709,30 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         if plan_diffs:
             run.log_metrics({"event": "extend", "step": start_step, "diffs": plan_diffs})
 
+    loop_omni_cfg = cfg.model.loop_omni or {}
+    bias_clamp_val = float(loop_omni_cfg.get("bias_clamp", 2.0))
+    loop_steps_val = int(loop_omni_cfg.get("loop_steps", 1))
+    loop_train_min = int(loop_omni_cfg.get("loop_train_min", 0))
+    loop_train_max = int(loop_omni_cfg.get("loop_train_max", 0))
+    stars_weight_val = float(loop_omni_cfg.get("stars_weight", 0.0))
+    use_random_loop_steps = bool(
+        cfg.model.arch == "loop_omni"
+        and loop_train_min > 0
+        and loop_train_max > loop_train_min
+    )
+
     precision_note = "（矩阵乘 FP8 实验）" if cfg.train.compute == "fp8" else ""
     run.log_line(f"配置 {cfg.name} | 设备 {device} | 计算精度 {compute_dtype}{precision_note}")
     run.log_line(f"模型参数 {model.num_params():,}（推导基准 {model.num_scaling_params():,}）")
     if cfg.train.optimizer == "normuon":
         run.log_line(f"[optim] {format_optimizer_ledger(optimizer)}")
+    if cfg.model.arch == "loop_omni":
+        loop_desc = (
+            f"随机循环 [{loop_train_min}, {loop_train_max}] (基准 {loop_steps_val})"
+            if use_random_loop_steps
+            else f"固定循环 {loop_steps_val}"
+        )
+        run.log_line(f"[loop_omni] {loop_desc} | stars_weight={stars_weight_val}")
     run.log_line(f"数据 train {data['train_tokens']:,} / val {data['val_tokens']:,} token")
     run.log_line(f"训练 {total_steps} 步 × {cfg.train.batch_tokens} token"
                  f"（micro {micro} × 累积 {accum}）")
@@ -784,10 +828,6 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     consecutive_redlines = 0
     wddm_warn_last_step = -1000
 
-    loop_omni_cfg = cfg.model.loop_omni or {}
-    bias_clamp_val = float(loop_omni_cfg.get("bias_clamp", 2.0))
-    loop_steps_val = int(loop_omni_cfg.get("loop_steps", 1))
-
     def _window_mla_summary(cur_step: int) -> tuple[float, float, int]:
         cutoff = cur_step - 100
         peak = 0.0
@@ -821,9 +861,14 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         val_stream.reset()
         diag_x, diag_y = val_stream.next_batch(2)
         stats = model.diagnostic_stats(diag_x, reset_moe_window=True)
-        delta_bpb = _eval_loop_depth_delta_bpb(model, diag_x, diag_y, token_bytes, loop_steps_val)
+        delta_bpb = _eval_loop_bpb_delta(model, diag_x, diag_y, token_bytes, 1, loop_steps_val)
         if delta_bpb is not None:
             stats["loop_depth_delta_bpb"] = delta_bpb
+        extrap_delta_bpb = _eval_loop_bpb_delta(
+            model, diag_x, diag_y, token_bytes, loop_steps_val, loop_steps_val + 2
+        )
+        if extrap_delta_bpb is not None:
+            stats["loop_extrap_delta_bpb"] = extrap_delta_bpb
 
         win_peak, win_clip_rate, win_clip_steps = _window_mla_summary(step_done)
         stats["mla_max_logit_peak"] = round(max(float(stats.get("mla_max_logit_peak", 0.0)), win_peak), 4)
@@ -859,13 +904,22 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             "criticals": verdict["criticals"],
         }
         run.log_metrics(record)
+        stars_m = stats.get("stars_ratio_mean")
+        stars_x = stats.get("stars_ratio_max")
+        stars_str = (
+            f"{stars_m:.3f}/{stars_x:.3f}"
+            if stars_m is not None and stars_x is not None
+            else "n/a"
+        )
+        extrap_str = f"{extrap_delta_bpb:+.4f}" if extrap_delta_bpb is not None else "n/a"
         run.log_line(
             f"[health] step {step_done} | status={status} | "
             f"core_rd={stats['core_rel_diff']:.3f} | "
             f"film_s={stats['film_scale_abs_mean']:.3f}/{stats['film_scale_abs_max']:.3f} | "
             f"gamma={stats['infi_gamma_r']} | "
             f"moe_act={stats['moe_core_active_ratio']:.2f} bmax={stats['moe_bias_abs_max']:.3f} | "
-            f"mla_pk={stats['mla_max_logit_peak']:.1f} gdla={stats['gdla_lambda_mean']:.3f}"
+            f"mla_pk={stats['mla_max_logit_peak']:.1f} gdla={stats['gdla_lambda_mean']:.3f} | "
+            f"stars_r={stars_str} extrap_dbpb={extrap_str}"
         )
         _empty_cuda_cache()
 
@@ -912,10 +966,16 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             timer.start()
             loss_acc.zero_()
             step_in_run = step - start_step
+            step_loop_steps = (
+                int(torch.randint(loop_train_min, loop_train_max + 1, (1,)).item())
+                if use_random_loop_steps
+                else None
+            )
             for mb_idx in range(accum):
                 x, y = prefetcher.next_batch(micro)
                 cg_runner.run_micro_step(
-                    x, y, loss_acc, step_index=step_in_run, mb_index=mb_idx
+                    x, y, loss_acc,
+                    step_index=step_in_run, mb_index=mb_idx, loop_steps=step_loop_steps,
                 )
             grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
             cg_runner.run_optimizer_and_post_step(optimizer, post_step_fn)

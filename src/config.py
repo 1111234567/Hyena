@@ -19,6 +19,8 @@ DEFAULT_LOOP_OMNI_PARAMS: dict[str, Any] = {
     "core_layers": 4,
     "coda_layers": 4,
     "loop_steps": 4,
+    "loop_train_min": 0,
+    "loop_train_max": 0,
     "mla_every": 4,
     "mla_dc": 128,
     "mla_rope_dim": 32,
@@ -228,6 +230,14 @@ def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> di
         "model.loop_omni",
     )
     _check(merged["loop_steps"] >= 1, "loop_steps 必须 >= 1", "model.loop_omni")
+    _check(merged["loop_train_min"] >= 0, "loop_train_min 必须 >= 0", "model.loop_omni")
+    _check(merged["loop_train_max"] >= 0, "loop_train_max 必须 >= 0", "model.loop_omni")
+    if merged["loop_train_min"] > 0 or merged["loop_train_max"] > 0:
+        _check(
+            1 <= merged["loop_train_min"] <= merged["loop_steps"] <= merged["loop_train_max"],
+            "启用随机循环深度时必须满足 1 <= loop_train_min <= loop_steps <= loop_train_max",
+            "model.loop_omni",
+        )
     _check(merged["mla_every"] >= 1, "mla_every 必须 >= 1", "model.loop_omni")
     _check(merged["mla_dc"] >= 16 and merged["mla_dc"] % 16 == 0, "mla_dc 必须是 >=16 的 16 倍数", "model.loop_omni")
     _check(merged["mla_rope_dim"] >= 0 and merged["mla_rope_dim"] % 16 == 0, "mla_rope_dim 必须是 16 的倍数", "model.loop_omni")
@@ -242,6 +252,7 @@ def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> di
     _check(merged["plan_slots"] >= 1, "plan_slots 必须 >= 1", "model.loop_omni")
     _check(merged["plan_dim"] >= 16 and merged["plan_dim"] % 16 == 0, "plan_dim 必须是 16 的倍数", "model.loop_omni")
     _check(merged["mtp_weight"] >= 0.0, "mtp_weight 必须 >= 0", "model.loop_omni")
+    _check(merged["stars_weight"] >= 0.0, "stars_weight 必须 >= 0", "model.loop_omni")
     _check(merged["muon_clip_tau"] >= 0.0, "muon_clip_tau 必须 >= 0", "model.loop_omni")
     _check(merged["router_bias_lr"] >= 0.0, "router_bias_lr 必须 >= 0", "model.loop_omni")
     _check(0.0 < merged["core_lr_scale"] <= 2.0, "core_lr_scale 必须在 (0, 2] 范围内", "model.loop_omni")

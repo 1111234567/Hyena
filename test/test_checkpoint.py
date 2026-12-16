@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,7 +11,7 @@ import torch
 from src.checkpoint import (CHECKPOINT_KIND, CHECKPOINT_VERSION, assert_matches,
                             capture_rng, latest_checkpoint, load_checkpoint,
                             restore_rng, save_checkpoint)
-from src.config import derive
+from src.config import config_to_dict, derive, load_config
 from src.model import build_model
 from src.tokenizer import load_tokenizer
 
@@ -250,6 +251,10 @@ def _make_loop_omni_cfg(
     sequence_len: int = 32,
     grad_checkpoint: bool = False,
     total_tokens: int = 8192,
+    loop_steps: int = 2,
+    loop_train_min: int = 0,
+    loop_train_max: int = 0,
+    stars_weight: float = 0.0,
 ) -> object:
     intent = {
         "name": "ckpt-loop-omni-test",
@@ -258,7 +263,11 @@ def _make_loop_omni_cfg(
             "head_dim": 16, "n_kv_heads": None, "arch": "loop_omni",
             "loop_omni": {
                 "prelude_layers": 1, "core_layers": 1, "coda_layers": 1,
-                "loop_steps": 2, "mla_every": 1, "mla_dc": 16, "mla_rope_dim": 16,
+                "loop_steps": loop_steps,
+                "loop_train_min": loop_train_min,
+                "loop_train_max": loop_train_max,
+                "stars_weight": stars_weight,
+                "mla_every": 1, "mla_dc": 16, "mla_rope_dim": 16,
                 "gdla_group": 1, "moe_shared": 1, "moe_shared_dim": 16,
                 "moe_routed_pc": 2, "moe_routed_core": 2, "moe_routed_dim": 16,
                 "moe_topk": 1, "grad_checkpoint": grad_checkpoint,
@@ -357,3 +366,42 @@ def test_assert_matches_exec_equiv_rejects_lock_mismatch():
     cfg_rows.train.rows_per_batch = 16
     with pytest.raises(ValueError, match="rows_per_batch"):
         assert_matches(payload, cfg=cfg_rows, tokenizer=tok)
+
+
+def test_assert_matches_loop_omni_added_defaults_and_rejects_mismatch():
+    """旧 loop_omni 快照缺失 loop_train_min/max 时：匹配 0/0 通过，匹配 2/6 拒绝。"""
+    tok = load_tokenizer("byte")
+    cfg_00 = _make_loop_omni_cfg(loop_steps=4, loop_train_min=0, loop_train_max=0)
+    cfg_00.model.vocab_size = tok.vocab_size
+    payload = {
+        "config": config_to_dict(cfg_00),
+        "tokenizer": {"kind": "byte", "vocab_size": tok.vocab_size, "fingerprint": str(tok.fingerprint)},
+    }
+    # 模拟 Round-1 旧快照：删除新增键
+    del payload["config"]["model"]["loop_omni"]["loop_train_min"]
+    del payload["config"]["model"]["loop_omni"]["loop_train_max"]
+
+    assert assert_matches(payload, cfg=cfg_00, tokenizer=tok) == []
+    # 原快照字典不得被就地修改
+    assert "loop_train_min" not in payload["config"]["model"]["loop_omni"]
+    assert "loop_train_max" not in payload["config"]["model"]["loop_omni"]
+
+    cfg_26 = _make_loop_omni_cfg(loop_steps=4, loop_train_min=2, loop_train_max=6)
+    cfg_26.model.vocab_size = tok.vocab_size
+    with pytest.raises(ValueError, match="loop_train_min"):
+        assert_matches(payload, cfg=cfg_26, tokenizer=tok)
+
+    # 若本地存在 Round-1 6400 步检查点，同步验真兼容 0/0 且拒绝 2/6
+    root = Path(__file__).resolve().parents[1]
+    ckpt_6400 = root / "runs" / "loop-omni-50m-20261215-161533" / "checkpoints" / "step_006400.pt"
+    if ckpt_6400.is_file():
+        real_payload = load_checkpoint(ckpt_6400)
+        tok_64k = load_tokenizer("bpe", root / "assets" / "tokenizer" / "superbpe-64k")
+        cfg_base = load_config(root / "configs" / "loop-omni-50m.json")
+        cfg_base.model.vocab_size = tok_64k.vocab_size
+        assert assert_matches(real_payload, cfg=cfg_base, tokenizer=tok_64k) == []
+
+        cfg_extrap = load_config(root / "configs" / "loop-omni-50m-extrap.json")
+        cfg_extrap.model.vocab_size = tok_64k.vocab_size
+        with pytest.raises(ValueError, match="loop_train_min"):
+            assert_matches(real_payload, cfg=cfg_extrap, tokenizer=tok_64k)

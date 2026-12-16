@@ -23,12 +23,14 @@ const BLANK_TEMPLATE = {
   checkpoint: { save_every: -1 },
 };
 
-// 与 src/loop_omni.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（34 项白名单）
+// 与 src/config.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（36 项白名单）
 const DEFAULT_LOOP_OMNI = {
   prelude_layers: 4,
   core_layers: 4,
   coda_layers: 4,
   loop_steps: 4,
+  loop_train_min: 0,
+  loop_train_max: 0,
   mla_every: 4,
   mla_dc: 128,
   mla_rope_dim: 32,
@@ -68,6 +70,9 @@ const LOOP_CORE_NUM_FIELDS = [
   { key: "core_layers", label: "循环核心层 (core_layers)", type: "int", min: 1 },
   { key: "coda_layers", label: "后置层数 (coda_layers)", type: "int", min: 1 },
   { key: "loop_steps", label: "循环步数 (loop_steps)", type: "int", min: 1 },
+  { key: "loop_train_min", label: "随机深度下界 (loop_train_min，0=关)", type: "int", min: 0 },
+  { key: "loop_train_max", label: "随机深度上界 (loop_train_max，0=关)", type: "int", min: 0 },
+  { key: "stars_weight", label: "晚步 STARS 权重 (stars_weight)", type: "float", min: 0, step: 0.005 },
   { key: "mla_every", label: "MLA 间隔 (mla_every)", type: "int", min: 1 },
   { key: "mla_dc", label: "MLA 压缩维 (mla_dc，16 倍数)", type: "int", min: 16, step: 16 },
   { key: "moe_topk", label: "MoE Top-K (moe_topk)", type: "int", min: 1 },
@@ -775,8 +780,8 @@ function buildLoopOmniSection() {
     inp.id = `d-lo-${f.key}`;
     inp.dataset.loKey = f.key;
     inp.dataset.loType = f.type;
-    if (f.type === "float") inp.step = "any";
-    else if (f.step) inp.step = String(f.step);
+    if (f.step != null) inp.step = String(f.step);
+    else if (f.type === "float") inp.step = "any";
     if (f.min != null) inp.min = String(f.min);
     if (f.max != null) inp.max = String(f.max);
     label.append(cap, inp);
@@ -806,7 +811,7 @@ function buildLoopOmniSection() {
   const adv = document.createElement("details");
   adv.id = "d-loop-adv";
   const sum = document.createElement("summary");
-  sum.textContent = "Loop-Omni 高级参数 JSON（完整 34 项微调）";
+  sum.textContent = "Loop-Omni 高级参数 JSON（完整 36 项微调）";
   adv.appendChild(sum);
 
   const tools = document.createElement("div");
@@ -1143,6 +1148,20 @@ function readForm(body, state) {
     if (lo.moe_routed_core < lo.moe_topk) {
       throw makeFieldErr("moe_routed_core 不能小于 moe_topk", body.querySelector("#d-lo-moe_routed_core"));
     }
+    if (lo.loop_train_min > 0 || lo.loop_train_max > 0) {
+      if (lo.loop_train_min < 1 || lo.loop_train_min > lo.loop_steps) {
+        throw makeFieldErr(
+          `启用随机深度时须满足 1 <= loop_train_min (${lo.loop_train_min}) <= loop_steps (${lo.loop_steps})`,
+          body.querySelector("#d-lo-loop_train_min"),
+        );
+      }
+      if (lo.loop_train_max < lo.loop_steps) {
+        throw makeFieldErr(
+          `启用随机深度时须满足 loop_train_max (${lo.loop_train_max}) >= loop_steps (${lo.loop_steps})`,
+          body.querySelector("#d-lo-loop_train_max"),
+        );
+      }
+    }
     intent.model.loop_omni = lo;
   }
 
@@ -1188,12 +1207,20 @@ function updateHintsAndJson(body, state) {
     const c = Number(body.querySelector("#d-lo-core_layers")?.value);
     const d = Number(body.querySelector("#d-lo-coda_layers")?.value);
     const steps = Number(body.querySelector("#d-lo-loop_steps")?.value);
+    const loMin = Number(body.querySelector("#d-lo-loop_train_min")?.value);
+    const loMax = Number(body.querySelector("#d-lo-loop_train_max")?.value);
     const depth = Number(body.querySelector("#d-f-model-depth")?.value);
     if (Number.isInteger(p) && Number.isInteger(c) && Number.isInteger(d) && Number.isInteger(steps)) {
       const sum = p + c + d;
       const eff = p + c * steps + d;
       const match = sum === depth ? `已同步 model.depth=${depth}` : `⚠ 与 model.depth=${depth} 不一致`;
-      loHint.textContent = `拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 等效展开 ${eff} 层`;
+      let randNote = "";
+      if (Number.isInteger(loMin) && Number.isInteger(loMax) && (loMin > 0 || loMax > 0)) {
+        randNote = (loMin >= 1 && loMin <= steps && steps <= loMax)
+          ? ` · 训练随机 R∈[${loMin}, ${loMax}]`
+          : " · ⚠ 须满足 1 <= loop_train_min <= loop_steps <= loop_train_max";
+      }
+      loHint.textContent = `拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 等效展开 ${eff} 层${randNote}`;
     } else {
       loHint.textContent = "";
     }

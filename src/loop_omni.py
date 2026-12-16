@@ -74,6 +74,8 @@ class LoopOmniConfig:
     core_layers: int = 4
     coda_layers: int = 4
     loop_steps: int = 4
+    loop_train_min: int = 0
+    loop_train_max: int = 0
     mla_every: int = 4
     mla_dc: int = 128
     mla_rope_dim: int = 32
@@ -119,6 +121,16 @@ class LoopOmniConfig:
             raise ValueError("LoopOmniConfig: prelude / core / coda 层数必须均 >= 1")
         if self.loop_steps < 1:
             raise ValueError("LoopOmniConfig: loop_steps 必须 >= 1")
+        if self.loop_train_min < 0 or self.loop_train_max < 0:
+            raise ValueError("LoopOmniConfig: loop_train_min 与 loop_train_max 必须 >= 0")
+        if (self.loop_train_min > 0 or self.loop_train_max > 0) and not (
+            1 <= self.loop_train_min <= self.loop_steps <= self.loop_train_max
+        ):
+            raise ValueError(
+                "LoopOmniConfig: 启用随机循环深度时必须满足 1 <= loop_train_min <= loop_steps <= loop_train_max"
+            )
+        if self.stars_weight < 0.0:
+            raise ValueError("LoopOmniConfig: stars_weight 必须 >= 0")
         if self.mla_every < 1:
             raise ValueError("LoopOmniConfig: mla_every 必须 >= 1")
         if self.mla_dc % 16 != 0 or self.mla_rope_dim % 16 != 0:
@@ -1512,6 +1524,17 @@ class LoopOmniModel(nn.Module):
             if self.plan_slots is not None
             else None
         )
+        stars_ratios = diag.get("stars_ratios", [])
+        stars_ratio_mean = (
+            round(sum(s[0] for s in stars_ratios) / len(stars_ratios), 6)
+            if stars_ratios
+            else None
+        )
+        stars_ratio_max = (
+            round(max(s[1] for s in stars_ratios), 6)
+            if stars_ratios
+            else None
+        )
 
         return {
             "film_scale_abs_mean": round(film_scale_abs_mean, 6),
@@ -1535,6 +1558,8 @@ class LoopOmniModel(nn.Module):
             "gdla_lambda_mean": round(gdla_lambda_mean, 6),
             "mla_read_gate_mean": round(mla_read_gate_mean, 6) if mla_read_gate_mean is not None else None,
             "plan_lambda_abs": round(plan_lambda_abs, 6) if plan_lambda_abs is not None else None,
+            "stars_ratio_mean": stars_ratio_mean,
+            "stars_ratio_max": stars_ratio_max,
         }
 
     def _run_block(
@@ -1607,6 +1632,7 @@ class LoopOmniModel(nn.Module):
         reset_mask: torch.Tensor | None,
         router_bias_ext: torch.Tensor | None,
         diag_out: dict[str, Any] | None = None,
+        _z_out: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, _ = h.shape
         # 1. 正交锚点重注入（FP32 保持长程正交精度）
@@ -1669,6 +1695,8 @@ class LoopOmniModel(nn.Module):
                 diag_out=diag_out,
                 layer_key=f"core.{li}" if diag_out is not None else None,
             )
+        if _z_out is not None:
+            _z_out.append(z)
 
         # 4. InfiLoop 双保险：硬锁 D_0=0 (r=1 必通 gamma_1=1) + 2.0*tanh(raw/2.0) 软上限
         raw_s = self.infi_scorer(self.infi_norm(z).float())
@@ -1768,8 +1796,13 @@ class LoopOmniModel(nn.Module):
         gamma_prev = torch.ones(B, T, 1, dtype=torch.float32, device=idx.device)
         D_state = torch.zeros(B, T, 1, dtype=torch.float32, device=idx.device)
 
+        need_stars = ((targets is not None and self.cfg.stars_weight > 0.0) or _diag is not None) and R >= 3
+        z_prev: torch.Tensor | None = None
+        stars_terms: list[torch.Tensor] = []
+
         h_loop1 = None
         for r in range(R):
+            dh_prev = delta_h
             if r == 0:
                 phase_tok = torch.zeros((B, T), dtype=torch.long, device=idx.device)
             else:
@@ -1787,7 +1820,21 @@ class LoopOmniModel(nn.Module):
                 reset_mask=reset_mask,
                 router_bias_ext=router_bias_ext,
                 diag_out=_diag,
+                _z_out=(z_box := []) if need_stars else None,
             )
+            if need_stars:
+                z_cur = z_box[0]
+                if r >= 2 and z_prev is not None:
+                    dz = (z_cur.float() - z_prev.float().detach()).norm(dim=-1)
+                    dh_norm = dh_prev.float().detach().norm(dim=-1).clamp_min(1e-3)
+                    ratio = dz / dh_norm
+                    if targets is not None and self.cfg.stars_weight > 0.0:
+                        stars_terms.append(F.relu(ratio - 0.92).pow(2).mean())
+                    if _diag is not None:
+                        _diag.setdefault("stars_ratios", []).append(
+                            (float(ratio.mean().item()), float(ratio.max().item()))
+                        )
+                z_prev = z_cur
             if r == 0:
                 h_loop1 = h
         h_core_final = h
@@ -1838,6 +1885,8 @@ class LoopOmniModel(nn.Module):
                     targets.reshape(-1),
                     chunk_size=self.ce_chunk_size,
                 )
+            if self.cfg.stars_weight > 0.0 and stars_terms:
+                loss = loss + float(self.cfg.stars_weight) * torch.stack(stars_terms).mean()
             if self.cfg.use_mtp and self.mtp_block is not None and self.mtp_norm is not None and T > 1:
                 bos_id = self.cfg.bos_id
                 out_h_mtp = out_h[:, :-1, :]
