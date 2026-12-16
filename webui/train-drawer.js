@@ -23,7 +23,7 @@ const BLANK_TEMPLATE = {
   checkpoint: { save_every: -1 },
 };
 
-// 与 src/config.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（36 项白名单）
+// 与 src/config.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（38 项白名单）
 const DEFAULT_LOOP_OMNI = {
   prelude_layers: 4,
   core_layers: 4,
@@ -31,6 +31,8 @@ const DEFAULT_LOOP_OMNI = {
   loop_steps: 4,
   loop_train_min: 0,
   loop_train_max: 0,
+  loop_train_decay: 0.0,
+  voi_weight: 0.0,
   mla_every: 4,
   mla_dc: 128,
   mla_rope_dim: 32,
@@ -72,6 +74,8 @@ const LOOP_CORE_NUM_FIELDS = [
   { key: "loop_steps", label: "循环步数 (loop_steps)", type: "int", min: 1 },
   { key: "loop_train_min", label: "随机深度下界 (loop_train_min，0=关)", type: "int", min: 0 },
   { key: "loop_train_max", label: "随机深度上界 (loop_train_max，0=关)", type: "int", min: 0 },
+  { key: "loop_train_decay", label: "几何衰减率 λ (loop_train_decay，0=均匀)", type: "float", min: 0, max: 0.99, step: 0.02 },
+  { key: "voi_weight", label: "VoI 决策头权重 (voi_weight，0=关)", type: "float", min: 0, step: 0.05 },
   { key: "stars_weight", label: "晚步 STARS 权重 (stars_weight)", type: "float", min: 0, step: 0.005 },
   { key: "mla_every", label: "MLA 间隔 (mla_every)", type: "int", min: 1 },
   { key: "mla_dc", label: "MLA 压缩维 (mla_dc，16 倍数)", type: "int", min: 16, step: 16 },
@@ -811,7 +815,7 @@ function buildLoopOmniSection() {
   const adv = document.createElement("details");
   adv.id = "d-loop-adv";
   const sum = document.createElement("summary");
-  sum.textContent = "Loop-Omni 高级参数 JSON（完整 36 项微调）";
+  sum.textContent = "Loop-Omni 高级参数 JSON（完整 38 项微调）";
   adv.appendChild(sum);
 
   const tools = document.createElement("div");
@@ -1162,6 +1166,20 @@ function readForm(body, state) {
         );
       }
     }
+    if (lo.loop_train_decay >= 1) {
+      throw makeFieldErr(
+        `几何衰减率 loop_train_decay (${lo.loop_train_decay}) 必须在 [0, 1) 范围内`,
+        body.querySelector("#d-lo-loop_train_decay"),
+      );
+    }
+    if (lo.loop_train_decay > 0) {
+      if (lo.loop_train_min < 1 || lo.loop_train_min > lo.loop_steps || lo.loop_train_max < lo.loop_steps || lo.loop_train_max <= lo.loop_train_min) {
+        throw makeFieldErr(
+          `启用几何衰减分布 (λ=${lo.loop_train_decay}) 时须满足 1 <= loop_train_min <= loop_steps <= loop_train_max 且 max > min`,
+          body.querySelector("#d-lo-loop_train_decay"),
+        );
+      }
+    }
     intent.model.loop_omni = lo;
   }
 
@@ -1209,18 +1227,25 @@ function updateHintsAndJson(body, state) {
     const steps = Number(body.querySelector("#d-lo-loop_steps")?.value);
     const loMin = Number(body.querySelector("#d-lo-loop_train_min")?.value);
     const loMax = Number(body.querySelector("#d-lo-loop_train_max")?.value);
+    const loDecay = Number(body.querySelector("#d-lo-loop_train_decay")?.value);
+    const loVoi = Number(body.querySelector("#d-lo-voi_weight")?.value);
     const depth = Number(body.querySelector("#d-f-model-depth")?.value);
     if (Number.isInteger(p) && Number.isInteger(c) && Number.isInteger(d) && Number.isInteger(steps)) {
       const sum = p + c + d;
       const eff = p + c * steps + d;
       const match = sum === depth ? `已同步 model.depth=${depth}` : `⚠ 与 model.depth=${depth} 不一致`;
       let randNote = "";
-      if (Number.isInteger(loMin) && Number.isInteger(loMax) && (loMin > 0 || loMax > 0)) {
+      if (Number.isFinite(loDecay) && loDecay > 0) {
+        randNote = (loDecay < 1 && Number.isInteger(loMin) && Number.isInteger(loMax) && loMin >= 1 && loMin <= steps && steps <= loMax && loMax > loMin)
+          ? ` · 几何递减 [${loMin}, ${loMax}], λ=${loDecay}`
+          : " · ⚠ 启用 λ>0 须满足 0<λ<1 且 1 <= loop_train_min <= loop_steps <= loop_train_max 且 max > min";
+      } else if (Number.isInteger(loMin) && Number.isInteger(loMax) && (loMin > 0 || loMax > 0)) {
         randNote = (loMin >= 1 && loMin <= steps && steps <= loMax)
           ? ` · 训练随机 R∈[${loMin}, ${loMax}]`
           : " · ⚠ 须满足 1 <= loop_train_min <= loop_steps <= loop_train_max";
       }
-      loHint.textContent = `拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 等效展开 ${eff} 层${randNote}`;
+      const voiNote = (Number.isFinite(loVoi) && loVoi > 0) ? ` · VoI=${loVoi}` : "";
+      loHint.textContent = `拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 等效展开 ${eff} 层${randNote}${voiNote}`;
     } else {
       loHint.textContent = "";
     }

@@ -1313,3 +1313,107 @@ def test_late_stars_regularization_and_diagnostic_stats():
     core_grads_base = [p.grad.detach().clone() for p in m_exp.core.parameters() if p.grad is not None]
     assert any(not torch.allclose(gs, gb) for gs, gb in zip(core_grads_stars, core_grads_base))
 
+
+def test_bptt_truncated_deep_tail_preserves_prelude_and_core_grads():
+    """验证 bptt_steps=4 下跑 R=8：前 4 轮 no_grad 不阻断 Prelude 锚点注入与后 4 轮反传，且 STARS 不混入无梯度项。"""
+    torch.manual_seed(0)
+    with pytest.raises(ValueError, match="loop_train_decay"):
+        LoopOmniConfig(
+            sequence_len=32, vocab_size=64, n_embd=64, n_head=2, head_dim=32,
+            loop_steps=4, loop_train_min=0, loop_train_max=0, loop_train_decay=0.78,
+        )
+    with pytest.raises(ValueError, match="loop_train_decay"):
+        LoopOmniConfig(
+            sequence_len=32, vocab_size=64, n_embd=64, n_head=2, head_dim=32,
+            loop_steps=4, loop_train_min=1, loop_train_max=16, loop_train_decay=1.0,
+        )
+    with pytest.raises(ValueError, match="voi_weight"):
+        LoopOmniConfig(
+            sequence_len=32, vocab_size=64, n_embd=64, n_head=2, head_dim=32,
+            voi_weight=-0.1,
+        )
+
+    mc = _small_loop_omni_cfg(seq_len=16, vocab_size=64, loop_steps=4, use_mtp=False, stars_weight=0.05)
+    m = build_model(mc, compute_dtype=torch.float32).train()
+    idx = torch.randint(0, 64, (2, 16))
+    y = torch.randint(0, 64, (2, 16))
+
+    with pytest.raises(ValueError, match="bptt_steps"):
+        m(idx, y, loop_steps=4, bptt_steps=0)
+
+    # 统计 no_grad 与 grad 分段
+    seen_grad_flags: list[bool] = []
+    orig_step = m._forward_core_step
+
+    def _spy_step(*args, **kwargs):
+        seen_grad_flags.append(bool(torch.is_grad_enabled()))
+        return orig_step(*args, **kwargs)
+
+    m._forward_core_step = _spy_step  # type: ignore[method-assign]
+    m.zero_grad(set_to_none=True)
+    _, loss = m(idx, y, loop_steps=8, bptt_steps=4)
+    assert torch.isfinite(loss)
+    assert seen_grad_flags == [False, False, False, False, True, True, True, True]
+    loss.backward()
+
+    prelude_grads = [p.grad for p in m.prelude.parameters() if p.grad is not None]
+    core_grads = [p.grad for p in m.core.parameters() if p.grad is not None]
+    coda_grads = [p.grad for p in m.coda.parameters() if p.grad is not None]
+    assert prelude_grads and any(g.abs().sum().item() > 0 for g in prelude_grads)
+    assert core_grads and any(g.abs().sum().item() > 0 for g in core_grads)
+    assert coda_grads and any(g.abs().sum().item() > 0 for g in coda_grads)
+    for g in prelude_grads + core_grads + coda_grads:
+        assert torch.isfinite(g).all()
+
+
+def test_voi_loss_isolation_no_buffer_pollution_and_metrics():
+    """验证无阈值 compute_voi_loss：梯度严格隔离至 energy_head/halt_head、零污染统计 buffer、有效 metrics。"""
+    torch.manual_seed(0)
+    mc = _small_loop_omni_cfg(seq_len=16, vocab_size=64, loop_steps=4, use_mtp=False)
+    m = build_model(mc, compute_dtype=torch.float32).train()
+    idx = torch.randint(0, 64, (2, 16))
+    y = torch.randint(0, 64, (2, 16))
+
+    with pytest.raises(ValueError, match="loop_steps >= 2"):
+        m.compute_voi_loss(idx, y, loop_steps=1)
+
+    phase_snapshots = [blk.moe._phase_counts.clone() for blk in [*m.prelude, *m.core, *m.coda]]
+    win_snapshots = [blk.moe._window_counts.clone() for blk in [*m.prelude, *m.core, *m.coda]]
+    mla_max_snapshots = [
+        (mod._max_logit.clone(), mod._max_logit_q2.clone())
+        for mod in m.modules()
+        if isinstance(mod, MLAAttention)
+    ]
+
+    m.zero_grad(set_to_none=True)
+    voi_loss, metrics_none = m.compute_voi_loss(idx, y, loop_steps=4, return_metrics=False)
+    assert metrics_none is None and torch.isfinite(voi_loss)
+    voi_loss.backward()
+
+    # 仅 energy_head 与 halt_head 获得非零有限梯度；主干与 budget_head 梯度全为 None
+    head_params = {p for mod in (m.energy_head, m.halt_head) for p in mod.parameters()}
+    for p in head_params:
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+        assert p.grad.abs().sum().item() > 0.0
+    for name, p in m.named_parameters():
+        if p not in head_params:
+            assert p.grad is None, f"VoI 不应反传至主干或其它参数：{name}"
+
+    # 缓冲区严格零污染
+    for blk, ps, ws in zip([*m.prelude, *m.core, *m.coda], phase_snapshots, win_snapshots):
+        assert torch.equal(blk.moe._phase_counts, ps)
+        assert torch.equal(blk.moe._window_counts, ws)
+    mla_mods = [mod for mod in m.modules() if isinstance(mod, MLAAttention)]
+    for mod, (ml1, ml2) in zip(mla_mods, mla_max_snapshots):
+        assert torch.equal(mod._max_logit, ml1)
+        assert torch.equal(mod._max_logit_q2, ml2)
+
+    # return_metrics=True 返回合理指标且单 token 边界也不 NaN
+    _, metrics = m.compute_voi_loss(idx, y, loop_steps=3, return_metrics=True)
+    assert metrics is not None
+    assert set(metrics) == {"voi_loss", "voi_mean_delta", "voi_halt_acc", "voi_gain_corr"}
+    assert 0.0 <= metrics["voi_halt_acc"] <= 1.0
+    assert -1.0001 <= metrics["voi_gain_corr"] <= 1.0001
+    _, metrics_1tok = m.compute_voi_loss(idx[:1, :1], y[:1, :1], loop_steps=2, return_metrics=True)
+    assert metrics_1tok is not None and metrics_1tok["voi_gain_corr"] == 0.0
+

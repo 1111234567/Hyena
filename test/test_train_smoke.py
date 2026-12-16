@@ -487,3 +487,105 @@ def test_cuda_graph_multi_r_shared_pool_matches_eager(tmp_path, monkeypatch):
     for le, lc in zip(losses_e, losses_c):
         assert abs(le - lc) < 5e-3, f"eager={le} vs cg={lc}"
 
+
+def test_geometric_loop_probs_voi_end_to_end_and_resume_bitwise(tmp_path, monkeypatch):
+    """验证峰值=1 几何递减 probs + 无阈值 VoI 训练（决策头真实更新 & health 指标）及 --resume 位级等价。"""
+    probs = train_mod._build_geometric_loop_probs(1, 16, 0.78)
+    assert probs.shape == (16,)
+    assert float(probs.sum().item()) == pytest.approx(1.0, abs=1e-12)
+    assert int(torch.argmax(probs).item()) == 0  # 峰值精确在 R=1
+    for a, b in zip(probs.tolist(), probs[1:].tolist()):
+        assert (b / a) == pytest.approx(0.78, rel=1e-12)
+    r_axis = torch.arange(1, 17, dtype=torch.float64)
+    mean_r = float((r_axis * probs).sum().item())
+    assert 4.20 <= mean_r <= 4.30
+    assert float(probs[8:].sum().item()) == pytest.approx(0.1213, abs=0.005)
+
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent = _loop_omni_extrap_intent(str(corpus), total_tokens=1536, micro=2)
+    intent["model"]["loop_omni"]["loop_steps"] = 4
+    intent["model"]["loop_omni"]["loop_train_min"] = 1
+    intent["model"]["loop_omni"]["loop_train_max"] = 12
+    intent["model"]["loop_omni"]["loop_train_decay"] = 0.78
+    intent["model"]["loop_omni"]["voi_weight"] = 0.1
+    intent_path = tmp_path / "geom_voi_intent.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+    run_ref = tmp_path / "runs" / "gv-ref"
+    train_mod.main(["--config", str(intent_path), "--run-dir", str(run_ref), "--device", "cpu"])
+
+    run_res = tmp_path / "runs" / "gv-res"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_res), "--device", "cpu", "--max-steps", "3",
+    ])
+    train_mod.main(["--run-dir", str(run_res), "--device", "cpu", "--resume"])
+
+    stdout_txt = (run_ref / "stdout.log").read_text(encoding="utf-8")
+    assert "峰值=1 几何递减 [1, 12]" in stdout_txt and "decay=0.78" in stdout_txt
+    assert "voi_weight=0.1" in stdout_txt
+    assert "voi_acc=" in stdout_txt and "voi_corr=" in stdout_txt
+
+    health_evs = [m for m in _read_metrics(run_ref) if m.get("event") == "health"]
+    assert health_evs
+    assert "voi_halt_acc" in health_evs[-1] and "voi_gain_corr" in health_evs[-1]
+    assert "voi_loss" in health_evs[-1] and "voi_mean_delta" in health_evs[-1]
+
+    losses_ref = [m["loss"] for m in _read_metrics(run_ref) if m.get("event") == "step"]
+    losses_res = [m["loss"] for m in _read_metrics(run_res) if m.get("event") == "step"]
+    assert len(losses_ref) == 6 and len(losses_res) == 6
+    for l_ref, l_res in zip(losses_ref, losses_res):
+        assert l_ref == pytest.approx(l_res, abs=1e-7)
+
+    ck_3 = load_checkpoint(run_res / "checkpoints" / "step_000003.pt")
+    ck_ref = load_checkpoint(run_ref / "checkpoints" / "step_000006.pt")
+    ck_res = load_checkpoint(run_res / "checkpoints" / "step_000006.pt")
+    assert not torch.equal(ck_3["model"]["energy_head.weight"], ck_ref["model"]["energy_head.weight"])
+    assert not torch.equal(ck_3["model"]["halt_head.weight"], ck_ref["model"]["halt_head.weight"])
+    for k, v in ck_ref["model"].items():
+        assert torch.equal(v, ck_res["model"][k]), k
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
+def test_cuda_graph_hot_cache_and_deep_tail_eager_interleave():
+    """CUDA 下校验 R=4(捕获) -> R=12(eager+bptt_steps=8) -> R=4(复放) 与外部 VoI 反向无缝共存。"""
+    device = torch.device("cuda")
+    intent = _loop_omni_extrap_intent("assets/toy-corpus.txt", total_tokens=2048, micro=4)
+    cfg = derive(intent)
+    cfg.model.vocab_size = 257
+    m = build_model(cfg.model, compute_dtype=torch.bfloat16).to(device)
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    cg = _CudaGraphMicroStep(
+        m, device=device, target_shape=(4, 32), accum=1, enabled=True, warmup_steps=1,
+        max_graph_loop_steps=8,
+    )
+    x = torch.randint(0, 257, (4, 32), device=device)
+    y = torch.randint(0, 257, (4, 32), device=device)
+    loss_acc = torch.zeros((), dtype=torch.float32, device=device)
+    e_w0 = m.energy_head.weight.detach().clone()
+    try:
+        # Step 0: eager warmup; Step 1: 捕获 R=4; Step 2: 深尾 R=12 + bptt_steps=8 走 eager; Step 3: 复放 R=4
+        for step_idx, (r_val, bptt) in enumerate(((4, None), (4, None), (12, 8), (4, None))):
+            opt.zero_grad(set_to_none=cg.zero_grad_set_to_none)
+            loss_acc.zero_()
+            cg.run_micro_step(
+                x, y, loss_acc, step_index=step_idx, mb_index=0, loop_steps=r_val, bptt_steps=bptt,
+            )
+            voi_loss, _ = m.compute_voi_loss(x[:1], y[:1], loop_steps=r_val, return_metrics=False)
+            (0.1 * voi_loss).backward()
+            assert torch.isfinite(loss_acc) and torch.isfinite(voi_loss)
+            if step_idx == 1:
+                grad_ptrs = {n: p.grad.data_ptr() for n, p in m.named_parameters() if p.grad is not None}
+            if step_idx >= 2:
+                assert {n: p.grad.data_ptr() for n, p in m.named_parameters() if p.grad is not None} == grad_ptrs
+                assert 4 in cg.graphs and 12 not in cg.graphs
+            for p in m.parameters():
+                if p.grad is not None:
+                    assert torch.isfinite(p.grad).all()
+            cg.run_optimizer_and_post_step(opt, m.post_step)
+        assert not torch.equal(m.energy_head.weight.detach(), e_w0)
+    finally:
+        cg.close()
+        del m, opt, x, y, loss_acc
+        torch.cuda.empty_cache()
+

@@ -76,6 +76,8 @@ class LoopOmniConfig:
     loop_steps: int = 4
     loop_train_min: int = 0
     loop_train_max: int = 0
+    loop_train_decay: float = 0.0
+    voi_weight: float = 0.0
     mla_every: int = 4
     mla_dc: int = 128
     mla_rope_dim: int = 32
@@ -123,11 +125,23 @@ class LoopOmniConfig:
             raise ValueError("LoopOmniConfig: loop_steps 必须 >= 1")
         if self.loop_train_min < 0 or self.loop_train_max < 0:
             raise ValueError("LoopOmniConfig: loop_train_min 与 loop_train_max 必须 >= 0")
+        if not (0.0 <= self.loop_train_decay < 1.0):
+            raise ValueError("LoopOmniConfig: loop_train_decay 必须在 [0, 1) 范围内")
+        if self.voi_weight < 0.0:
+            raise ValueError("LoopOmniConfig: voi_weight 必须 >= 0")
         if (self.loop_train_min > 0 or self.loop_train_max > 0) and not (
             1 <= self.loop_train_min <= self.loop_steps <= self.loop_train_max
         ):
             raise ValueError(
                 "LoopOmniConfig: 启用随机循环深度时必须满足 1 <= loop_train_min <= loop_steps <= loop_train_max"
+            )
+        if self.loop_train_decay > 0.0 and not (
+            self.loop_train_min >= 1
+            and self.loop_train_min <= self.loop_steps <= self.loop_train_max
+            and self.loop_train_max > self.loop_train_min
+        ):
+            raise ValueError(
+                "LoopOmniConfig: 启用几何衰减分布 (loop_train_decay > 0) 时必须满足 1 <= loop_train_min <= loop_steps <= loop_train_max 且 loop_train_max > loop_train_min"
             )
         if self.stars_weight < 0.0:
             raise ValueError("LoopOmniConfig: stars_weight 必须 >= 0")
@@ -1743,6 +1757,7 @@ class LoopOmniModel(nn.Module):
         targets: torch.Tensor | None = None,
         *,
         loop_steps: int | None = None,
+        bptt_steps: int | None = None,
         tau: float | None = None,
         router_bias_ext: torch.Tensor | None = None,
         reset_mask: torch.Tensor | None = None,
@@ -1762,6 +1777,8 @@ class LoopOmniModel(nn.Module):
         R = self.cfg.loop_steps if loop_steps is None else int(loop_steps)
         if R < 1:
             raise ValueError(f"loop_steps 必须 >= 1，得到 {R}")
+        if bptt_steps is not None and int(bptt_steps) < 1:
+            raise ValueError(f"bptt_steps 必须 >= 1，得到 {bptt_steps}")
         tau_val = self.cfg.tau_default if tau is None else float(tau)
 
         x = self.wte(idx)
@@ -1799,36 +1816,61 @@ class LoopOmniModel(nn.Module):
         need_stars = ((targets is not None and self.cfg.stars_weight > 0.0) or _diag is not None) and R >= 3
         z_prev: torch.Tensor | None = None
         stars_terms: list[torch.Tensor] = []
+        n_nograd = (
+            max(0, R - int(bptt_steps))
+            if (targets is not None and bptt_steps is not None and R > int(bptt_steps))
+            else 0
+        )
 
         h_loop1 = None
         for r in range(R):
             dh_prev = delta_h
+            in_grad = (r >= n_nograd)
             if r == 0:
                 phase_tok = torch.zeros((B, T), dtype=torch.long, device=idx.device)
             else:
                 # 真物理 3-Phase（严禁偷窥总步数 R！纯局部状态决定 Phase 1 / Phase 2）
                 phase_tok = torch.where(rho_prev.squeeze(-1) < 0.15, 2, 1)
-            h, delta_h, rho_prev, kappa_prev, gamma_prev, D_state = self._forward_core_step(
-                h, e_anchor, delta_h, rho_prev, kappa_prev, gamma_prev, D_state,
-                is_first=(r == 0),
-                phase=phase_tok,
-                tau=tau_val,
-                backtrack_flag=0.0,
-                plan_res=plan_res,
-                plan_ctx=plan_ctx,
-                attn_mask=mla_attn_mask,
-                reset_mask=reset_mask,
-                router_bias_ext=router_bias_ext,
-                diag_out=_diag,
-                _z_out=(z_box := []) if need_stars else None,
-            )
+            z_box: list[torch.Tensor] | None = [] if need_stars else None
+            if in_grad:
+                h, delta_h, rho_prev, kappa_prev, gamma_prev, D_state = self._forward_core_step(
+                    h, e_anchor, delta_h, rho_prev, kappa_prev, gamma_prev, D_state,
+                    is_first=(r == 0),
+                    phase=phase_tok,
+                    tau=tau_val,
+                    backtrack_flag=0.0,
+                    plan_res=plan_res,
+                    plan_ctx=plan_ctx,
+                    attn_mask=mla_attn_mask,
+                    reset_mask=reset_mask,
+                    router_bias_ext=router_bias_ext,
+                    diag_out=_diag,
+                    _z_out=z_box,
+                )
+            else:
+                with torch.no_grad():
+                    h, delta_h, rho_prev, kappa_prev, gamma_prev, D_state = self._forward_core_step(
+                        h, e_anchor, delta_h, rho_prev, kappa_prev, gamma_prev, D_state,
+                        is_first=(r == 0),
+                        phase=phase_tok,
+                        tau=tau_val,
+                        backtrack_flag=0.0,
+                        plan_res=plan_res,
+                        plan_ctx=plan_ctx,
+                        attn_mask=mla_attn_mask,
+                        reset_mask=reset_mask,
+                        router_bias_ext=router_bias_ext,
+                        diag_out=_diag,
+                        _z_out=z_box,
+                    )
             if need_stars:
+                assert z_box is not None
                 z_cur = z_box[0]
                 if r >= 2 and z_prev is not None:
                     dz = (z_cur.float() - z_prev.float().detach()).norm(dim=-1)
                     dh_norm = dh_prev.float().detach().norm(dim=-1).clamp_min(1e-3)
                     ratio = dz / dh_norm
-                    if targets is not None and self.cfg.stars_weight > 0.0:
+                    if in_grad and targets is not None and self.cfg.stars_weight > 0.0:
                         stars_terms.append(F.relu(ratio - 0.92).pow(2).mean())
                     if _diag is not None:
                         _diag.setdefault("stars_ratios", []).append(
@@ -1971,6 +2013,139 @@ class LoopOmniModel(nn.Module):
             "budget_prior": self.budget_head(e_anchor[:, -1, :].float()),
         }
         return logits, None, aux
+
+    def compute_voi_loss(
+        self,
+        idx: torch.Tensor,
+        targets: torch.Tensor,
+        *,
+        loop_steps: int | None = None,
+        tau: float | None = None,
+        reset_mask: torch.Tensor | None = None,
+        return_metrics: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, float] | None]:
+        """无阈值 VoI 元认知决策损失（主干严格 no_grad+detach 隔离，零污染计数/极值统计）。
+
+        - `energy_head(sg(h_{R-1}))` 连续预测再思考 1 轮的边际收益 ``ΔL_t = L_{R-1,t} - L_{R,t}``；
+        - `halt_head(sg(h_{R-1}))` 判别客观事实 ``P(ΔL_t <= 0)``（零人为阈值）。
+        """
+        R = self.cfg.loop_steps if loop_steps is None else int(loop_steps)
+        if R < 2:
+            raise ValueError(f"compute_voi_loss 要求 loop_steps >= 2，得到 {R}")
+        B, T = idx.shape
+        if T > self.cfg.sequence_len:
+            raise ValueError(f"输入长度 {T} 超过模型 sequence_len {self.cfg.sequence_len}")
+        if reset_mask is None and self.cfg.bos_id is not None:
+            reset_mask = (idx == self.cfg.bos_id)
+        mla_attn_mask = _build_doc_causal_mask(reset_mask)
+        tau_val = self.cfg.tau_default if tau is None else float(tau)
+        lm_weight = self.wte.weight if self.cfg.tie_embeddings else self.lm_head.weight
+
+        with torch.no_grad():
+            x = self.wte(idx)
+            if x.dtype != self.compute_dtype:
+                x = x.to(self.compute_dtype)
+            for blk in self.prelude:
+                x = self._run_block(
+                    blk, x,
+                    attn_mask=mla_attn_mask,
+                    reset_mask=reset_mask,
+                    delta_h_norm=None,
+                    phase=0,
+                    router_bias_ext=None,
+                )
+            e_anchor = self.prelude_norm(x)
+            if self.plan_slots is not None:
+                plan_res, plan_ctx = self.plan_slots(e_anchor, reset_mask=reset_mask)
+            else:
+                plan_res, plan_ctx = None, None
+
+            h = e_anchor
+            delta_h = torch.zeros_like(h)
+            rho_prev = torch.ones(B, T, 1, dtype=torch.float32, device=idx.device)
+            kappa_prev = torch.zeros(B, T, 1, dtype=torch.float32, device=idx.device)
+            gamma_prev = torch.ones(B, T, 1, dtype=torch.float32, device=idx.device)
+            D_state = torch.zeros(B, T, 1, dtype=torch.float32, device=idx.device)
+
+            h_prev: torch.Tensor | None = None
+            for r in range(R):
+                if r == 0:
+                    phase_tok = torch.zeros((B, T), dtype=torch.long, device=idx.device)
+                else:
+                    phase_tok = torch.where(rho_prev.squeeze(-1) < 0.15, 2, 1)
+                h, delta_h, rho_prev, kappa_prev, gamma_prev, D_state = self._forward_core_step(
+                    h, e_anchor, delta_h, rho_prev, kappa_prev, gamma_prev, D_state,
+                    is_first=(r == 0),
+                    phase=phase_tok,
+                    tau=tau_val,
+                    backtrack_flag=0.0,
+                    plan_res=plan_res,
+                    plan_ctx=plan_ctx,
+                    attn_mask=mla_attn_mask,
+                    reset_mask=reset_mask,
+                    router_bias_ext=None,
+                )
+                if r == R - 2:
+                    h_prev = h
+            h_curr = h
+            assert h_prev is not None
+
+            def _token_losses(h_state: torch.Tensor) -> torch.Tensor:
+                z_c = h_state
+                for blk in self.coda:
+                    z_c = self._run_block(
+                        blk, z_c,
+                        attn_mask=mla_attn_mask,
+                        reset_mask=reset_mask,
+                        delta_h_norm=None,
+                        phase=0,
+                        router_bias_ext=None,
+                    )
+                out_c = self.norm_f(z_c)
+                flat_h = out_c.reshape(-1, out_c.size(-1))
+                flat_y = targets.reshape(-1)
+                w_lm = lm_weight.to(dtype=flat_h.dtype)
+                n_tok = flat_h.size(0)
+                chunk_sz = 256
+                loss_chunks: list[torch.Tensor] = []
+                for st in range(0, n_tok, chunk_sz):
+                    en = min(st + chunk_sz, n_tok)
+                    logits_c = F.linear(flat_h[st:en], w_lm).float()
+                    loss_chunks.append(F.cross_entropy(logits_c, flat_y[st:en], reduction="none"))
+                return torch.cat(loss_chunks, dim=0).view(B, T)
+
+            loss_prev = _token_losses(h_prev)
+            loss_curr = _token_losses(h_curr)
+            raw_delta = loss_prev - loss_curr
+            delta_target = raw_delta.clamp(-2.0, 4.0)
+            halt_target = (raw_delta <= 0.0).to(dtype=torch.float32)
+
+        h_in = h_prev.detach().float()
+        pred_gain = self.energy_head(h_in).squeeze(-1)
+        halt_logit = self.halt_head(h_in).squeeze(-1)
+        voi_loss = (
+            F.smooth_l1_loss(pred_gain, delta_target, beta=0.2)
+            + F.binary_cross_entropy_with_logits(halt_logit, halt_target)
+        )
+
+        if not return_metrics:
+            return voi_loss, None
+
+        with torch.no_grad():
+            pg = pred_gain.reshape(-1)
+            dt = delta_target.reshape(-1)
+            pg_c = pg - pg.mean()
+            dt_c = dt - dt.mean()
+            denom = pg_c.norm() * dt_c.norm()
+            corr = float(((pg_c * dt_c).sum() / denom).item()) if float(denom.item()) > 1e-8 else 0.0
+            halt_acc = float((((halt_logit > 0.0) == (raw_delta <= 0.0)).float().mean()).item())
+            metrics = {
+                "voi_loss": float(voi_loss.item()),
+                "voi_mean_delta": float(raw_delta.mean().item()),
+                "voi_halt_acc": halt_acc,
+                "voi_gain_corr": corr,
+            }
+        return voi_loss, metrics
 
     # 采样方法复刻 GPT 对外协议（保持零重复/惩罚语义完全一致）
     @torch.no_grad()

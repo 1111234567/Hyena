@@ -138,7 +138,9 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
         "cfg = src.config.load_config('configs/loop-omni-50m.json')\n"
         "assert cfg.model.arch == 'loop_omni'\n"
         "cfg2 = src.config.load_config('configs/loop-omni-50m-extrap.json')\n"
-        "assert cfg2.model.loop_omni['loop_train_min'] == 2\n"
+        "assert cfg2.model.loop_omni['loop_train_min'] == 1\n"
+        "assert cfg2.model.loop_omni['loop_train_decay'] == 0.78\n"
+        "assert cfg2.model.loop_omni['voi_weight'] == 0.1\n"
         "assert 'torch' not in sys.modules, f'unexpected torch import: {list(k for k in sys.modules if k.startswith(\"torch\"))}'\n"
     )
     proc = subprocess.run(
@@ -152,30 +154,36 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
 
 
 def test_loop_omni_random_depth_and_stars_config_validation():
-    """校验 DEFAULT_LOOP_OMNI_PARAMS (36 项)、50M extrap 配置及随机循环区间合法性/非法拒绝。"""
-    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 36
+    """校验 DEFAULT_LOOP_OMNI_PARAMS (38 项)、50M extrap 几何递减+VoI 配置及非法拒绝。"""
+    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 38
     assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_min"] == 0
     assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_max"] == 0
+    assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_decay"] == 0.0
+    assert DEFAULT_LOOP_OMNI_PARAMS["voi_weight"] == 0.0
 
     root = Path(__file__).resolve().parents[1]
     base_cfg = load_config(root / "configs" / "loop-omni-50m.json")
     assert base_cfg.model.loop_omni["loop_train_min"] == 0
     assert base_cfg.model.loop_omni["loop_train_max"] == 0
+    assert base_cfg.model.loop_omni["loop_train_decay"] == pytest.approx(0.0)
+    assert base_cfg.model.loop_omni["voi_weight"] == pytest.approx(0.0)
     assert base_cfg.model.loop_omni["stars_weight"] == pytest.approx(0.0)
 
     extrap_cfg = load_config(root / "configs" / "loop-omni-50m-extrap.json")
     assert extrap_cfg.name == "loop-omni-50m-extrap"
     assert extrap_cfg.model.loop_omni["loop_steps"] == 4
-    assert extrap_cfg.model.loop_omni["loop_train_min"] == 2
-    assert extrap_cfg.model.loop_omni["loop_train_max"] == 6
+    assert extrap_cfg.model.loop_omni["loop_train_min"] == 1
+    assert extrap_cfg.model.loop_omni["loop_train_max"] == 16
+    assert extrap_cfg.model.loop_omni["loop_train_decay"] == pytest.approx(0.78)
     assert extrap_cfg.model.loop_omni["stars_weight"] == pytest.approx(0.01)
+    assert extrap_cfg.model.loop_omni["voi_weight"] == pytest.approx(0.1)
     assert extrap_cfg.train.total_tokens == base_cfg.train.total_tokens
     assert extrap_cfg.train.micro_batch_size == base_cfg.train.micro_batch_size
     assert extrap_cfg.train.seed == base_cfg.train.seed
 
     raw_base = json.loads((root / "configs" / "loop-omni-50m.json").read_text(encoding="utf-8"))
 
-    # 边界合法：min == loop_steps == max
+    # 边界合法：均匀下 min == loop_steps == max
     eq_case = json.loads(json.dumps(raw_base))
     eq_case["model"]["loop_omni"]["loop_train_min"] = 4
     eq_case["model"]["loop_omni"]["loop_train_max"] = 4
@@ -190,6 +198,13 @@ def test_loop_omni_random_depth_and_stars_config_validation():
         {"loop_train_min": -1, "loop_train_max": 6},
         {"loop_train_min": 2, "loop_train_max": -1},
         {"loop_train_min": True, "loop_train_max": 6},
+        {"loop_train_decay": -0.1},
+        {"loop_train_decay": 1.0},   # 必须 < 1.0
+        {"loop_train_decay": True},
+        {"loop_train_decay": 0.78},  # 未设置 [min, max]
+        {"loop_train_min": 4, "loop_train_max": 4, "loop_train_decay": 0.78},  # min == max 不构成分布
+        {"voi_weight": -0.05},
+        {"voi_weight": True},
         {"stars_weight": -0.01},
     ]
     for patch in invalid_cases:
