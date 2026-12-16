@@ -61,7 +61,7 @@ python -m src.train --config configs/<配置名>.json
 | `src/dataset.py` | 语料 → 分词 → uint16 分片（离线管线） | `prepare_corpus()` |
 | `src/dataloader.py` | 文档流顺序切窗（`TokenStream` 零丢弃精确恢复）+ 双缓冲 pinned CPU→GPU 异步预取（`AsyncCudaPrefetcher`） | `TokenStream.next_batch()` / `AsyncCudaPrefetcher` |
 | `src/model.py` | 基线 GPT（模型层样板，含分块交叉熵与生成基座） | `build_model(config)` |
-| `src/loop_omni.py` | Loop-Omni-∞ 模型族（三明治 / 3:1 `KDA:MLA` / 4:1 `GDLA` / 有界 AdaLN / `InfiLoop` / 晚步 `STARS` / `bptt_steps` / 解耦 VoI / `IsoExp MoE` / 计划槽 / `KDA-MTP`） | `build_loop_omni_model()` / `compute_voi_loss()` |
+| `src/loop_omni.py` | Loop-Omni-∞ 模型族（三明治 / 3:1 `KDA:MLA` / 4:1 `GDLA` / 有界 AdaLN / Core 前后壳分段重计算 + 重算期 `record_stats` 屏蔽 / `InfiLoop` / 晚步 `STARS` / 可选 `bptt_steps` / 解耦 VoI / `IsoExp MoE` / 计划槽 / `KDA-MTP`） | `build_loop_omni_model()` / `compute_voi_loss()` |
 | `src/kda_nvrtc.py` | 零外依 NVRTC CUDA C++ KDA 前/反向递归核（`float2` 载入 / 可配 `CKPT_STEP` 8 或 16 / 0B spill / CPU 回退） | `kda_recurrence()` / `get_kda_kernel_info()` |
 | `src/moe_nvrtc.py` | 零外依 NVRTC MoE 核（零同步 `scatter_add_+cumsum` 计数偏移 / PTX `mma.sync` Grouped BF16 GEMM / 融合 SwiGLU） | `expert_counts_and_offsets()` / `grouped_swiglu_nvrtc()` |
 | `src/fused_ops_nvrtc.py` | 零外依 NVRTC 核心融合算子（分块在线 Softmax CE / k=4 因果深度卷积+SiLU / AnchorRMSNorm+AdaLN） | `fused_cross_entropy_linear()` / `fused_anchor_rmsnorm()` |
@@ -160,7 +160,7 @@ python -m src.train --config configs/<配置名>.json
 
 ### 测试
 
-全库共 **30 个测试文件**（`.venv\Scripts\python.exe -m pytest -q` 实测 **`607 passed`**，`142.18s`，0 失败 / 0 跳过）：
+全库共 **30 个测试文件**（`.venv\Scripts\python.exe -m pytest -q` 实测 **`608 passed`**，`141.11s`，0 失败 / 0 跳过）：
 
 | 文件 | 覆盖点 |
 |---|---|
@@ -168,7 +168,7 @@ python -m src.train --config configs/<配置名>.json
 | `test/test_tokenizer.py` | 编解码往返、特殊 token、字节表 |
 | `test/test_dataloader.py` | 窗口流性质（跨文件拼接、区间回绕、零丢弃恒等式、精确恢复、前缀指纹）+ `AsyncCudaPrefetcher` 游标一致与关闭回收 |
 | `test/test_model.py` | 前向形状、loss 有限、参数量、采样形状 |
-| `test/test_loop_omni.py` | Loop-Omni-∞ 三明治架构、C3/C4/C8/C15 契约、有界 AdaLN、`InfiLoop`、晚步 `STARS`、`bptt_steps` 深尾截断、`compute_voi_loss` 隔离、计划槽、`IsoExp MoE`、5 组 `NorMuon` 与三层健康探针/熔断 |
+| `test/test_loop_omni.py` | Loop-Omni-∞ 三明治架构、C3/C4/C8/C15 契约、有界 AdaLN、Core 分段重计算与重算屏蔽 1:1 等价、`InfiLoop`、晚步 `STARS`、可选 `bptt_steps`、`compute_voi_loss` 隔离、计划槽、`IsoExp MoE`、5 组 `NorMuon` 与三层健康探针/熔断 |
 | `test/test_kda_nvrtc.py` | NVRTC CUDA C++ KDA 递归核（CPU 回退、前/反向数值等价、可配 `CKPT_STEP`、0B spill 与确定性） |
 | `test/test_moe_nvrtc.py` | NVRTC MoE 核（零同步计数偏移、TensorCore `mma.sync` Grouped BF16 GEMM、空专家与奇数边界、融合 SwiGLU、0B spill 与 `CUDAGraph`） |
 | `test/test_fused_ops_nvrtc.py` | NVRTC 核心融合算子（分块在线 Softmax CE、k=4 因果卷积+SiLU、AnchorRMSNorm+AdaLN、0B spill 与 `CUDAGraph`） |
@@ -197,9 +197,9 @@ python -m src.train --config configs/<配置名>.json
 
 ## 现状
 
-- **实施进度**：期 1/2 基座、两版分词器（`bpe-32k` 与 `superbpe-64k`，`65,536` 词表 / `t=57,344` / 256 控制槽 / 5% BPE-Dropout / 16 桶 100M 去官话语料 35.42s 完训）与 `d4-100m` / `d12-200m` / `d12-10b` 基线训练均已完成；`scripts/prepare_50m_mix.py` 已产出 `268.4M` tokens 四域均衡分片 `data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f/`；**`Loop-Omni-∞ 50M` 首轮正式训练（`runs/loop-omni-50m-20261215-161533`）已零崩溃零红线完成 6,400/6,400 步（209,715,200 tokens，总耗时 9.09h：前 3484 步 6.98h 中位 5,022 tok/s，后半场续训接入新内核 2.11h 中位 13,076 / 峰值 16,158 tok/s），`val_bpb` 由 `2.3972` 降至 `1.3334`（WSD 20% 退火段净降 `-0.1074 bpb`），终盘 `step_006400.pt` 循环深度扩展 `R=1→4` 净降 `-0.2092 bpb`（`1.5426 → 1.3334`）且外推 `R=5/6/8` 稳定零发散**；**Round-2 外推 + 无阈值 VoI 实验配置（[`configs/loop-omni-50m-extrap.json`](configs/loop-omni-50m-extrap.json)，峰值=1 几何递减 `R ∈ [1, 16]` `decay=0.78` + `STARS=0.01` + `voi_weight=0.1` + `bptt_steps=8`）与 38 项表单已通过 `R=16, bptt_steps=8` 单步极限压测（`1.686 GiB`）及 `RTX 4060 Ti 8GB` 8 步真机冒烟验真（同池捕获/复放 `1/3/4/5` 且深尾 eager 无回退、`vram_res_gib=3.273 GiB`、热身后 `8,826–33,415 tok/s` 均值 `19,302 tok/s`、`[health] status=ok`、`voi_acc=0.480`、`voi_corr=+0.019`、`extrap_dbpb=+0.0002`），待正式 6,400 步全训**。
+- **实施进度**：期 1/2 基座、两版分词器（`bpe-32k` 与 `superbpe-64k`，`65,536` 词表 / `t=57,344` / 256 控制槽 / 5% BPE-Dropout / 16 桶 100M 去官话语料 35.42s 完训）与 `d4-100m` / `d12-200m` / `d12-10b` 基线训练均已完成；`scripts/prepare_50m_mix.py` 已产出 `268.4M` tokens 四域均衡分片 `data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f/`；**`Loop-Omni-∞ 50M` 首轮正式训练（`runs/loop-omni-50m-20261215-161533`）已零崩溃零红线完成 6,400/6,400 步（209,715,200 tokens，总耗时 9.09h：前 3484 步 6.98h 中位 5,022 tok/s，后半场续训接入新内核 2.11h 中位 13,076 / 峰值 16,158 tok/s），`val_bpb` 由 `2.3972` 降至 `1.3334`（WSD 20% 退火段净降 `-0.1074 bpb`），终盘 `step_006400.pt` 循环深度扩展 `R=1→4` 净降 `-0.2092 bpb`（`1.5426 → 1.3334`）且外推 `R=5/6/8` 稳定零发散**；**Round-2 外推 + 无阈值 VoI 实验配置（[`configs/loop-omni-50m-extrap.json`](configs/loop-omni-50m-extrap.json)，峰值=1 几何递减 `R ∈ [1, 16]` `decay=0.78` + `STARS=0.01` + `voi_weight=0.1` + 全深度 100% 完整精确反向〔非嵌套 Core 前/后壳分段重计算 + 重算期 `record_stats` 屏蔽 + 深尾 `R>8` 复用共享 `MemPool`〕）与 38 项表单已通过 `R=1..8` 全捕获叠加 `R=16 accum=4` 完整反向极限压测（`pk_alloc=1.930 / pk_res=2.566 GiB`，切回 `R=4` `16,674 tok/s` 零掉速）及 `RTX 4060 Ti 8GB` 8 步真机冒烟验真（同池捕获/复放 `1/3/4/5` 且第 7 步命中深尾同池完整反向后无回退、`vram_res_gib=2.590 GiB`、热身后 `8,148–34,026 tok/s` 步均值 `18,857 tok/s`、`[health] status=ok`、`voi_acc=0.496`、`voi_corr=+0.013`、`extrap_dbpb=+0.0002`、`moe_window_tokens=1,146,880` 精确 1:1 计次），待正式 6,400 步全训**。
 - **性能与内存状态**：全栈零外依 NVRTC 内核（`kda_nvrtc` / `moe_nvrtc` / `fused_ops_nvrtc` 全核 `0B` spill）、批量 `torch.bmm` NorMuon、`AsyncCudaPrefetcher` 与 WDDM 多 `R` 共享池 `CUDAGraph` 已全面落地，`configs/loop-omni-50m.json` 默认配置甜点定格为 `micro_batch_size=8 + grad_checkpoint=true`（峰值显存仅 `~2.30 GiB`，稳态 16.5k–18.5k tok/s）；`src.dashboard` 彻底去 `torch` 化使 Windows 提交内存降至 `642.4 MB`（`WorkingSet 43.2 MB`）。
-- **验证**：全库回归实测 **`607 passed`**（30 个 `test/test_*.py`，`142.18s`，0 失败 / 0 跳过；`node --check webui/*.js` 19 个 JS 文件 0 语法错误；全 NVRTC 核 `0B` spill，真卡 `step_003484.pt` / `step_006400.pt` 向后兼容（`assert_matches == []`）、Round-2 8 步真机冒烟与控制面全部通过）。
+- **验证**：全库回归实测 **`608 passed`**（30 个 `test/test_*.py`，`141.11s`，0 失败 / 0 跳过；`node --check webui/*.js` 19 个 JS 文件 0 语法错误；全 NVRTC 核 `0B` spill，真卡 `step_003484.pt` / `step_006400.pt` 向后兼容（`assert_matches == []`）、Round-2 `R=16` 完整反向极限压测、8 步真机冒烟与控制面全部通过）。
 - **控制台（推送架构）**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——左侧四步「工作流程」导航 + 顶部全局区（磁盘 / 资源 / GPU 浮点温度兼容 + 通知 + 「正在运行」条）+ 右侧队列栏；per-客户端独立消息序列 SSE（带过期会话 `rebuild`）+ `_FileLRUCache(maxsize=6)` + 统一 gzip 管线；WebUI 已拆分 4 抽屉模块，支持 keyed 原位更新与脏标记门控、Chart EMA/去尖峰与非阻塞暗色确认弹窗。
 - **批量编码**：`python -m src.tok_encode`——`.jsonl` / `.jsonl.gz` / `.parquet` / MNBVC → uint16 npy（多进程文件级并行；每文档 [BOS] + tokens 拼接；已存在时跳过）。输出采用「占位 header + 段级追加写 + 回填」，编码缓存按段清理（`--segment-chars`，默认 2500 万字符）——内存与文件大小解耦。可从控制台发起 / 停止 / 续编（作业记录与参数快照存产物目录 job.json）。`--pin` 将 worker 逐个绑定专属逻辑核（Windows；避免被系统集中调度到 E 核，建议 `--workers` = 逻辑核数）。
 - **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pyarrow / pytest。

@@ -548,7 +548,7 @@ def test_geometric_loop_probs_voi_end_to_end_and_resume_bitwise(tmp_path, monkey
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
 def test_cuda_graph_hot_cache_and_deep_tail_eager_interleave():
-    """CUDA 下校验 R=4(捕获) -> R=12(eager+bptt_steps=8) -> R=4(复放) 与外部 VoI 反向无缝共存。"""
+    """CUDA 下校验 R=4(捕获) -> R=12(完整反向+共享 MemPool eager) -> R=4(复放) 与外部 VoI 反向无缝共存。"""
     device = torch.device("cuda")
     intent = _loop_omni_extrap_intent("assets/toy-corpus.txt", total_tokens=2048, micro=4)
     cfg = derive(intent)
@@ -564,12 +564,12 @@ def test_cuda_graph_hot_cache_and_deep_tail_eager_interleave():
     loss_acc = torch.zeros((), dtype=torch.float32, device=device)
     e_w0 = m.energy_head.weight.detach().clone()
     try:
-        # Step 0: eager warmup; Step 1: 捕获 R=4; Step 2: 深尾 R=12 + bptt_steps=8 走 eager; Step 3: 复放 R=4
-        for step_idx, (r_val, bptt) in enumerate(((4, None), (4, None), (12, 8), (4, None))):
+        # Step 0: eager warmup; Step 1: 捕获 R=4; Step 2: 深尾 R=12 完整反向共享池 eager; Step 3: 复放 R=4
+        for step_idx, r_val in enumerate((4, 4, 12, 4)):
             opt.zero_grad(set_to_none=cg.zero_grad_set_to_none)
             loss_acc.zero_()
             cg.run_micro_step(
-                x, y, loss_acc, step_index=step_idx, mb_index=0, loop_steps=r_val, bptt_steps=bptt,
+                x, y, loss_acc, step_index=step_idx, mb_index=0, loop_steps=r_val, bptt_steps=None,
             )
             voi_loss, _ = m.compute_voi_loss(x[:1], y[:1], loop_steps=r_val, return_metrics=False)
             (0.1 * voi_loss).backward()

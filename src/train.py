@@ -451,6 +451,24 @@ class _CudaGraphMicroStep:
             and self.max_graph_loop_steps is not None
             and loop_steps > self.max_graph_loop_steps
         )
+        # 深尾 (loop_steps > max_graph_loop_steps) 复用已捕获图共享 MemPool 跑完整 eager，避免默认池双份激活显存
+        if (
+            not graph_allowed
+            and self.enabled
+            and not self.failed
+            and shape_ok
+            and bool(self.graphs)
+            and self.pool is not None
+            and self.capture_stream is not None
+        ):
+            cur = torch.cuda.current_stream(self.device)
+            self.capture_stream.wait_stream(cur)
+            x.record_stream(self.capture_stream)
+            y.record_stream(self.capture_stream)
+            with torch.cuda.stream(self.capture_stream), torch.cuda.use_mem_pool(self.pool):
+                self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
+            cur.wait_stream(self.capture_stream)
+            return
         if not self.enabled or self.failed or not shape_ok or not graph_allowed:
             self._run_eager(x, y, loss_acc, loop_steps=loop_steps, bptt_steps=bptt_steps)
             return
@@ -1029,7 +1047,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 step_loop_steps = int(torch.randint(loop_train_min, loop_train_max + 1, (1,)).item())
             else:
                 step_loop_steps = None
-            step_bptt_steps = 8 if (step_loop_steps is not None and step_loop_steps > 8) else None
+            # 全深度 R ∈ [1, 16] 默认跑 100% 完整精确反向（靠分段非嵌套重计算 + 共享 MemPool 控显存）；
+            # bptt_steps 接口仅保留作未来超深可选安全阀。
+            step_bptt_steps = None
             last_x = None
             last_y = None
             for mb_idx in range(accum):

@@ -677,6 +677,7 @@ class MLAAttention(nn.Module):
         reset_mask: torch.Tensor | None = None,
         u_r: torch.Tensor | None = None,
         diag_out: dict[str, Any] | None = None,
+        record_stats: bool = True,
     ) -> torch.Tensor:
         B, T, _ = x.shape
         H, dh, dc, dr = self.n_head, self.head_dim, self.dc, self.rope_dim
@@ -719,7 +720,7 @@ class MLAAttention(nn.Module):
         # 合并 Q1 + Q2（如 4 + 1 = 5 头）供单次 _track_max_logit 与单次潜空间 SDPA 共享
         q12_full = torch.cat([q1_full, q2_full], dim=1)
 
-        if self.training and torch.is_grad_enabled():
+        if record_stats and self.training and torch.is_grad_enabled():
             self._track_max_logit(
                 q1_full, q2_full, k_full, attn_mask=attn_mask, q12_full=q12_full
             )
@@ -841,6 +842,7 @@ class IsoExpMoE(nn.Module):
         router_bias_ext: torch.Tensor | None = None,
         diag_out: dict[str, Any] | None = None,
         layer_key: str | None = None,
+        record_stats: bool = True,
     ) -> torch.Tensor:
         B, T, d = x.shape
         N = B * T
@@ -883,7 +885,7 @@ class IsoExpMoE(nn.Module):
         tok_idx = torch.arange(N, device=x.device).repeat_interleave(self.topk)
 
         counts, offs = expert_counts_and_offsets(flat_idx, self.n_routed)
-        if self.training and torch.is_grad_enabled():
+        if record_stats and self.training and torch.is_grad_enabled():
             if self.is_core and p_flat is not None:
                 p_rep = p_flat.repeat_interleave(self.topk)
                 phase_counts, _ = expert_counts_and_offsets(
@@ -1036,6 +1038,7 @@ class LoopOmniBlock(nn.Module):
         u_r: torch.Tensor | None = None,
         diag_out: dict[str, Any] | None = None,
         layer_key: str | None = None,
+        record_stats: bool = True,
     ) -> torch.Tensor:
         # 有界零初 AdaLN 唯一合法注入位置：块内归一化子层输入支路（严禁直接乘加主干 x！）
         if adaln_scale is not None and adaln_shift is not None:
@@ -1044,7 +1047,13 @@ class LoopOmniBlock(nn.Module):
             xn = self.pre_attn_norm(x)
         if self.use_mla:
             attn_out = self.attn(
-                xn, cos=cos, sin=sin, attn_mask=attn_mask, u_r=u_r, diag_out=diag_out
+                xn,
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                u_r=u_r,
+                diag_out=diag_out,
+                record_stats=record_stats,
             )
         else:
             attn_out, _ = self.attn(xn, reset_mask=reset_mask)
@@ -1061,6 +1070,7 @@ class LoopOmniBlock(nn.Module):
             router_bias_ext=router_bias_ext,
             diag_out=diag_out,
             layer_key=layer_key,
+            record_stats=record_stats,
         )
         return x + self.post_mlp_norm(moe_out)
 
@@ -1593,8 +1603,13 @@ class LoopOmniModel(nn.Module):
         layer_key: str | None = None,
     ) -> torch.Tensor:
         if self.cfg.grad_checkpoint and self.training and torch.is_grad_enabled() and diag_out is None:
-            return grad_ckpt(
-                lambda h_in: blk(
+            # 仅前向首次执行记录 MoE/MLA 统计，防止反向重算期双倍累计与冗余计数 kernel 开销
+            first_call = [True]
+
+            def _ckpt_blk(h_in: torch.Tensor) -> torch.Tensor:
+                rec = first_call[0]
+                first_call[0] = False
+                return blk(
                     h_in,
                     cos=self.cos,
                     sin=self.sin,
@@ -1606,10 +1621,10 @@ class LoopOmniModel(nn.Module):
                     adaln_scale=adaln_scale,
                     adaln_shift=adaln_shift,
                     u_r=u_r,
-                ),
-                x,
-                use_reentrant=False,
-            )
+                    record_stats=rec,
+                )
+
+            return grad_ckpt(_ckpt_blk, x, use_reentrant=False)
         return blk(
             x,
             cos=self.cos,
@@ -1649,51 +1664,80 @@ class LoopOmniModel(nn.Module):
         _z_out: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, _ = h.shape
-        # 1. 正交锚点重注入（FP32 保持长程正交精度）
-        e_f = e_anchor.float()
-        h_f = h.float()
-        e_norm2 = (e_f * e_f).sum(dim=-1, keepdim=True) + 1e-6
-        proj = (h_f * e_f).sum(dim=-1, keepdim=True) / e_norm2
-        h_tilde = (h_f - proj * e_f + e_f).to(dtype=h.dtype)
+        use_ckpt = (
+            self.cfg.grad_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and diag_out is None
+        )
 
-        h_in = h_tilde + plan_res if plan_res is not None else h_tilde
+        # 1-2. 正交锚点重注入 + 时间齐次 6D 状态描述子 + 有界零初 AdaLN（非嵌套轻量分段重计算）
+        def _pre_core(
+            h_: torch.Tensor,
+            e_: torch.Tensor,
+            dh_: torch.Tensor,
+            pr_: torch.Tensor | None,
+            pc_: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            e_f = e_.float()
+            h_f = h_.float()
+            e_norm2 = (e_f * e_f).sum(dim=-1, keepdim=True) + 1e-6
+            proj = (h_f * e_f).sum(dim=-1, keepdim=True) / e_norm2
+            h_tilde = (h_f - proj * e_f + e_f).to(dtype=h_.dtype)
 
-        # 2. 时间齐次 6D 状态描述子 + 有界零初 AdaLN（严禁步索引 phi(r)，严禁直接乘加主干 h_in！）
-        delta_norm = self.delta_norm(delta_h)
-        b_init = torch.full((B, T, 1), 1.0 if is_first else 0.0, dtype=torch.float32, device=h.device)
-        log_rho = torch.log(rho_prev + 1e-4).clamp(-6.0, 2.0)
-        tau_t = torch.full((B, T, 1), float(tau), dtype=torch.float32, device=h.device)
-        bt_t = torch.full((B, T, 1), float(backtrack_flag), dtype=torch.float32, device=h.device)
-        u_r = torch.cat([
-            b_init,
-            log_rho,
-            kappa_prev,
-            gamma_prev,
-            tau_t,
-            bt_t,
-        ], dim=-1)  # [B, T, 6]
+            h_in = h_tilde + pr_ if pr_ is not None else h_tilde
 
-        parts = [u_r, delta_norm.float()]
-        if plan_ctx is not None:
-            parts.append(plan_ctx.float())
-        film_raw = self.film_net(torch.cat(parts, dim=-1))  # FP32 [B, T, 2*d]
-        raw_scale, raw_shift = film_raw.chunk(2, dim=-1)
-        scale_f = 0.5 * torch.tanh(raw_scale)  # (-0.5, +0.5) => 1 + alpha in (0.5, 1.5)
-        shift_f = 0.5 * torch.tanh(raw_shift)  # (-0.5, +0.5)
-        if diag_out is not None:
-            diag_out.setdefault("film_scales", []).append(
-                (float(scale_f.abs().mean().item()), float(scale_f.abs().max().item()))
+            delta_norm = self.delta_norm(dh_)
+            b_init = torch.full((B, T, 1), 1.0 if is_first else 0.0, dtype=torch.float32, device=h_.device)
+            log_rho = torch.log(rho_prev + 1e-4).clamp(-6.0, 2.0)
+            tau_t = torch.full((B, T, 1), float(tau), dtype=torch.float32, device=h_.device)
+            bt_t = torch.full((B, T, 1), float(backtrack_flag), dtype=torch.float32, device=h_.device)
+            u_r = torch.cat([
+                b_init,
+                log_rho,
+                kappa_prev,
+                gamma_prev,
+                tau_t,
+                bt_t,
+            ], dim=-1)  # [B, T, 6]
+
+            parts = [u_r, delta_norm.float()]
+            if pc_ is not None:
+                parts.append(pc_.float())
+            film_raw = self.film_net(torch.cat(parts, dim=-1))  # FP32 [B, T, 2*d]
+            raw_scale, raw_shift = film_raw.chunk(2, dim=-1)
+            scale_f = 0.5 * torch.tanh(raw_scale)  # (-0.5, +0.5) => 1 + alpha in (0.5, 1.5)
+            shift_f = 0.5 * torch.tanh(raw_shift)  # (-0.5, +0.5)
+            if diag_out is not None:
+                diag_out.setdefault("film_scales", []).append(
+                    (float(scale_f.abs().mean().item()), float(scale_f.abs().max().item()))
+                )
+                diag_out.setdefault("film_shifts", []).append(
+                    (float(shift_f.abs().mean().item()), float(shift_f.abs().max().item()))
+                )
+                sat = ((raw_scale.abs() > 3.0) | (raw_shift.abs() > 3.0)).float().mean().item()
+                diag_out.setdefault("film_sat_fracs", []).append(float(sat))
+
+            adaln_scale = scale_f.to(dtype=h_.dtype)
+            adaln_shift = shift_f.to(dtype=h_.dtype)
+            return h_in, delta_norm, adaln_scale, adaln_shift, u_r
+
+        if use_ckpt:
+            h_in, delta_norm, adaln_scale, adaln_shift, u_r = grad_ckpt(
+                _pre_core,
+                h,
+                e_anchor,
+                delta_h,
+                plan_res,
+                plan_ctx,
+                use_reentrant=False,
             )
-            diag_out.setdefault("film_shifts", []).append(
-                (float(shift_f.abs().mean().item()), float(shift_f.abs().max().item()))
+        else:
+            h_in, delta_norm, adaln_scale, adaln_shift, u_r = _pre_core(
+                h, e_anchor, delta_h, plan_res, plan_ctx
             )
-            sat = ((raw_scale.abs() > 3.0) | (raw_shift.abs() > 3.0)).float().mean().item()
-            diag_out.setdefault("film_sat_fracs", []).append(float(sat))
 
-        adaln_scale = scale_f.to(dtype=h.dtype)
-        adaln_shift = shift_f.to(dtype=h.dtype)
-
-        # 3. 执行 Core 层组：AdaLN 仅作用于每块归一化子层支路，完整保护正交残差主干 h_in
+        # 3. 执行 Core 层组：保持单层 _run_block 重计算（严禁嵌套外层重计算，防 MoE 计次翻倍）
         z = h_in
         for li, blk in enumerate(self.core):
             z = self._run_block(
@@ -1712,44 +1756,62 @@ class LoopOmniModel(nn.Module):
         if _z_out is not None:
             _z_out.append(z)
 
-        # 4. InfiLoop 双保险：硬锁 D_0=0 (r=1 必通 gamma_1=1) + 2.0*tanh(raw/2.0) 软上限
-        raw_s = self.infi_scorer(self.infi_norm(z).float())
-        s_r = 2.0 * torch.tanh(raw_s / 2.0)
-        e_r = torch.exp(s_r)
-        if is_first:
-            D_new = e_r
-            gamma_r = torch.ones_like(e_r)
-            h_new_f = z.float()
-        else:
-            D_new = self.cfg.infi_beta * D_state + e_r
-            gamma_r = e_r / D_new
-            h_new_f = h_f + gamma_r * (z.float() - h_f)
-        h_new = h_new_f.to(dtype=h.dtype)
+        # 4. InfiLoop 双保险：硬锁 D_0=0 (r=1 必通 gamma_1=1) + 2.0*tanh(raw/2.0) 软上限（后壳轻量重计算）
+        def _post_core(
+            z_: torch.Tensor,
+            h_: torch.Tensor,
+            D_: torch.Tensor,
+            dh_: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            h_f = h_.float()
+            raw_s = self.infi_scorer(self.infi_norm(z_).float())
+            s_r = 2.0 * torch.tanh(raw_s / 2.0)
+            e_r = torch.exp(s_r)
+            if is_first:
+                D_new = e_r
+                gamma_r = torch.ones_like(e_r)
+                h_new_f = z_.float()
+            else:
+                D_new = self.cfg.infi_beta * D_ + e_r
+                gamma_r = e_r / D_new
+                h_new_f = h_f + gamma_r * (z_.float() - h_f)
+            h_new = h_new_f.to(dtype=h_.dtype)
 
-        if diag_out is not None:
-            diag_out.setdefault("infi_gamma_r", []).append(float(gamma_r.mean().item()))
-            diag_out.setdefault("infi_s_abs", []).append(float(s_r.abs().mean().item()))
+            if diag_out is not None:
+                diag_out.setdefault("infi_gamma_r", []).append(float(gamma_r.mean().item()))
+                diag_out.setdefault("infi_s_abs", []).append(float(s_r.abs().mean().item()))
 
-        new_delta = h_new - h
-        nd_f = new_delta.float()
-        nh_f = h_new_f
-        rho_new = nd_f.norm(dim=-1, keepdim=True) / (nh_f.norm(dim=-1, keepdim=True) + 1e-6)
-        if is_first:
-            kappa_new = torch.zeros_like(rho_new)
-        else:
-            df_prev = delta_h.float()
-            kappa_new = (nd_f * df_prev).sum(dim=-1, keepdim=True) / (
-                nd_f.norm(dim=-1, keepdim=True) * df_prev.norm(dim=-1, keepdim=True) + 1e-6
+            new_delta = h_new - h_
+            nd_f = new_delta.float()
+            nh_f = h_new_f
+            rho_new = nd_f.norm(dim=-1, keepdim=True) / (nh_f.norm(dim=-1, keepdim=True) + 1e-6)
+            if is_first:
+                kappa_new = torch.zeros_like(rho_new)
+            else:
+                df_prev = dh_.float()
+                kappa_new = (nd_f * df_prev).sum(dim=-1, keepdim=True) / (
+                    nd_f.norm(dim=-1, keepdim=True) * df_prev.norm(dim=-1, keepdim=True) + 1e-6
+                )
+
+            return (
+                h_new,
+                new_delta,
+                rho_new.detach(),
+                kappa_new.detach(),
+                gamma_r.detach(),
+                D_new,
             )
 
-        return (
-            h_new,
-            new_delta,
-            rho_new.detach(),
-            kappa_new.detach(),
-            gamma_r.detach(),
-            D_new,
-        )
+        if use_ckpt:
+            return grad_ckpt(
+                _post_core,
+                z,
+                h,
+                D_state,
+                delta_h,
+                use_reentrant=False,
+            )
+        return _post_core(z, h, D_state, delta_h)
 
     def forward(
         self,

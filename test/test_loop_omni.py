@@ -1417,3 +1417,46 @@ def test_voi_loss_isolation_no_buffer_pollution_and_metrics():
     _, metrics_1tok = m.compute_voi_loss(idx[:1, :1], y[:1, :1], loop_steps=2, return_metrics=True)
     assert metrics_1tok is not None and metrics_1tok["voi_gain_corr"] == 0.0
 
+
+def test_grad_checkpoint_split_core_exact_parity():
+    """验证 Core 前/后壳分段非嵌套重计算：loss、全参数梯度（含 PlanSlots/AdaLN/InfiLoop）及 MoE 计次严格等价。"""
+    torch.manual_seed(0)
+    mc_ref = _small_loop_omni_cfg(
+        seq_len=16, vocab_size=64, loop_steps=4, use_plan_slots=True,
+        use_mtp=False, stars_weight=0.01, grad_checkpoint=False,
+    )
+    mc_ckpt = _small_loop_omni_cfg(
+        seq_len=16, vocab_size=64, loop_steps=4, use_plan_slots=True,
+        use_mtp=False, stars_weight=0.01, grad_checkpoint=True,
+    )
+    m_ref = build_model(mc_ref, compute_dtype=torch.float32).train()
+    m_ckpt = build_model(mc_ckpt, compute_dtype=torch.float32).train()
+    m_ckpt.load_state_dict(m_ref.state_dict())
+
+    idx = torch.randint(0, 64, (2, 16))
+    y = torch.randint(0, 64, (2, 16))
+
+    _, l_ref = m_ref(idx, y, loop_steps=6)
+    l_ref.backward()
+    _, l_ckpt = m_ckpt(idx, y, loop_steps=6)
+    l_ckpt.backward()
+
+    assert abs(float(l_ref.item()) - float(l_ckpt.item())) < 1e-6
+
+    grad_count = 0
+    for (name, p_ref), (_, p_ckpt) in zip(m_ref.named_parameters(), m_ckpt.named_parameters()):
+        if not p_ref.requires_grad:
+            continue
+        assert (p_ref.grad is None) == (p_ckpt.grad is None), name
+        if p_ref.grad is not None and p_ckpt.grad is not None:
+            grad_count += 1
+            diff = (p_ref.grad - p_ckpt.grad).abs().max().item()
+            assert diff < 1e-5, f"{name} diff={diff}"
+    assert grad_count > 0
+
+    for bi, (blk_ref, blk_ckpt) in enumerate(
+        zip([*m_ref.prelude, *m_ref.core, *m_ref.coda], [*m_ckpt.prelude, *m_ckpt.core, *m_ckpt.coda])
+    ):
+        assert torch.equal(blk_ref.moe._phase_counts, blk_ckpt.moe._phase_counts), f"blk.{bi} _phase_counts"
+        assert torch.equal(blk_ref.moe._window_counts, blk_ckpt.moe._window_counts), f"blk.{bi} _window_counts"
+
