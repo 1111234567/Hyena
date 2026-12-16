@@ -6,14 +6,16 @@
   nvrtc64_*.dll 与系统 nvcuda.dll；
 - 原生 sm_{major}{minor} .cubin 编译与 SHA-256 原子磁盘缓存（不支持原生时自动
   回退 compute_{major}{minor} .ptx），所有二进制缓冲指针显式声明为 ctypes.c_void_p；
-- PyTorch 零拷贝流绑定：直接使用 tensor.data_ptr() 与 current_stream().cuda_stream；
-- 确定性免原子归约：一个 warp (32 线程) 负责 (bh, col_blk) 的 BV=8 列，采用
-  __shfl_xor_sync 完成键维点积与列维归约，分块输出部分和并在 PyTorch 侧求和，
-  无 atomicAdd 竞争；
-- 分块重算（CKPT_STEP=16 for D<=64, 8 for D=128）：全局状态只按块间隔落盘，
-  块内在前向重放与反向传播均复用 32 KiB 共享内存，兼顾低显存与寄存器零溢出；
-- 支持 C3（reset_mask 文档边界状态清零）与 C8（init_state / final_state 快照与
-  影子步读写）；非 CUDA 或非常规 head_dim 自动无缝回退至同源纯 PyTorch 参考实现。
+- PyTorch 零拷贝流绑定：直接使用 tensor.data_ptr() 与 current_stream().cuda_stream，
+  并在线程局部缓存 CUDA Driver 上下文绑定，防止 PyTorch C++ autograd 工作线程触发 201；
+- 确定性免原子归约：一个 warp (32 线程，__launch_bounds__(32)) 负责 (bh, col_blk) 的
+  BV=8 列，采用 float2 合并载入 q/k/alpha 至共享内存、无 bank conflict 行交错布局
+  (i = u * 4 + g)、__shfl_xor_sync 归约及单核融合 kda_bwd_reduce_kernel，零原子竞争；
+- 可配置分块重算（默认 CKPT_STEP=16 for D<=64, 8 for D=128；支持传参 ckpt_step 或
+  环境变量 KDA_CKPT_STEP=8 切换至 22.5 KB SMEM 实现 sm_89 4 blocks/SM 单波跑满 128 块），
+  块内缓存 sh_delta 消除反向重复 pred_c 扫描，前/反/归约核全部 local_spill_bytes == 0；
+- 支持 C3（reset_mask 文档边界状态清零）、C8（init_state / final_state 快照与影子步）
+  与 torch.cuda.CUDAGraph；非 CUDA 或非常规 head_dim 自动无缝回退至纯 PyTorch 参考实现。
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import glob
 import hashlib
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,8 @@ CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1
 CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES = 2
 CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
 CU_FUNC_ATTRIBUTE_NUM_REGS = 4
+CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
+CU_SHAREDMEM_CARVEOUT_MAX_SHARED = 100
 
 _CUDA_INITIALIZED = False
 _NVRTC_LIB = None
@@ -43,7 +48,18 @@ _NVRTC_PATH: str | None = None
 _NVRTC_VERSION: tuple[int, int] | None = None
 _CU_LIB = None
 _CU_CONTEXT = ctypes.c_void_p()
+_CU_TLS = threading.local()
+_DEVICE_CAP_CACHE: dict[int, tuple[int, int]] = {}
 _KERNEL_CACHE: dict[tuple[int, int, int, int, int], dict[str, Any]] = {}
+
+
+def _device_cap(device: torch.device) -> tuple[int, int]:
+    idx = 0 if device.index is None else int(device.index)
+    cap = _DEVICE_CAP_CACHE.get(idx)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(device)
+        _DEVICE_CAP_CACHE[idx] = cap
+    return cap
 
 
 def _find_nvrtc_dll() -> str:
@@ -58,11 +74,9 @@ def _find_nvrtc_dll() -> str:
     candidates.extend(
         sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\**\nvrtc64_*.dll", recursive=True))
     )
-    # Linux / POSIX 兼容路径
     if os.name != "nt":
-        so_dir = torch_lib
-        if so_dir.is_dir():
-            candidates.extend(sorted(glob.glob(str(so_dir / "libnvrtc.so*"))))
+        if torch_lib.is_dir():
+            candidates.extend(sorted(glob.glob(str(torch_lib / "libnvrtc.so*"))))
         candidates.extend(["libnvrtc.so"])
 
     for p in candidates:
@@ -144,6 +158,17 @@ def _init_cuda_and_nvrtc() -> None:
     cu.cuModuleGetFunction.restype = ctypes.c_int
     cu.cuFuncGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p]
     cu.cuFuncGetAttribute.restype = ctypes.c_int
+    if hasattr(cu, "cuFuncSetAttribute"):
+        cu.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        cu.cuFuncSetAttribute.restype = ctypes.c_int
+    if hasattr(cu, "cuOccupancyMaxActiveBlocksPerMultiprocessor"):
+        cu.cuOccupancyMaxActiveBlocksPerMultiprocessor.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_size_t,
+        ]
+        cu.cuOccupancyMaxActiveBlocksPerMultiprocessor.restype = ctypes.c_int
     cu.cuLaunchKernel.argtypes = [
         ctypes.c_void_p,  # f
         ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,  # gridDim
@@ -178,7 +203,21 @@ def _init_cuda_and_nvrtc() -> None:
     _NVRTC_PATH = nvrtc_path
     _NVRTC_VERSION = (maj.value, min_.value)
     _CU_LIB = cu
+    _CU_TLS.ctx_bound = True
     _CUDA_INITIALIZED = True
+
+
+def _ensure_thread_ctx() -> None:
+    """确保当前线程（含 PyTorch C++ autograd 工作线程）已绑定 CUDA Driver 上下文。"""
+    if getattr(_CU_TLS, "ctx_bound", False):
+        return
+    cur = ctypes.c_void_p()
+    rc = _CU_LIB.cuCtxGetCurrent(ctypes.byref(cur))
+    if rc != 0 or not cur.value:
+        rc = _CU_LIB.cuCtxSetCurrent(_CU_CONTEXT)
+        if rc != 0:
+            raise RuntimeError(f"cuCtxSetCurrent 失败：{rc}")
+    _CU_TLS.ctx_bound = True
 
 
 def _cache_dir() -> Path:
@@ -275,7 +314,7 @@ def _compile_with_cache(source: str, sm_major: int, sm_minor: int, flags: list[s
 
 
 # ---------------------------------------------------------------------------
-# CUDA C++ 核函数源码（严格禁 #define 内放 #pragma unroll；零溢出目标）
+# CUDA C++ 核函数源码（严格禁 #define 内放 #pragma unroll；全核零溢出目标）
 # ---------------------------------------------------------------------------
 
 _CUDA_SOURCE = r"""
@@ -293,6 +332,7 @@ _CUDA_SOURCE = r"""
 
 #define WARP_GROUPS 4
 #define ROWS_PER_GROUP (HEAD_DIM / WARP_GROUPS)
+#define FWD_TILE (CKPT_STEP < 8 ? CKPT_STEP : 8)
 
 static __device__ __forceinline__ float warp_sum_groups(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -307,7 +347,22 @@ static __device__ __forceinline__ float warp_sum_cols(float v) {
     return v;
 }
 
-extern "C" __global__ void kda_fwd_kernel(
+static __device__ __forceinline__ void load_vec_f2(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int tid
+) {
+#if HEAD_DIM == 64
+    reinterpret_cast<float2*>(dst)[tid] = reinterpret_cast<const float2*>(src)[tid];
+#else
+    #pragma unroll
+    for (int idx = tid; idx < (HEAD_DIM / 2); idx += 32) {
+        reinterpret_cast<float2*>(dst)[idx] = reinterpret_cast<const float2*>(src)[idx];
+    }
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(32) void kda_fwd_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k,
     const float* __restrict__ v,
@@ -327,6 +382,13 @@ extern "C" __global__ void kda_fwd_kernel(
     int has_final_state,
     int has_reset
 ) {
+    __shared__ float sh_q[FWD_TILE][HEAD_DIM];
+    __shared__ float sh_k[FWD_TILE][HEAD_DIM];
+    __shared__ float sh_a[FWD_TILE][HEAD_DIM];
+    __shared__ float sh_v[FWD_TILE][BV];
+    __shared__ float sh_beta[FWD_TILE];
+    __shared__ float sh_mask[FWD_TILE];
+
     const int bh = blockIdx.x;
     const int col_blk = blockIdx.y;
     const int tid = threadIdx.x;
@@ -334,81 +396,110 @@ extern "C" __global__ void kda_fwd_kernel(
     const int g = tid >> 3;
     const int col = col_blk * BV + c;
     const bool valid_col = (col < DV);
-
     const int b = bh / H;
-    const int n_col_blks = (DV + BV - 1) / BV;
-    (void)n_col_blks;
+    (void)B;
 
     float s[ROWS_PER_GROUP];
     if (has_init_state && valid_col) {
         const long long state_base = (long long)bh * HEAD_DIM * DV;
+        #pragma unroll
         for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-            const int i = g * ROWS_PER_GROUP + u;
+            const int i = u * WARP_GROUPS + g;
             s[u] = init_state[state_base + (long long)i * DV + col];
         }
     } else {
+        #pragma unroll
         for (int u = 0; u < ROWS_PER_GROUP; ++u) {
             s[u] = 0.0f;
         }
     }
 
-    for (int t = 0; t < T; ++t) {
-        if ((t % CKPT_STEP) == 0) {
-            const int chunk_idx = t / CKPT_STEP;
-            if (valid_col) {
-                const long long ck_base = ((long long)bh * n_chunks + chunk_idx) * HEAD_DIM * DV;
-                for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                    const int i = g * ROWS_PER_GROUP + u;
-                    S_ckpt[ck_base + (long long)i * DV + col] = s[u];
-                }
+    for (int chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
+        const int c_t0 = chunk_idx * CKPT_STEP;
+        const int c_t1 = min(T, c_t0 + CKPT_STEP);
+
+        if (valid_col) {
+            const long long ck_base = ((long long)bh * n_chunks + chunk_idx) * HEAD_DIM * DV;
+            #pragma unroll
+            for (int u = 0; u < ROWS_PER_GROUP; ++u) {
+                const int i = u * WARP_GROUPS + g;
+                S_ckpt[ck_base + (long long)i * DV + col] = s[u];
             }
         }
 
-        const bool do_reset = has_reset ? (reset_mask[(long long)b * T + t] != 0) : false;
-        const float mask_t = do_reset ? 0.0f : 1.0f;
+        // 以 FWD_TILE<=8 子块预载 SMEM：隐藏访存延迟的同时将 SMEM 压至 ~6.4 KB（13 blks/SM 无尾波）
+        for (int t0 = c_t0; t0 < c_t1; t0 += FWD_TILE) {
+            const int L = min(FWD_TILE, c_t1 - t0);
+            for (int tau = 0; tau < L; ++tau) {
+                const int t = t0 + tau;
+                const long long tk_base = ((long long)bh * T + t) * HEAD_DIM;
+                load_vec_f2(sh_q[tau], q + tk_base, tid);
+                load_vec_f2(sh_k[tau], k + tk_base, tid);
+                load_vec_f2(sh_a[tau], alpha + tk_base, tid);
+            }
+            for (int tau = g; tau < L; tau += WARP_GROUPS) {
+                const int t = t0 + tau;
+                const long long tv_base = ((long long)bh * T + t) * DV;
+                sh_v[tau][c] = valid_col ? v[tv_base + col] : 0.0f;
+            }
+            if (tid < L) {
+                const int t = t0 + tid;
+                sh_beta[tid] = beta[(long long)bh * T + t];
+                const bool do_reset = has_reset ? (reset_mask[(long long)b * T + t] != 0) : false;
+                sh_mask[tid] = do_reset ? 0.0f : 1.0f;
+            }
+            __syncwarp();
 
-        const long long tk_base = ((long long)bh * T + t) * HEAD_DIM;
-        const long long tv_base = ((long long)bh * T + t) * DV;
-        const float v_c = valid_col ? v[tv_base + col] : 0.0f;
-        const float beta_t = beta[(long long)bh * T + t];
+            for (int tau = 0; tau < L; ++tau) {
+                const int t = t0 + tau;
+                const float mask_t = sh_mask[tau];
+                const float v_c = sh_v[tau][c];
+                const float beta_t = sh_beta[tau];
 
-        float dot_k = 0.0f;
-        for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-            const int i = g * ROWS_PER_GROUP + u;
-            const float a_i = alpha[tk_base + i];
-            const float k_i = k[tk_base + i];
-            const float s_dec = mask_t * a_i * s[u];
-            s[u] = s_dec;
-            dot_k += s_dec * k_i;
-        }
-        const float pred_c = warp_sum_groups(dot_k);
-        const float delta_c = v_c - pred_c;
+                float dot_k = 0.0f;
+                #pragma unroll
+                for (int u = 0; u < ROWS_PER_GROUP; ++u) {
+                    const int i = u * WARP_GROUPS + g;
+                    const float a_i = sh_a[tau][i];
+                    const float k_i = sh_k[tau][i];
+                    const float s_dec = mask_t * a_i * s[u];
+                    s[u] = s_dec;
+                    dot_k += s_dec * k_i;
+                }
+                const float pred_c = warp_sum_groups(dot_k);
+                const float beta_delta_c = beta_t * (v_c - pred_c);
 
-        float dot_q = 0.0f;
-        for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-            const int i = g * ROWS_PER_GROUP + u;
-            const float k_i = k[tk_base + i];
-            const float q_i = q[tk_base + i];
-            const float s_new = s[u] + beta_t * k_i * delta_c;
-            s[u] = s_new;
-            dot_q += s_new * q_i;
-        }
-        const float out_c = warp_sum_groups(dot_q);
-        if (g == 0 && valid_col) {
-            out[tv_base + col] = out_c;
+                float dot_q = 0.0f;
+                #pragma unroll
+                for (int u = 0; u < ROWS_PER_GROUP; ++u) {
+                    const int i = u * WARP_GROUPS + g;
+                    const float k_i = sh_k[tau][i];
+                    const float q_i = sh_q[tau][i];
+                    const float s_new = s[u] + beta_delta_c * k_i;
+                    s[u] = s_new;
+                    dot_q += s_new * q_i;
+                }
+                const float out_c = warp_sum_groups(dot_q);
+                if (g == 0 && valid_col) {
+                    const long long tv_base = ((long long)bh * T + t) * DV;
+                    out[tv_base + col] = out_c;
+                }
+            }
+            __syncwarp();
         }
     }
 
     if (has_final_state && valid_col) {
         const long long state_base = (long long)bh * HEAD_DIM * DV;
+        #pragma unroll
         for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-            const int i = g * ROWS_PER_GROUP + u;
+            const int i = u * WARP_GROUPS + g;
             final_state[state_base + (long long)i * DV + col] = s[u];
         }
     }
 }
 
-extern "C" __global__ void kda_bwd_kernel(
+extern "C" __global__ __launch_bounds__(32) void kda_bwd_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k,
     const float* __restrict__ v,
@@ -434,7 +525,12 @@ extern "C" __global__ void kda_bwd_kernel(
     int has_d_init,
     int has_reset
 ) {
+    // 块内全缓存 S_in / q / k / alpha / delta（D=64, CKPT_STEP=8 仅 22.8 KB -> sm_89 4 blocks/SM!）
     __shared__ float sh_S[CKPT_STEP][HEAD_DIM][BV];
+    __shared__ float sh_q[CKPT_STEP][HEAD_DIM];
+    __shared__ float sh_k[CKPT_STEP][HEAD_DIM];
+    __shared__ float sh_a[CKPT_STEP][HEAD_DIM];
+    __shared__ float sh_delta[CKPT_STEP][BV];
 
     const int bh = blockIdx.x;
     const int col_blk = blockIdx.y;
@@ -444,15 +540,18 @@ extern "C" __global__ void kda_bwd_kernel(
     const int col = col_blk * BV + c;
     const bool valid_col = (col < DV);
     const int b = bh / H;
+    (void)B;
 
     float ds[ROWS_PER_GROUP];
     if (has_d_final && valid_col) {
         const long long state_base = (long long)bh * HEAD_DIM * DV;
+        #pragma unroll
         for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-            const int i = g * ROWS_PER_GROUP + u;
+            const int i = u * WARP_GROUPS + g;
             ds[u] = d_final_state[state_base + (long long)i * DV + col];
         }
     } else {
+        #pragma unroll
         for (int u = 0; u < ROWS_PER_GROUP; ++u) {
             ds[u] = 0.0f;
         }
@@ -463,99 +562,109 @@ extern "C" __global__ void kda_bwd_kernel(
         const int t1 = min(T, t0 + CKPT_STEP);
         const int L = t1 - t0;
 
-        // 1. 块内前向重放并缓存每步 S_in（mask 后）至共享内存
-        float s_rep[ROWS_PER_GROUP];
-        if (valid_col) {
-            const long long ck_base = ((long long)bh * n_chunks + chunk_idx) * HEAD_DIM * DV;
-            for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                const int i = g * ROWS_PER_GROUP + u;
-                s_rep[u] = S_ckpt[ck_base + (long long)i * DV + col];
-            }
-        } else {
-            for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                s_rep[u] = 0.0f;
-            }
-        }
-
+        // 0. 批量预载整块 q / k / alpha 至 SMEM（释放全局访存并发，消除循环内逐拍 __syncwarp）
         for (int tau = 0; tau < L; ++tau) {
             const int t = t0 + tau;
-            const bool do_reset = has_reset ? (reset_mask[(long long)b * T + t] != 0) : false;
-            const float mask_t = do_reset ? 0.0f : 1.0f;
             const long long tk_base = ((long long)bh * T + t) * HEAD_DIM;
-            const long long tv_base = ((long long)bh * T + t) * DV;
-            const float v_c = valid_col ? v[tv_base + col] : 0.0f;
-            const float beta_t = beta[(long long)bh * T + t];
+            load_vec_f2(sh_q[tau], q + tk_base, tid);
+            load_vec_f2(sh_k[tau], k + tk_base, tid);
+            load_vec_f2(sh_a[tau], alpha + tk_base, tid);
+        }
+        __syncwarp();
 
-            float dot_k = 0.0f;
-            for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                const int i = g * ROWS_PER_GROUP + u;
-                const float s_in = mask_t * s_rep[u];
-                sh_S[tau][i][c] = s_in;
-                const float s_dec = alpha[tk_base + i] * s_in;
-                s_rep[u] = s_dec;
-                dot_k += s_dec * k[tk_base + i];
+        // 1. 块内前向重放：缓存 S_in 与 delta_c
+        {
+            float s_rep[ROWS_PER_GROUP];
+            if (valid_col) {
+                const long long ck_base = ((long long)bh * n_chunks + chunk_idx) * HEAD_DIM * DV;
+                #pragma unroll
+                for (int u = 0; u < ROWS_PER_GROUP; ++u) {
+                    const int i = u * WARP_GROUPS + g;
+                    s_rep[u] = S_ckpt[ck_base + (long long)i * DV + col];
+                }
+            } else {
+                #pragma unroll
+                for (int u = 0; u < ROWS_PER_GROUP; ++u) {
+                    s_rep[u] = 0.0f;
+                }
             }
-            const float pred_c = warp_sum_groups(dot_k);
-            const float delta_c = v_c - pred_c;
-            for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                const int i = g * ROWS_PER_GROUP + u;
-                s_rep[u] += beta_t * k[tk_base + i] * delta_c;
+
+            for (int tau = 0; tau < L; ++tau) {
+                const int t = t0 + tau;
+                const bool do_reset = has_reset ? (reset_mask[(long long)b * T + t] != 0) : false;
+                const float mask_t = do_reset ? 0.0f : 1.0f;
+                const long long tv_base = ((long long)bh * T + t) * DV;
+
+                const float v_c = valid_col ? v[tv_base + col] : 0.0f;
+                const float beta_t = beta[(long long)bh * T + t];
+
+                float dot_k = 0.0f;
+                #pragma unroll
+                for (int u = 0; u < ROWS_PER_GROUP; ++u) {
+                    const int i = u * WARP_GROUPS + g;
+                    const float s_in = mask_t * s_rep[u];
+                    sh_S[tau][i][c] = s_in;
+                    const float s_dec = sh_a[tau][i] * s_in;
+                    s_rep[u] = s_dec;
+                    dot_k += s_dec * sh_k[tau][i];
+                }
+                const float pred_c = warp_sum_groups(dot_k);
+                const float delta_c = v_c - pred_c;
+                if (g == 0) {
+                    sh_delta[tau][c] = delta_c;
+                }
+                const float beta_delta_c = beta_t * delta_c;
+                #pragma unroll
+                for (int u = 0; u < ROWS_PER_GROUP; ++u) {
+                    const int i = u * WARP_GROUPS + g;
+                    s_rep[u] += beta_delta_c * sh_k[tau][i];
+                }
             }
         }
         __syncwarp();
 
-        // 2. 块内反向回传
+        // 2. 块内反向回传：直接复用 SMEM 中的 q/k/a/S_in/delta，免去 pred_c 重算
         for (int tau = L - 1; tau >= 0; --tau) {
             const int t = t0 + tau;
             const bool do_reset = has_reset ? (reset_mask[(long long)b * T + t] != 0) : false;
             const float mask_t = do_reset ? 0.0f : 1.0f;
-            const long long tk_base = ((long long)bh * T + t) * HEAD_DIM;
             const long long tv_base = ((long long)bh * T + t) * DV;
             const long long part_k_base = (((long long)bh * n_col_blks + col_blk) * T + t) * HEAD_DIM;
 
-            const float v_c = valid_col ? v[tv_base + col] : 0.0f;
             const float do_c = valid_col ? d_out[tv_base + col] : 0.0f;
             const float beta_t = beta[(long long)bh * T + t];
+            const float delta_c = sh_delta[tau][c];
 
-            // 重算 pred_c 与 delta_c
-            float dot_k = 0.0f;
-            for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                const int i = g * ROWS_PER_GROUP + u;
-                const float s_in = sh_S[tau][i][c];
-                const float s_dec = alpha[tk_base + i] * s_in;
-                dot_k += s_dec * k[tk_base + i];
-            }
-            const float pred_c = warp_sum_groups(dot_k);
-            const float delta_c = v_c - pred_c;
-
-            // w_c = sum_i ds_t[i, c] * k[i], 以及 ds_t = ds + q * do_c
             float dot_w = 0.0f;
+            #pragma unroll
             for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                const int i = g * ROWS_PER_GROUP + u;
-                const float q_i = q[tk_base + i];
-                const float k_i = k[tk_base + i];
+                const int i = u * WARP_GROUPS + g;
+                const float q_i = sh_q[tau][i];
+                const float k_i = sh_k[tau][i];
                 const float ds_t = valid_col ? (ds[u] + q_i * do_c) : 0.0f;
                 dot_w += ds_t * k_i;
             }
             const float w_c = warp_sum_groups(dot_w);
+            const float bw_c = beta_t * w_c;
 
             if (g == 0 && valid_col) {
-                dv[tv_base + col] = beta_t * w_c;
+                dv[tv_base + col] = bw_c;
             }
             const float db_sum = warp_sum_cols(valid_col ? (w_c * delta_c) : 0.0f);
             if (tid == 0) {
                 dbeta_part[((long long)bh * n_col_blks + col_blk) * T + t] = db_sum;
             }
 
-            const float bw_c = beta_t * w_c;
+            const float beta_delta_c = beta_t * delta_c;
+            #pragma unroll
             for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-                const int i = g * ROWS_PER_GROUP + u;
+                const int i = u * WARP_GROUPS + g;
                 const float s_in = sh_S[tau][i][c];
-                const float a_i = alpha[tk_base + i];
-                const float k_i = k[tk_base + i];
-                const float q_i = q[tk_base + i];
+                const float a_i = sh_a[tau][i];
+                const float k_i = sh_k[tau][i];
+                const float q_i = sh_q[tau][i];
                 const float s_dec = a_i * s_in;
-                const float s_out = s_dec + beta_t * k_i * delta_c;
+                const float s_out = s_dec + beta_delta_c * k_i;
                 const float ds_t = valid_col ? (ds[u] + q_i * do_c) : 0.0f;
                 const float ds_dec = ds_t - bw_c * k_i;
 
@@ -576,25 +685,121 @@ extern "C" __global__ void kda_bwd_kernel(
 
     if (has_d_init && valid_col) {
         const long long state_base = (long long)bh * HEAD_DIM * DV;
+        #pragma unroll
         for (int u = 0; u < ROWS_PER_GROUP; ++u) {
-            const int i = g * ROWS_PER_GROUP + u;
+            const int i = u * WARP_GROUPS + g;
             d_init_state[state_base + (long long)i * DV + col] = ds[u];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单核融合确定性归约：合并 dq_part / dk_part / dalpha_part / dbeta_part 沿 n_col_blks 求和
+// （4 次 PyTorch .sum(dim=1) 发射合并为 1 次 float4 向量化核，严格固定顺序 100% 确定性）
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void kda_bwd_reduce_kernel(
+    const float* __restrict__ dq_part,
+    const float* __restrict__ dk_part,
+    const float* __restrict__ da_part,
+    const float* __restrict__ db_part,
+    float* __restrict__ dq,
+    float* __restrict__ dk,
+    float* __restrict__ da,
+    float* __restrict__ db,
+    int BH,
+    int T,
+    int n_col_blks
+) {
+    const int D4 = HEAD_DIM / 4;
+    const long long total_vec = (long long)BH * T * D4;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    const long long cb_stride_vec = (long long)T * D4;
+    const long long bh_part_stride_vec = (long long)n_col_blks * cb_stride_vec;
+
+    const float4* dq_p4 = reinterpret_cast<const float4*>(dq_part);
+    const float4* dk_p4 = reinterpret_cast<const float4*>(dk_part);
+    const float4* da_p4 = reinterpret_cast<const float4*>(da_part);
+    float4* dq_o4 = reinterpret_cast<float4*>(dq);
+    float4* dk_o4 = reinterpret_cast<float4*>(dk);
+    float4* da_o4 = reinterpret_cast<float4*>(da);
+
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total_vec; idx += stride) {
+        const long long bt = idx / D4;
+        const int d4 = (int)(idx - bt * D4);
+        const int bh = (int)(bt / T);
+        const int t = (int)(bt - (long long)bh * T);
+        const long long base = (long long)bh * bh_part_stride_vec + (long long)t * D4 + d4;
+
+        float4 sq = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sk = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        for (int cb = 0; cb < n_col_blks; ++cb) {
+            const long long off = base + (long long)cb * cb_stride_vec;
+            const float4 vq = dq_p4[off];
+            const float4 vk = dk_p4[off];
+            const float4 va = da_p4[off];
+            sq.x += vq.x; sq.y += vq.y; sq.z += vq.z; sq.w += vq.w;
+            sk.x += vk.x; sk.y += vk.y; sk.z += vk.z; sk.w += vk.w;
+            sa.x += va.x; sa.y += va.y; sa.z += va.z; sa.w += va.w;
+        }
+        dq_o4[idx] = sq;
+        dk_o4[idx] = sk;
+        da_o4[idx] = sa;
+
+        if (d4 == 0) {
+            float sb = 0.0f;
+            const long long b_base = (long long)bh * n_col_blks * T + t;
+            for (int cb = 0; cb < n_col_blks; ++cb) {
+                sb += db_part[b_base + (long long)cb * T];
+            }
+            db[bt] = sb;
         }
     }
 }
 """
 
 
-def _ckpt_step_for_dim(head_dim: int) -> int:
+def _max_ckpt_step_for_dim(head_dim: int) -> int:
+    # 静态 SMEM 上限 48 KiB：(BV + 3) * D * CKPT_STEP * 4 + BV * CKPT_STEP * 4 <= 49152
     return 16 if head_dim <= 64 else 8
 
 
-def _get_kernels(head_dim: int, sm_major: int, sm_minor: int) -> dict[str, Any]:
+def _resolve_ckpt_step(head_dim: int, ckpt_step: int | None = None) -> int:
+    """解析分块重算步长：优先显式参数，其次环境变量 KDA_CKPT_STEP，默认 16(D<=64)/8(D=128)。"""
+    max_step = _max_ckpt_step_for_dim(head_dim)
+    if ckpt_step is not None:
+        val = int(ckpt_step)
+        if val < 1 or val > max_step:
+            raise ValueError(
+                f"head_dim={head_dim} 仅支持 1 <= ckpt_step <= {max_step}（保证静态 SMEM <= 48 KiB），得到 {ckpt_step}"
+            )
+        return val
+
+    env_raw = os.environ.get("KDA_CKPT_STEP", "").strip()
+    if env_raw:
+        try:
+            val = int(env_raw)
+        except ValueError as exc:
+            raise ValueError(f"环境变量 KDA_CKPT_STEP 非法整数：{env_raw!r}") from exc
+        if val < 1:
+            raise ValueError(f"环境变量 KDA_CKPT_STEP 必须 >= 1，得到 {val}")
+        return min(val, max_step)
+
+    return max_step
+
+
+def _get_kernels(
+    head_dim: int,
+    sm_major: int,
+    sm_minor: int,
+    ckpt_step: int | None = None,
+) -> dict[str, Any]:
     if head_dim not in (64, 128):
         raise ValueError(f"NVRTC KDA 核仅支持 head_dim in (64, 128)，得到 {head_dim}")
-    ckpt_step = _ckpt_step_for_dim(head_dim)
+    step = _resolve_ckpt_step(head_dim, ckpt_step)
     bv = 8
-    key = (head_dim, bv, ckpt_step, sm_major, sm_minor)
+    key = (head_dim, bv, step, sm_major, sm_minor)
     cached = _KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
@@ -602,10 +807,11 @@ def _get_kernels(head_dim: int, sm_major: int, sm_minor: int) -> dict[str, Any]:
     flags = [
         f"-DHEAD_DIM={head_dim}",
         f"-DBV={bv}",
-        f"-DCKPT_STEP={ckpt_step}",
+        f"-DCKPT_STEP={step}",
         "--use_fast_math",
     ]
     raw_bin, bin_kind, cache_hit = _compile_with_cache(_CUDA_SOURCE, sm_major, sm_minor, flags)
+    _ensure_thread_ctx()
 
     cu = _CU_LIB
     mod = ctypes.c_void_p()
@@ -616,59 +822,96 @@ def _get_kernels(head_dim: int, sm_major: int, sm_minor: int) -> dict[str, Any]:
 
     fwd_fn = ctypes.c_void_p()
     bwd_fn = ctypes.c_void_p()
+    red_fn = ctypes.c_void_p()
     rc1 = cu.cuModuleGetFunction(ctypes.byref(fwd_fn), mod, b"kda_fwd_kernel")
     rc2 = cu.cuModuleGetFunction(ctypes.byref(bwd_fn), mod, b"kda_bwd_kernel")
-    if rc1 != 0 or rc2 != 0:
+    rc3 = cu.cuModuleGetFunction(ctypes.byref(red_fn), mod, b"kda_bwd_reduce_kernel")
+    if rc1 != 0 or rc2 != 0 or rc3 != 0:
         cu.cuModuleUnload(mod)
-        raise RuntimeError(f"cuModuleGetFunction 失败：fwd={rc1}, bwd={rc2}")
+        raise RuntimeError(f"cuModuleGetFunction 失败：fwd={rc1}, bwd={rc2}, reduce={rc3}")
+
+    # 请求最大化 SMEM 配额（sm_89 上 100 KB SMEM/SM），使 CKPT_STEP=8 达 4 blocks/SM、CKPT_STEP=16 达 2 blocks/SM
+    if hasattr(cu, "cuFuncSetAttribute"):
+        cu.cuFuncSetAttribute(
+            fwd_fn,
+            CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            CU_SHAREDMEM_CARVEOUT_MAX_SHARED,
+        )
+        cu.cuFuncSetAttribute(
+            bwd_fn,
+            CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            CU_SHAREDMEM_CARVEOUT_MAX_SHARED,
+        )
 
     def _attr(fn, attr):
         val = ctypes.c_int()
         cu.cuFuncGetAttribute(ctypes.byref(val), attr, fn)
         return int(val.value)
 
+    def _occ(fn, block_size: int) -> int:
+        if not hasattr(cu, "cuOccupancyMaxActiveBlocksPerMultiprocessor"):
+            return -1
+        val = ctypes.c_int()
+        rc_occ = cu.cuOccupancyMaxActiveBlocksPerMultiprocessor(ctypes.byref(val), fn, block_size, 0)
+        return int(val.value) if rc_occ == 0 else -1
+
+    sm_count = int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
     entry = {
         "module": mod,
         "fwd": fwd_fn,
         "bwd": bwd_fn,
-        "ckpt_step": ckpt_step,
+        "reduce": red_fn,
+        "ckpt_step": step,
         "bv": bv,
         "bin_kind": bin_kind,
         "cache_hit": cache_hit,
+        "sm_count": sm_count,
         "fwd_local_spill_bytes": _attr(fwd_fn, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
         "bwd_local_spill_bytes": _attr(bwd_fn, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+        "reduce_local_spill_bytes": _attr(red_fn, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
         "fwd_regs": _attr(fwd_fn, CU_FUNC_ATTRIBUTE_NUM_REGS),
         "bwd_regs": _attr(bwd_fn, CU_FUNC_ATTRIBUTE_NUM_REGS),
+        "reduce_regs": _attr(red_fn, CU_FUNC_ATTRIBUTE_NUM_REGS),
+        "fwd_shared_bytes": _attr(fwd_fn, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
         "bwd_shared_bytes": _attr(bwd_fn, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+        "fwd_blocks_per_sm": _occ(fwd_fn, 32),
+        "bwd_blocks_per_sm": _occ(bwd_fn, 32),
     }
     _KERNEL_CACHE[key] = entry
     return entry
 
 
-def get_kda_kernel_info(head_dim: int = 64) -> dict[str, Any]:
-    """返回已加载 NVRTC KDA 核的架构、缓存命中、寄存器与本地溢出信息（调试/验收用）。"""
+def get_kda_kernel_info(head_dim: int = 64, ckpt_step: int | None = None) -> dict[str, Any]:
+    """返回已加载 NVRTC KDA 核的架构、缓存命中、占用率、寄存器与本地溢出信息（调试/验收用）。"""
     if not torch.cuda.is_available():
         return {"available": False}
     maj, min_ = torch.cuda.get_device_capability()
-    info = _get_kernels(head_dim, maj, min_)
+    info = _get_kernels(head_dim, maj, min_, ckpt_step=ckpt_step)
     return {
         "available": True,
         "nvrtc_path": _NVRTC_PATH,
         "nvrtc_version": _NVRTC_VERSION,
         "sm": f"sm_{maj}{min_}",
+        "sm_count": info["sm_count"],
         "bin_kind": info["bin_kind"],
         "cache_hit": info["cache_hit"],
         "ckpt_step": info["ckpt_step"],
         "fwd_local_spill_bytes": info["fwd_local_spill_bytes"],
         "bwd_local_spill_bytes": info["bwd_local_spill_bytes"],
+        "reduce_local_spill_bytes": info["reduce_local_spill_bytes"],
         "fwd_regs": info["fwd_regs"],
         "bwd_regs": info["bwd_regs"],
+        "reduce_regs": info["reduce_regs"],
+        "fwd_shared_bytes": info["fwd_shared_bytes"],
         "bwd_shared_bytes": info["bwd_shared_bytes"],
+        "fwd_blocks_per_sm": info["fwd_blocks_per_sm"],
+        "bwd_blocks_per_sm": info["bwd_blocks_per_sm"],
     }
 
 
 def _launch(fn: ctypes.c_void_p, grid: tuple[int, int, int], block: tuple[int, int, int],
             stream_ptr: int, params: list[Any]) -> None:
+    _ensure_thread_ctx()
     c_params = (ctypes.c_void_p * len(params))(*[ctypes.addressof(p) for p in params])
     rc = _CU_LIB.cuLaunchKernel(
         fn,
@@ -747,21 +990,22 @@ class _KDARecurrenceNVRTC(torch.autograd.Function):
                 alpha: torch.Tensor, beta: torch.Tensor,
                 reset_mask: torch.Tensor | None,
                 init_state: torch.Tensor | None,
-                return_final_state: bool):
+                return_final_state: bool,
+                ckpt_step: int | None):
         B, H, T, D = q.shape
         DV = v.shape[-1]
-        maj, min_ = torch.cuda.get_device_capability(q.device)
-        kern = _get_kernels(D, maj, min_)
-        ckpt_step = kern["ckpt_step"]
+        maj, min_ = _device_cap(q.device)
+        kern = _get_kernels(D, maj, min_, ckpt_step=ckpt_step)
+        step = kern["ckpt_step"]
         bv = kern["bv"]
-        n_chunks = max(1, (T + ckpt_step - 1) // ckpt_step)
+        n_chunks = max(1, (T + step - 1) // step)
         n_col_blks = (DV + bv - 1) // bv
 
-        q_f = q.contiguous().float()
-        k_f = k.contiguous().float()
-        v_f = v.contiguous().float()
-        a_f = alpha.contiguous().float()
-        b_f = beta.contiguous().float()
+        q_f = q.contiguous() if q.dtype == torch.float32 else q.contiguous().float()
+        k_f = k.contiguous() if k.dtype == torch.float32 else k.contiguous().float()
+        v_f = v.contiguous() if v.dtype == torch.float32 else v.contiguous().float()
+        a_f = alpha.contiguous() if alpha.dtype == torch.float32 else alpha.contiguous().float()
+        b_f = beta.contiguous() if beta.dtype == torch.float32 else beta.contiguous().float()
 
         if reset_mask is not None:
             r_u8 = reset_mask.contiguous().to(torch.uint8)
@@ -773,7 +1017,7 @@ class _KDARecurrenceNVRTC(torch.autograd.Function):
             has_reset = 0
 
         if init_state is not None:
-            init_f = init_state.contiguous().float()
+            init_f = init_state.contiguous() if init_state.dtype == torch.float32 else init_state.contiguous().float()
             init_ptr = int(init_f.data_ptr())
             has_init = 1
         else:
@@ -819,7 +1063,7 @@ class _KDARecurrenceNVRTC(torch.autograd.Function):
 
         ctx.save_for_backward(q_f, k_f, v_f, a_f, b_f, r_u8, S_ckpt)
         ctx.meta = (
-            B, H, T, D, DV, n_chunks, n_col_blks, maj, min_,
+            B, H, T, D, DV, n_chunks, n_col_blks, maj, min_, step,
             has_init, has_reset, q.dtype, k.dtype, v.dtype, alpha.dtype, beta.dtype,
             init_state.dtype if init_state is not None else None,
         )
@@ -829,7 +1073,7 @@ class _KDARecurrenceNVRTC(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor, grad_final: torch.Tensor | None):
         q_f, k_f, v_f, a_f, b_f, r_u8, S_ckpt = ctx.saved_tensors
         (
-            B, H, T, D, DV, n_chunks, n_col_blks, maj, min_,
+            B, H, T, D, DV, n_chunks, n_col_blks, maj, min_, step,
             has_init, has_reset, dt_q, dt_k, dt_v, dt_a, dt_b, dt_init,
         ) = ctx.meta
 
@@ -844,13 +1088,13 @@ class _KDARecurrenceNVRTC(torch.autograd.Function):
                 if (has_init and grad_final is not None and grad_final.numel() > 0)
                 else (torch.zeros(B, H, D, DV, dtype=dt_init, device=q_f.device) if has_init else None)
             )
-            return dq, dk, dv, da, db, None, dinit, None
+            return dq, dk, dv, da, db, None, dinit, None, None
 
-        kern = _get_kernels(D, maj, min_)
-        d_out_f = grad_out.contiguous().float()
+        kern = _get_kernels(D, maj, min_, ckpt_step=step)
+        d_out_f = grad_out.contiguous() if grad_out.dtype == torch.float32 else grad_out.contiguous().float()
         has_d_final = 1 if (grad_final is not None and grad_final.numel() > 0) else 0
         if has_d_final:
-            d_final_f = grad_final.contiguous().float()
+            d_final_f = grad_final.contiguous() if grad_final.dtype == torch.float32 else grad_final.contiguous().float()
             d_final_ptr = int(d_final_f.data_ptr())
         else:
             d_final_f = torch.empty(0, dtype=torch.float32, device=q_f.device)
@@ -899,13 +1143,35 @@ class _KDARecurrenceNVRTC(torch.autograd.Function):
         ]
         _launch(kern["bwd"], (B * H, n_col_blks, 1), (32, 1, 1), stream_ptr, params)
 
-        dq = dq_part.sum(dim=1).view(B, H, T, D).to(dt_q)
-        dk = dk_part.sum(dim=1).view(B, H, T, D).to(dt_k)
-        da = da_part.sum(dim=1).view(B, H, T, D).to(dt_a)
-        db = db_part.sum(dim=1).view(B, H, T).to(dt_b)
-        dv_out = dv.to(dt_v)
-        d_init_out = d_init.to(dt_init) if has_init else None
-        return dq, dk, dv_out, da, db, None, d_init_out, None
+        # 单核融合归约 dq/dk/da/db_part（替代 4 次 PyTorch .sum(dim=1) 核发射）
+        dq_f = torch.empty(B, H, T, D, dtype=torch.float32, device=q_f.device)
+        dk_f = torch.empty(B, H, T, D, dtype=torch.float32, device=q_f.device)
+        da_f = torch.empty(B, H, T, D, dtype=torch.float32, device=q_f.device)
+        db_f = torch.empty(B, H, T, dtype=torch.float32, device=q_f.device)
+        total_vec = B * H * T * (D // 4)
+        grid_red = max(1, min((total_vec + 255) // 256, kern["sm_count"] * 16))
+        red_params = [
+            ctypes.c_uint64(int(dq_part.data_ptr())),
+            ctypes.c_uint64(int(dk_part.data_ptr())),
+            ctypes.c_uint64(int(da_part.data_ptr())),
+            ctypes.c_uint64(int(db_part.data_ptr())),
+            ctypes.c_uint64(int(dq_f.data_ptr())),
+            ctypes.c_uint64(int(dk_f.data_ptr())),
+            ctypes.c_uint64(int(da_f.data_ptr())),
+            ctypes.c_uint64(int(db_f.data_ptr())),
+            ctypes.c_int32(B * H),
+            ctypes.c_int32(T),
+            ctypes.c_int32(n_col_blks),
+        ]
+        _launch(kern["reduce"], (grid_red, 1, 1), (256, 1, 1), stream_ptr, red_params)
+
+        dq = dq_f if dt_q == torch.float32 else dq_f.to(dt_q)
+        dk = dk_f if dt_k == torch.float32 else dk_f.to(dt_k)
+        da = da_f if dt_a == torch.float32 else da_f.to(dt_a)
+        db = db_f if dt_b == torch.float32 else db_f.to(dt_b)
+        dv_out = dv if dt_v == torch.float32 else dv.to(dt_v)
+        d_init_out = (d_init if dt_init == torch.float32 else d_init.to(dt_init)) if has_init else None
+        return dq, dk, dv_out, da, db, None, d_init_out, None, None
 
 
 def kda_recurrence(
@@ -919,6 +1185,7 @@ def kda_recurrence(
     init_state: torch.Tensor | None = None,
     return_final_state: bool = False,
     force_eager: bool = False,
+    ckpt_step: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """KDA 递推统一入口：CUDA 且 D in (64, 128) 自动走 NVRTC，否则回退 eager。
 
@@ -930,6 +1197,7 @@ def kda_recurrence(
         init_state:  [B, H, D, DV]，可选（支持影子步只读 / 断点快照注入）
         return_final_state: 是否返回终态 S_T
         force_eager: 强制使用纯 PyTorch 实现（供对照基准测试）
+        ckpt_step:   可选分块重算步长（默认 16 for D<=64, 8 for D=128；亦可经 KDA_CKPT_STEP 环境变量配置）
     """
     if q.ndim != 4 or k.shape != q.shape or alpha.shape != q.shape:
         raise ValueError(f"q/k/alpha 形状必须一致 [B,H,T,D]，得到 {q.shape} / {k.shape} / {alpha.shape}")
@@ -945,7 +1213,7 @@ def kda_recurrence(
     D = q.shape[-1]
     if not force_eager and q.is_cuda and D in (64, 128):
         out, final_s = _KDARecurrenceNVRTC.apply(
-            q, k, v, alpha, beta, reset_mask, init_state, bool(return_final_state)
+            q, k, v, alpha, beta, reset_mask, init_state, bool(return_final_state), ckpt_step
         )
         return out, (final_s if return_final_state else None)
 

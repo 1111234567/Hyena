@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>model-training 控制台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0e13'/%3E%3Crect x='1' y='1' width='30' height='30' rx='7' fill='none' stroke='%23252c39' stroke-width='1.5'/%3E%3Cpath d='M6 22 L11.5 14.5 L16.5 18 L21.5 10 L26 12.5' fill='none' stroke='%234cc2ff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='21.5' cy='10' r='2.3' fill='%23c792ea'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -12,9 +13,10 @@
     <div id="topbar-right">
       <div id="topbar-conn" class="muted"></div>
       <div id="topbar-disk" class="muted"></div>
-      <div id="topbar-res" class="muted" title="点击查看资源详情"></div>
+      <button type="button" id="topbar-res" class="topbar-pill" title="点击查看系统资源详情"></button>
       <div id="topbar-gpu" class="muted"></div>
-      <button id="btn-notify" class="bell" title="通知中心">🔔<span id="notify-count" class="bell-count" hidden>0</span></button>
+      <button type="button" id="btn-queue-toggle" class="topbar-pill" title="展开/收起任务队列">队列<span id="queue-count" class="pill-count" hidden>0</span></button>
+      <button type="button" id="btn-notify" class="bell" title="通知中心">🔔<span id="notify-count" class="bell-count" hidden>0</span></button>
     </div>
   </header>
 
@@ -24,40 +26,39 @@
     <div id="activity-summary" class="activity-idle muted" hidden></div>
   </section>
 
-  <div id="workbench">
-    <nav id="side-nav">
+  <div id="workbench" class="queue-collapsed">
+    <nav id="side-nav" aria-label="工作流程">
       <div class="nav-title">工作流程</div>
-      <button class="nav-item" data-view="view-data">
+      <button type="button" class="nav-item" data-view="view-data">
         <span class="nav-idx">1</span>
         <span class="nav-main">
           <span class="nav-name">数据准备</span>
           <span class="nav-sub" id="nav-data-sub">—</span>
         </span>
       </button>
-      <button class="nav-item" data-view="view-vocab">
+      <button type="button" class="nav-item" data-view="view-vocab">
         <span class="nav-idx">2</span>
         <span class="nav-main">
           <span class="nav-name">词表</span>
           <span class="nav-sub" id="nav-vocab-sub">—</span>
         </span>
       </button>
-      <button class="nav-item" data-view="view-train">
+      <button type="button" class="nav-item" data-view="view-train">
         <span class="nav-idx">3</span>
         <span class="nav-main">
           <span class="nav-name">预训练</span>
           <span class="nav-sub" id="nav-train-sub">—</span>
         </span>
       </button>
-      <button class="nav-item disabled" disabled>
+      <button type="button" class="nav-item" data-view="view-post">
         <span class="nav-idx">4</span>
         <span class="nav-main">
           <span class="nav-name">后训练</span>
-          <span class="nav-sub">尚未开放（微调 / 对齐）</span>
+          <span class="nav-sub">即将开放（微调 / 对齐）</span>
         </span>
       </button>
       <div class="nav-hint">
-        这四个步骤构成完整的模型生产流程：数据 → 词表 → 预训练 → 后训练。<br>
-        点击每一步查看和操作对应的内容。
+        数据 → 词表 → 预训练 → 后训练，点击步骤切换工作区。
       </div>
     </nav>
 
@@ -72,8 +73,8 @@
         <h2 class="section-head">编码产物（模型实际读的训练素材）</h2>
         <div id="derived-cards" class="card-grid"></div>
         <div class="view-foot">
-          <button id="btn-data-manage" class="btn">＋ 登记新数据</button>
-          <button id="btn-encode" class="btn primary">＋ 开始编码</button>
+          <button type="button" id="btn-data-manage" class="btn">＋ 登记新数据</button>
+          <button type="button" id="btn-encode" class="btn primary">＋ 开始编码</button>
         </div>
       </section>
 
@@ -84,7 +85,7 @@
         <h2 class="section-head">现有词表</h2>
         <div id="vocab-cards" class="card-grid"></div>
         <div class="view-foot">
-          <button id="btn-tok-train" class="btn primary">＋ 训练新词表</button>
+          <button type="button" id="btn-tok-train" class="btn primary">＋ 训练新词表</button>
         </div>
 
         <h2 class="section-head">分词实验室（实时试切）</h2>
@@ -94,7 +95,7 @@
               <span>主词表</span>
               <select id="lab-tok-a"></select>
             </label>
-            <label class="lab-compare-toggle" title="同时使用两个词表切分当前文本并对比节省的 token 数">
+            <label class="lab-compare-toggle chk" title="同时使用两个词表切分当前文本并对比节省的 token 数">
               <input id="lab-compare-on" type="checkbox">
               <span>双词表对比</span>
             </label>
@@ -118,7 +119,7 @@
             <button type="button" class="btn small lab-preset" data-preset="mix">中英混排</button>
           </div>
 
-          <textarea id="lab-input" class="lab-textarea" rows="4" spellcheck="false"
+          <textarea id="lab-input" class="lab-textarea" rows="3" spellcheck="false"
             placeholder="输入任意文本或点击上方测试样例，实时查看 BPE / SuperBPE 分词胶囊、跨词合并与字节压缩率…"></textarea>
 
           <div id="lab-compare-banner" class="lab-compare-banner" hidden></div>
@@ -151,68 +152,129 @@
           <h1 class="view-title">预训练</h1>
           <p class="view-desc">用训练素材让模型学会语言。下面可以发起训练、查看进度、管理每次训练的产出（检查点、样本、日志）。</p>
           <div class="list-head">
-            <div class="tabs" id="run-filter">
-              <button class="tab active" data-filter="all">全部</button>
-              <button class="tab" data-filter="running">运行中</button>
-              <button class="tab" data-filter="finished">已结束</button>
+            <div class="tabs" id="run-filter" role="group" aria-label="训练状态筛选">
+              <button type="button" class="tab active" data-filter="all">全部</button>
+              <button type="button" class="tab" data-filter="running">运行中</button>
+              <button type="button" class="tab" data-filter="finished">已结束</button>
             </div>
-            <button id="btn-compare" class="btn small" hidden>对比 →</button>
-            <button id="btn-new-run" class="btn small primary">＋ 新建训练</button>
+            <button type="button" id="btn-compare" class="btn small" disabled title="勾选 2 条以上即可对比">对比 →</button>
+            <button type="button" id="btn-new-run" class="btn small primary">＋ 新建训练</button>
           </div>
           <ul id="runs-list"></ul>
           <details id="test-fold" hidden>
             <summary id="test-fold-summary">测试记录</summary>
             <ul id="tests-list"></ul>
             <div class="fold-actions">
-              <button id="btn-clear-tests" class="btn small danger">清空全部测试记录</button>
+              <button type="button" id="btn-clear-tests" class="btn small danger">清空全部测试记录</button>
             </div>
           </details>
         </section>
 
         <section id="mode-detail" hidden>
           <div id="detail-head">
-            <button id="btn-back" class="btn small">← 返回</button>
+            <button type="button" id="btn-back" class="btn small">← 返回</button>
             <div class="grow">
               <h2 id="run-name"></h2>
-              <div id="run-meta" class="muted"></div>
+              <div id="run-meta" class="muted tabular"></div>
             </div>
             <span id="run-status" class="badge"></span>
-            <button id="btn-stop" class="btn small danger" hidden>停止</button>
-            <button id="btn-kill" class="btn small danger" hidden>强制终止</button>
-            <button id="btn-clone" class="btn small" hidden>克隆</button>
-            <button id="btn-delete" class="btn small danger" hidden>删除</button>
+            <button type="button" id="btn-generate" class="btn small primary" disabled>试跑</button>
+            <button type="button" id="btn-resume" class="btn small" hidden>续训</button>
+            <button type="button" id="btn-clone" class="btn small" hidden>克隆</button>
+            <span class="head-sep" aria-hidden="true"></span>
+            <button type="button" id="btn-stop" class="btn small danger" hidden>停止</button>
+            <button type="button" id="btn-kill" class="btn small danger" hidden>强制终止</button>
+            <button type="button" id="btn-delete" class="btn small danger" hidden>删除</button>
           </div>
 
           <div id="run-source" class="sub" hidden></div>
 
+          <section id="detail-kpis" class="kpi-strip">
+            <div class="kpi-card">
+              <span class="kpi-label">步数 / 进度</span>
+              <span class="kpi-val tabular" id="kpi-step">—</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">最新 Loss</span>
+              <span class="kpi-val tabular" id="kpi-loss">—</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">验证 BPB</span>
+              <span class="kpi-val tabular" id="kpi-bpb">—</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">吞吐 tok/s</span>
+              <span class="kpi-val tabular" id="kpi-tps">—</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">耗时 / 预计</span>
+              <span class="kpi-val tabular" id="kpi-time">—</span>
+            </div>
+          </section>
+
+          <div id="chart-controls" class="chart-controls">
+            <div class="tabs" id="chart-smooth" role="group" aria-label="曲线平滑">
+              <button type="button" class="tab" data-smooth="0">原始</button>
+              <button type="button" class="tab active" data-smooth="0.9">EMA 0.9</button>
+              <button type="button" class="tab" data-smooth="0.98">EMA 0.98</button>
+            </div>
+            <label class="chk">
+              <input id="chart-clip" type="checkbox" checked>
+              <span>去尖峰纵轴</span>
+            </label>
+          </div>
+
           <section id="charts">
-            <div class="chart-card"><h3>训练 loss</h3><canvas id="chart-loss"></canvas></div>
-            <div class="chart-card"><h3>验证 bpb</h3><canvas id="chart-bpb"></canvas></div>
-            <div class="chart-card"><h3>学习率 lr</h3><canvas id="chart-lr"></canvas></div>
-            <div class="chart-card"><h3>吞吐 tok/s</h3><canvas id="chart-tps"></canvas></div>
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3>训练 loss</h3>
+                <span class="chart-val tabular" id="chart-val-loss"></span>
+              </div>
+              <canvas id="chart-loss"></canvas>
+            </div>
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3>验证 bpb</h3>
+                <span class="chart-val tabular" id="chart-val-bpb"></span>
+              </div>
+              <canvas id="chart-bpb"></canvas>
+            </div>
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3>学习率 lr</h3>
+                <span class="chart-val tabular" id="chart-val-lr"></span>
+              </div>
+              <canvas id="chart-lr"></canvas>
+            </div>
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3>吞吐 tok/s</h3>
+                <span class="chart-val tabular" id="chart-val-tps"></span>
+              </div>
+              <canvas id="chart-tps"></canvas>
+            </div>
           </section>
 
           <section id="lower">
             <div class="panel">
-              <h3>采样输出</h3>
+              <div class="panel-head">
+                <h3>采样输出</h3>
+              </div>
               <select id="samples-select"></select>
-              <pre id="sample-text" class="mono"></pre>
+              <pre id="sample-text" class="mono code-block"></pre>
             </div>
             <div class="panel">
               <div class="panel-head">
                 <h3>日志</h3>
+                <span class="grow"></span>
+                <button type="button" id="btn-log-follow" class="btn small" hidden>↓ 回到底部</button>
                 <div class="tabs">
-                  <button id="log-tab-stdout" class="tab active">stdout.log</button>
-                  <button id="log-tab-launch" class="tab">launch.log</button>
+                  <button type="button" id="log-tab-stdout" class="tab active">stdout.log</button>
+                  <button type="button" id="log-tab-launch" class="tab">launch.log</button>
                 </div>
               </div>
-              <pre id="log-text" class="mono"></pre>
+              <pre id="log-text" class="mono code-block"></pre>
             </div>
-          </section>
-
-          <section id="lower2">
-            <details open><summary>config.json（生效配置）</summary><pre id="config-json" class="mono"></pre></details>
-            <details><summary>env.json（环境）</summary><pre id="env-json" class="mono"></pre></details>
           </section>
 
           <section id="lower3">
@@ -220,9 +282,9 @@
               <div class="panel-head">
                 <h3>检查点</h3>
                 <span class="grow"></span>
-                <button id="btn-generate" class="btn small primary" hidden>试跑</button>
-                <button id="btn-sample-latest" class="btn small" hidden>采样最新</button>
-                <button id="btn-eval-latest" class="btn small" hidden>评估最新</button>
+                <button type="button" id="btn-generate-ckpt" class="btn small primary" disabled>试跑</button>
+                <button type="button" id="btn-sample-latest" class="btn small" disabled>采样最新</button>
+                <button type="button" id="btn-eval-latest" class="btn small" disabled>评估最新</button>
               </div>
               <div id="ckpt-list" class="rows"></div>
             </div>
@@ -230,47 +292,84 @@
               <div class="panel-head">
                 <h3>文件</h3>
                 <span class="grow"></span>
-                <button id="btn-open-run-dir" class="btn small">打开文件夹</button>
-                <button id="btn-copy-run-path" class="btn small">复制路径</button>
+                <button type="button" id="btn-open-run-dir" class="btn small">打开文件夹</button>
+                <button type="button" id="btn-copy-run-path" class="btn small">复制路径</button>
               </div>
               <div id="run-files" class="rows"></div>
-              <details id="manual-log-details"><summary>手动采样日志</summary><pre id="manual-log" class="mono"></pre></details>
+              <details id="manual-log-details">
+                <summary>手动采样日志</summary>
+                <pre id="manual-log" class="mono code-block"></pre>
+              </details>
             </div>
+          </section>
+
+          <section id="lower2">
+            <details id="config-details" class="panel">
+              <summary>config.json（生效配置）<span id="config-summary" class="summary-meta muted"></span></summary>
+              <pre id="config-json" class="mono code-block"></pre>
+            </details>
+            <details id="env-details" class="panel">
+              <summary>env.json（环境）<span id="env-summary" class="summary-meta muted"></span></summary>
+              <pre id="env-json" class="mono code-block"></pre>
+            </details>
           </section>
         </section>
 
         <section id="mode-compare" hidden>
           <div id="compare-head">
-            <button id="compare-back" class="btn small">← 返回</button>
+            <button type="button" id="compare-back" class="btn small">← 返回</button>
             <div class="grow"><h2 id="compare-title">对比</h2></div>
-            <div class="tabs" id="compare-metric">
-              <button class="tab active" data-metric="loss">loss</button>
-              <button class="tab" data-metric="bpb">bpb</button>
+            <div class="tabs" id="compare-xaxis" role="group" aria-label="横轴模式">
+              <button type="button" class="tab active" data-xmode="step">按步数</button>
+              <button type="button" class="tab" data-xmode="pct">按进度 %</button>
+            </div>
+            <div class="tabs" id="compare-metric" role="group" aria-label="对比指标">
+              <button type="button" class="tab active" data-metric="loss">loss</button>
+              <button type="button" class="tab" data-metric="bpb">bpb</button>
             </div>
           </div>
           <section id="compare-chart-card" class="chart-card">
-            <h3 id="compare-chart-title">训练 loss</h3>
+            <div class="chart-head">
+              <h3 id="compare-chart-title">训练 loss</h3>
+            </div>
             <canvas id="compare-chart"></canvas>
           </section>
           <section id="compare-tables">
-            <div class="panel"><h3>指标表</h3><div id="compare-table"></div></div>
-            <div class="panel"><h3>配置差异（仅不同字段）</h3><div id="compare-diff"></div></div>
+            <div class="panel">
+              <h3>指标表</h3>
+              <div id="compare-table" class="table-wrap"></div>
+            </div>
+            <div class="panel">
+              <h3>配置差异（仅不同字段）</h3>
+              <div id="compare-diff" class="table-wrap"></div>
+            </div>
           </section>
         </section>
       </section>
 
-      <!-- ④ 后训练（占位） -->
+      <!-- ④ 后训练（即将开放） -->
       <section class="view" id="view-post" hidden>
-        <h1 class="view-title">后训练（尚未开放）</h1>
-        <p class="view-desc">在预训练之后进一步提升模型能力：指令微调、对话对齐等。计划在预训练流程跑通后开发。</p>
+        <h1 class="view-title">后训练（即将开放）</h1>
+        <p class="view-desc">在预训练之后进一步提升模型能力：指令微调（SFT）、对话对齐（DPO / RL）与评测管理。计划在预训练流程稳定后陆续开放。</p>
+        <div class="card-grid">
+          <div class="asset-card">
+            <div class="ac-name">指令微调（SFT）<span class="badge">规划中</span></div>
+            <div class="ac-meta">基于预训练检查点加载多轮对话 / 任务指令集，支持 LoRA 与全参微调。</div>
+          </div>
+          <div class="asset-card">
+            <div class="ac-name">偏好对齐（DPO / GRPO）<span class="badge">规划中</span></div>
+            <div class="ac-meta">结合偏好数据或可验证奖励进一步优化回复质量与指令遵循度。</div>
+          </div>
+        </div>
       </section>
 
     </main>
 
-    <aside id="queue-panel">
+    <aside id="queue-panel" aria-label="任务队列">
       <div class="qp-head">
         <span class="qp-title">队列</span>
-        <button id="btn-queue-add" class="btn small primary">＋ 添加任务</button>
+        <button type="button" id="btn-queue-add" class="btn small primary">＋ 添加任务</button>
+        <button type="button" id="btn-queue-close" class="btn small" title="收起队列">×</button>
       </div>
       <div id="qp-list" class="qp-list"></div>
       <div id="qp-dropzone" class="qp-dropzone">
@@ -284,10 +383,13 @@
   <aside id="drawer" hidden>
     <div id="drawer-head">
       <h2 id="drawer-title"></h2>
-      <button id="drawer-close" class="btn small">×</button>
+      <button type="button" id="drawer-close" class="btn small" title="关闭">×</button>
     </div>
     <div id="drawer-body"></div>
   </aside>
+
+  <div id="modal-mask" hidden></div>
+  <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title" hidden></div>
 
   <div id="toast" hidden></div>
   <div id="boot-hint" hidden style="position:fixed;top:0;left:0;right:0;z-index:9999;padding:6px 12px;background:#3a2a12;color:#ffd08a;font:13px/1.5 'Segoe UI','Microsoft YaHei',system-ui,sans-serif;text-align:center"></div>

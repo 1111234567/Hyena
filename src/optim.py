@@ -46,26 +46,94 @@ _CTRL_PREFIXES: tuple[str, ...] = ("zoom_", "dms_", "pyramid_")
 _CONV_SEGMENTS: frozenset[str] = frozenset({"q_conv", "k_conv", "v_conv"})
 
 
+_POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
+    (3.4445, -4.7750, 2.0315),
+    (3.4445, -4.7750, 2.0315),
+    (3.4445, -4.7750, 2.0315),
+    (3.4445, -4.7750, 2.0315),
+    (3.4445, -4.7750, 2.0315),
+)
+
+
+def _polar_express_5_batched(g3d: torch.Tensor, *, inplace: bool = False) -> torch.Tensor:
+    """对 [N, m, n] 批量矩阵用 torch.bmm 执行 5 步五阶 Newton-Schulz（Polar Express）正交化。"""
+    if g3d.ndim != 3:
+        raise ValueError(f"_polar_express_5_batched 期望 3D 张量 [N, m, n]，得到 ndim={g3d.ndim}")
+    transposed = g3d.size(-2) > g3d.size(-1)
+    x = g3d.transpose(-2, -1) if transposed else g3d
+    work_dtype = torch.bfloat16 if x.is_cuda else torch.float32
+    x = x.to(dtype=work_dtype).contiguous()
+    if not inplace and x.data_ptr() == g3d.data_ptr():
+        x = x.clone()
+    norm = x.norm(dim=(-2, -1), keepdim=True)
+    x.div_(norm * 1.02 + 1e-7)
+    for a, b, c in _POLAR_EXPRESS_COEFFS:
+        a_mat = torch.bmm(x, x.transpose(-2, -1))
+        aa = torch.bmm(a_mat, a_mat)
+        a_mat.mul_(b)
+        aa.mul_(c)
+        a_mat.add_(aa)
+        del aa
+        bx = torch.bmm(a_mat, x)
+        del a_mat
+        x.mul_(a)
+        x.add_(bx)
+        del bx
+    return x.transpose(-2, -1) if transposed else x
+
+
 def _polar_express_5(g: torch.Tensor) -> torch.Tensor:
     """5 步五阶 Newton-Schulz（Polar Express）正交化，支持 2D 与 3D 专家堆栈。"""
+    if g.ndim == 3:
+        return _polar_express_5_batched(g, inplace=False)
     transposed = g.size(-2) > g.size(-1)
     x = g.mT if transposed else g
     work_dtype = torch.bfloat16 if x.is_cuda else torch.float32
     x = x.to(dtype=work_dtype)
     norm = x.norm(dim=(-2, -1), keepdim=True)
     x = x / (norm * 1.02 + 1e-7)
-    coeffs = (
-        (3.4445, -4.7750, 2.0315),
-        (3.4445, -4.7750, 2.0315),
-        (3.4445, -4.7750, 2.0315),
-        (3.4445, -4.7750, 2.0315),
-        (3.4445, -4.7750, 2.0315),
-    )
-    for a, b, c in coeffs:
+    for a, b, c in _POLAR_EXPRESS_COEFFS:
         a_mat = x @ x.mT
         b_mat = b * a_mat + c * (a_mat @ a_mat)
         x = a * x + b_mat @ x
     return x.mT if transposed else x
+
+
+def _apply_cwd_update_(
+    params: list[torch.nn.Parameter],
+    upds: list[torch.Tensor],
+    *,
+    lr: float,
+    wd: float,
+    p_dtype: torch.dtype,
+) -> None:
+    """对同设备同 dtype 参数列表用 _foreach 执行 Cautious Weight Decay（wd>0）与参数步进。
+
+    严格等价于：
+        if wd > 0:
+            mask = (upd * p_f) > 0.0
+            p_f.add_(-lr * wd * p_f * mask.to(torch.float32))
+        p_f.add_(upd, alpha=-lr)
+    （对任意有限浮点数，clamp_min(sign(upd * p_f), 0.0) 逐位等于 ((upd * p_f) > 0.0).float()。）
+    """
+    if p_dtype == torch.float32:
+        p_fs = [p.data for p in params]
+        if wd > 0.0:
+            prod = torch._foreach_mul(upds, p_fs)
+            torch._foreach_sign_(prod)
+            torch._foreach_clamp_min_(prod, 0.0)
+            torch._foreach_addcmul_(p_fs, p_fs, prod, value=-lr * wd)
+        torch._foreach_add_(p_fs, upds, alpha=-lr)
+    else:
+        p_datas = [p.data for p in params]
+        p_fs = [d.float() for d in p_datas]
+        if wd > 0.0:
+            prod = torch._foreach_mul(upds, p_fs)
+            torch._foreach_sign_(prod)
+            torch._foreach_clamp_min_(prod, 0.0)
+            torch._foreach_addcmul_(p_fs, p_fs, prod, value=-lr * wd)
+        torch._foreach_add_(p_fs, upds, alpha=-lr)
+        torch._foreach_copy_(p_datas, p_fs)
 
 
 class NorMuon(torch.optim.Optimizer):
@@ -93,6 +161,29 @@ class NorMuon(torch.optim.Optimizer):
         )
         super().__init__(params, defaults)
 
+    def load_state_dict(self, state_dict: dict) -> None:
+        """加载优化器状态，并保持浮点状态张量为 fp32、step 为 Python int。"""
+        raw_state = state_dict.get("state", {})
+        super().load_state_dict(state_dict)
+        idx_to_param: dict[int, torch.nn.Parameter] = {}
+        idx = 0
+        for group in self.param_groups:
+            for p in group["params"]:
+                idx_to_param[idx] = p
+                idx += 1
+        for pid, src_st in raw_state.items():
+            p = idx_to_param.get(pid)
+            if p is None or p not in self.state:
+                continue
+            dst_st = self.state[p]
+            for k in ("momentum_buffer", "row_var", "exp_avg", "exp_avg_sq"):
+                src_v = src_st.get(k)
+                if torch.is_tensor(src_v) and src_v.is_floating_point():
+                    if dst_st[k].dtype != torch.float32:
+                        dst_st[k] = src_v.to(device=p.device, dtype=torch.float32, copy=True)
+            if "step" in dst_st and not isinstance(dst_st["step"], int):
+                dst_st["step"] = int(dst_st["step"])
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -100,7 +191,15 @@ class NorMuon(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        for group in self.param_groups:
+        # Pass 1：严格按原 param_groups / params 顺序初始化 state 并分拣活跃参数，
+        # 保证 state_dict 键、插入顺序与 dtype 与原逐参数循环 100% 一致。
+        muon_mom_groups: dict[
+            tuple[torch.device, float],
+            list[tuple[torch.nn.Parameter, torch.Tensor, torch.Tensor, int, float, float, float]],
+        ] = {}
+        adamw_tasks: list[tuple[dict, list[torch.nn.Parameter]]] = []
+
+        for g_idx, group in enumerate(self.param_groups):
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
             kind = group.get("kind", "muon")
@@ -109,69 +208,236 @@ class NorMuon(torch.optim.Optimizer):
                 mom = float(group.get("momentum", 0.95))
                 beta2 = float(group.get("beta2", 0.95))
                 for p in group["params"]:
-                    if p.grad is None:
+                    if p.grad is None or p.ndim < 2 or p.numel() == 0:
                         continue
-                    if p.ndim < 2:
-                        continue
-                    g = p.grad.detach().float()
                     st = self.state[p]
                     if len(st) == 0:
                         st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
                         st["row_var"] = torch.ones((*p.shape[:-1], 1), dtype=torch.float32, device=p.device)
-
-                    buf = st["momentum_buffer"]
-                    buf.lerp_(g, 1.0 - mom)
-                    m = g.lerp(buf, mom)
-
-                    o_f = _polar_express_5(m).float()
-                    v_row = st["row_var"]
-                    row_sq = (o_f * o_f).mean(dim=-1, keepdim=True)
-                    v_row.lerp_(row_sq, 1.0 - beta2)
-
-                    o_norm = o_f * torch.rsqrt(v_row + 1e-10)
-                    raw_norm = o_f.norm(dim=(-2, -1), keepdim=True)
-                    cur_norm = o_norm.norm(dim=(-2, -1), keepdim=True)
-                    aspect = math.sqrt(max(1.0, p.size(-2) / max(1, p.size(-1))))
-                    upd = o_norm * (raw_norm / cur_norm.clamp_min(1e-8)) * aspect
-
-                    p_f = p.data.float()
-                    if wd > 0.0:
-                        mask = (upd * p_f) > 0.0
-                        p_f.add_(-lr * wd * p_f * mask.to(torch.float32))
-                    p_f.add_(upd, alpha=-lr)
-                    p.data.copy_(p_f.to(dtype=p.dtype))
+                    else:
+                        if st["momentum_buffer"].dtype != torch.float32:
+                            st["momentum_buffer"] = st["momentum_buffer"].float()
+                        if st["row_var"].dtype != torch.float32:
+                            st["row_var"] = st["row_var"].float()
+                        if not st["row_var"].is_contiguous():
+                            st["row_var"] = st["row_var"].contiguous()
+                    g_f = p.grad.detach()
+                    if g_f.dtype != torch.float32:
+                        g_f = g_f.float()
+                    if not g_f.is_contiguous():
+                        g_f = g_f.contiguous()
+                    muon_mom_groups.setdefault((p.device, mom), []).append(
+                        (p, g_f, st["momentum_buffer"], g_idx, beta2, lr, wd)
+                    )
             else:
-                b1, b2 = group.get("adamw_betas", (0.9, 0.95))
-                eps = float(group.get("adamw_eps", 1e-8))
+                active_params: list[torch.nn.Parameter] = []
                 for p in group["params"]:
-                    if p.grad is None:
+                    if p.grad is None or p.numel() == 0:
                         continue
-                    g = p.grad.detach().float()
                     st = self.state[p]
                     if len(st) == 0:
                         st["step"] = 0
                         st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                         st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    else:
+                        if st["exp_avg"].dtype != torch.float32:
+                            st["exp_avg"] = st["exp_avg"].float()
+                        if st["exp_avg_sq"].dtype != torch.float32:
+                            st["exp_avg_sq"] = st["exp_avg_sq"].float()
+                    active_params.append(p)
+                if active_params:
+                    adamw_tasks.append((group, active_params))
 
-                    st["step"] += 1
-                    t = st["step"]
-                    exp_avg = st["exp_avg"]
-                    exp_avg_sq = st["exp_avg_sq"]
-                    exp_avg.lerp_(g, 1.0 - b1)
-                    exp_avg_sq.lerp_(g * g, 1.0 - b2)
+        # Pass 2：Muon 分组批量化（_foreach 动量 + 按 (device, m, n) 打包 3D 批量 bmm NS 正交 + _foreach CWD）
+        if muon_mom_groups:
+            shape_buckets: dict[
+                tuple[torch.device, int, int],
+                list[tuple[torch.nn.Parameter, torch.Tensor, torch.Tensor, int, float, float, float, int]],
+            ] = {}
+            for (device, mom), items in muon_mom_groups.items():
+                gs = [it[1] for it in items]
+                bufs = [it[2] for it in items]
+                torch._foreach_lerp_(bufs, gs, 1.0 - mom)
+                ms = torch._foreach_lerp(gs, bufs, mom)
+                for it, m_t in zip(items, ms):
+                    p, _, _, g_idx, beta2, lr, wd = it
+                    m_dim, n_dim = int(p.size(-2)), int(p.size(-1))
+                    k_mat = m_t.numel() // (m_dim * n_dim)
+                    shape_buckets.setdefault((device, m_dim, n_dim), []).append(
+                        (p, m_t, self.state[p]["row_var"], g_idx, beta2, lr, wd, k_mat)
+                    )
+                del gs, bufs, ms
 
-                    bc1 = 1.0 - (b1 ** t)
-                    bc2 = 1.0 - (b2 ** t)
-                    m_hat = exp_avg / bc1
-                    v_hat = exp_avg_sq / bc2
-                    upd = m_hat / (v_hat.sqrt() + eps)
+            for (device, m_dim, n_dim), bucket in shape_buckets.items():
+                counts = [it[7] for it in bucket]
+                total_n = sum(counts)
+                work_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
-                    p_f = p.data.float()
-                    if wd > 0.0:
-                        mask = (upd * p_f) > 0.0
-                        p_f.add_(-lr * wd * p_f * mask.to(torch.float32))
-                    p_f.add_(upd, alpha=-lr)
-                    p.data.copy_(p_f.to(dtype=p.dtype))
+                # 一次 _foreach_copy_ 将同形 2D/3D 切片打包并转换至 [N, m, n]
+                m_cat = torch.empty((total_n, m_dim, n_dim), dtype=work_dtype, device=device)
+                m_dst = torch.split(m_cat, counts, dim=0)
+                m_src = [it[1].reshape(-1, m_dim, n_dim) for it in bucket]
+                torch._foreach_copy_(m_dst, m_src)
+                del m_dst, m_src
+
+                v_cat = torch.empty((total_n, m_dim, 1), dtype=torch.float32, device=device)
+                v_dst = torch.split(v_cat, counts, dim=0)
+                v_src = [it[2].view(-1, m_dim, 1) for it in bucket]
+                torch._foreach_copy_(v_dst, v_src)
+
+                o_work = _polar_express_5_batched(m_cat, inplace=True)
+                del m_cat
+                o_f = o_work.float().contiguous()
+                del o_work
+
+                row_sq = (o_f * o_f).mean(dim=-1, keepdim=True)
+                beta2_first = bucket[0][4]
+                if all(it[4] == beta2_first for it in bucket):
+                    v_cat.lerp_(row_sq, 1.0 - beta2_first)
+                else:
+                    w_list = [1.0 - it[4] for it in bucket for _ in range(it[7])]
+                    w_t = torch.tensor(w_list, dtype=torch.float32, device=device).view(total_n, 1, 1)
+                    v_cat.lerp_(row_sq, w_t)
+                del row_sq
+                torch._foreach_copy_(v_src, v_dst)
+                del v_dst, v_src
+
+                raw_norm = o_f.norm(dim=(-2, -1), keepdim=True)
+                o_f.mul_(torch.rsqrt(v_cat + 1e-10))
+                del v_cat
+                cur_norm = o_f.norm(dim=(-2, -1), keepdim=True)
+                aspect = math.sqrt(max(1.0, m_dim / max(1, n_dim)))
+                o_f.mul_((raw_norm / cur_norm.clamp_min(1e-8)) * aspect)
+                del raw_norm, cur_norm
+
+                upd_views = torch.split(o_f, counts, dim=0)
+                subgroups: dict[
+                    tuple[int, torch.dtype],
+                    tuple[float, float, list[torch.nn.Parameter], list[torch.Tensor]],
+                ] = {}
+                for it, u_view in zip(bucket, upd_views):
+                    p = it[0]
+                    g_idx, lr, wd = it[3], it[5], it[6]
+                    key = (g_idx, p.dtype)
+                    entry = subgroups.get(key)
+                    if entry is None:
+                        subgroups[key] = (lr, wd, [p], [u_view.reshape(p.shape)])
+                    else:
+                        entry[2].append(p)
+                        entry[3].append(u_view.reshape(p.shape))
+
+                for (_, p_dtype), (lr, wd, sub_ps, sub_upds) in subgroups.items():
+                    _apply_cwd_update_(sub_ps, sub_upds, lr=lr, wd=wd, p_dtype=p_dtype)
+                del upd_views, subgroups, o_f
+
+        # Pass 3：AdamW 组：wd==0.0 在 CUDA fp32 上走 torch._fused_adamw_（保持 state["step"] 为 Python int），
+        # wd>0.0（adamw_ctrl Cautious Weight Decay）与 CPU/非 fp32 走 _foreach 向量化。
+        has_fused_adamw = hasattr(torch, "_fused_adamw_")
+        step_tensor_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+        for group, active_params in adamw_tasks:
+            lr = float(group["lr"])
+            wd = float(group["weight_decay"])
+            b1, b2 = group.get("adamw_betas", (0.9, 0.95))
+            b1 = float(b1)
+            b2 = float(b2)
+            eps = float(group.get("adamw_eps", 1e-8))
+
+            fused_by_dev: dict[
+                torch.device,
+                tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
+            ] = {}
+            foreach_buckets: dict[
+                tuple[torch.device, int, torch.dtype],
+                tuple[list[torch.nn.Parameter], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
+            ] = {}
+
+            for p in active_params:
+                st = self.state[p]
+                t = int(st["step"]) + 1
+                st["step"] = t
+                exp_avg = st["exp_avg"]
+                exp_avg_sq = st["exp_avg_sq"]
+                g = p.grad.detach()
+
+                can_fuse = (
+                    has_fused_adamw
+                    and wd == 0.0
+                    and p.is_cuda
+                    and p.dtype == torch.float32
+                    and g.dtype == torch.float32
+                    and exp_avg.dtype == torch.float32
+                    and exp_avg_sq.dtype == torch.float32
+                    and not g.is_sparse
+                    and not p.is_complex()
+                    and p.data.is_contiguous()
+                    and exp_avg.is_contiguous()
+                    and exp_avg_sq.is_contiguous()
+                )
+                if can_fuse:
+                    if not g.is_contiguous():
+                        g = g.contiguous()
+                    key_st = (p.device, t)
+                    step_t = step_tensor_cache.get(key_st)
+                    if step_t is None:
+                        step_t = torch.full((), float(t), dtype=torch.float32, device=p.device)
+                        step_tensor_cache[key_st] = step_t
+                    entry = fused_by_dev.get(p.device)
+                    if entry is None:
+                        fused_by_dev[p.device] = ([p.data], [g], [exp_avg], [exp_avg_sq], [step_t])
+                    else:
+                        entry[0].append(p.data)
+                        entry[1].append(g)
+                        entry[2].append(exp_avg)
+                        entry[3].append(exp_avg_sq)
+                        entry[4].append(step_t)
+                else:
+                    g_f = g if g.dtype == torch.float32 else g.float()
+                    fkey = (p.device, t, p.dtype)
+                    fentry = foreach_buckets.get(fkey)
+                    if fentry is None:
+                        foreach_buckets[fkey] = ([p], [g_f], [exp_avg], [exp_avg_sq])
+                    else:
+                        fentry[0].append(p)
+                        fentry[1].append(g_f)
+                        fentry[2].append(exp_avg)
+                        fentry[3].append(exp_avg_sq)
+
+            for _, (ps, gs, eas, eass, steps) in fused_by_dev.items():
+                torch._fused_adamw_(
+                    ps,
+                    gs,
+                    eas,
+                    eass,
+                    [],
+                    steps,
+                    amsgrad=False,
+                    lr=lr,
+                    beta1=b1,
+                    beta2=b2,
+                    weight_decay=0.0,
+                    eps=eps,
+                    maximize=False,
+                    grad_scale=None,
+                    found_inf=None,
+                )
+
+            for (_, t, p_dtype), (ps, gs, eas, eass) in foreach_buckets.items():
+                torch._foreach_lerp_(eas, gs, 1.0 - b1)
+                g_sq = torch._foreach_mul(gs, gs)
+                torch._foreach_lerp_(eass, g_sq, 1.0 - b2)
+                del g_sq
+                bc1 = 1.0 - (b1 ** t)
+                bc2 = 1.0 - (b2 ** t)
+                m_hat = torch._foreach_div(eas, bc1)
+                v_hat = torch._foreach_div(eass, bc2)
+                denom = torch._foreach_sqrt(v_hat)
+                del v_hat
+                torch._foreach_add_(denom, eps)
+                upds = torch._foreach_div(m_hat, denom)
+                del m_hat, denom
+                _apply_cwd_update_(ps, upds, lr=lr, wd=wd, p_dtype=p_dtype)
+                del upds
         return loss
 
 

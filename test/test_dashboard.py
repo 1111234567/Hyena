@@ -1520,3 +1520,332 @@ def test_http_tokenizers_live_running(server):
     ov = json.loads(_request("GET", base + "/api/overview").read())
     bpe_stage = next(s for s in ov["stages"] if s["key"] == "bpe")
     assert bpe_stage["status"] == "running"
+
+
+# ---------------------------------------------------------------------------
+# 回归单测：GPU 浮点温度与路径兜底 / 试跑子进程清理与路径白名单 / Metrics LRU 缓存
+# ---------------------------------------------------------------------------
+
+def test_gpu_status_float_values_and_path_fallback(tmp_path, monkeypatch):
+    """Windows nvidia-smi 返回浮点温度（如 39.41）与 PATH 缺失时路径探测兜底。"""
+    import shutil as shutil_mod
+    import subprocess
+    import src.dashboard as dash
+
+    monkeypatch.setitem(dash._GPU_CACHE, "t", 0.0)
+    monkeypatch.setitem(dash._GPU_CACHE, "data", None)
+
+    fake_exe = tmp_path / "nvidia-smi.exe"
+    fake_exe.write_bytes(b"")
+    missing_exe = tmp_path / "missing-nvidia-smi.exe"
+    monkeypatch.setattr(shutil_mod, "which", lambda name: None)
+    monkeypatch.setattr(dash, "_NVIDIA_SMI_FALLBACKS", (missing_exe, fake_exe))
+
+    seen_cmd = []
+
+    def fake_run(cmd, **kw):
+        seen_cmd.append(cmd)
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0,
+            stdout="NVIDIA GeForce RTX 4060 Ti, 40.4, 2901.6, 8188.0, 39.41\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    status = read_gpu_status()
+    assert status["available"] is True
+    assert len(status["gpus"]) == 1
+    assert status["gpus"][0] == {
+        "name": "NVIDIA GeForce RTX 4060 Ti",
+        "util": 40,
+        "mem_used": 2902,
+        "mem_total": 8188,
+        "temp": 39,
+    }
+    assert seen_cmd[0][0] == str(fake_exe)
+
+    # 非有限数值（NaN）安全回退 available=False
+    dash._GPU_CACHE["t"] = 0.0
+    dash._GPU_CACHE["data"] = None
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="GPU, 10, 100, 1000, nan\n", stderr=""),
+    )
+    bad = read_gpu_status()
+    assert bad == {"available": False, "gpus": []}
+    dash._GPU_CACHE["t"] = 0.0
+    dash._GPU_CACHE["data"] = None
+
+
+def test_generate_checkpoint_normalization_and_traversal_block(server, monkeypatch):
+    """试跑 checkpoint：裸文件名自动补全 checkpoints/，严格拦截穿越 / 绝对路径 / 盘符。"""
+    import subprocess
+    from src.dashboard import resolve_generate_checkpoint
+
+    run_dir = server["runs_dir"] / "a-run"
+    assert resolve_generate_checkpoint(None, run_dir) is None
+    assert resolve_generate_checkpoint("", run_dir) is None
+    assert resolve_generate_checkpoint("   ", run_dir) is None
+    assert resolve_generate_checkpoint("step_003200.pt", run_dir) == "checkpoints/step_003200.pt"
+    assert resolve_generate_checkpoint("checkpoints/step_003200.pt", run_dir) == "checkpoints/step_003200.pt"
+    assert resolve_generate_checkpoint(r"checkpoints\step_003200.pt", run_dir) == "checkpoints/step_003200.pt"
+
+    bad_inputs = [
+        "../other/step_000001.pt",
+        "checkpoints/../intent.json",
+        "checkpoints/../../evil.pt",
+        "/etc/passwd",
+        "/checkpoints/step_000001.pt",
+        r"\Windows\System32\cmd.exe",
+        r"C:\runs\a-run\checkpoints\step_000001.pt",
+        "C:step_000001.pt",
+        "D:/step_000001.pt",
+        "other/step_000001.pt",
+        "checkpoints/sub/step_000001.pt",
+        "checkpoints/evil.exe",
+        "intent.json",
+        "step_000001.pt\x00.txt",
+        123,
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(ValueError):
+            resolve_generate_checkpoint(bad, run_dir)
+
+    # HTTP 层：裸文件名自动补全；非法路径 400 且不启动子进程
+    cmds = []
+
+    def fake_run(cmd, **kw):
+        cmds.append(cmd)
+        payload = {"prompt": "hi", "output": "hi!", "output_tokens": 1,
+                   "elapsed_s": 0.1, "checkpoint": "step_003200.pt", "step": 3200}
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0,
+            stdout=json.dumps(payload, ensure_ascii=False) + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = json.loads(_request(
+        "POST", server["base"] + "/api/run/a-run/generate",
+        {"prompt": "hi", "checkpoint": "step_003200.pt"},
+    ).read())
+    assert res["ok"] is True
+    ck_idx = cmds[-1].index("--checkpoint")
+    assert cmds[-1][ck_idx + 1] == "checkpoints/step_003200.pt"
+
+    spawned_before = len(cmds)
+    for evil in ("../other/step_1.pt", r"C:\evil.pt", "/abs/step_1.pt", "checkpoints/../x.pt"):
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request("POST", server["base"] + "/api/run/a-run/generate",
+                     {"prompt": "hi", "checkpoint": evil})
+        assert err.value.code == 400
+        with pytest.raises(urllib.error.HTTPError) as err2:
+            _request("POST", server["base"] + "/api/run/a-run/generate_stream",
+                     {"prompt": "hi", "checkpoint": evil})
+        assert err2.value.code == 400
+    assert len(cmds) == spawned_before
+
+
+def test_http_generate_stream_disconnect_terminates_and_kills_proc(server, monkeypatch):
+    """客户端断连时，finally 必须在释放 busy 之前安全 terminate/kill 并 wait 回收子进程。"""
+    import subprocess
+    import src.dashboard as dash
+
+    orig_gzip_stream = dash.GzipStream
+
+    def _run_disconnect_case(*, stubborn: bool, exc_cls):
+        events_log = []
+        done_ev = threading.Event()
+
+        class FakeStreamProc:
+            def __init__(self):
+                self._alive = True
+                self.stderr = io.StringIO("")
+                self.stdout = self._gen()
+
+            def _gen(self):
+                yield '{"event":"start","checkpoint":"step_1.pt","step":1}\n'
+                for i in range(1000):
+                    yield f'{{"event":"token","text":"{"x" * 2048}-{i}"}}\n'
+
+            def poll(self):
+                return None if self._alive else -15
+
+            def terminate(self):
+                events_log.append(("terminate", dash._GENERATE_STATE["busy"]))
+                if not stubborn:
+                    self._alive = False
+
+            def kill(self):
+                events_log.append(("kill", dash._GENERATE_STATE["busy"]))
+                self._alive = False
+
+            def wait(self, timeout=None):
+                events_log.append(("wait", dash._GENERATE_STATE["busy"]))
+                if stubborn and self._alive:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 1.0)
+                self._alive = False
+                done_ev.set()
+                return -9 if stubborn else -15
+
+        proc_holder = []
+
+        def fake_popen(cmd, **kw):
+            p = FakeStreamProc()
+            proc_holder.append(p)
+            return p
+
+        # 强制在写第二帧抛断连异常（确定性无竞态覆盖 BrokenPipeError / ConnectionResetError）
+        class DisconnectWriter(orig_gzip_stream):
+            def __init__(self, wfile, enabled):
+                super().__init__(wfile, enabled)
+                self._writes = 0
+
+            def write(self, data: bytes) -> None:
+                self._writes += 1
+                if self._writes >= 2:
+                    raise exc_cls("client disconnected")
+                super().write(data)
+
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(dash, "GzipStream", DisconnectWriter)
+
+        resp = _request("POST", server["base"] + "/api/run/a-run/generate_stream",
+                        {"prompt": "hi", "checkpoint": "step_000001.pt"})
+        body = resp.read().decode("utf-8")
+        assert '"event":"start"' in body
+        assert done_ev.wait(timeout=5.0)
+        assert _wait_for(lambda: not dash._GENERATE_STATE["busy"], timeout=3.0)
+        assert proc_holder and proc_holder[0].poll() is not None
+        names = [e[0] for e in events_log]
+        assert names[0] == "terminate"
+        if stubborn:
+            assert "kill" in names
+            assert names[-1] == "wait"
+        else:
+            assert "kill" not in names
+            assert names == ["terminate", "wait"]
+        # 关键约束：terminate / kill / wait 全部发生在释放 busy 之前
+        assert all(busy is True for _, busy in events_log)
+
+    _run_disconnect_case(stubborn=False, exc_cls=BrokenPipeError)
+    _run_disconnect_case(stubborn=True, exc_cls=ConnectionResetError)
+
+
+def test_metrics_lru_cache_hit_invalidation_and_eviction(tmp_path, monkeypatch):
+    """metrics LRU 缓存：命中跳过解析、mtime_ns / size 变更精确失效、超容量按 LRU 淘汰。"""
+    import src.dashboard as dash
+
+    dash._METRICS_EVENTS_CACHE.clear()
+    dash._METRICS_PAYLOAD_CACHE.clear()
+
+    d = _make_run(tmp_path, "cache-run", steps=3, exit_reason="done")
+    mpath = d / "metrics.jsonl"
+
+    parse_calls = {"text": 0, "payload": 0}
+    orig_parse = dash._parse_jsonl_text
+    orig_build = dash._build_valid_jsonl_array_bytes
+
+    def counting_parse(text):
+        parse_calls["text"] += 1
+        return orig_parse(text)
+
+    def counting_build(raw):
+        parse_calls["payload"] += 1
+        return orig_build(raw)
+
+    monkeypatch.setattr(dash, "_parse_jsonl_text", counting_parse)
+    monkeypatch.setattr(dash, "_build_valid_jsonl_array_bytes", counting_build)
+
+    # 1) read_metrics：冷读解析一次，热读命中缓存（0 解析）
+    m1 = read_metrics(d)
+    assert len(m1) == 5 and parse_calls["text"] == 1
+    m2 = read_metrics(d)
+    assert m2 == m1 and parse_calls["text"] == 1
+    # 返回副本防调用方污染缓存
+    m2.append({"event": "tampered"})
+    assert len(read_metrics(d)) == 5 and parse_calls["text"] == 1
+
+    # 2) read_metrics_http_payload：冷读解析一次，热读（含 gzip）命中缓存
+    body1, gz1 = dash.read_metrics_http_payload(mpath, accept_gzip=False)
+    assert gz1 is False and parse_calls["payload"] == 1
+    assert len(json.loads(body1)["events"]) == 5
+    body2, gz2 = dash.read_metrics_http_payload(mpath, accept_gzip=True)
+    assert gz2 is True and parse_calls["payload"] == 1
+    body3, gz3 = dash.read_metrics_http_payload(mpath, accept_gzip=True)
+    assert gz3 is True and body3 == body2 and parse_calls["payload"] == 1
+
+    # 3) 仅变更 mtime_ns（文件大小不变）→ 两个缓存均精确失效
+    st = mpath.stat()
+    os.utime(mpath, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    read_metrics(d)
+    assert parse_calls["text"] == 2
+    body4, _ = dash.read_metrics_http_payload(mpath, accept_gzip=False)
+    assert parse_calls["payload"] == 2
+    assert json.loads(body4)["mtime"] != json.loads(body1)["mtime"]
+
+    # 4) 追加新事件（size 变更）→ 立即失效并读到最新数据（零脏数据）
+    with open(mpath, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "step", "step": 4, "loss": 3.0}) + "\n")
+    m3 = read_metrics(d)
+    assert len(m3) == 6 and parse_calls["text"] == 3
+    body5, _ = dash.read_metrics_http_payload(mpath, accept_gzip=False)
+    assert len(json.loads(body5)["events"]) == 6 and parse_calls["payload"] == 3
+
+    # 5) LRU 淘汰：超过容量（6）后淘汰最久未使用项
+    cap = dash._METRICS_CACHE_MAX
+    for i in range(cap + 2):
+        ri = _make_run(tmp_path, f"evict-{i}", steps=1, exit_reason="done")
+        read_metrics(ri)
+        dash.read_metrics_http_payload(ri / "metrics.jsonl")
+    assert len(dash._METRICS_EVENTS_CACHE) == cap
+    assert len(dash._METRICS_PAYLOAD_CACHE) == cap
+    # cache-run 已被淘汰，再读应重新解析
+    prev_text = parse_calls["text"]
+    prev_payload = parse_calls["payload"]
+    read_metrics(d)
+    dash.read_metrics_http_payload(mpath)
+    assert parse_calls["text"] == prev_text + 1
+    assert parse_calls["payload"] == prev_payload + 1
+
+
+def test_http_metrics_lru_cache_hit_and_mtime_invalidation(server, monkeypatch):
+    """HTTP /api/run/<name>/metrics 命中 LRU 缓存且在文件 mtime_ns 变更后自动失效。"""
+    import gzip as gzip_mod
+    import src.dashboard as dash
+
+    dash._METRICS_PAYLOAD_CACHE.clear()
+    base = server["base"]
+    d = _make_run(server["runs_dir"], "http-lru-run", steps=4, exit_reason="done")
+    mpath = d / "metrics.jsonl"
+
+    builds = {"n": 0}
+    orig_build = dash._build_valid_jsonl_array_bytes
+
+    def counting_build(raw):
+        builds["n"] += 1
+        return orig_build(raw)
+
+    monkeypatch.setattr(dash, "_build_valid_jsonl_array_bytes", counting_build)
+
+    # 首次冷读（gzip）
+    req = urllib.request.Request(base + "/api/run/http-lru-run/metrics",
+                                 headers={"Accept-Encoding": "gzip"})
+    with urllib.request.urlopen(req, timeout=5) as r1:
+        assert r1.headers.get("Content-Encoding") == "gzip"
+        p1 = json.loads(gzip_mod.decompress(r1.read()))
+    assert len(p1["events"]) == 6 and builds["n"] == 1
+
+    # 二次热读（gzip + plain 均命中缓存，不再解析文件）
+    with urllib.request.urlopen(req, timeout=5) as r2:
+        p2 = json.loads(gzip_mod.decompress(r2.read()))
+    assert p2 == p1 and builds["n"] == 1
+
+    p3 = json.loads(_request("GET", base + "/api/run/http-lru-run/metrics").read())
+    assert p3 == p1 and builds["n"] == 1
+
+    # 修改 mtime_ns → 精确失效并重建
+    st = mpath.stat()
+    os.utime(mpath, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+    p4 = json.loads(_request("GET", base + "/api/run/http-lru-run/metrics").read())
+    assert builds["n"] == 2
+    assert p4["mtime"] != p1["mtime"]

@@ -105,11 +105,14 @@ def test_config_derive_loop_omni_validation():
     assert cfg.model.n_embd == 256
     assert cfg.model.n_head == 4
     assert cfg.model.loop_omni["use_plan_slots"] is False
+    assert cfg.model.loop_omni["grad_checkpoint"] is True
     assert cfg.model.loop_omni["router_bias_lr"] == pytest.approx(0.002)
     assert cfg.train.optimizer == "normuon"
     assert cfg.train.warmup_steps == 300
     assert cfg.train.lr == pytest.approx(0.008)
-    assert cfg.train.micro_batch_size == 2
+    assert cfg.train.batch_tokens == 32768
+    assert cfg.train.micro_batch_size == 8
+    assert cfg.train.grad_accum_steps == 4
     assert cfg.eval.eval_batches == 32
     assert cfg.train.num_steps == 6400
 
@@ -1088,3 +1091,67 @@ def test_overfit_generate_and_checkpoint_resume_roundtrip(tmp_path):
     del l_loaded["config"]["model"]["loop_omni"]
     del l_loaded["config"]["train"]["optimizer"]
     assert assert_matches(l_loaded, cfg=lcfg, tokenizer=tok) == []
+
+
+def test_wave2_fused_ops_and_mla_optimizations_equivalence():
+    """校验 Wave 2 全栈接线：AnchorRMSNorm+AdaLN、KDA ckpt_step 切换、MLA 合并 Q12/2-block、328 键不变性。"""
+    # 1. 50M state_dict 严格保持 328 键不变
+    raw = json.loads(Path("configs/loop-omni-50m.json").read_text(encoding="utf-8"))
+    cfg = derive(raw)
+    cfg.model.vocab_size = 65536
+    m50 = build_model(cfg.model, compute_dtype=torch.float32)
+    assert len(m50.state_dict()) == 328
+    m50.set_kda_ckpt_step(8)
+    assert m50.kda_ckpt_step == 8
+    assert all(m.kda_ckpt_step == 8 for m in m50.modules() if isinstance(m, KDAAttention))
+    m50.set_kda_ckpt_step(None)
+    assert all(m.kda_ckpt_step is None for m in m50.modules() if isinstance(m, KDAAttention))
+    del m50
+
+    # 2. AnchorRMSNorm (含 PostNorm beta_dl 与 AdaLN scale/shift) 在 CPU/CUDA 精确对齐参考公式
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+    for dev in devices:
+        torch.manual_seed(7)
+        dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+        beta_dl = 1.0 / math.sqrt(8.0 * 24)
+        norm = AnchorRMSNorm(256, init_scale=beta_dl).to(dev)
+        with torch.no_grad():
+            norm.weight.normal_(std=0.05)
+        x = torch.randn(2, 32, 256, device=dev, dtype=dtype, requires_grad=True)
+        sc = (0.2 * torch.randn(2, 32, 256, device=dev, dtype=dtype)).requires_grad_(True)
+        sh = (0.2 * torch.randn(2, 32, 256, device=dev, dtype=dtype)).requires_grad_(True)
+        y_fused = norm(x, scale=sc, shift=sh)
+        # 参考实现
+        xf = x.float()
+        y_ref = (
+            xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + norm.eps) * (beta_dl + norm.weight)
+        )
+        y_ref = (y_ref * (1.0 + sc.float()) + sh.float()).to(dtype=dtype)
+        tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+        assert torch.allclose(y_fused, y_ref, atol=tol, rtol=tol)
+        y_fused.sum().backward()
+        assert x.grad is not None and sc.grad is not None and sh.grad is not None and norm.weight.grad is not None
+
+        # 3. MLA NoPE (d=128) & RoPE (d=160) 合并 Q1+Q2 SDPA 与 BF16 2-block _track_max_logit
+        for rope_dim in (0, 32):
+            mc_mla = LoopOmniConfig(
+                sequence_len=64, vocab_size=128, n_embd=256, n_head=4, head_dim=64,
+                mla_dc=128, mla_rope_dim=rope_dim, gdla_group=4,
+            )
+            mla = MLAAttention(mc_mla, rope_dim=rope_dim, is_core=True).to(dev).train()
+            cos, sin = build_rotary(64, rope_dim) if rope_dim > 0 else (None, None)
+            if cos is not None:
+                cos, sin = cos.to(dev), sin.to(dev)
+            xm = torch.randn(2, 48, 256, device=dev, dtype=dtype, requires_grad=True)
+            rm = torch.zeros(2, 48, dtype=torch.bool, device=dev)
+            rm[:, 0] = True
+            rm[:, 24] = True
+            mask = _build_doc_causal_mask(rm)
+            out = mla(xm, cos=cos, sin=sin, attn_mask=mask)
+            assert out.shape == (2, 48, 256) and torch.isfinite(out).all()
+            assert (mla._max_logit > 0).all() and (mla._max_logit_q2 > 0).all()
+            out.sum().backward()
+            assert xm.grad is not None and torch.isfinite(xm.grad).all()
+

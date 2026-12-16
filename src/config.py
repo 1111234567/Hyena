@@ -11,6 +11,45 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from typing import Any
+
+
+DEFAULT_LOOP_OMNI_PARAMS: dict[str, Any] = {
+    "prelude_layers": 4,
+    "core_layers": 4,
+    "coda_layers": 4,
+    "loop_steps": 4,
+    "mla_every": 4,
+    "mla_dc": 128,
+    "mla_rope_dim": 32,
+    "gdla_group": 4,
+    "moe_shared": 1,
+    "moe_shared_dim": 256,
+    "moe_routed_pc": 6,
+    "moe_routed_core": 24,
+    "moe_routed_dim": 256,
+    "moe_topk": 2,
+    "tie_embeddings": True,
+    "use_plan_slots": False,
+    "plan_chunk_size": 32,
+    "plan_slots": 4,
+    "plan_dim": 64,
+    "use_mtp": False,
+    "mtp_weight": 0.1,
+    "grad_checkpoint": False,
+    "muon_clip_tau": 100.0,
+    "router_bias_lr": 0.002,
+    "core_lr_scale": 0.5,
+    "stars_weight": 0.0,
+    "infi_beta": 0.9,
+    "tau_default": 0.5,
+    "adamw_lr_scale": 0.125,
+    "adamw_embed_scale": 0.125,
+    "adamw_eps": 1e-08,
+    "bias_clamp": 2.0,
+    "rope_base": 10000.0,
+    "core_nope_alternating": True,
+}
 
 
 class ConfigError(Exception):
@@ -155,8 +194,6 @@ def load_config(path: str | Path) -> Config:
 
 def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> dict:
     """校验并补全 model.loop_omni 子配置（严格白名单，绝不静默吞掉未知字段）。"""
-    from .loop_omni import DEFAULT_LOOP_OMNI_PARAMS
-
     if raw is None:
         raw_dict: dict = {}
     elif isinstance(raw, dict):

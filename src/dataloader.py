@@ -16,8 +16,11 @@
 """
 from __future__ import annotations
 
+from collections import deque
+import copy
 import hashlib
 from pathlib import Path
+import threading
 
 import numpy as np
 import torch
@@ -89,23 +92,45 @@ class TokenStream:
 
     # ---- 读取 ----
 
-    def _read_row(self) -> np.ndarray:
-        """读一行（row_len 个连续 token，跨文件拼接）；末端不足一行时回绕。"""
+    def _read_row_into(self, dst: np.ndarray) -> None:
+        """将一行（row_len 个连续 token，跨文件拼接）直接写入预分配数组 dst；末端不足一行时回绕。"""
         if self._pos + self.row_len > self._stop:
             self._pos = self._start
             self._fi = None
             self.epoch += 1
-        row = np.empty(self.row_len, dtype=np.int64)
         filled = 0
         while filled < self.row_len:
             fi = self._file_of(self._pos)
             off = self._pos - int(self._prefix[fi])
             arr = self._mm(fi)
             take = min(len(arr) - off, self.row_len - filled)
-            row[filled:filled + take] = arr[off:off + take]
+            dst[filled:filled + take] = arr[off:off + take]
             filled += take
             self._pos += take
+
+    def _read_row(self) -> np.ndarray:
+        """读一行（row_len 个连续 token，跨文件拼接）；末端不足一行时回绕。"""
+        row = np.empty(self.row_len, dtype=np.int64)
+        self._read_row_into(row)
         return row
+
+    def _clone_cursor(self) -> TokenStream:
+        """克隆一个独立 CPU 游标（共享不可变分片元数据，独立 _pos/epoch/_fi/_mm_cache）。"""
+        clone = object.__new__(TokenStream)
+        clone.files = list(self.files)
+        clone.row_len = self.row_len
+        clone.device = torch.device("cpu")
+        clone._lengths = self._lengths
+        clone._sizes = self._sizes
+        clone._prefix = self._prefix
+        clone._total = self._total
+        clone._start = self._start
+        clone._stop = self._stop
+        clone._pos = self._pos
+        clone.epoch = self.epoch
+        clone._fi = None
+        clone._mm_cache = {}
+        return clone
 
     # ---- 对外协议 ----
 
@@ -167,11 +192,438 @@ class TokenStream:
         self.epoch = int(s.get("epoch", 0))
         self._fi = None
 
+    def state_dict(self) -> dict:
+        """与 state() 等价的标准状态字典接口。"""
+        return self.state()
+
+    def load_state_dict(self, s: dict) -> None:
+        """与 load_state() 等价的标准状态字典恢复接口。"""
+        self.load_state(s)
+
     def reset(self) -> None:
         """回到区间起点（供验证流生成固定评估批次）。"""
         self._pos = self._start
         self.epoch = 0
         self._fi = None
+
+
+# ---------------------------------------------------------------------------
+# 异步双缓冲预取器（单后台线程 + Pinned CPU 双缓冲 + CUDA non_blocking=True）
+# ---------------------------------------------------------------------------
+
+def _snapshot_loader_state(loader) -> dict | None:
+    """采集底层数据流的状态快照（兼容 state() 与 state_dict()）。"""
+    if hasattr(loader, "state") and callable(loader.state):
+        return copy.deepcopy(loader.state())
+    if hasattr(loader, "state_dict") and callable(loader.state_dict):
+        return copy.deepcopy(loader.state_dict())
+    return None
+
+
+def _restore_loader_state(loader, state: dict) -> None:
+    """将状态恢复到底层数据流（兼容 load_state() 与 load_state_dict()）。"""
+    if hasattr(loader, "load_state") and callable(loader.load_state):
+        loader.load_state(state)
+    elif hasattr(loader, "load_state_dict") and callable(loader.load_state_dict):
+        loader.load_state_dict(state)
+    else:
+        raise AttributeError(f"底层数据流 {type(loader).__name__} 不支持 load_state / load_state_dict")
+
+
+def _record_stream_tree(obj, stream: torch.cuda.Stream) -> None:
+    """对批次结构中的每个 CUDA 张量调用 record_stream，防止缓存分配器提前回收。"""
+    if torch.is_tensor(obj):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            _record_stream_tree(item, stream)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            _record_stream_tree(item, stream)
+
+
+class AsyncCudaPrefetcher:
+    """单后台线程双缓冲异步预取引擎。
+
+    特性：
+    - 后台单线程预先读取下一批次（支持 TokenStream 的 (x, y) 及任意 loader 返回的
+      (x, y, reset_mask) / tuple / dict 结构）写入双缓冲 pinned CPU tensor；
+    - CUDA 上通过独立 copy_stream 以 non_blocking=True 异步 H2D 并以 CUDA Event 同步，
+      消费端 wait_event + record_stream 零 CPU 阻塞、零显存别名；
+    - CPU-only 环境下安全运行（自动关闭 pin_memory 与 CUDA stream）；
+    - 游标状态严格锁定在「已消费的最后一个 batch」，绝不因后台超前预取污染续训断点；
+      对 TokenStream 使用独立私有游标预读，仅在消费时同步推进原流；对泛型 loader 维护
+      逐批状态快照并在 close() 时回滚底层游标；
+    - 支持 __enter__ / __exit__ / close() 优雅停线程与释放句柄，零线程泄露。
+    """
+
+    def __init__(
+        self,
+        stream,
+        n_rows: int | None = None,
+        *,
+        device: str | torch.device | None = None,
+        num_buffers: int = 2,
+    ):
+        if num_buffers < 1:
+            raise ValueError(f"num_buffers 必须 >= 1，得到 {num_buffers}")
+        self._is_token_stream = isinstance(stream, TokenStream)
+        if self._is_token_stream:
+            if n_rows is None or int(n_rows) < 1:
+                raise ValueError(f"TokenStream 预取必须指定 n_rows >= 1，得到 {n_rows!r}")
+            self.n_rows: int | None = int(n_rows)
+        else:
+            if n_rows is not None and int(n_rows) < 1:
+                raise ValueError(f"n_rows 必须 >= 1，得到 {n_rows!r}")
+            self.n_rows = int(n_rows) if n_rows is not None else None
+
+        self._stream = stream
+        self._num_buffers = int(num_buffers)
+
+        raw_dev = device if device is not None else getattr(stream, "device", torch.device("cpu"))
+        dev = torch.device(raw_dev)
+        if dev.type == "cuda" and torch.cuda.is_available() and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.device = dev
+        self._use_cuda = (self.device.type == "cuda" and torch.cuda.is_available())
+
+        self._cond = threading.Condition()
+        self._free_slots: deque[int] = deque()
+        self._ready: deque[tuple[int, object, dict | None]] = deque()
+        self._stop_flag = False
+        self._closed = False
+        self._exhausted = False
+        self._error: BaseException | None = None
+        self._thread: threading.Thread | None = None
+
+        self._copy_stream: torch.cuda.Stream | None = None
+        self._cpu_slots: list[torch.Tensor] = []
+        self._cpu_slots_np: list[np.ndarray] = []
+        self._generic_pinned: list[dict[int, torch.Tensor]] = []
+        self._h2d_events: list[torch.cuda.Event] = []
+        self._slot_h2d_pending: list[bool] = []
+        self._shadow_stream: TokenStream | None = None
+        self._iter = None
+
+        self._last_state: dict | None = _snapshot_loader_state(self._stream)
+        self._start_worker()
+
+    # ---- 内部生命周期 ----
+
+    def _allocate_buffers(self) -> None:
+        self._cpu_slots = []
+        self._cpu_slots_np = []
+        self._generic_pinned = [{} for _ in range(self._num_buffers)]
+        self._h2d_events = []
+        self._slot_h2d_pending = [False] * self._num_buffers
+
+        if self._use_cuda:
+            if self._copy_stream is None:
+                self._copy_stream = torch.cuda.Stream(device=self.device)
+            self._h2d_events = [torch.cuda.Event() for _ in range(self._num_buffers)]
+            if self._is_token_stream:
+                assert self.n_rows is not None
+                row_len = self._stream.row_len
+                for _ in range(self._num_buffers):
+                    buf = torch.empty((self.n_rows, row_len), dtype=torch.int64, pin_memory=True)
+                    self._cpu_slots.append(buf)
+                    self._cpu_slots_np.append(buf.numpy())
+
+    def _start_worker(self) -> None:
+        self._stop_flag = False
+        self._exhausted = False
+        self._error = None
+        self._ready.clear()
+        self._free_slots = deque(range(self._num_buffers))
+        self._allocate_buffers()
+
+        if self._is_token_stream:
+            self._shadow_stream = self._stream._clone_cursor()
+            self._iter = None
+        else:
+            self._shadow_stream = None
+            if not hasattr(self._stream, "next_batch") and not callable(self._stream):
+                self._iter = iter(self._stream)
+            else:
+                self._iter = None
+
+        self._thread = threading.Thread(
+            target=self._worker_loop,
+            name="AsyncCudaPrefetcher",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _stop_worker(self, *, rewind_generic: bool = False) -> None:
+        with self._cond:
+            self._stop_flag = True
+            self._cond.notify_all()
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=5.0)
+        self._thread = None
+
+        if self._copy_stream is not None:
+            self._copy_stream.synchronize()
+
+        self._ready.clear()
+        self._free_slots.clear()
+        self._cpu_slots.clear()
+        self._cpu_slots_np.clear()
+        self._generic_pinned.clear()
+        self._h2d_events.clear()
+        self._slot_h2d_pending.clear()
+
+        if self._shadow_stream is not None:
+            self._shadow_stream._mm_cache.clear()
+            self._shadow_stream = None
+        elif rewind_generic and self._last_state is not None:
+            if hasattr(self._stream, "load_state") or hasattr(self._stream, "load_state_dict"):
+                _restore_loader_state(self._stream, copy.deepcopy(self._last_state))
+
+    def _stage_generic_tree(self, slot: int, obj, leaf_counter: list[int]):
+        """递归将任意批次树（含 x, y, reset_mask 等）经 pinned 双缓冲异步搬至目标设备。"""
+        if torch.is_tensor(obj):
+            if not self._use_cuda:
+                return obj.to(self.device) if obj.device != self.device else obj
+            if obj.is_cuda:
+                return obj.to(self.device, non_blocking=True) if obj.device != self.device else obj
+            idx = leaf_counter[0]
+            leaf_counter[0] = idx + 1
+            slot_cache = self._generic_pinned[slot]
+            pinned = slot_cache.get(idx)
+            if pinned is None or pinned.shape != obj.shape or pinned.dtype != obj.dtype:
+                pinned = torch.empty(obj.shape, dtype=obj.dtype, pin_memory=True)
+                slot_cache[idx] = pinned
+            pinned.copy_(obj)
+            return pinned.to(self.device, non_blocking=True)
+        if isinstance(obj, tuple):
+            return tuple(self._stage_generic_tree(slot, x, leaf_counter) for x in obj)
+        if isinstance(obj, list):
+            return [self._stage_generic_tree(slot, x, leaf_counter) for x in obj]
+        if isinstance(obj, dict):
+            return {k: self._stage_generic_tree(slot, v, leaf_counter) for k, v in obj.items()}
+        return obj
+
+    def _produce_one(self, slot: int) -> tuple[int, object, dict | None]:
+        if self._use_cuda and self._slot_h2d_pending[slot]:
+            # 等待该槽位上一次 H2D DMA 完成，再覆写 pinned CPU 缓冲（零数据竞争）
+            self._h2d_events[slot].synchronize()
+            self._slot_h2d_pending[slot] = False
+
+        if self._is_token_stream:
+            assert self._shadow_stream is not None and self.n_rows is not None
+            if self._use_cuda:
+                assert self._copy_stream is not None
+                rows_np = self._cpu_slots_np[slot]
+                for i in range(self.n_rows):
+                    self._shadow_stream._read_row_into(rows_np[i])
+                post_state = self._shadow_stream.state()
+                with torch.cuda.stream(self._copy_stream):
+                    gpu_block = self._cpu_slots[slot].to(self.device, non_blocking=True)
+                    x = gpu_block[:, :-1].contiguous()
+                    y = gpu_block[:, 1:].contiguous()
+                    self._h2d_events[slot].record(self._copy_stream)
+                    self._slot_h2d_pending[slot] = True
+                return slot, (x, y), post_state
+            else:
+                block = torch.empty((self.n_rows, self._shadow_stream.row_len), dtype=torch.int64)
+                rows_np = block.numpy()
+                for i in range(self.n_rows):
+                    self._shadow_stream._read_row_into(rows_np[i])
+                post_state = self._shadow_stream.state()
+                return slot, (block[:, :-1].contiguous(), block[:, 1:].contiguous()), post_state
+
+        # 泛型 loader 路径（兼容返回 (x, y) / (x, y, reset_mask) / dict 的任意数据源）
+        if hasattr(self._stream, "next_batch"):
+            raw = self._stream.next_batch(self.n_rows) if self.n_rows is not None else self._stream.next_batch()
+        elif callable(self._stream):
+            raw = self._stream()
+        else:
+            assert self._iter is not None
+            raw = next(self._iter)
+        post_state = _snapshot_loader_state(self._stream)
+
+        if self._use_cuda:
+            assert self._copy_stream is not None
+            with torch.cuda.stream(self._copy_stream):
+                staged = self._stage_generic_tree(slot, raw, [0])
+                self._h2d_events[slot].record(self._copy_stream)
+                self._slot_h2d_pending[slot] = True
+            return slot, staged, post_state
+        return slot, self._stage_generic_tree(slot, raw, [0]), post_state
+
+    def _worker_loop(self) -> None:
+        if self._use_cuda:
+            torch.cuda.set_device(self.device)
+        while True:
+            with self._cond:
+                while not self._free_slots and not self._stop_flag:
+                    self._cond.wait()
+                if self._stop_flag:
+                    return
+                slot = self._free_slots.popleft()
+            try:
+                item = self._produce_one(slot)
+            except StopIteration:
+                with self._cond:
+                    self._free_slots.append(slot)
+                    self._exhausted = True
+                    self._cond.notify_all()
+                return
+            except BaseException as exc:
+                with self._cond:
+                    self._free_slots.append(slot)
+                    self._error = exc
+                    self._cond.notify_all()
+                return
+            with self._cond:
+                if self._stop_flag:
+                    self._free_slots.append(slot)
+                    self._cond.notify_all()
+                    return
+                self._ready.append(item)
+                self._cond.notify_all()
+
+    # ---- 对外消费与状态协议 ----
+
+    def next_batch(self, n_rows: int | None = None):
+        """取出下一个预取完成的批次，并将游标状态推进到该已消费批次。"""
+        if self._closed:
+            raise RuntimeError("AsyncCudaPrefetcher 已关闭，无法继续读取")
+        if n_rows is not None:
+            n_rows_int = int(n_rows)
+            if n_rows_int < 1:
+                raise ValueError(f"n_rows 必须 >= 1，得到 {n_rows!r}")
+            if n_rows_int != self.n_rows:
+                # 动态改变批大小：安全停线程、从最后已消费断点以新 n_rows 重启预取
+                self._stop_worker(rewind_generic=True)
+                self.n_rows = n_rows_int
+                self._start_worker()
+
+        with self._cond:
+            while not self._ready and self._error is None and not self._exhausted and not self._closed:
+                self._cond.wait()
+            if self._ready:
+                slot, batch, post_state = self._ready.popleft()
+            elif self._error is not None:
+                err = self._error
+                self._error = None
+                raise err
+            elif self._exhausted:
+                raise StopIteration
+            else:
+                raise RuntimeError("AsyncCudaPrefetcher 已关闭，无法继续读取")
+
+        if self._use_cuda:
+            cur_stream = torch.cuda.current_stream(self.device)
+            cur_stream.wait_event(self._h2d_events[slot])
+            _record_stream_tree(batch, cur_stream)
+
+        # 游标状态严格在消费时刻同步推进（绝不超前）
+        self._last_state = post_state
+        if self._is_token_stream and post_state is not None:
+            self._stream._pos = int(post_state["pos"])
+            self._stream.epoch = int(post_state["epoch"])
+            self._stream._fi = None
+
+        with self._cond:
+            if not self._closed and not self._stop_flag:
+                self._free_slots.append(slot)
+                self._cond.notify_all()
+        return batch
+
+    def __iter__(self) -> AsyncCudaPrefetcher:
+        return self
+
+    def __next__(self):
+        return self.next_batch()
+
+    @property
+    def pos(self) -> int:
+        if isinstance(self._last_state, dict) and "pos" in self._last_state:
+            return int(self._last_state["pos"])
+        return int(self._stream.pos)
+
+    @property
+    def epoch(self) -> int:
+        if isinstance(self._last_state, dict) and "epoch" in self._last_state:
+            return int(self._last_state["epoch"])
+        return int(self._stream.epoch)
+
+    def state(self) -> dict | None:
+        """返回严格对应「已消费的最后一个 batch」的游标状态。"""
+        return copy.deepcopy(self._last_state)
+
+    def state_dict(self) -> dict | None:
+        """与 state() 等价的标准状态字典接口。"""
+        return self.state()
+
+    def load_state(self, s: dict) -> None:
+        """恢复游标状态；若预取器仍在运行则丢弃旧预取缓冲并从新位置重启。"""
+        was_closed = self._closed
+        if not was_closed:
+            self._stop_worker(rewind_generic=True)
+        try:
+            _restore_loader_state(self._stream, s)
+            self._last_state = _snapshot_loader_state(self._stream)
+        finally:
+            if not was_closed:
+                self._start_worker()
+
+    def load_state_dict(self, s: dict) -> None:
+        """与 load_state() 等价的标准状态字典恢复接口。"""
+        self.load_state(s)
+
+    def reset(self) -> None:
+        """重置到区间起点并刷新预取队列。"""
+        was_closed = self._closed
+        if not was_closed:
+            self._stop_worker(rewind_generic=True)
+        try:
+            self._stream.reset()
+            self._last_state = _snapshot_loader_state(self._stream)
+        finally:
+            if not was_closed:
+                self._start_worker()
+
+    def seek(self, pos: int) -> None:
+        """设定线性流位置并刷新预取队列。"""
+        was_closed = self._closed
+        if not was_closed:
+            self._stop_worker(rewind_generic=True)
+        try:
+            self._stream.seek(pos)
+            self._last_state = _snapshot_loader_state(self._stream)
+        finally:
+            if not was_closed:
+                self._start_worker()
+
+    def is_alive(self) -> bool:
+        """后台预取线程是否仍在运行。"""
+        return bool(self._thread is not None and self._thread.is_alive())
+
+    def close(self) -> None:
+        """优雅停止后台线程、同步异步拷贝、释放 mmap 句柄并确保游标不超前（幂等）。"""
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+        self._stop_worker(rewind_generic=True)
+        self._copy_stream = None
+
+    def __enter__(self) -> AsyncCudaPrefetcher:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

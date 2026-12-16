@@ -278,7 +278,10 @@ class StreamHub:
             c = _Client(cid, self.window_size)
             self._clients[cid] = c
             c.queue = q
-            self._start_client(c)
+            if last is not None and last > 0:
+                self._rebuild(c, "session-expired")
+            else:
+                self._start_client(c)
             return
         old = c.queue
         c.queue = q

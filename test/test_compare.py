@@ -46,7 +46,7 @@ def test_summarize_run():
     assert s["steps"] == 2
     assert s["params"] == 3277312
     assert abs(s["avg_tok_per_sec"] - (2 * 256) / 0.2) < 1e-9
-    assert s["train_time_s"] == 0.25
+    assert s["train_time_s"] == 0.2
     assert s["corpus"] == "a.txt"
     assert s["tokenizer"] == "byte"   # kind=byte 时无 tokenizer_dir
 
@@ -54,6 +54,30 @@ def test_summarize_run():
     assert s2["params"] is None
     assert s2["avg_tok_per_sec"] is None
     assert s2["tokenizer"] is None
+
+
+def test_summarize_run_resumed_train_time_and_fallback():
+    """续训 run 跨天挂起时 train_time_s 累计 dt_s（与 dashboard 一致）；无 dt_s 时兜底 last_t。"""
+    resumed = [
+        {"event": "step", "step": 1, "loss": 5.0, "dt_s": 50.24, "t": 50.24},
+        {"event": "exit", "reason": "stopped", "t": 51.0},
+        {"event": "resume", "step": 1, "t": 500000.0},
+        {"event": "step", "step": 2, "loss": 4.2, "dt_s": 49.82, "t": 583200.0},
+        {"event": "eval", "step": 2, "val_bpb": 2.1, "t": 583210.0},
+    ]
+    s = summarize_run("resumed-run", resumed, _config())
+    assert s["train_time_s"] == 100.1   # round(50.24 + 49.82, 1)，而非墙钟 583210.0
+
+    # 无 dt_s（total_dt == 0）→ 兜底 last_t
+    no_dt = [
+        {"event": "step", "step": 1, "loss": 5.0, "t": 12.5},
+        {"event": "eval", "step": 1, "val_bpb": 3.0, "t": 15.0},
+    ]
+    s_fb = summarize_run("no-dt", no_dt, _config())
+    assert s_fb["train_time_s"] == 15.0
+
+    # 空 metrics → None
+    assert summarize_run("empty", [], None)["train_time_s"] is None
 
 
 def test_config_diff_only_lists_differences():

@@ -36,7 +36,13 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 from .common import pick_compute_dtype, pick_device
+from .config import DEFAULT_LOOP_OMNI_PARAMS
 from .fp8 import fp8_linear
+from .fused_ops_nvrtc import (
+    fused_anchor_rmsnorm,
+    fused_causal_dwconv_k4_silu,
+    fused_cross_entropy_linear,
+)
 from .kda_nvrtc import kda_recurrence
 from .model import (
     GPT,
@@ -46,47 +52,15 @@ from .model import (
     build_rotary,
     chunked_cross_entropy,
 )
+from .moe_nvrtc import (
+    expert_counts_and_offsets,
+    fused_swiglu,
+    grouped_swiglu_nvrtc,
+)
 
 # ---------------------------------------------------------------------------
-# 配置
+# 配置（默认子参数由纯 Python 模块 src.config 提供并导出，避免控制台误引 torch）
 # ---------------------------------------------------------------------------
-
-DEFAULT_LOOP_OMNI_PARAMS: dict[str, Any] = {
-    "prelude_layers": 4,
-    "core_layers": 4,
-    "coda_layers": 4,
-    "loop_steps": 4,
-    "mla_every": 4,
-    "mla_dc": 128,
-    "mla_rope_dim": 32,
-    "gdla_group": 4,
-    "moe_shared": 1,
-    "moe_shared_dim": 256,
-    "moe_routed_pc": 6,
-    "moe_routed_core": 24,
-    "moe_routed_dim": 256,
-    "moe_topk": 2,
-    "tie_embeddings": True,
-    "use_plan_slots": False,
-    "plan_chunk_size": 32,
-    "plan_slots": 4,
-    "plan_dim": 64,
-    "use_mtp": False,
-    "mtp_weight": 0.1,
-    "grad_checkpoint": False,
-    "muon_clip_tau": 100.0,
-    "router_bias_lr": 0.002,
-    "core_lr_scale": 0.5,
-    "stars_weight": 0.0,
-    "infi_beta": 0.9,
-    "tau_default": 0.5,
-    "adamw_lr_scale": 0.125,
-    "adamw_embed_scale": 0.125,
-    "adamw_eps": 1e-8,
-    "bias_clamp": 2.0,
-    "rope_base": 10000.0,
-    "core_nope_alternating": True,
-}
 
 
 @dataclass
@@ -172,7 +146,10 @@ class LoopOmniConfig:
 # ---------------------------------------------------------------------------
 
 class AnchorRMSNorm(nn.Module):
-    """锚定中心 RMSNorm：scale = init_scale + w（w 零初始化，免疫 WD 拉偏增益）。"""
+    """锚定中心 RMSNorm：scale = init_scale + w（w 零初始化，免疫 WD 拉偏增益）。
+
+    CUDA 上自动走 NVRTC fused_anchor_rmsnorm（支持可选 AdaLN 融合），CPU/非支持精度自动回退。
+    """
 
     def __init__(self, dim: int, init_scale: float = 1.0, eps: float = 1e-6):
         super().__init__()
@@ -180,9 +157,21 @@ class AnchorRMSNorm(nn.Module):
         self.eps = float(eps)
         self.weight = nn.Parameter(torch.zeros(dim, dtype=torch.float32))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        scale = (self.init_scale + self.weight).to(dtype=x.dtype)
-        return F.rms_norm(x, (x.size(-1),), weight=scale, eps=self.eps)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        scale: torch.Tensor | None = None,
+        shift: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return fused_anchor_rmsnorm(
+            x,
+            self.weight,
+            eps=self.eps,
+            scale=scale,
+            shift=shift,
+            init_scale=self.init_scale,
+        )
 
 
 def _build_doc_causal_mask(reset_mask: torch.Tensor | None) -> torch.Tensor | None:
@@ -210,25 +199,53 @@ def _causal_sdpa_rect(
     scale: float,
     attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """支持 GQA、QK/V 不等宽（如 d_c + d_r vs d_c）及 C3 文档块对角掩码的 SDPA。"""
+    """支持 GQA、QK/V 不等宽（如 d_c + d_r vs d_c）及 C3 文档块对角掩码的 SDPA。
+
+    CUDA 上 NoPE（d_qk == d_v <= 128 且 BF16/FP16）优先尝试 SDPBackend.CUDNN_ATTENTION，
+    不可用或异常时自动回退至 [EFFICIENT_ATTENTION, MATH]；RoPE 不等宽直走
+    [EFFICIENT_ATTENTION, MATH]；CPU 走原生 SDPA。
+    """
     enable_gqa = q.size(1) != k.size(1)
-    if attn_mask is None:
-        if q.is_cuda:
-            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
-                return F.scaled_dot_product_attention(
-                    q, k, v, is_causal=True, scale=scale, enable_gqa=enable_gqa
-                )
-        return F.scaled_dot_product_attention(
-            q, k, v, is_causal=True, scale=scale, enable_gqa=enable_gqa
-        )
-    if q.is_cuda:
-        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+    if not q.is_cuda:
+        if attn_mask is None:
             return F.scaled_dot_product_attention(
-                q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale, enable_gqa=enable_gqa
+                q, k, v, is_causal=True, scale=scale, enable_gqa=enable_gqa
             )
-    return F.scaled_dot_product_attention(
-        q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale, enable_gqa=enable_gqa
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale, enable_gqa=enable_gqa
+        )
+
+    d_qk = q.size(-1)
+    d_v = v.size(-1)
+    try_cudnn = (
+        hasattr(SDPBackend, "CUDNN_ATTENTION")
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.size(-2) > 1
+        and d_qk == d_v
+        and d_qk <= 128
+        and (d_qk % 8 == 0)
     )
+    if try_cudnn:
+        try:
+            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+                if attn_mask is None:
+                    return F.scaled_dot_product_attention(
+                        q, k, v, is_causal=True, scale=scale, enable_gqa=enable_gqa
+                    )
+                return F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale, enable_gqa=enable_gqa
+                )
+        except RuntimeError:
+            pass
+
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+        if attn_mask is None:
+            return F.scaled_dot_product_attention(
+                q, k, v, is_causal=True, scale=scale, enable_gqa=enable_gqa
+            )
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale, enable_gqa=enable_gqa
+        )
 
 
 class _ChunkedMaskedLinearCrossEntropy(torch.autograd.Function):
@@ -295,36 +312,6 @@ def _chunked_masked_cross_entropy(
     )
 
 
-class _GroupedLinear(torch.autograd.Function):
-    """基于 PyTorch F.grouped_mm 的零 CPU 同步组矩阵乘（CUDA BF16/FP16）。"""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-        w_d = w.to(dtype=x.dtype)
-        y = F.grouped_mm(x, w_d.transpose(-2, -1), offs=offs)
-        ctx.save_for_backward(x, w, offs)
-        return y
-
-    @staticmethod
-    def backward(ctx, dy: torch.Tensor):
-        x, w, offs = ctx.saved_tensors
-        dy_c = dy.contiguous()
-        x_c = x.contiguous()
-        w_d = w.to(dtype=dy_c.dtype)
-        dx = F.grouped_mm(dy_c, w_d, offs=offs)
-        dw = F.grouped_mm(dy_c.t(), x_c, offs=offs).to(dtype=w.dtype)
-        return dx, dw, None
-
-
-def _can_use_grouped_mm(x: torch.Tensor) -> bool:
-    return (
-        x.is_cuda
-        and x.dtype in (torch.bfloat16, torch.float16)
-        and hasattr(F, "grouped_mm")
-        and x.size(0) > 0
-    )
-
-
 def _grouped_swiglu(
     xe: torch.Tensor,
     counts: torch.Tensor,
@@ -332,15 +319,15 @@ def _grouped_swiglu(
     w_up: torch.Tensor,
     w_down: torch.Tensor,
     use_fp8: bool = False,
+    offs: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """执行排序后按专家切段的 SwiGLU；CUDA BF16 零同步直走 F.grouped_mm。"""
-    if _can_use_grouped_mm(xe) and not use_fp8:
-        offs = torch.cumsum(counts, dim=0).to(torch.int32)
-        g = _GroupedLinear.apply(xe, w_gate, offs)
-        u = _GroupedLinear.apply(xe, w_up, offs)
-        return _GroupedLinear.apply(F.silu(g) * u, w_down, offs)
+    """执行排序后按专家切段的 SwiGLU；非 FP8 路径统一走 NVRTC TensorCore（CPU/非 BF16 自动回退）。"""
+    if not use_fp8:
+        if offs is None:
+            offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+        return grouped_swiglu_nvrtc(xe, offs, w_gate, w_up, w_down)
 
-    # CPU / FP32 / 实验 FP8 精确回退路径
+    # 实验 FP8 精确回退路径
     outs: list[torch.Tensor] = []
     off = 0
     for e, c in enumerate(counts.tolist()):
@@ -348,17 +335,9 @@ def _grouped_swiglu(
             continue
         xs = xe[off:off + c]
         off += c
-        if use_fp8:
-            g = fp8_linear(xs, w_gate[e])
-            u = fp8_linear(xs, w_up[e])
-            outs.append(fp8_linear(F.silu(g) * u, w_down[e]))
-        else:
-            wg = w_gate[e].to(dtype=xs.dtype)
-            wu = w_up[e].to(dtype=xs.dtype)
-            wd = w_down[e].to(dtype=xs.dtype)
-            g = F.linear(xs, wg)
-            u = F.linear(xs, wu)
-            outs.append(F.linear(F.silu(g) * u, wd))
+        g = fp8_linear(xs, w_gate[e])
+        u = fp8_linear(xs, w_up[e])
+        outs.append(fp8_linear(F.silu(g) * u, w_down[e]))
     return torch.cat(outs, dim=0) if outs else xe.new_empty((0, w_down.size(1)))
 
 
@@ -379,6 +358,7 @@ class KDAAttention(nn.Module):
         self.n_head = H
         self.head_dim = dh
         self.d_model = d
+        self.kda_ckpt_step: int | None = None
 
         self.wq = Linear(d, d, bias=False)
         self.wk = Linear(d, d, bias=False)
@@ -449,9 +429,9 @@ class KDAAttention(nn.Module):
         B, T, _ = x.shape
         H, dh = self.n_head, self.head_dim
 
-        q = F.silu(self._causal_dwconv(self.wq(x), self.q_conv, reset_mask=reset_mask))
-        k = F.silu(self._causal_dwconv(self.wk(x), self.k_conv, reset_mask=reset_mask))
-        v = F.silu(self._causal_dwconv(self.wv(x), self.v_conv, reset_mask=reset_mask))
+        q = fused_causal_dwconv_k4_silu(self.wq(x), self.q_conv, reset_mask=reset_mask)
+        k = fused_causal_dwconv_k4_silu(self.wk(x), self.k_conv, reset_mask=reset_mask)
+        v = fused_causal_dwconv_k4_silu(self.wv(x), self.v_conv, reset_mask=reset_mask)
 
         q = q.view(B, T, H, dh).transpose(1, 2)
         k = k.view(B, T, H, dh).transpose(1, 2)
@@ -471,6 +451,7 @@ class KDAAttention(nn.Module):
             reset_mask=reset_mask,
             init_state=init_state,
             return_final_state=return_state,
+            ckpt_step=self.kda_ckpt_step,
         )
         y = rec_out.transpose(1, 2).reshape(B, T, self.d_model).to(dtype=x.dtype)
         gate = torch.sigmoid(self.wg2(F.silu(self.wg1(x))))
@@ -561,24 +542,37 @@ class MLAAttention(nn.Module):
         k_full: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """分块无梯度计算每头最大允许 pre-softmax logit（遵守因果与 C3 文档掩码，零 .item()）。"""
+        """分块无梯度计算每头最大允许 pre-softmax logit（遵守因果与 C3 文档掩码，零 .item()）。
+
+        CUDA BF16/FP16 走 2-block TensorCore 快路径（先求未缩放 amax 再乘正标量 attn_scale），
+        消除全量 [B, H, blk, T] 元素缩放与 FP32 cast 开销，保留精确数值口径且 0 DtoH。
+        """
         _, n_h, T, _ = q_full.shape
-        kf = k_full.float()
-        blk = 256
         head_max = torch.zeros(n_h, dtype=torch.float32, device=q_full.device)
+        if T <= 0:
+            return head_max
+
+        use_fast_lowp = q_full.is_cuda and q_full.dtype in (torch.bfloat16, torch.float16)
+        if use_fast_lowp:
+            k_work = k_full if k_full.dtype == q_full.dtype else k_full.to(dtype=q_full.dtype)
+            blk = min(512, max(1, (T + 1) // 2))
+        else:
+            k_work = k_full.float()
+            blk = 256
+
         for s in range(0, T, blk):
             e = min(T, s + blk)
-            qb = q_full[:, :, s:e, :].float()
-            ke = kf[:, :, :e, :]
-            dots = torch.matmul(qb, ke.transpose(-2, -1)) * self.attn_scale
+            qb = q_full[:, :, s:e, :] if use_fast_lowp else q_full[:, :, s:e, :].float()
+            ke = k_work[:, :, :e, :]
+            dots = torch.matmul(qb, ke.transpose(-2, -1))
             if attn_mask is not None:
-                dots = dots.masked_fill(~attn_mask[:, :, s:e, :e], float("-inf"))
+                dots.masked_fill_(~attn_mask[:, :, s:e, :e], float("-inf"))
             else:
                 q_idx = torch.arange(s, e, device=q_full.device)[:, None]
                 k_idx = torch.arange(0, e, device=q_full.device)[None, :]
-                dots = dots.masked_fill(k_idx > q_idx, float("-inf"))
-            cur = dots.amax(dim=(0, 2, 3)).clamp_min(0.0)
-            head_max = torch.maximum(head_max, cur)
+                dots.masked_fill_(k_idx > q_idx, float("-inf"))
+            cur = dots.amax(dim=(0, 2, 3)).float().mul_(self.attn_scale).clamp_min_(0.0)
+            torch.maximum(head_max, cur, out=head_max)
         return head_max
 
     @torch.no_grad()
@@ -588,11 +582,16 @@ class MLAAttention(nn.Module):
         q2_full: torch.Tensor,
         k_full: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        *,
+        q12_full: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        m1 = self._block_max_logit(q1_full, k_full, attn_mask=attn_mask)
-        m2 = self._block_max_logit(q2_full, k_full, attn_mask=attn_mask)
-        self._max_logit.copy_(torch.maximum(self._max_logit, m1))
-        self._max_logit_q2.copy_(torch.maximum(self._max_logit_q2, m2))
+        q12 = q12_full if q12_full is not None else torch.cat([q1_full, q2_full], dim=1)
+        m12 = self._block_max_logit(q12, k_full, attn_mask=attn_mask)
+        H = self.n_head
+        m1 = m12[:H]
+        m2 = m12[H:]
+        torch.maximum(self._max_logit, m1, out=self._max_logit)
+        torch.maximum(self._max_logit_q2, m2, out=self._max_logit_q2)
         return m1, m2
 
     @torch.no_grad()
@@ -691,16 +690,23 @@ class MLAAttention(nn.Module):
             q2_full = q2_abs
             k_full = c_kv_h
 
-        if self.training and torch.is_grad_enabled():
-            self._track_max_logit(q1_full, q2_full, k_full, attn_mask=attn_mask)
-        elif diag_out is not None:
-            m1 = self._block_max_logit(q1_full, k_full, attn_mask=attn_mask)
-            m2 = self._block_max_logit(q2_full, k_full, attn_mask=attn_mask)
-            diag_out.setdefault("mla_max_logits", []).append(float(torch.maximum(m1.amax(), m2.amax()).item()))
+        # 合并 Q1 + Q2（如 4 + 1 = 5 头）供单次 _track_max_logit 与单次潜空间 SDPA 共享
+        q12_full = torch.cat([q1_full, q2_full], dim=1)
 
-        # 潜空间 SDPA：输出留在 dc 潜维，只调用一次 W_UV
-        o1_lat = _causal_sdpa_rect(q1_full, k_full, c_kv_h, scale=self.attn_scale, attn_mask=attn_mask)
-        o2_lat = _causal_sdpa_rect(q2_full, k_full, c_kv_h, scale=self.attn_scale, attn_mask=attn_mask)
+        if self.training and torch.is_grad_enabled():
+            self._track_max_logit(
+                q1_full, q2_full, k_full, attn_mask=attn_mask, q12_full=q12_full
+            )
+        elif diag_out is not None:
+            m12 = self._block_max_logit(q12_full, k_full, attn_mask=attn_mask)
+            diag_out.setdefault("mla_max_logits", []).append(float(m12.amax().item()))
+
+        # 单次合并 Q1+Q2 潜空间 SDPA：输出留在 dc 潜维，只调用一次 W_UV
+        o12_lat = _causal_sdpa_rect(
+            q12_full, k_full, c_kv_h, scale=self.attn_scale, attn_mask=attn_mask
+        )
+        o1_lat = o12_lat[:, :H]
+        o2_lat = o12_lat[:, H:]
         if self.n_noise != H:
             o2_lat = o2_lat.repeat_interleave(self.gdla_group, dim=1)
 
@@ -850,14 +856,15 @@ class IsoExpMoE(nn.Module):
         flat_w = weights.reshape(-1)
         tok_idx = torch.arange(N, device=x.device).repeat_interleave(self.topk)
 
-        counts = torch.bincount(flat_idx, minlength=self.n_routed)
+        counts, offs = expert_counts_and_offsets(flat_idx, self.n_routed)
         if self.training and torch.is_grad_enabled():
             if self.is_core and p_flat is not None:
                 p_rep = p_flat.repeat_interleave(self.topk)
-                phase_counts = torch.bincount(
+                phase_counts, _ = expert_counts_and_offsets(
                     p_rep * self.n_routed + flat_idx,
-                    minlength=3 * self.n_routed,
-                ).view(3, self.n_routed)
+                    3 * self.n_routed,
+                )
+                phase_counts = phase_counts.view(3, self.n_routed)
                 self._phase_counts.add_(phase_counts)
                 self._window_counts.add_(phase_counts)
             else:
@@ -879,7 +886,7 @@ class IsoExpMoE(nn.Module):
         xe = x_flat[tok_ord]
 
         out_ord = _grouped_swiglu(
-            xe, counts, self.w_gate, self.w_up, self.w_down, use_fp8=self.use_fp8
+            xe, counts, self.w_gate, self.w_up, self.w_down, use_fp8=self.use_fp8, offs=offs
         )
         out_weighted = (out_ord * w_ord.unsqueeze(-1).to(dtype=out_ord.dtype)).to(dtype=x_flat.dtype)
 
@@ -888,7 +895,7 @@ class IsoExpMoE(nn.Module):
         y_routed = y_routed.view(B, T, d)
 
         if self.d_shared > 0:
-            y_shared = self.w_s_down(F.silu(self.w_s_gate(x)) * self.w_s_up(x))
+            y_shared = self.w_s_down(fused_swiglu(self.w_s_gate(x), self.w_s_up(x)))
             return y_shared + y_routed
         return y_routed
 
@@ -907,7 +914,7 @@ class DenseSwiGLU(nn.Module):
         self.w_s_down = Linear(d_ff, d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w_s_down(F.silu(self.w_s_gate(x)) * self.w_s_up(x))
+        return self.w_s_down(fused_swiglu(self.w_s_gate(x), self.w_s_up(x)))
 
 
 class MTPKDABlock(nn.Module):
@@ -1005,9 +1012,10 @@ class LoopOmniBlock(nn.Module):
         layer_key: str | None = None,
     ) -> torch.Tensor:
         # 有界零初 AdaLN 唯一合法注入位置：块内归一化子层输入支路（严禁直接乘加主干 x！）
-        xn = self.pre_attn_norm(x)
         if adaln_scale is not None and adaln_shift is not None:
-            xn = xn * (1.0 + adaln_scale) + adaln_shift
+            xn = self.pre_attn_norm(x, scale=adaln_scale, shift=adaln_shift)
+        else:
+            xn = self.pre_attn_norm(x)
         if self.use_mla:
             attn_out = self.attn(
                 xn, cos=cos, sin=sin, attn_mask=attn_mask, u_r=u_r, diag_out=diag_out
@@ -1016,9 +1024,10 @@ class LoopOmniBlock(nn.Module):
             attn_out, _ = self.attn(xn, reset_mask=reset_mask)
         x = x + self.post_attn_norm(attn_out)
 
-        mn = self.pre_mlp_norm(x)
         if adaln_scale is not None and adaln_shift is not None:
-            mn = mn * (1.0 + adaln_scale) + adaln_shift
+            mn = self.pre_mlp_norm(x, scale=adaln_scale, shift=adaln_shift)
+        else:
+            mn = self.pre_mlp_norm(x)
         moe_out = self.moe(
             mn,
             delta_h_norm=delta_h_norm,
@@ -1197,6 +1206,8 @@ class LoopOmniModel(nn.Module):
             compute_dtype if compute_dtype is not None else pick_compute_dtype(pick_device("auto"))
         )
         self.matmul_fp8 = False
+        self.kda_ckpt_step: int | None = None
+        self.ce_chunk_size: int = 512
 
         d = cfg.n_embd
         self.wte = nn.Embedding(cfg.vocab_size, d)
@@ -1270,6 +1281,13 @@ class LoopOmniModel(nn.Module):
 
     def set_bos_id(self, bos_id: int | None) -> None:
         self.cfg.bos_id = int(bos_id) if bos_id is not None else None
+
+    def set_kda_ckpt_step(self, ckpt_step: int | None) -> None:
+        """动态切换全模型所有 KDA 层的 NVRTC 分块重算步长（如 8 或 16；None 走默认/环境变量）。"""
+        self.kda_ckpt_step = int(ckpt_step) if ckpt_step is not None else None
+        for m in self.modules():
+            if isinstance(m, KDAAttention):
+                m.kda_ckpt_step = self.kda_ckpt_step
 
     def init_weights(self) -> None:
         n_eff = max(1, self.cfg.n_eff_layers)
@@ -1806,12 +1824,20 @@ class LoopOmniModel(nn.Module):
         lm_weight = self.wte.weight if self.cfg.tie_embeddings else self.lm_head.weight
 
         if targets is not None:
-            loss = chunked_cross_entropy(
-                out_h.reshape(-1, out_h.size(-1)),
-                lm_weight,
-                targets.reshape(-1),
-                use_fp8=self.matmul_fp8,
-            )
+            if self.matmul_fp8:
+                loss = chunked_cross_entropy(
+                    out_h.reshape(-1, out_h.size(-1)),
+                    lm_weight,
+                    targets.reshape(-1),
+                    use_fp8=True,
+                )
+            else:
+                loss = fused_cross_entropy_linear(
+                    out_h.reshape(-1, out_h.size(-1)),
+                    lm_weight,
+                    targets.reshape(-1),
+                    chunk_size=self.ce_chunk_size,
+                )
             if self.cfg.use_mtp and self.mtp_block is not None and self.mtp_norm is not None and T > 1:
                 bos_id = self.cfg.bos_id
                 out_h_mtp = out_h[:, :-1, :]
@@ -1831,20 +1857,42 @@ class LoopOmniModel(nn.Module):
                 mtp_out, _ = self.mtp_block(mtp_in, reset_mask=boundary_prev)
                 mtp_h = self.mtp_norm(mtp_out)
                 if mtp_valid is not None:
-                    mtp_loss = _chunked_masked_cross_entropy(
-                        mtp_h.reshape(-1, mtp_h.size(-1)),
-                        lm_weight,
-                        targets[:, 1:].reshape(-1),
-                        mtp_valid,
-                        use_fp8=self.matmul_fp8,
-                    )
+                    if self.matmul_fp8:
+                        mtp_loss = _chunked_masked_cross_entropy(
+                            mtp_h.reshape(-1, mtp_h.size(-1)),
+                            lm_weight,
+                            targets[:, 1:].reshape(-1),
+                            mtp_valid,
+                            use_fp8=True,
+                        )
+                    else:
+                        mtp_targets = torch.where(
+                            mtp_valid,
+                            targets[:, 1:].reshape(-1),
+                            targets.new_full((), -100),
+                        )
+                        mtp_loss = fused_cross_entropy_linear(
+                            mtp_h.reshape(-1, mtp_h.size(-1)),
+                            lm_weight,
+                            mtp_targets,
+                            chunk_size=self.ce_chunk_size,
+                            ignore_index=-100,
+                        )
                 else:
-                    mtp_loss = chunked_cross_entropy(
-                        mtp_h.reshape(-1, mtp_h.size(-1)),
-                        lm_weight,
-                        targets[:, 1:].reshape(-1),
-                        use_fp8=self.matmul_fp8,
-                    )
+                    if self.matmul_fp8:
+                        mtp_loss = chunked_cross_entropy(
+                            mtp_h.reshape(-1, mtp_h.size(-1)),
+                            lm_weight,
+                            targets[:, 1:].reshape(-1),
+                            use_fp8=True,
+                        )
+                    else:
+                        mtp_loss = fused_cross_entropy_linear(
+                            mtp_h.reshape(-1, mtp_h.size(-1)),
+                            lm_weight,
+                            targets[:, 1:].reshape(-1),
+                            chunk_size=self.ce_chunk_size,
+                        )
                 loss = loss + float(self.cfg.mtp_weight) * mtp_loss
             if not return_aux:
                 return None, loss

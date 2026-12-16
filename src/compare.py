@@ -46,7 +46,7 @@ def summarize_run(name: str, metrics: list[dict], config: dict | None,
     last_t = None
     for m in metrics:
         t = m.get("t")
-        if isinstance(t, (int, float)):
+        if isinstance(t, (int, float)) and not isinstance(t, bool):
             last_t = t
         if m.get("event") == "step":
             if m.get("step") is not None:
@@ -54,8 +54,8 @@ def summarize_run(name: str, metrics: list[dict], config: dict | None,
             if m.get("loss") is not None:
                 last_loss = m["loss"]
             dt = m.get("dt_s")
-            if isinstance(dt, (int, float)):
-                total_dt += dt
+            if isinstance(dt, (int, float)) and not isinstance(dt, bool):
+                total_dt += float(dt)
         elif m.get("event") == "eval" and m.get("val_bpb") is not None:
             last_bpb = m["val_bpb"]
 
@@ -66,12 +66,14 @@ def summarize_run(name: str, metrics: list[dict], config: dict | None,
     if last_step and batch_tokens and total_dt > 0:
         avg_tok_s = (last_step * batch_tokens) / total_dt
 
+    train_time_s = round(total_dt, 1) if total_dt > 0 else last_t
+
     return {
         "name": name,
         "final_bpb": last_bpb,
         "final_loss": last_loss,
         "steps": last_step,
-        "train_time_s": last_t,
+        "train_time_s": train_time_s,
         "avg_tok_per_sec": avg_tok_s,
         "params": parse_params_from_stdout(stdout_head),
         "corpus": data_cfg.get("corpus"),

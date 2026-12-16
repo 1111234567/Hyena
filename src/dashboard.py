@@ -70,6 +70,8 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import math
+import os
 import queue
 import re
 import shutil
@@ -77,6 +79,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
@@ -137,16 +140,81 @@ def _read_json(path: Path):
         return None
 
 
-def read_metrics(run_dir: Path) -> list[dict]:
-    """解析 metrics.jsonl；容忍坏行（训练进行中可能读到半行）。"""
-    path = run_dir / "metrics.jsonl"
-    if not path.is_file():
+class _FileLRUCache:
+    """按 (path, size, mtime_ns) 精确失效的轻量线程安全内存 LRU 缓存。
+
+    以规范化路径为键，条目内记录 (size, mtime_ns) 版本戳：文件大小或
+    mtime_ns 任意变化即自动失效并原地替换，避免同一文件历史版本挤占槽位。
+    """
+
+    def __init__(self, maxsize: int = 6):
+        self.maxsize = int(maxsize)
+        self._lock = threading.Lock()
+        self._data: OrderedDict[str, tuple[int, int, object]] = OrderedDict()
+
+    @staticmethod
+    def _key(path: Path) -> str:
+        try:
+            return str(path.resolve())
+        except OSError:
+            return str(path)
+
+    def get(self, path: Path, size: int, mtime_ns: int):
+        key = self._key(path)
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is not None and entry[0] == size and entry[1] == mtime_ns:
+                self._data.move_to_end(key)
+                return entry[2]
+        return None
+
+    def put(self, path: Path, size: int, mtime_ns: int, value) -> None:
+        key = self._key(path)
+        with self._lock:
+            self._data[key] = (size, mtime_ns, value)
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
+
+    def invalidate(self, path: Path) -> None:
+        key = self._key(path)
+        with self._lock:
+            self._data.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+_METRICS_CACHE_MAX = 6
+_METRICS_EVENTS_CACHE = _FileLRUCache(maxsize=_METRICS_CACHE_MAX)
+_METRICS_PAYLOAD_CACHE = _FileLRUCache(maxsize=_METRICS_CACHE_MAX)
+_METRICS_GZIP_LEVEL = 2
+
+
+def _parse_jsonl_text(text: str) -> list[dict]:
+    """解析 JSONL 文本为 dict 列表（坏行与非 dict 行跳过）。
+
+    正常文件（所有非空行均为 {...} 合法 JSON 对象）走单次 C 侧 json.loads
+    快路径；命中坏行或非对象行时无缝回退逐行解析，语义与原逐行逻辑一致。
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
         return []
+    if all(ln[0] == "{" and ln[-1] == "}" for ln in lines):
+        try:
+            arr = json.loads("[" + ",".join(lines) + "]")
+        except json.JSONDecodeError:
+            arr = None
+        if (isinstance(arr, list) and len(arr) == len(lines)
+                and all(type(x) is dict for x in arr)):
+            return arr
     out: list[dict] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in lines:
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
@@ -154,6 +222,111 @@ def read_metrics(run_dir: Path) -> list[dict]:
         if isinstance(obj, dict):
             out.append(obj)
     return out
+
+
+def _build_valid_jsonl_array_bytes(raw_slice: bytes) -> bytes:
+    """将完整行 JSONL 字节切片校验并拼装为合法 JSON 数组字节（跳过坏行与非 dict）。
+
+    相比解析为数十万 Python dict 再 json.dumps，省去完整重序列化与大量临时对象开销。
+    """
+    text = raw_slice.decode("utf-8", errors="replace")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return b"[]"
+    if all(ln[0] == "{" and ln[-1] == "}" for ln in lines):
+        joined = "[" + ",".join(lines) + "]"
+        try:
+            arr = json.loads(joined)
+        except json.JSONDecodeError:
+            arr = None
+        if (isinstance(arr, list) and len(arr) == len(lines)
+                and all(type(x) is dict for x in arr)):
+            return joined.encode("utf-8")
+    valid: list[str] = []
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            valid.append(line)
+    return ("[" + ",".join(valid) + "]").encode("utf-8")
+
+
+def read_metrics_http_payload(path: Path, *, reset: bool = False,
+                              accept_gzip: bool = False) -> tuple[bytes, bool] | None:
+    """构造并缓存 `/api/run/<name>/metrics` 全量 HTTP 响应体（bytes, is_gzip）。
+
+    按 (path, size, mtime_ns) 精确命中内存 LRU；文件不存在或不可读返回 None。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    entry = _METRICS_PAYLOAD_CACHE.get(path, st.st_size, st.st_mtime_ns)
+    if entry is None:
+        try:
+            with open(path, "rb") as fh:
+                st1 = os.fstat(fh.fileno())
+                raw = fh.read()
+                st2 = os.fstat(fh.fileno())
+        except OSError:
+            return None
+        cut = raw.rfind(b"\n")
+        if cut < 0:
+            offset = 0
+            events_json = b"[]"
+        else:
+            offset = cut + 1
+            events_json = _build_valid_jsonl_array_bytes(raw[:offset])
+        mtime_json = json.dumps(st2.st_mtime).encode("ascii")
+        json_bytes = (
+            b'{"events":' + events_json
+            + b',"offset":' + str(offset).encode("ascii")
+            + b',"mtime":' + mtime_json + b"}"
+        )
+        entry = {"json": json_bytes, "gzip": None}
+        if (st1.st_size == st2.st_size == len(raw)
+                and st1.st_mtime_ns == st2.st_mtime_ns):
+            _METRICS_PAYLOAD_CACHE.put(path, st2.st_size, st2.st_mtime_ns, entry)
+    if reset:
+        reset_json = b'{"reset":true,' + entry["json"][1:]
+        if accept_gzip:
+            return gzip.compress(reset_json, compresslevel=_METRICS_GZIP_LEVEL), True
+        return reset_json, False
+    if accept_gzip:
+        gz = entry["gzip"]
+        if gz is None:
+            gz = gzip.compress(entry["json"], compresslevel=_METRICS_GZIP_LEVEL)
+            entry["gzip"] = gz
+        return gz, True
+    return entry["json"], False
+
+
+def read_metrics(run_dir: Path) -> list[dict]:
+    """解析 metrics.jsonl；容忍坏行（训练进行中可能读到半行）；带 (path, size, mtime_ns) LRU。"""
+    path = run_dir / "metrics.jsonl"
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    if not path.is_file():
+        return []
+    cached = _METRICS_EVENTS_CACHE.get(path, st.st_size, st.st_mtime_ns)
+    if cached is not None:
+        return list(cached)
+    try:
+        with open(path, "rb") as fh:
+            st1 = os.fstat(fh.fileno())
+            raw = fh.read()
+            st2 = os.fstat(fh.fileno())
+    except OSError:
+        return []
+    out = _parse_jsonl_text(raw.decode("utf-8", errors="replace"))
+    if (st1.st_size == st2.st_size == len(raw)
+            and st1.st_mtime_ns == st2.st_mtime_ns):
+        _METRICS_EVENTS_CACHE.put(path, st2.st_size, st2.st_mtime_ns, out)
+    return list(out)
 
 
 # ---------------------------------------------------------------------------
@@ -203,17 +376,7 @@ def read_jsonl_range(path: Path, start_byte: int,
     if cut < 0:
         return [], start_byte
     end_byte = start_byte + cut + 1
-    out: list[dict] = []
-    for line in raw[:cut + 1].decode("utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            out.append(obj)
+    out = _parse_jsonl_text(raw[:cut + 1].decode("utf-8", errors="replace"))
     return out, end_byte
 
 
@@ -324,19 +487,23 @@ def terminal_status_from_stats(stats: dict) -> str | None:
 def list_checkpoints(run_dir: Path) -> list[dict]:
     """检查点列表（按文件名升序）：文件名 / 步数 / 大小 / 修改时间。"""
     ckpt_dir = run_dir / "checkpoints"
-    if not ckpt_dir.is_dir():
+    entries = []
+    try:
+        with os.scandir(ckpt_dir) as it:
+            for e in it:
+                if e.name.startswith("step_") and e.name.endswith(".pt"):
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    m = re.match(r"step_(\d+)\.pt$", e.name)
+                    entries.append({"name": e.name,
+                                    "step": int(m.group(1)) if m else None,
+                                    "size": st.st_size, "mtime": st.st_mtime})
+    except OSError:
         return []
-    out = []
-    for p in sorted(ckpt_dir.glob("step_*.pt")):
-        m = re.match(r"step_(\d+)\.pt$", p.name)
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        out.append({"name": p.name,
-                    "step": int(m.group(1)) if m else None,
-                    "size": st.st_size, "mtime": st.st_mtime})
-    return out
+    entries.sort(key=lambda item: item["name"])
+    return entries
 
 
 def read_file_tail(path: Path, max_bytes: int = 16384) -> str:
@@ -519,9 +686,12 @@ def list_runs(runs_dir: Path, *, active_by_run: dict[str, dict] | None = None) -
 
 def list_samples(run_dir: Path) -> list[str]:
     d = run_dir / "samples"
-    if not d.is_dir():
+    try:
+        with os.scandir(d) as it:
+            return sorted(e.name for e in it
+                          if e.name.endswith(".txt") and e.is_file())
+    except OSError:
         return []
-    return sorted(p.name for p in d.glob("*.txt"))
 
 
 def read_sample_text(run_dir: Path, fname: str) -> str | None:
@@ -571,6 +741,28 @@ def read_log_tail(run_dir: Path, tail: int = LOG_TAIL_LINES) -> dict:
 
 _GPU_CACHE: dict = {"t": 0.0, "data": None}
 GPU_CACHE_TTL_S = 3.0
+_NVIDIA_SMI_FALLBACKS = (
+    Path(r"C:\Windows\System32\nvidia-smi.exe"),
+    Path(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"),
+)
+
+
+def _find_nvidia_smi() -> str:
+    """定位 nvidia-smi 可执行文件（PATH 优先，再探测 Windows 常见安装路径）。"""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for candidate in _NVIDIA_SMI_FALLBACKS:
+        if Path(candidate).is_file():
+            return str(candidate)
+    return "nvidia-smi"
+
+
+def _parse_gpu_int(raw: str) -> int:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite gpu metric: {raw!r}")
+    return int(round(val))
 
 
 def read_gpu_status() -> dict:
@@ -582,7 +774,7 @@ def read_gpu_status() -> dict:
     data: dict = {"available": False, "gpus": []}
     try:
         proc = subprocess.run(
-            ["nvidia-smi",
+            [_find_nvidia_smi(),
              "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=3)
@@ -593,17 +785,93 @@ def read_gpu_status() -> dict:
                 if len(parts) == 5:
                     gpus.append({
                         "name": parts[0],
-                        "util": int(parts[1]),
-                        "mem_used": int(parts[2]),
-                        "mem_total": int(parts[3]),
-                        "temp": int(parts[4]),
+                        "util": _parse_gpu_int(parts[1]),
+                        "mem_used": _parse_gpu_int(parts[2]),
+                        "mem_total": _parse_gpu_int(parts[3]),
+                        "temp": _parse_gpu_int(parts[4]),
                     })
             data = {"available": bool(gpus), "gpus": gpus}
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+    except (OSError, subprocess.TimeoutExpired, ValueError, OverflowError):
         data = {"available": False, "gpus": []}
     _GPU_CACHE["t"] = now
     _GPU_CACHE["data"] = data
     return data
+
+
+_CHECKPOINT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.pt$")
+
+
+def resolve_generate_checkpoint(raw: str | None,
+                                run_dir: Path | None = None) -> str | None:
+    """校验并规范化试跑的 checkpoint 参数（相对 run_dir 的 checkpoints/<file>.pt）。
+
+    - None 或空白字符串 → None（缺省取最新检查点）；
+    - 裸文件名（如 step_003200.pt）→ 自动补全为 checkpoints/step_003200.pt；
+    - checkpoints/<file>.pt → 规范化为正斜杠形式；
+    - 严格拦截 .. / 绝对路径 / 盘符 / 越界子目录 / 非 .pt 文件名（抛 ValueError）。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("checkpoint 必须是字符串或省略")
+    s = raw.strip()
+    if not s:
+        return None
+    if "\x00" in s or ":" in s or s.startswith(("/", "\\")):
+        raise ValueError("checkpoint 路径非法（禁止绝对路径、盘符或空字符）")
+    parts = s.replace("\\", "/").split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError("checkpoint 路径非法（禁止 .. 或非法路径段）")
+    if len(parts) == 1:
+        fname = parts[0]
+    elif len(parts) == 2 and parts[0] == "checkpoints":
+        fname = parts[1]
+    else:
+        raise ValueError("checkpoint 必须位于 checkpoints/ 目录下")
+    if not _CHECKPOINT_FILE_RE.fullmatch(fname):
+        raise ValueError("checkpoint 文件名非法（仅允许 checkpoints/<名称>.pt）")
+    if run_dir is not None:
+        ckpt_root = (run_dir / "checkpoints").resolve()
+        candidate = (ckpt_root / fname).resolve()
+        try:
+            candidate.relative_to(ckpt_root)
+        except ValueError as exc:
+            raise ValueError("checkpoint 路径越界") from exc
+    return f"checkpoints/{fname}"
+
+
+def _terminate_proc(proc, *, wait_timeout: float = 2.0,
+                    kill_timeout: float = 5.0) -> None:
+    """安全终止并回收子进程（terminate → 短等 → 必要时 kill + wait）。"""
+    poll = getattr(proc, "poll", None)
+    already_done = callable(poll) and poll() is not None
+    if not already_done:
+        terminate = getattr(proc, "terminate", None)
+        if callable(terminate):
+            try:
+                terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            kill = getattr(proc, "kill", None)
+            if callable(kill):
+                try:
+                    kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=kill_timeout)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        except OSError:
+            pass
+    else:
+        try:
+            proc.wait(timeout=wait_timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -717,6 +985,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     # ---- 工具 ----
 
+    def _send_preencoded(self, body: bytes, status: int = 200,
+                         content_type: str = "application/json; charset=utf-8",
+                         *, gzipped: bool = False) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_bytes(self, body: bytes, status: int = 200,
                     content_type: str = "application/octet-stream") -> None:
         """统一编码出口：按 Accept-Encoding 协商 gzip（不按大小 / 类型区分）。"""
@@ -724,14 +1004,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         use_gzip = "gzip" in accept
         if use_gzip:
             body = gzip.compress(body, compresslevel=6)
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        if use_gzip:
-            self.send_header("Content-Encoding", "gzip")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_preencoded(body, status, content_type, gzipped=use_gzip)
 
     def _send_json(self, obj, status: int = 200) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -978,17 +1251,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         返回 {events, offset, mtime}；offset 为「最后完整行」的字节边界。
         重置场景（文件回退 / 改写 / 等长重写）返回 {reset: true, events: 全量}。
+        全量路径命中按 (path, size, mtime_ns) 精确失效的轻量内存 LRU 缓存。
         """
         path = run_dir / "metrics.jsonl"
         try:
             st = path.stat()
         except OSError:
             return self._send_json({"events": [], "offset": 0, "mtime": None})
+        accept = self.headers.get("Accept-Encoding", "") if self.headers else ""
+        use_gzip = "gzip" in accept
         since_raw = (query.get("since") or [None])[0]
         if since_raw is None:
-            events, offset = read_jsonl_range(path, 0)
-            return self._send_json({"events": events, "offset": offset,
-                                    "mtime": st.st_mtime})
+            res = read_metrics_http_payload(path, reset=False, accept_gzip=use_gzip)
+            if res is None:
+                return self._send_json({"events": [], "offset": 0, "mtime": None})
+            body, gzipped = res
+            return self._send_preencoded(body, 200, "application/json; charset=utf-8",
+                                         gzipped=gzipped)
         try:
             since = int(since_raw)
         except (TypeError, ValueError):
@@ -1003,9 +1282,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     pass
         if reset:
-            events, offset = read_jsonl_range(path, 0)
-            return self._send_json({"reset": True, "events": events,
-                                    "offset": offset, "mtime": st.st_mtime})
+            res = read_metrics_http_payload(path, reset=True, accept_gzip=use_gzip)
+            if res is None:
+                return self._send_json({"reset": True, "events": [],
+                                        "offset": 0, "mtime": None})
+            body, gzipped = res
+            return self._send_preencoded(body, 200, "application/json; charset=utf-8",
+                                         gzipped=gzipped)
+        if since == 0:
+            res = read_metrics_http_payload(path, reset=False, accept_gzip=use_gzip)
+            if res is None:
+                return self._send_json({"events": [], "offset": 0, "mtime": None})
+            body, gzipped = res
+            return self._send_preencoded(body, 200, "application/json; charset=utf-8",
+                                         gzipped=gzipped)
         events, offset = read_jsonl_range(path, since)
         return self._send_json({"events": events, "offset": offset,
                                 "mtime": st.st_mtime})
@@ -1149,7 +1439,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "该 run 的续训任务已在队列中"}, 409)
         return self._submit({"kind": "resume", "name": name, "run": name})
 
-    def _parse_generate_body(self, body: dict | None):
+    def _parse_generate_body(self, body: dict | None,
+                             run_dir: Path | None = None):
         """试跑参数校验（同步 / 流式两个端点共用）。
 
         校验失败时已发送错误响应并返回 None；成功返回
@@ -1175,9 +1466,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if isinstance(tk, bool) or not isinstance(tk, int) or tk < 1:
             self._send_json({"error": "top_k 必须是 >= 1 的整数"}, 400)
             return None
-        ck = body.get("checkpoint")
-        if ck is not None and not isinstance(ck, str):
-            self._send_json({"error": "checkpoint 必须是字符串或省略"}, 400)
+        try:
+            ck = resolve_generate_checkpoint(body.get("checkpoint"), run_dir)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, 400)
             return None
         return prompt, mn, float(temp), tk, ck
 
@@ -1188,8 +1480,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                "--max-new-tokens", str(mn),
                "--temperature", str(temp),
                "--top-k", str(tk)]
-        if ck:
-            cmd += ["--checkpoint", ck]
+        norm_ck = resolve_generate_checkpoint(ck, run_dir)
+        if norm_ck:
+            cmd += ["--checkpoint", norm_ck]
         if stream:
             cmd += ["--stream"]
         return cmd
@@ -1204,7 +1497,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
-        args = self._parse_generate_body(body)
+        args = self._parse_generate_body(body, run_dir)
         if args is None:
             return
         prompt, mn, temp, tk, ck = args
@@ -1249,11 +1542,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         HTTP/1.0：不设 Content-Length，响应体写完（连接关闭）即结束。
         子进程启动失败 / 中途失败时以 error 事件收尾（头已发出，无法改状态码）。
+        客户端断连或异常退出时，在释放 _GENERATE_STATE['busy'] 前安全终止并回收子进程。
         """
         run_dir = resolve_run_dir(self.runs_dir, name)
         if run_dir is None:
             return self._send_json({"error": "no such run"}, 404)
-        args = self._parse_generate_body(body)
+        args = self._parse_generate_body(body, run_dir)
         if args is None:
             return
         prompt, mn, temp, tk, ck = args
@@ -1264,6 +1558,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     {"error": "已有生成任务在进行，请等它完成"}, 409)
             _GENERATE_STATE["busy"] = True
         writer = None
+        proc = None
+        reaped = False
         try:
             use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
             self.send_response(200)
@@ -1285,21 +1581,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                         encoding="utf-8", errors="replace",
                                         cwd=str(PROJECT_ROOT))
             except OSError as exc:
-                return send_event({"event": "error",
-                                   "message": f"无法启动生成进程：{exc}"})
+                send_event({"event": "error",
+                            "message": f"无法启动生成进程：{exc}"})
+                return
             for line in proc.stdout:
                 line = line.strip()
                 if not line:
                     continue
                 # 原样转发子进程的事件行（它们本身就是 NDJSON）
                 writer.write((line + "\n").encode("utf-8"))
-            rc = proc.wait(timeout=30)
+            try:
+                rc = proc.wait(timeout=30)
+                reaped = True
+            except subprocess.TimeoutExpired:
+                send_event({"event": "error",
+                            "message": "生成进程收尾超时，已终止"})
+                return
             if rc != 0:
                 tail = [ln for ln in proc.stderr.read().strip().splitlines()
                         if ln.strip()][-3:]
                 send_event({"event": "error",
                             "message": "生成进程异常退出：" + " / ".join(tail)})
+        except OSError:
+            # 客户端断连（BrokenPipeError / ConnectionResetError 等）：在 finally 终止子进程
+            pass
         finally:
+            if proc is not None:
+                if not reaped:
+                    _terminate_proc(proc)
+                for pipe in (getattr(proc, "stdout", None),
+                             getattr(proc, "stderr", None)):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
             if writer is not None:
                 try:
                     writer.close()
@@ -1342,7 +1658,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "no such run"}, 404)
         if queue_run_status(self.runs_dir, name) == "running":
             return self._send_json({"error": "运行中的 run 不能删除（请先停止）"}, 409)
+        metrics_path = run_dir / "metrics.jsonl"
         shutil.rmtree(run_dir)
+        _METRICS_EVENTS_CACHE.invalidate(metrics_path)
+        _METRICS_PAYLOAD_CACHE.invalidate(metrics_path)
         return self._send_json({"ok": True})
 
     def _all_jobs(self) -> list[dict]:

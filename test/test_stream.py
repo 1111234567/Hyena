@@ -420,7 +420,54 @@ def test_session_sweep(tmp_path):
     hub._sweep()
     cid2, q2 = _connect(hub, "c1", last=None)
     frames = _drain(q2)
-    assert frames[0][0] == "snapshot"     # 新会话（旧会话已清理 → 全新初始交付）
+    assert frames[0][0] == "snapshot"     # 新会话（无 last → 全新初始交付）
+
+
+def test_session_expired_reconnect_sends_rebuild_first(tmp_path):
+    """会话被回收（c is None）且客户端携带 last > 0 重连：必须先发 rebuild(id=1, session-expired) 再发 snapshot。"""
+    hub, state, runs_dir = _make_hub(tmp_path)
+    _make_run(runs_dir, "r1", metrics_lines=[{"event": "step", "step": 1, "loss": 4.0}])
+    state["running"]["r1"] = {"name": "r1"}
+    hub.session_ttl = -1.0
+    cid, q = _connect(hub, "c1", last=0)
+    first_frames = _drain(q)
+    assert first_frames[0][0] == "snapshot"
+    last_id = first_frames[-1][1]["id"]
+    assert last_id > 0
+
+    hub.disconnect(cid, q)
+    hub._drain_events()
+    hub._sweep()
+    assert "c1" not in hub._clients
+
+    cid2, q2 = _connect(hub, "c1", last=last_id)
+    assert cid2 == "c1"
+    frames = _drain(q2)
+    assert frames[0][0] == "rebuild"
+    assert frames[0][1] == {"id": 1, "reason": "session-expired"}
+    assert frames[1][0] == "snapshot"
+    assert frames[1][1]["id"] == 2
+    assert [d["id"] for _, d in frames] == list(range(1, len(frames) + 1))
+    assert any(e == "run-metrics" for e, _ in frames)
+
+
+def test_server_restart_reconnect_with_last_vs_fresh_zero(tmp_path):
+    """模拟服务重启后的新 hub：旧客户端带 last > 0 → 先发 rebuild；全新客户端 last=0 → 直接 snapshot。"""
+    hub, state, runs_dir = _make_hub(tmp_path)
+
+    # 全新客户端（首次打开页面带 last=0）：不发 rebuild
+    _, q_fresh = _connect(hub, "fresh-client", last=0)
+    fresh_frames = _drain(q_fresh)
+    assert len(fresh_frames) == 1
+    assert fresh_frames[0][0] == "snapshot"
+    assert fresh_frames[0][1]["id"] == 1
+
+    # 旧页面在服务端重启后携带 last=42 重连：显式先发 rebuild(reason="session-expired")
+    _, q_stale = _connect(hub, "stale-client", last=42)
+    stale_frames = _drain(q_stale)
+    assert [e for e, _ in stale_frames] == ["rebuild", "snapshot"]
+    assert stale_frames[0][1] == {"id": 1, "reason": "session-expired"}
+    assert stale_frames[1][1]["id"] == 2
 
 
 def test_connect_anonymous(tmp_path):

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -125,3 +128,22 @@ def test_bool_not_accepted_for_float():
     intent["train"]["grad_clip"] = True
     with pytest.raises(ConfigError, match="grad_clip"):
         derive(intent)
+
+
+def test_dashboard_and_loop_omni_config_do_not_import_torch():
+    """控制台校验/加载 loop_omni 配置不得把 torch（及数 GB CUDA DLL）拉进进程。"""
+    root = Path(__file__).resolve().parents[1]
+    script = (
+        "import sys, src.dashboard, src.config\n"
+        "cfg = src.config.load_config('configs/loop-omni-50m.json')\n"
+        "assert cfg.model.arch == 'loop_omni'\n"
+        "assert 'torch' not in sys.modules, f'unexpected torch import: {list(k for k in sys.modules if k.startswith(\"torch\"))}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"

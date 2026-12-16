@@ -4,7 +4,13 @@
 
 ## 状态
 
-基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、检查点与续训、采样入口、测试与控制台；`d4-100m` / `d12-200m` / `d12-10b`（10B tokens，305,176 步，val bpb 0.9843）正式训练均已跑通完成（终版产物见 `runs/`）。另已完成自实现 byte-level BPE / 两阶段 SuperBPE 分词器与两版正式词表（`assets/tokenizer/bpe-32k/` 与 `assets/tokenizer/superbpe-64k/`：65,536 词表 / `t=57,344` 跨词合并 / 单数字隔离 / 256 原生控制槽 / BPE-Dropout / 100M 去官话多域语料训练）、支持 `.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC 的批量编码工具（`src/tok_encode.py`，多进程 `--pin`），以及 **`Loop-Omni-∞ 50M` 本地代理全栈加固版**（[configs/loop-omni-50m.json](configs/loop-omni-50m.json)：`(4,4,4)` 三明治 + 3:1 `KDA:MLA` + 因子化 `4:1 GDLA` 与 C3 文档块对角掩码 + 有界零初 AdaLN + `InfiLoop` 双保险 + 可选持久计划槽 `P_c` + `IsoExp 6/24 MoE` 真物理 3-Phase + 5 组白名单 `NorMuon` 与无同步 `MLA MuonClip` + 三层结构健康探针与自动熔断 + 零溢出 `NVRTC CUDA C++ KDA` 核函数 [src/kda_nvrtc.py](src/kda_nvrtc.py)，并经切块交错五门禁产出 `268.4M` tokens 四域均衡编码分片 `data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f/`）。控制台为流程导航工作台（暗室仪表盘方案）：左侧四步导航、顶部全局状态与「正在运行」活跃条、数据源分桶占比与原文抽样预览、分词实验室（实时试切 + 双词表对比）及预训练记录 / 详情 / 对比视图；发起与低频管理走抽屉（已兼容 `loop_omni` 与 `normuon`）。测试全绿（325 项）。
+基座期 1/2 已落地：配置系统、数据管线、基线 GPT、训练循环、评估（bpb）、检查点与续训、采样/生成入口、测试与控制台；`d4-100m` / `d12-200m` / `d12-10b`（10B tokens，305,176 步，val bpb 0.9843）基线正式训练已完结（终版产物见 `runs/`）。
+
+- **分词与语料管线**：自实现 byte-level BPE / 两阶段 SuperBPE 分词器与两版正式词表（`assets/tokenizer/bpe-32k/` 与 `assets/tokenizer/superbpe-64k/`：65,536 词表 / `t=57,344` 跨词合并 / 单数字隔离 / 256 原生控制槽 / 5% BPE-Dropout / 100M 去官话多域语料训练）、支持 `.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC 的多进程编码工具（`src/tok_encode.py`、`--pin`），以及 `scripts/prepare_50m_mix.py`（自然切块 + 256 槽蓄水池文档级交错 + 五道 `mix_manifest.json` 门禁产出 `268.4M` tokens 四域均衡编码分片 `data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f/`）。
+- **`Loop-Omni-∞ 50M` 首轮正式完训（[configs/loop-omni-50m.json](configs/loop-omni-50m.json)，`loop-omni-50m-20261215-161533`）**：51,673,470 参数、BF16、`SuperBPE-64k`，在本地 `RTX 4060 Ti 8GB` 完成 **6,400/6,400 步（209,715,200 tokens）** 零崩溃零红线完训，总计算耗时 **9.09 小时**：前半场（加速前 1–3484 步）耗时 6.98 小时（中位 5,022 / 均值 4,775 tok/s，vram_res_max=4.48G）；后半场（WebUI 续训接入新内核 3485–6400 步，micro=2）仅 **2.11 小时**（中位 13,076 / 均值 12,973 / 峰值 16,158 tok/s，vram_res_max=2.90G）。最新配置甜点已定格为 **`micro_batch_size=8 + grad_checkpoint=true`（仅占 ~2.30 GiB 显存）**。验证集 `val_bpb`（32×8=256 行 / 262,144 tokens）从 step 400 的 `2.3972` 单调降至 step 6400 的 **`1.3334`**（step 5200 进入 20% WSD 退火，`1.4408 → 1.3334` 净降 `-0.1074 bpb`）。终盘 `step_006400.pt` 测试期循环深度扩展（256 行验证集）：`R=1: 1.5426` → `R=2: 1.4390` → `R=3: 1.3598` → **`R=4: 1.3334`**（`R=1→4` 净降 **`-0.2092 bpb`**），外推 `R=5/6/8`（`1.3390 / 1.3492 / 1.3705`）稳定零发散。
+- **全栈 NVRTC / NorMuon / CUDAGraph 深度加速**：零外依 NVRTC 内核覆盖核心融合算子（[src/fused_ops_nvrtc.py](src/fused_ops_nvrtc.py)：分块在线 Softmax CE、k=4 因果卷积+SiLU、AnchorRMSNorm/AdaLN）、零同步 TensorCore `mma.sync` MoE（[src/moe_nvrtc.py](src/moe_nvrtc.py)：`scatter_add_+cumsum` 替代 `bincount` + Grouped BF16 GEMM + 融合 SwiGLU）与 KDA v2 递归核（[src/kda_nvrtc.py](src/kda_nvrtc.py)：`float2` + 可配 `CKPT_STEP=8/16`，全核 `0B` local spill）；配合批量 `torch.bmm` NorMuon 与 `_foreach`/`_fused_adamw_`（[src/optim.py](src/optim.py)）、双缓冲异步预取 `AsyncCudaPrefetcher`（[src/dataloader.py](src/dataloader.py)）、微批/重算等价续训放行（[src/checkpoint.py](src/checkpoint.py)）及 WDDM 共享 `MemPool` 微步 `CUDAGraph`（[src/train.py](src/train.py)）。
+- **控制台与 WebUI 深度优化**：`DEFAULT_LOOP_OMNI_PARAMS` 抽离至纯 Python [src/config.py](src/config.py)，`src.dashboard` 彻底零 `torch` 懒加载（Windows 提交内存 `1,522.7 MB → 642.4 MB`、`WorkingSet 269.1 → 43.2 MB`）；后端新增 `_FileLRUCache(maxsize=6)` + gzip 缓存、Windows 浮点 GPU 温度兼容、流式生成断连子进程回收、`compare.py` 时长口径统一与 `stream.py` 过期会话 `rebuild` 标记。WebUI 完成纯前端深度重构：试跑/采样/评估按钮缺省可见禁用并带原因提示，抽屉拆分为 4 个独立模块（[webui/asset-drawers.js](webui/asset-drawers.js) / [webui/encode-drawer.js](webui/encode-drawer.js) / [webui/tok-train-drawer.js](webui/tok-train-drawer.js) / [webui/train-drawer.js](webui/train-drawer.js)），SSE 改为 keyed 就地更新与脏标记门控，图表修复大步数栈溢出与负刻度并增加 EMA / 去尖峰控制，原生 `confirm()` 统一为暗色确认弹窗。
+- **测试**：全库回归实测 **`598 passed`**（`.venv\Scripts\python.exe -m pytest -q`，覆盖 30 个 `test/test_*.py`，0 失败 / 0 跳过）。
 
 ## 结构
 
@@ -12,14 +18,14 @@
 |------|------|
 | `src/` | 源码 |
 | `test/` | 测试 |
-| `scripts/` | 诊断探针与编码验证脚本 |
+| `scripts/` | 诊断探针、50M 均衡打包与编码验证脚本 |
 | `configs/` | 训练配置（JSON） |
 | `assets/` | 静态资产（玩具语料、词表等） |
 | `runs/` | 训练输出（运行数据，不进版本控制） |
 | `console/` | 控制台运行时状态（数据源登记 / 队列，不进版本控制） |
 | `webui/` | 训练控制台前端（静态，零依赖） |
 | `start.ps1` | 控制台单实例启动脚本（端口占用探测与确认重启） |
-| `docs/` | 下一代架构规划规格书（暂定总纲：[Loop-Omni-∞ 8.3B-A1.3B](docs/loop_omni_infinity_master_spec.md)） |
+| `docs/` | 下一代架构规划规格书（总纲：[Loop-Omni-∞ 8.3B-A1.3B](docs/loop_omni_infinity_master_spec.md)） |
 | `model-training.md` | 主文档（设计 + 现状） |
 | `CHANGELOG.md` | 版本历程 |
 
@@ -34,15 +40,21 @@
 .venv\Scripts\python -m pytest
 
 # 训练（冒烟配置或 Loop-Omni-∞ 50M 本地代理；产物写到 runs/）
+#   可选训练运行态开关（可覆盖配置并同步至 intent.json）：
+#   --micro-batch-size <N>             调整单卡微批（自动重算 grad_accum_steps）
+#   --grad-checkpoint / --no-grad-checkpoint  强制开/关 Loop-Omni Core 激活重算
+#   --no-cuda-graph                    禁用微步 CUDAGraph 捕获，回退 eager 执行
 .venv\Scripts\python -m src.train --config configs/smoke-d4.json
 .venv\Scripts\python -m src.train --config configs/loop-omni-50m.json
+.venv\Scripts\python -m src.train --config configs/loop-omni-50m.json --micro-batch-size 4 --no-grad-checkpoint
 
 # 生成 50M 四域均衡 SuperBPE-64k 编码分片（~268M tokens，自然切块 + 文档级交错 + 五道门禁审计）
 .venv\Scripts\python scripts/prepare_50m_mix.py --workers 8 --overwrite
 
 # 续训 / 延长（从 run 目录最新检查点继续；意图从 run 目录的 intent.json 读取——
-# 修改 total_tokens 后续训即为计划延长：同一 run 追加接管段继续训练）
-.venv\Scripts\python -m src.train --run-dir runs\<name> --resume
+# 修改 total_tokens 后续训即为计划延长：同一 run 追加接管段继续训练；
+# 当 batch_tokens / rows_per_batch / sequence_len 不变时，支持直接切换 --micro-batch-size 与 --grad-checkpoint / --no-grad-checkpoint）
+.venv\Scripts\python -m src.train --run-dir runs\<name> --resume [--micro-batch-size 8] [--grad-checkpoint | --no-grad-checkpoint] [--no-cuda-graph]
 
 # 从检查点采样 / 评估（离线检视；缺省用最新检查点与配置内提示词）
 .venv\Scripts\python -m src.sample --run-dir runs\<name> [--checkpoint <文件>] [--prompts "..."] [--eval]

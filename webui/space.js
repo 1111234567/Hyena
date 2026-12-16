@@ -19,16 +19,26 @@ export function getDomain(name) {
   return domains[name];
 }
 
+/** 判断该域是否已抵达（区分「尚未收到快照」与「空数组 / 空对象」）。 */
+export function hasDomain(name) {
+  return Object.prototype.hasOwnProperty.call(domains, name)
+    && domains[name] !== undefined;
+}
+
 /** 订阅域变化（fn 立即幂等——重渲全从空间读）。 */
 export function onDomain(name, fn) {
   if (!listeners.has(name)) listeners.set(name, new Set());
   listeners.get(name).add(fn);
 }
 
-/** 快照帧应用（连接建立时的全域替换）。 */
+/** 快照帧应用（连接建立时的全域替换：先原子写入全部域，再统一派发订阅者）。 */
 export function applyDomains(map) {
-  for (const name of Object.keys(map || {})) {
-    setDomain(name, map[name]);
+  const keys = Object.keys(map || {});
+  for (const name of keys) {
+    domains[name] = map[name];
+  }
+  for (const name of keys) {
+    emit(name);
   }
 }
 

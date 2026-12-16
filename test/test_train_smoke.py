@@ -8,6 +8,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 import torch
 
 import src.train as train_mod
@@ -15,7 +16,7 @@ from src.config import ModelConfig, derive
 from src.evaluate import EVAL_BATCH_ROWS
 from src.experiment import RunLogger
 from src.model import build_model
-from src.train import run_training
+from src.train import _apply_micro_batch_override, run_training
 
 
 def _mini_model():
@@ -218,3 +219,124 @@ def test_eval_rows_independent_of_micro(tmp_path, monkeypatch):
 
     assert seen, "评估未触发"
     assert all(r == EVAL_BATCH_ROWS for r in seen), seen
+
+
+def test_cli_micro_batch_size_override_and_no_cuda_graph(tmp_path, monkeypatch):
+    """校验 CLI --micro-batch-size 自动重算 grad_accum_steps、非法整除拦截及 --no-cuda-graph。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent = _intent(str(corpus))
+    # batch_tokens=256, sequence_len=32 -> rows_per_batch=8
+    cfg0 = derive(intent)
+    assert (cfg0.train.micro_batch_size, cfg0.train.grad_accum_steps) == (2, 4)
+
+    cfg4 = _apply_micro_batch_override(cfg0, 4)
+    assert (cfg4.train.micro_batch_size, cfg4.train.grad_accum_steps) == (4, 2)
+    assert cfg4.train.batch_tokens == cfg0.train.batch_tokens
+    assert cfg4.train.rows_per_batch == cfg0.train.rows_per_batch
+
+    with pytest.raises(ValueError, match="micro-batch-size"):
+        _apply_micro_batch_override(cfg0, 3)
+    with pytest.raises(ValueError, match="micro-batch-size"):
+        _apply_micro_batch_override(cfg0, 0)
+
+    intent_path = tmp_path / "intent.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+    # 非整除参数经 CLI 拦截（argparse SystemExit code=2）
+    with pytest.raises(SystemExit) as ei:
+        train_mod.main([
+            "--config", str(intent_path),
+            "--run-dir", str(tmp_path / "runs" / "bad-mb"),
+            "--device", "cpu", "--micro-batch-size", "3", "--max-steps", "1",
+        ])
+    assert ei.value.code == 2
+
+    # 合法 --micro-batch-size 4 + --no-cuda-graph 跑通并写入新微批配置
+    run_dir = tmp_path / "runs" / "mb4"
+    train_mod.main([
+        "--config", str(intent_path),
+        "--run-dir", str(run_dir),
+        "--device", "cpu",
+        "--micro-batch-size", "4",
+        "--no-cuda-graph",
+        "--max-steps", "2",
+    ])
+    saved_cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["train"]["micro_batch_size"] == 4
+    assert saved_cfg["train"]["grad_accum_steps"] == 2
+    exits = [m for m in _read_metrics(run_dir) if m.get("event") == "exit"]
+    assert exits and exits[-1]["reason"] == "done"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
+def test_cuda_graph_training_matches_eager_and_fallback(tmp_path, monkeypatch):
+    """CUDA 上校验 WDDM CUDAGraph 捕获复放与 --no-cuda-graph 数值等价及捕获失败自动回退。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent = {
+        "name": "cg-eq",
+        "model": {
+            "arch": "loop_omni",
+            "depth": 6,
+            "sequence_len": 32,
+            "aspect_ratio": 32,
+            "head_dim": 32,
+            "n_kv_heads": None,
+            "loop_omni": {
+                "prelude_layers": 2, "core_layers": 2, "coda_layers": 2,
+                "loop_steps": 2, "mla_every": 2, "mla_dc": 32, "mla_rope_dim": 16,
+                "gdla_group": 2, "moe_shared": 1, "moe_shared_dim": 64,
+                "moe_routed_pc": 4, "moe_routed_core": 8, "moe_routed_dim": 64,
+                "moe_topk": 2, "use_plan_slots": False, "use_mtp": False,
+            },
+        },
+        "data": {"kind": "byte", "corpus": str(corpus), "val_fraction": 0.2},
+        "train": {
+            "total_tokens": 2048, "batch_tokens": 256, "micro_batch_size": 4,
+            "lr": 0.005, "warmup_steps": 1, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
+            "grad_clip": 1.0, "weight_decay": 0.1, "log_every": 1, "seed": 0,
+            "compute": "bf16", "optimizer": "normuon",
+        },
+        "eval": {"eval_every": 1000, "eval_batches": 1, "sample_every": -1, "sample_prompts": ["a"]},
+        "checkpoint": {"save_every": -1},
+    }
+    intent_path = tmp_path / "cg_intent.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+    run_eager = tmp_path / "runs" / "eager"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_eager),
+        "--device", "cuda", "--max-steps", "4", "--no-cuda-graph", "--cuda-mem-fraction", "0",
+    ])
+    run_cg = tmp_path / "runs" / "cg"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_cg),
+        "--device", "cuda", "--max-steps", "4", "--cuda-mem-fraction", "0",
+    ])
+
+    cg_log = (run_cg / "stdout.log").read_text(encoding="utf-8")
+    assert "[cuda-graph] 已捕获训练微步图" in cg_log
+    losses_e = [m["loss"] for m in _read_metrics(run_eager) if m.get("event") == "step"]
+    losses_c = [m["loss"] for m in _read_metrics(run_cg) if m.get("event") == "step"]
+    assert len(losses_e) == 4 and len(losses_c) == 4
+    for le, lc in zip(losses_e, losses_c):
+        assert abs(le - lc) < 5e-3, f"eager={le} vs cg={lc}"
+
+    # 模拟捕获异常：验证自动回退 eager 且完整跑完不丢步
+    def _boom_graph(*args, **kwargs):
+        raise RuntimeError("simulated capture failure")
+
+    monkeypatch.setattr(torch.cuda, "graph", _boom_graph)
+    run_fb = tmp_path / "runs" / "fallback"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_fb),
+        "--device", "cuda", "--max-steps", "4", "--cuda-mem-fraction", "0",
+    ])
+    fb_log = (run_fb / "stdout.log").read_text(encoding="utf-8")
+    assert "[cuda-graph] 捕获失败，自动回退 eager" in fb_log
+    losses_fb = [m["loss"] for m in _read_metrics(run_fb) if m.get("event") == "step"]
+    assert len(losses_fb) == 4
+    for le, lfb in zip(losses_e, losses_fb):
+        assert abs(le - lfb) < 5e-3, f"eager={le} vs fallback={lfb}"
+

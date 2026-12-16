@@ -241,3 +241,119 @@ def test_load_checkpoint_stays_on_cpu_and_restores_target_device(tmp_path):
             for val in st.values():
                 if torch.is_tensor(val) and val.ndim > 0:
                     assert val.device.type == "cuda"
+
+
+def _make_loop_omni_cfg(
+    *,
+    batch_tokens: int = 256,
+    micro_batch_size: int = 2,
+    sequence_len: int = 32,
+    grad_checkpoint: bool = False,
+    total_tokens: int = 8192,
+) -> object:
+    intent = {
+        "name": "ckpt-loop-omni-test",
+        "model": {
+            "depth": 3, "sequence_len": sequence_len, "aspect_ratio": 16,
+            "head_dim": 16, "n_kv_heads": None, "arch": "loop_omni",
+            "loop_omni": {
+                "prelude_layers": 1, "core_layers": 1, "coda_layers": 1,
+                "loop_steps": 2, "mla_every": 1, "mla_dc": 16, "mla_rope_dim": 16,
+                "gdla_group": 1, "moe_shared": 1, "moe_shared_dim": 16,
+                "moe_routed_pc": 2, "moe_routed_core": 2, "moe_routed_dim": 16,
+                "moe_topk": 1, "grad_checkpoint": grad_checkpoint,
+            },
+        },
+        "data": {"kind": "byte", "corpus": "assets/toy-corpus.txt", "val_fraction": 0.2},
+        "train": {
+            "total_tokens": total_tokens, "batch_tokens": batch_tokens,
+            "micro_batch_size": micro_batch_size, "lr": 0.003,
+            "warmup_steps": 1, "warmdown_ratio": 0.5, "final_lr_frac": 0.5,
+            "grad_clip": 1.0, "weight_decay": 0.1, "log_every": 1,
+            "seed": 0, "compute": "bf16", "optimizer": "normuon",
+        },
+        "eval": {"eval_every": 3, "eval_batches": 1, "sample_every": -1,
+                 "sample_prompts": ["hello"]},
+        "checkpoint": {"save_every": -1},
+    }
+    return derive(intent)
+
+
+def test_assert_matches_exec_equiv_fields_allowed_when_locked(tmp_path):
+    """三项硬锁（batch_tokens / rows_per_batch / sequence_len）一致时，放行微批与 grad_checkpoint 差异。"""
+    tok = load_tokenizer("byte")
+    cfg_saved = _make_loop_omni_cfg(
+        batch_tokens=256, micro_batch_size=2, sequence_len=32, grad_checkpoint=False,
+    )
+    cfg_saved.model.vocab_size = tok.vocab_size
+    payload = {
+        "config": {
+            "name": cfg_saved.name,
+            "model": cfg_saved.model.__dict__.copy(),
+            "data": cfg_saved.data.__dict__.copy(),
+            "train": cfg_saved.train.__dict__.copy(),
+            "eval": cfg_saved.eval.__dict__.copy(),
+            "checkpoint": cfg_saved.checkpoint.__dict__.copy(),
+        },
+        "tokenizer": {"kind": "byte", "vocab_size": tok.vocab_size, "fingerprint": str(tok.fingerprint)},
+    }
+    payload["config"]["model"]["loop_omni"] = dict(cfg_saved.model.loop_omni)
+
+    # 等价变换：B=2,accum=4 -> B=4,accum=2 + grad_checkpoint=True（不进 plan，不改 LR 延长分支）
+    cfg_equiv = _make_loop_omni_cfg(
+        batch_tokens=256, micro_batch_size=4, sequence_len=32, grad_checkpoint=True,
+    )
+    cfg_equiv.model.vocab_size = tok.vocab_size
+    assert assert_matches(payload, cfg=cfg_equiv, tokenizer=tok) == []
+
+    # 叠加计划延长：仅返回 plan 字段，不混入执行等价字段
+    cfg_extend = _make_loop_omni_cfg(
+        batch_tokens=256, micro_batch_size=8, sequence_len=32,
+        grad_checkpoint=True, total_tokens=16384,
+    )
+    cfg_extend.model.vocab_size = tok.vocab_size
+    plan = assert_matches(payload, cfg=cfg_extend, tokenizer=tok)
+    assert len(plan) == 2
+    assert all("total_tokens" in d or "num_steps" in d for d in plan)
+
+    # 非白名单字段（如 lr / loop_steps）依然被严格拦截
+    cfg_bad_lr = _make_loop_omni_cfg(
+        batch_tokens=256, micro_batch_size=4, sequence_len=32, grad_checkpoint=True,
+    )
+    cfg_bad_lr.model.vocab_size = tok.vocab_size
+    cfg_bad_lr.train.lr = 0.01
+    with pytest.raises(ValueError, match="lr"):
+        assert_matches(payload, cfg=cfg_bad_lr, tokenizer=tok)
+
+
+def test_assert_matches_exec_equiv_rejects_lock_mismatch():
+    """batch_tokens / rows_per_batch / sequence_len 任一不一致时，立即拒绝（含执行等价字段）。"""
+    tok = load_tokenizer("byte")
+    cfg_saved = _make_loop_omni_cfg(
+        batch_tokens=256, micro_batch_size=2, sequence_len=32, grad_checkpoint=False,
+    )
+    cfg_saved.model.vocab_size = tok.vocab_size
+    from src.config import config_to_dict
+    payload = {
+        "config": config_to_dict(cfg_saved),
+        "tokenizer": {"kind": "byte", "vocab_size": tok.vocab_size, "fingerprint": str(tok.fingerprint)},
+    }
+
+    # 1. batch_tokens 不一致（256 -> 512）
+    cfg_bt = _make_loop_omni_cfg(batch_tokens=512, micro_batch_size=4, sequence_len=32, grad_checkpoint=True)
+    cfg_bt.model.vocab_size = tok.vocab_size
+    with pytest.raises(ValueError, match="batch_tokens"):
+        assert_matches(payload, cfg=cfg_bt, tokenizer=tok)
+
+    # 2. sequence_len 不一致（32 -> 64，即使 batch_tokens 仍为 256，rows_per_batch 变了）
+    cfg_seq = _make_loop_omni_cfg(batch_tokens=256, micro_batch_size=4, sequence_len=64, grad_checkpoint=True)
+    cfg_seq.model.vocab_size = tok.vocab_size
+    with pytest.raises(ValueError, match="sequence_len"):
+        assert_matches(payload, cfg=cfg_seq, tokenizer=tok)
+
+    # 3. 人工篡改 rows_per_batch 不一致
+    cfg_rows = _make_loop_omni_cfg(batch_tokens=256, micro_batch_size=4, sequence_len=32, grad_checkpoint=True)
+    cfg_rows.model.vocab_size = tok.vocab_size
+    cfg_rows.train.rows_per_batch = 16
+    with pytest.raises(ValueError, match="rows_per_batch"):
+        assert_matches(payload, cfg=cfg_rows, tokenizer=tok)

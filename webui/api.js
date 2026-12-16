@@ -42,27 +42,52 @@ export async function delJSON(url) {
 }
 
 // 流式请求：POST 后逐行读取 NDJSON 响应（每行一个 JSON 对象交 onLine 回调）。
-export async function postStream(url, body, onLine) {
+// 支持可选 { signal }（AbortSignal）中断流并取消读取。
+export async function postStream(url, body, onLine, options = {}) {
+  const signal = options && options.signal ? options.signal : undefined;
   const r = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body ?? {}),
+    signal,
   });
   if (!r.ok) throw new Error(await errText(r));
+  if (!r.body) return;
+
   const reader = r.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 1);
-      if (line) onLine(JSON.parse(line));
+
+  const onAbort = () => {
+    try { reader.cancel(); } catch { /* ignore */ }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      throw new DOMException("Aborted", "AbortError");
     }
+    signal.addEventListener("abort", onAbort, { once: true });
   }
-  const tail = (buf + decoder.decode()).trim();
-  if (tail) onLine(JSON.parse(tail));
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) onLine(JSON.parse(line));
+      }
+    }
+    if (signal && signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const tail = (buf + decoder.decode()).trim();
+    if (tail) onLine(JSON.parse(tail));
+  } finally {
+    if (signal) signal.removeEventListener("abort", onAbort);
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
 }

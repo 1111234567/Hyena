@@ -183,6 +183,45 @@ _PLAN_FIELDS = {"train.total_tokens", "train.num_steps"}
 _MONITOR_FIELDS = {"eval.eval_every", "eval.eval_batches",
                    "eval.sample_every", "eval.sample_prompts"}
 
+# 「执行等价字段」：微批切分与激活重算开关——仅当 train.batch_tokens、
+# train.rows_per_batch 与 model.sequence_len 三者与检查点完全一致时，
+# 仅改变显存/算力调度而不改变每步数学梯度与数据流消费顺序，直接放行（不进 plan 回报）。
+_EXEC_EQUIV_FIELDS = {
+    "train.micro_batch_size",
+    "train.grad_accum_steps",
+    "model.loop_omni.grad_checkpoint",
+}
+_EXEC_EQUIV_LOCK_FIELDS = (
+    "train.batch_tokens",
+    "train.rows_per_batch",
+    "model.sequence_len",
+)
+_MISSING = object()
+
+
+def _nested_get(d: dict, path: str):
+    """按点路径从嵌套字典取值；缺失任一级时返回 _MISSING。"""
+    cur = d
+    for key in path.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return _MISSING
+        cur = cur[key]
+    return cur
+
+
+def _exec_equiv_locked(saved_cfg: dict, current_cfg: dict) -> bool:
+    """校验 train.batch_tokens / train.rows_per_batch / model.sequence_len 三者是否完全一致。"""
+    for path in _EXEC_EQUIV_LOCK_FIELDS:
+        sv = _nested_get(saved_cfg, path)
+        cv = _nested_get(current_cfg, path)
+        if sv is _MISSING or cv is _MISSING:
+            return False
+        if isinstance(sv, bool) or isinstance(cv, bool):
+            return False
+        if sv != cv:
+            return False
+    return True
+
 
 def _diff_field(line: str) -> str:
     """diff 行 → 字段路径（行格式：<路径>: <说明>）。"""
@@ -196,7 +235,9 @@ def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> list[str]:
     """
     if cfg.model.vocab_size is None:
         raise ValueError("校验前必须先把 tokenizer.vocab_size 注入 cfg.model.vocab_size")
-    diffs = _diff(_filled_saved_config(payload["config"]), config_to_dict(cfg))
+    saved_cfg = _filled_saved_config(payload["config"])
+    current_cfg = config_to_dict(cfg)
+    diffs = _diff(saved_cfg, current_cfg)
     saved_tok = payload["tokenizer"]
     if saved_tok["vocab_size"] != tokenizer.vocab_size:
         diffs.append(f"tokenizer.vocab_size: 检查点 {saved_tok['vocab_size']}"
@@ -205,7 +246,11 @@ def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> list[str]:
         diffs.append(f"tokenizer.fingerprint: 检查点 {saved_tok['fingerprint']!r}"
                      f" != 当前 {str(tokenizer.fingerprint)!r}")
     # 监控字段（评估 / 采样参数）差异不影响续训正确性：直接忽略
-    diffs = [d for d in diffs if _diff_field(d) not in _MONITOR_FIELDS]
+    ignored = set(_MONITOR_FIELDS)
+    # 仅当 batch_tokens / rows_per_batch / sequence_len 三者完全一致时，放行执行等价白名单
+    if _exec_equiv_locked(saved_cfg, current_cfg):
+        ignored.update(_EXEC_EQUIV_FIELDS)
+    diffs = [d for d in diffs if _diff_field(d) not in ignored]
     plan = [d for d in diffs if _diff_field(d) in _PLAN_FIELDS]
     hard = [d for d in diffs if _diff_field(d) not in _PLAN_FIELDS]
     if hard:

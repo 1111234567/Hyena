@@ -1,7 +1,7 @@
 # Loop-Omni-∞ 8.3B-A1.3B（50B 原生真实世界版）统一工程规格书
 
 > **文档地位（唯一真源）**：本文档将下一代全模态循环架构的完整推演、前沿调研、硬件实测、50M 实训排雷与全栈系统精算收口为**仓库内单一权威规划规格书**，已解决前序 9 份阶段草稿及实训审计中的全部口径演进与冲突（历史专项附卷目录见文末第八节）。
-> **当前状态**：**全栈检修锁版（暂定目标方案）**（尚未合入第 6.3 节第 2 批代码修复，关键新增机制尚待 `50M / 0.4B-Total / MoE-2B-A0.4B` 代理门禁实测验证；现网已落地基线与现状见 [`../model-training.md`](../model-training.md)）。
+> **当前状态**：**50M 全栈落地与 Round-1 实训验真完成（8.3B 目标规格锁版）**（第 6.3 节第 2 批代码修复与第 3 批全栈 NVRTC / 批量 NorMuon / WDDM CUDAGraph 加速已全量合入并通过 `loop-omni-50m-20261215-161533` 6,400 步全流程实训验真；`0.4B-Total / MoE-2B-A0.4B` 云端消融门禁与多模态前端待后续阶段推进；现网已落地基线与现状见 [`../model-training.md`](../model-training.md)）。
 
 ---
 
@@ -406,23 +406,49 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
 | **★ 本地 `RTX 4060 Ti 8GB` (`6.91 GiB` WDDM)** | 常驻 `0 CU` | 仅电费 `¥0.156/h` | `50M/150M` `CompleteP`/`RegMix` + 单测 + 最终日用 **`1M KV4 (6.08G @ 262–285 t/s)`** / **`1M KV8 (5.95G)`** / **`4M KV4 (~290 t/s)`** |
 | **✖ 明确淘汰 / 禁碰** | — | — | AutoDL **`H20-NVLink`**（同价慢 6.6× 巨坑）、`A800/A100/V100/MTT`、Colab `L4/v5e-1`、单芯 `v6e-1`（8.3B 物理 OOM）、自购二手 `MI210`（1 张卡钱够租 `4× H800` 训 5–10 轮！） |
 
-### 6.3 仓库代码前置修复与第 2 批待落实施清单
+### 6.3 仓库代码修复、全栈内核加速落地与 50M Round-1 实训验真
 
 #### 第 1 批已知旧代码 Bug（✅ 已全部修复并通过 271 项回归测试）
 1. ~~[`src/optim.py`](../src/optim.py#L23-L38)~~：**已修复** — 改为按 `nn.Embedding` 实例 + `embed/lm_head/wte/wpe` 匹配，词嵌入彻底归入无衰减嵌入组；
 2. ~~[`src/bpe.py`](../src/bpe.py#L29-L38)~~：**已修复** — 正则改为独立单数字 `r"|\d"`（旧词表加载自动沿用各自保存的 `pattern` 零破坏），并顺手修正 `vocab_size <= 65536` 的 uint16 边界；
 3. ~~[`src/checkpoint.py`](../src/checkpoint.py#L110)~~：**已修复** — 统一 `map_location="cpu"` 载入并在 `load_state_dict` 后立即释放临时字典，消除 GPU 双份峰值 OOM。
 
-#### 第 2 批待落代码实施清单（对应本版规格检修，下一轮实验开工必改）
-1. **[`src/optim.py`](../src/optim.py)**：彻底废除 `min(p.shape[-2:]) < 16` 阈值，落位 `§5.2.1` 五组参数归属规则与 `MUON_ALLOWED_LEAVES` 硬断言（含 `"w_q2_nope.weight", "w_uk2.weight"`）、CompleteP `adamw_eps` 同步缩放及启动 5 组精确清账日志；
-2. **[`src/loop_omni.py`](../src/loop_omni.py)**：
+#### 第 2 批代码修复清单（✅ 已全量合入并经 `loop-omni-50m-20261215-161533` 6,400 步实训验真）
+1. **[`src/optim.py`](../src/optim.py)**（✅ 已合入并验真）：彻底废除 `min(p.shape[-2:]) < 16` 阈值，落位 `§5.2.1` 五组参数归属规则与 `MUON_ALLOWED_LEAVES` 硬断言（含 `"w_q2_nope.weight", "w_uk2.weight"`）、CompleteP `adamw_eps` 同步缩放及启动 5 组精确清账日志；
+2. **[`src/loop_omni.py`](../src/loop_omni.py)**（✅ 已合入并验真）：
    - 落位 `§3.2` 有界零初 AdaLN（末层零初 `c_film=0.5·tanh`，块内归一化支路注入）、`InfiLoop` 双保险（硬锁 $D_0 \equiv 0$、`2.0·tanh(raw/2.0)`、`bias=False`）、以及 Prelude 出口强制 `prelude_norm`；
    - 落位 `§3.1 / §3.3` MLA 移除 post-$W_Q$ Norm + 因子化 `w_q2_nope / w_uk2` + `scale = 1/sqrt(d_h + d_r)` + `w_lambda` 偏置 `-2.0` + `MuonClip` 同步覆盖 $Q_1/Q_2$（绝不动共享 `w_dkv`）+ `(4,8,4)` `L3/L11 RoPE, L7/L15 NoPE` + Core 专属 `MLA-Read-Gate`；
    - 落位 `§3.1` KDA 多尺度 1D `a_bias` + FP32 `L2-norm` + `dwconv` 无 `unfold` C3 掩码；`IsoExp MoE` 严格 `sigmoid(logits)` 加偏置 + 零均值 `[-2.0, +2.0]` 钳位 + 真物理 3-Phase + `50M` `router_bias_lr=0.002` / `0.4B·8.3B` `0.001`；
    - 落位 `§3.4 / §3.5` `PreludePlanSlots` 四步零泄漏 C3 隔离 + 瓶颈分解（`use_plan_slots` 开关）；`1L KDA-MTP` 改为 Dense SwiGLU + `BOS` 边界掩码；MLA 文档块对角因果掩码；
    - 落位 `§6.4` 消除 `post_step()`（`apply_muon_clip` / `update_bias`）隐藏的 23 次每步 `.item()` 同步，并暴露 `§5.4` 结构健康探针统计；
-3. **[`scripts/prepare_50m_mix.py`](../scripts/prepare_50m_mix.py)**：落位 `§5.1.1` 文件级 Schema 预检、机械去污、`split_long_doc_natural` 自然切块、256 槽蓄水池 + 文档级实时缺口加权交错、`mix_manifest.json` 五道强制校验门禁；
-4. **[`src/train.py`](../src/train.py)**：落位 `§5.1.1` `gate_passed` 启动拦截、`§5.4` 三层健康探针与自动熔断落盘（`step_XXXXXX_abort.pt`）、`§6.4` 本地 WDDM 显存防线（`set_per_process_memory_fraction(0.75)` **仅限独立 `src.train` 进程初始化启用**；`do_eval / do_sample / save_step` 返回前自动 `empty_cache()`）及启动期 `get_kda_kernel_info` 自检写入 `env.json`。
+3. **[`scripts/prepare_50m_mix.py`](../scripts/prepare_50m_mix.py)**（✅ 已合入并验真）：落位 `§5.1.1` 文件级 Schema 预检、机械去污、`split_long_doc_natural` 自然切块、256 槽蓄水池 + 文档级实时缺口加权交错、`mix_manifest.json` 五道强制校验门禁（已产出 `268.4M` tokens 四域均衡分片）；
+4. **[`src/train.py`](../src/train.py)**（✅ 已合入并验真）：落位 `§5.1.1` `gate_passed` 启动拦截、`§5.4` 三层健康探针与自动熔断落盘（`step_XXXXXX_abort.pt`）、`§6.4` 本地 WDDM 显存防线（`set_per_process_memory_fraction(0.75)` **仅限独立 `src.train` 进程初始化启用**；`do_eval / do_sample / save_step` 返回前自动 `empty_cache()`）及启动期 `get_kda_kernel_info` 自检写入 `env.json`。
+
+#### 第 3 批已落地全栈内核与运行时加速（✅ 已合入并通过全库单测与真卡续训验收）
+1. **[`src/fused_ops_nvrtc.py`](../src/fused_ops_nvrtc.py)**（✅ 已落地）：零第三方依赖 NVRTC CUDA C++ 核心融合算子（分块 cuBLAS + 在线 Softmax CE `fused_cross_entropy_linear`、k=4 因果深度卷积+SiLU `fused_causal_dwconv_k4_silu`、可带 AdaLN 调制的 `fused_anchor_rmsnorm`，全核 `0B` local spill）；
+2. **[`src/moe_nvrtc.py`](../src/moe_nvrtc.py)**（✅ 已落地）：零同步 `expert_counts_and_offsets`（`scatter_add_ + cumsum` 彻底消除 `torch.bincount` DtoH 同步）、PTX 内联 TensorCore `mma.sync.aligned.m16n8k16` Grouped BF16 GEMM（`[E, out, in]` 原生布局直读 FP32 主权重，正确处理 `M_e=0` 空专家与奇数边界）与融合 SwiGLU（全核 `0B` spill）；
+3. **[`src/kda_nvrtc.py`](../src/kda_nvrtc.py)**（v2 升级 ✅ 已落地）：`float2` 合并载入 SMEM、`__launch_bounds__(32)` 与可配 `CKPT_STEP=8/16`（`D=64, CKPT_STEP=8` 在 `sm_89` 仅 22,784 B SMEM 实现 `4 blks/SM` 单波跑满，全核 `0B` spill）；
+4. **[`src/optim.py`](../src/optim.py)**（✅ 已落地）：同形 2D/3D 权重打包为 `[N, m, n]` 走批量 `torch.bmm` 5 步 Polar Express + `_foreach` CWD，`adamw_embed/nodcy` 零衰减组在 CUDA 走 `_fused_adamw_`；
+5. **[`src/dataloader.py`](../src/dataloader.py) & [`src/checkpoint.py`](../src/checkpoint.py)**（✅ 已落地）：`AsyncCudaPrefetcher`（双缓冲 pinned CPU→GPU 异步预取且 `TokenStream` 游标严格对齐已消费批）与 `_EXEC_EQUIV_FIELDS`（`batch_tokens`/`rows_per_batch`/`sequence_len` 不变时放行续训切换微批与 `grad_checkpoint`）；
+6. **[`src/train.py`](../src/train.py) & [`src/loop_omni.py`](../src/loop_omni.py)**（✅ 已落地）：WDDM 安全微步 `torch.cuda.CUDAGraph`（`_CudaGraphMicroStep` 侧流预热、紧缩 `p.grad` 消碎片、`thread_local` 捕获、同流共享 `MemPool` 给优化器、评估/探针/采样前释放并在下步即时重捕）、MLA `CUDNN_ATTENTION`（`k.size(-2) > 1`）与单次文档因果掩码复用，新增 `--micro-batch-size` / `--grad-checkpoint` / `--no-grad-checkpoint` / `--no-cuda-graph`（并把 `DEFAULT_LOOP_OMNI_PARAMS` 抽离至纯 Python [`src/config.py`](../src/config.py) 供控制台零 `torch` 复用）。
+
+#### 50M Round-1 (`loop-omni-50m-20261215-161533`) 实测验真记录
+- **训练概览**：配置 [`configs/loop-omni-50m.json`](../configs/loop-omni-50m.json)（`51,673,470` 参数，BF16，SuperBPE-64k），在本地 `RTX 4060 Ti 8GB` 完成 **6,400/6,400 步（209,715,200 tokens）** 零崩溃零红线完训，总计算耗时 **9.09 小时**：前半场（加速前 `1–3484` 步）耗时 `6.98h`（中位 `5,022` / 均值 `4,775 tok/s`，`vram_res_max=4.48 GiB`）；后半场（WebUI 续训接入新内核 `3485–6400` 步，`micro=2`）仅 `2.11h`（中位 `13,076` / 均值 `12,973` / 峰值 `16,158 tok/s`，`vram_res_max=2.90 GiB`）。
+- **验证集收敛**：`val_bpb`（32×8=256 行 / 262,144 tokens）从 step 400 的 `2.3972` 单调降至 step 6400 的 **`1.3334`**（step 5200 进入 20% WSD 退火，`1.4408 → 1.3334` 净降 **`-0.1074 bpb`**）。
+- **Step 6400 结构健康**：`core_rel_diff=0.628`、`infi_gamma_r=[1.0, 0.406851, 0.589631, 0.667248]`、`moe_core_active_ratio=1.00`（24/24 全活）、`moe_core_max_load=1.1149x`、`moe_bias_abs_max=0.3078`、`moe_core_loop_jaccard=0.5379`、`mla_max_logit_peak=37.56`（`muon_clip_rate=0.0`）、`gdla_lambda_mean=0.4735`、`film_scale_abs_mean=0.1523 / max=0.4971`（`film_sat_frac=0.02%`）。
+- **终盘 `step_006400.pt` 测试期循环深度扩展与外推定位（256 行验证集）**：
+
+| 推理循环深度 $R$ | `val_bpb` | 相对 $R=1$ 净收益 | 相对 $R=4$ 差值 | 观测行为与诊断 |
+| :---: | :---: | :---: | :---: | :--- |
+| **$R=1$** | `1.5426` | 基准 | `+0.2092` | 仅 1 轮 Core 前向 |
+| **$R=2$** | `1.4390` | `-0.1036` | `+0.1056` | 循环净增益显著 |
+| **$R=3$** | `1.3598` | `-0.1828` | `+0.0264` | 深度增益持续收敛 |
+| **$R=4$（训练深度）** | **`1.3334`** | **`-0.2092`** | `0.0000` | 全程最优，验证训练期深度利用充分 |
+| **$R=5$（未见深度）** | `1.3390` | `-0.2036` | `+0.0056` | 稳定零发散，出现轻微过冲 |
+| **$R=6$（未见深度）** | `1.3492` | `-0.1934` | `+0.0158` | 稳定零发散，轻微过冲延续 |
+| **$R=8$（未见深度）** | `1.3705` | `-0.1721` | `+0.0371` | 稳定零发散，过冲渐显 |
+
+  - **外推轻微回弹根因定位**：Round-1 全程固定训练深度 `R=4` 且 `stars_weight=0`，导致 Core `MLA-Read-Gate` 在第 1–3 轮仅保持约 `~0.05`、到第 4 轮才抬升至 `0.19`，而在未见过的 `R=5..8` 轮继续漂移至 `0.36 → 0.49` 引发轻微过冲（为后续随机循环深度与晚步 `STARS` 谱正则门禁提供了精确基线）。
 
 ### 6.4 本地 `RTX 4060 Ti 8GB` WDDM 显存安全区、无同步 `grouped_mm` 与 NVRTC `.cubin` 运维细则
 
@@ -437,26 +463,29 @@ $$\mathbf{p}_{\text{tok}}[c,i] = m^{\text{read}}_{c,i}\cdot\operatorname{AnchorR
   - 分配器配置采用 **`PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128,garbage_collection_threshold:0.8`**（**严禁**照搬 Linux 的 `expandable_segments:True`，Windows WDDM 不支持）；
   - `evaluate_bpb` 坚持单行前向（绝不物化整批 `[B, T, 65536]` logits）；检查点加载/保存严守 `map_location="cpu"` 与逐张量 `.cpu()`。
 
-#### 6.4.2 `micro_batch_size=2` 无重算甜点 vs `grad_checkpoint` 决策矩阵
-- **50M 精确显存账**：静态基座约 **`~1.05 GiB`**（FP32 权重 `208 MB` + 梯度 `208 MB` + `NorMuon/C-AdamW` 状态 `278 MB` [省去骨干二阶矩 `~139 MB`] + CUDA 上下文/workspace `~350 MB`）；KDA 18 次展开 `S_ckpt` 仅 `B × 72 MiB`（极省）。
+#### 6.4.2 50M 微批与 `grad_checkpoint` 显存甜点决策矩阵（NVRTC + WDDM `CUDAGraph` 实测）
+- **50M 精确显存账**：静态基座约 **`~1.05 GiB`**（FP32 权重 `208 MB` + 梯度 `208 MB` + `NorMuon/C-AdamW` 状态 `278 MB` [省去骨干二阶矩 `~139 MB`] + CUDA 上下文/workspace `~350 MB`）；结合 NVRTC 融合算子与共享 `MemPool` `CUDAGraph` 后，`micro=8 + grad_checkpoint=true` 仅占 **`2.30 GiB`**（`peak_alloc 1.61 GiB`），彻底免疫日常桌面显存波动。
 
-| 本地实验场景 | 推荐配置 | 预计 `allocated / reserved` | 吞吐预期 | `grad_checkpoint` 取舍 |
+| 本地实验场景 | 推荐配置 | 全程 `max_reserved` | 稳态吞吐预期 | `grad_checkpoint` 取舍 |
 | :--- | :--- | :---: | :---: | :--- |
-| **`50M` 常规 (`T=1024, R=4`)** | **`micro=2, accum=16`** | **`~3.8 / 4.7 GiB`** *(稳守 ≤5.0G)* | **`6,000–6,400 tok/s`** | **`False`（无重算甜点，省 25–30% 耗时）** |
-| **`50M` 长上下文 / 深循环 (`T=2048–4096` 或 `R=8`)** | `micro=1, accum=32` | `~3.2 / 4.2 GiB` | `~4,200–4,800 tok/s` | **`True`**（优先 Selective AC 仅重算 `Core`） |
-| **`150M` `AutoScale` 代理 (`d=512, T=1024`)** | `micro=1–2, accum=16–32` | `~4.1 / 4.9 GiB` | 稳态无换页 | **`True`（必开，优先仅重算 `Core`）** |
-| **`50M` 错配 (`micro=4, no AC`)** | **严禁** | `> 6.5 GiB` | 必触发 WDDM 换页/OOM | — |
+| **`50M` 默认抗换页甜点（[`configs/loop-omni-50m.json`](../configs/loop-omni-50m.json)）** | **`micro=8, accum=4, ckpt=8, CG`** | **`~2.30 GiB`** *(免疫桌面波动)* | **`16,500–18,500 tok/s`** | **`True`（默认甜点：零换页风险 + 3.1× 提速）** |
+| **`50M` 极限吞吐档（空桌面独享显存）** | `micro=4, accum=8, ckpt=8, CG` | `~4.54 GiB` *(稳守 ≤5.0G)* | `~20,287 tok/s` | `False`（`--micro-batch-size 4 --no-grad-checkpoint`） |
+| **`50M` 原配置直续训兼容档** | `micro=2, accum=16, ckpt=16, CG` | `~2.90 GiB` | `~15,200–17,100 tok/s` | `False`（零改旧配置一键享 ~3× 提速） |
+| **`50M` 长上下文 / 深循环（`T=2048–4096` 或 `R=8`）** | `micro=1–2, accum=16–32` | `~2.6–4.2 GiB` | 稳态无换页 | **`True`**（必开，优先仅重算 `Core`） |
+| **`150M` `AutoScale` 代理（`d=512, T=1024`）** | `micro=1–2, accum=16–32` | `~4.1 / 4.9 GiB` | 稳态无换页 | **`True`（必开，优先仅重算 `Core`）** |
+| **`50M` 错配（`micro>=4, no AC, 无 CG/NVRTC`）** | **严禁** | `> 6.5 GiB` | 必触发 WDDM 换页/OOM | — |
 
-#### 6.4.3 零同步 `F.grouped_mm` 与 NVRTC KDA 原生 `.cubin` 缓存运维细则
-1. **全链路零 `.item()` 同步整改**：
-   - MoE 前/反向保持 CUDA BF16 零同步直走 `F.grouped_mm`（`offs = torch.cumsum(counts, 0).to(torch.int32)`，严禁走 `counts.tolist()` 回退路径；全线性与专家维度强锁 16 对齐）；
+#### 6.4.3 零同步 NVRTC TensorCore MoE 核、核心融合算子与 KDA `.cubin` 运维细则
+1. **全链路零 `.item()` 同步与零同步 NVRTC TensorCore MoE（[`src/moe_nvrtc.py`](../src/moe_nvrtc.py) & [`src/fused_ops_nvrtc.py`](../src/fused_ops_nvrtc.py)）**：
+   - **MoE CUDA BF16 改走零同步 NVRTC TensorCore `mma.sync` 核（[`src/moe_nvrtc.py`](../src/moe_nvrtc.py)）**：`expert_counts_and_offsets` 使用 `scatter_add_ + cumsum` 彻底取代 `torch.bincount`（消除每层 DtoH 同步）；前/反向采用 PTX 内联 `mma.sync.aligned.m16n8k16` Grouped BF16 GEMM（直接消费原生 `[E, out, in]` FP32 主权重，无需重排转置，兼容 `M_e=0` 空专家与任意非 16 对齐行块）配合融合 SwiGLU 核（`fused_swiglu` / `grouped_swiglu_nvrtc`）；
+   - **Core 核心算子全量 NVRTC 融合（[`src/fused_ops_nvrtc.py`](../src/fused_ops_nvrtc.py)）**：`fused_cross_entropy_linear`（分块 GEMM + 原地在线 Softmax CE）、`fused_causal_dwconv_k4_silu`（C3 掩码寄存器滑窗）与 `fused_anchor_rmsnorm`（支持可选 AdaLN 融合），50M 全微步前/反向实现 `DtoH = 0`；
    - **消除 `post_step()` 隐藏的 23 次每步同步**：`MLAAttention.apply_muon_clip` 废除 `if not bool(over.any().item()):`，改无分支 GPU 原地缩放 + GPU 计数累加器（仅在 `log_every` 读出）；`IsoExpMoE.update_bias` 废除 `if float(tot.item()) > 0.0:`，改纯张量 `active = (tot > 0).to(cnt.dtype)` 无分支偏置更新。
 2. **NVRTC KDA 原生 `.cubin` 缓存与零溢出硬门禁（[`src/kda_nvrtc.py`](../src/kda_nvrtc.py)）**：
    - **启动强制自检并写入 `env.json`**：调用 `get_kda_kernel_info(head_dim)`，硬验收：
      - `bin_kind == "cubin"`（确认原生 SASS：`4060 Ti` 为 `sm_89`，`H800` 为 `sm_90`，`5090/6000D` 为 `sm_120`，杜绝静默降级 `.ptx` JIT）；
-     - **`fwd_local_spill_bytes == 0` 且 `bwd_local_spill_bytes == 0`**（寄存器零局部内存溢出，改核源码后出现 `> 0` 必须调优 `CKPT_STEP/BV` 修复，严禁带溢出开训）；
-     - `bwd_shared_bytes <= 32,768`（`D=64 → CKPT_STEP=16, BV=8` 与 `D=128 → CKPT_STEP=8, BV=8` 均精确锁死 32 KiB smem，原生覆盖 `50M / 0.4B-Total / MoE-2B-A0.4B / 8.3B` 全系列）；
-   - **缓存与回归运维**：建议持久化配置 `NVRTC_CACHE_DIR`（避免 Windows `%TEMP%` 清理触发冷编）；SHA-256 键绑定 `nvrtc_version + torch.version.cuda + sm + flags + source` + `*.{pid}.tmp` 原子替换；`NVRTC_DISABLE_CACHE=1` 仅限核单测调试禁用；双路径（NVRTC vs Eager FP32）前/反向最大误差回归红线 `< 1e-4`。
+     - **`fwd_local_spill_bytes == 0` 且 `bwd_local_spill_bytes == 0`**（全栈 `kda_nvrtc` / `moe_nvrtc` / `fused_ops_nvrtc` 均强制零局部内存溢出）；
+     - `bwd_shared_bytes <= 49,152`（48 KiB 静态 SMEM 上限，v2 核支持 `float2` 合并载入与可配分块 `CKPT_STEP=8/16`：`D=64, CKPT_STEP=8` 在 `sm_89` 仅 22,784 B SMEM 实现 `4 blks/SM` 单波跑满；`CKPT_STEP=16` 为 45,568 B / `2 blks/SM`；`D=128, CKPT_STEP=8` 为 45,312 B / `2 blks/SM`，全系列零溢出）；
+   - **缓存与全库回归运维**：建议持久化配置 `NVRTC_CACHE_DIR`（避免 Windows `%TEMP%` 清理触发冷编）；SHA-256 键绑定 `nvrtc_version + torch.version.cuda + sm + flags + source` + `*.{pid}.tmp` 原子替换；`NVRTC_DISABLE_CACHE=1` 仅限核单测调试禁用；双路径（NVRTC vs Eager FP32）前/反向最大误差回归红线 `< 1e-4`。当前全库回归实测 **`598 passed`**（30 个 `test/test_*.py`，0 失败 / 0 跳过，覆盖上述全部 NVRTC 核、WDDM `CUDAGraph`、Loop-Omni 架构、数据门禁与控制台后端）。
 
 ---
 

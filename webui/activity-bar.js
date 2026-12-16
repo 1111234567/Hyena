@@ -1,11 +1,12 @@
-// 活跃条：正在运行的作业（训练 / 编码 / 词表）+ 空闲摘要。
+// 活跃条：正在运行的作业（训练 / 编码 / 词表）+ 空闲摘要（keyed 原位更新，杜绝吞点击）。
 import { postJSON } from "./api.js";
-import { $, fmtCount, fmtEta, fmtRateHour, toast } from "./ui.js";
+import { $, fmtCount, fmtEta, fmtRateHour, toast, confirmDialog } from "./ui.js";
 import { markStopped } from "./notify.js";
 
 const TYPE_TEXT = { train: "训练", encode: "编码", tok_train: "词表" };
 
 let opts = { onOpenRun: () => {}, onOpenDerived: () => {}, onOpenVocab: () => {} };
+const jobRows = new Map(); // `${type}:${name}` -> RowHandle
 
 export function initActivityBar(options) {
   opts = { ...opts, ...options };
@@ -14,20 +15,51 @@ export function initActivityBar(options) {
 export function renderActivity(activity, runs, monitor) {
   const box = $("activity-jobs");
   const idle = $("activity-idle");
+  if (!box || !idle) return;
+
   const jobs = (activity && activity.jobs) || [];
   const monitorTasks = (monitor && monitor.tasks) || [];
-  box.innerHTML = "";
+
   if (!jobs.length) {
+    for (const [, h] of jobRows) h.row.remove();
+    jobRows.clear();
     idle.hidden = false;
-    idle.textContent = "当前空闲" + recentText(runs);
+    const idleText = "当前空闲" + recentText(runs);
+    if (idle.textContent !== idleText) idle.textContent = idleText;
     renderSummary(jobs, monitorTasks);
     return;
   }
+
   idle.hidden = true;
-  for (const j of jobs) {
-    box.appendChild(buildRow(j, monitorTasks));
+  const alive = new Set();
+  for (let i = 0; i < jobs.length; i++) {
+    const j = jobs[i];
+    const key = jobKey(j);
+    alive.add(key);
+    let h = jobRows.get(key);
+    if (!h) {
+      h = createJobRow(j);
+      jobRows.set(key, h);
+    }
+    patchJobRow(h, j, monitorTasks);
+    const expected = box.children[i];
+    if (expected !== h.row) {
+      box.insertBefore(h.row, expected || null);
+    }
   }
+
+  for (const [key, h] of jobRows) {
+    if (!alive.has(key)) {
+      h.row.remove();
+      jobRows.delete(key);
+    }
+  }
+
   renderSummary(jobs, monitorTasks);
+}
+
+function jobKey(j) {
+  return `${j.type || "job"}:${j.name || ""}`;
 }
 
 function recentText(runs) {
@@ -36,8 +68,8 @@ function recentText(runs) {
   return last ? ` · 最近完成：${last.name}` : "";
 }
 
-function fmt3(v) {
-  return Number(v).toFixed(3);
+function fmt4(v) {
+  return Number(v).toFixed(4);
 }
 
 function fmtMergesRate(r) {
@@ -56,87 +88,137 @@ function stageTone(p) {
   return "";
 }
 
-function buildRow(j, monitorTasks) {
+function createJobRow(j) {
   const row = document.createElement("div");
   row.className = "activity-row";
+  row.dataset.key = jobKey(j);
 
-  const type = document.createElement("span");
-  type.className = `a-type${j.type === "tok_train" ? " a-type-tok" : ""}`;
-  type.textContent = TYPE_TEXT[j.type] || j.type;
-  row.appendChild(type);
+  const typeEl = document.createElement("span");
+  const liveEl = document.createElement("span");
+  liveEl.className = "a-live";
 
-  const live = document.createElement("span");
-  live.className = "a-live";
-  row.appendChild(live);
+  const nameEl = document.createElement("span");
+  nameEl.className = "a-name";
 
-  const name = document.createElement("span");
-  name.className = "a-name";
-  name.textContent = j.name || "（未命名）";
-  row.appendChild(name);
+  const stageEl = document.createElement("span");
+  stageEl.hidden = true;
 
-  const p = j.progress;
+  const barEl = document.createElement("span");
+  barEl.className = "a-bar";
+  barEl.hidden = true;
+  const barFillEl = document.createElement("i");
+  barEl.appendChild(barFillEl);
+
+  const numEl = document.createElement("span");
+  numEl.className = "a-num tabular";
+  numEl.hidden = true;
+
+  const metaEl = document.createElement("span");
+  metaEl.className = "a-meta tabular";
+
+  const growEl = document.createElement("span");
+  growEl.className = "a-grow";
+
+  const actionBtn = document.createElement("button");
+  actionBtn.type = "button";
+  actionBtn.className = "btn small";
+  actionBtn.hidden = true;
+
+  const stopBtn = document.createElement("button");
+  stopBtn.type = "button";
+  stopBtn.className = "btn small danger";
+  stopBtn.textContent = "停止";
+
+  row.append(typeEl, liveEl, nameEl, stageEl, barEl, numEl, metaEl, growEl, actionBtn, stopBtn);
+
+  const h = {
+    row, typeEl, liveEl, nameEl, stageEl, barEl, barFillEl,
+    numEl, metaEl, actionBtn, stopBtn, job: j,
+  };
+
+  actionBtn.addEventListener("click", () => {
+    const cur = h.job;
+    if (cur.type === "train") opts.onOpenRun(cur.name);
+    else if (cur.type === "encode") opts.onOpenDerived(cur.name);
+    else if (cur.type === "tok_train") opts.onOpenVocab(cur.name);
+  });
+  stopBtn.addEventListener("click", () => { void stopJob(h.job); });
+
+  return h;
+}
+
+function patchJobRow(h, j, monitorTasks) {
+  h.job = j;
   const isTok = j.type === "tok_train";
+  const p = j.progress;
   const tone = isTok ? stageTone(p) : "";
 
+  const typeCls = `a-type${isTok ? " a-type-tok" : ""}`;
+  if (h.typeEl.className !== typeCls) h.typeEl.className = typeCls;
+  const typeTxt = TYPE_TEXT[j.type] || j.type;
+  if (h.typeEl.textContent !== typeTxt) h.typeEl.textContent = typeTxt;
+
+  const nm = j.name || "（未命名）";
+  if (h.nameEl.textContent !== nm) h.nameEl.textContent = nm;
+
   if (isTok && p && p.stage_label) {
-    const st = document.createElement("span");
-    st.className = `a-stage${tone ? ` ${tone}` : ""}`;
-    st.textContent = p.stage_label;
-    row.appendChild(st);
+    const stCls = `a-stage${tone ? ` ${tone}` : ""}`;
+    if (h.stageEl.className !== stCls) h.stageEl.className = stCls;
+    if (h.stageEl.textContent !== p.stage_label) h.stageEl.textContent = p.stage_label;
+    if (h.stageEl.hidden) h.stageEl.hidden = false;
+  } else if (!h.stageEl.hidden) {
+    h.stageEl.hidden = true;
   }
 
   let shownReadingBar = false;
   if (isTok && tone === "reading" && (!p || !p.done) && j.metrics
       && j.metrics.chars_read != null && j.metrics.target_chars > 0) {
     const frac = Math.min(1, Math.max(0, j.metrics.chars_read / j.metrics.target_chars));
-    const bar = document.createElement("span");
-    bar.className = "a-bar";
-    const i = document.createElement("i");
-    i.style.width = `${(frac * 100).toFixed(1)}%`;
-    bar.appendChild(i);
-    row.appendChild(bar);
-    const num = document.createElement("span");
-    num.className = "a-num";
-    num.textContent = `${fmtCount(j.metrics.chars_read)}/${fmtCount(j.metrics.target_chars)}`;
-    row.appendChild(num);
+    const width = `${(frac * 100).toFixed(1)}%`;
+    if (h.barEl.hidden) h.barEl.hidden = false;
+    if (h.barFillEl.style.width !== width) h.barFillEl.style.width = width;
+    if (h.barFillEl.className !== "") h.barFillEl.className = "";
+    const numTxt = `${fmtCount(j.metrics.chars_read)}/${fmtCount(j.metrics.target_chars)}`;
+    if (h.numEl.hidden) h.numEl.hidden = false;
+    if (h.numEl.className !== "a-num tabular") h.numEl.className = "a-num tabular";
+    if (h.numEl.textContent !== numTxt) h.numEl.textContent = numTxt;
     shownReadingBar = true;
   } else if (p && p.fraction != null) {
-    const bar = document.createElement("span");
-    bar.className = "a-bar";
-    const i = document.createElement("i");
-    i.style.width = `${Math.max(0, Math.min(100, p.fraction * 100)).toFixed(1)}%`;
-    if (p.fraction >= 1) i.className = "done";
-    else if (tone === "stage2") i.className = "stage2";
-    bar.appendChild(i);
-    row.appendChild(bar);
-    const num = document.createElement("span");
-    num.className = "a-num";
-    num.textContent = isTok
-      ? `${Number(p.done).toLocaleString()}/${Number(p.total).toLocaleString()}`
-      : `${p.done}/${p.total}`;
-    row.appendChild(num);
+    const width = `${Math.max(0, Math.min(100, p.fraction * 100)).toFixed(1)}%`;
+    const fillCls = p.fraction >= 1 ? "done" : (tone === "stage2" ? "stage2" : "");
+    if (h.barEl.hidden) h.barEl.hidden = false;
+    if (h.barFillEl.style.width !== width) h.barFillEl.style.width = width;
+    if (h.barFillEl.className !== fillCls) h.barFillEl.className = fillCls;
+    const numTxt = isTok
+      ? `${Number(p.done).toLocaleString("en-US")}/${Number(p.total).toLocaleString("en-US")}`
+      : `${Number(p.done).toLocaleString("en-US")}/${Number(p.total).toLocaleString("en-US")}`;
+    if (h.numEl.hidden) h.numEl.hidden = false;
+    if (h.numEl.className !== "a-num tabular") h.numEl.className = "a-num tabular";
+    if (h.numEl.textContent !== numTxt) h.numEl.textContent = numTxt;
   } else if (isTok && j.metrics && j.metrics.chars_read != null && j.metrics.target_chars > 0) {
     const frac = Math.min(1, Math.max(0, j.metrics.chars_read / j.metrics.target_chars));
-    const bar = document.createElement("span");
-    bar.className = "a-bar";
-    const i = document.createElement("i");
-    i.style.width = `${(frac * 100).toFixed(1)}%`;
-    bar.appendChild(i);
-    row.appendChild(bar);
-    const num = document.createElement("span");
-    num.className = "a-num";
-    num.textContent = `${fmtCount(j.metrics.chars_read)}/${fmtCount(j.metrics.target_chars)}`;
-    row.appendChild(num);
+    const width = `${(frac * 100).toFixed(1)}%`;
+    if (h.barEl.hidden) h.barEl.hidden = false;
+    if (h.barFillEl.style.width !== width) h.barFillEl.style.width = width;
+    if (h.barFillEl.className !== "") h.barFillEl.className = "";
+    const numTxt = `${fmtCount(j.metrics.chars_read)}/${fmtCount(j.metrics.target_chars)}`;
+    if (h.numEl.hidden) h.numEl.hidden = false;
+    if (h.numEl.className !== "a-num tabular") h.numEl.className = "a-num tabular";
+    if (h.numEl.textContent !== numTxt) h.numEl.textContent = numTxt;
     shownReadingBar = true;
   } else if (p && p.done != null) {
-    const num = document.createElement("span");
-    num.className = "a-meta";
-    num.textContent = isTok ? `${Number(p.done).toLocaleString()} merges` : `${p.done} 步`;
-    row.appendChild(num);
+    if (!h.barEl.hidden) h.barEl.hidden = true;
+    const numTxt = isTok
+      ? `${Number(p.done).toLocaleString("en-US")} merges`
+      : `${Number(p.done).toLocaleString("en-US")} 步`;
+    if (h.numEl.hidden) h.numEl.hidden = false;
+    if (h.numEl.className !== "a-meta tabular") h.numEl.className = "a-meta tabular";
+    if (h.numEl.textContent !== numTxt) h.numEl.textContent = numTxt;
+  } else {
+    if (!h.barEl.hidden) h.barEl.hidden = true;
+    if (!h.numEl.hidden) h.numEl.hidden = true;
   }
 
-  const meta = document.createElement("span");
-  meta.className = "a-meta";
   const parts = [];
   if (shownReadingBar && j.metrics && j.metrics.target_chars > 0) {
     parts.push(`${Math.min(100, Math.round((j.metrics.chars_read / j.metrics.target_chars) * 100))}%`);
@@ -144,9 +226,15 @@ function buildRow(j, monitorTasks) {
     parts.push(isTok ? `${(p.fraction * 100).toFixed(1)}%` : `${Math.round(p.fraction * 100)}%`);
   }
   if (j.type === "train" && j.metrics) {
-    if (j.metrics.loss != null) parts.push(`loss ${fmt3(j.metrics.loss)}`);
-    if (j.metrics.bpb != null) parts.push(`bpb ${fmt3(j.metrics.bpb)}`);
-    if (j.metrics.tok_per_sec != null) parts.push(`${fmtCount(Math.round(j.metrics.tok_per_sec))} tok/s`);
+    if (j.metrics.loss != null && Number.isFinite(Number(j.metrics.loss))) {
+      parts.push(`loss ${fmt4(j.metrics.loss)}`);
+    }
+    if (j.metrics.bpb != null && Number.isFinite(Number(j.metrics.bpb))) {
+      parts.push(`bpb ${fmt4(j.metrics.bpb)}`);
+    }
+    if (j.metrics.tok_per_sec != null && Number.isFinite(Number(j.metrics.tok_per_sec))) {
+      parts.push(`${fmtCount(Math.round(j.metrics.tok_per_sec))} tok/s`);
+    }
   }
   if (isTok) {
     const mr = fmtMergesRate(j.rate);
@@ -171,49 +259,55 @@ function buildRow(j, monitorTasks) {
   const eta = fmtEta(j.eta_seconds);
   if (eta) parts.push(eta);
   if (j.external) parts.push("外部启动");
-  meta.textContent = parts.join(" · ");
-  row.appendChild(meta);
 
-  const grow = document.createElement("span");
-  grow.className = "a-grow";
-  row.appendChild(grow);
+  const metaText = parts.join(" · ");
+  if (h.metaEl.textContent !== metaText) h.metaEl.textContent = metaText;
 
-  if (j.type === "train") {
-    const btn = document.createElement("button");
-    btn.className = "btn small";
-    btn.textContent = "曲线";
-    btn.onclick = () => opts.onOpenRun(j.name);
-    row.appendChild(btn);
-  } else if (j.type === "encode") {
-    const btn = document.createElement("button");
-    btn.className = "btn small";
-    btn.textContent = "详情";
-    btn.onclick = () => opts.onOpenDerived(j.name);
-    row.appendChild(btn);
-  } else if (isTok) {
-    const btn = document.createElement("button");
-    btn.className = "btn small";
-    btn.textContent = "查看词表";
-    btn.onclick = () => opts.onOpenVocab(j.name);
-    row.appendChild(btn);
+  let actionLabel = "";
+  if (j.type === "train") actionLabel = "曲线";
+  else if (j.type === "encode") actionLabel = "详情";
+  else if (isTok) actionLabel = "查看词表";
+
+  if (actionLabel) {
+    if (h.actionBtn.hidden) h.actionBtn.hidden = false;
+    if (h.actionBtn.textContent !== actionLabel) h.actionBtn.textContent = actionLabel;
+  } else if (!h.actionBtn.hidden) {
+    h.actionBtn.hidden = true;
   }
-
-  const stop = document.createElement("button");
-  stop.className = "btn small danger";
-  stop.textContent = "停止";
-  stop.onclick = () => stopJob(j);
-  row.appendChild(stop);
-
-  return row;
 }
 
 async function stopJob(j) {
   const kind = TYPE_TEXT[j.type] || j.type;
+  let dialogOpts;
   if (j.type === "train") {
-    if (!confirm(`停止${kind}「${j.name}」？\n\n训练将在步边界优雅停止并写入终态。`)) return;
+    dialogOpts = {
+      title: "停止训练",
+      message: `停止${kind}「${j.name}」？`,
+      detail: "训练将在步边界优雅停止并写入终态。",
+      confirmText: "停止训练",
+      danger: true,
+    };
   } else if (j.type === "tok_train") {
-    if (!confirm(`停止词表训练「${j.name}」？\n\n将终止进程（词表训练不支持续算）。`)) return;
-  } else if (!confirm(`停止${kind}作业「${j.name}」？\n\n将终止进程（编码产物可续算）。`)) return;
+    dialogOpts = {
+      title: "停止词表训练",
+      message: `停止词表训练「${j.name}」？`,
+      detail: "将终止训练进程（词表训练不支持续算）。",
+      confirmText: "终止进程",
+      danger: true,
+    };
+  } else {
+    dialogOpts = {
+      title: `停止${kind}作业`,
+      message: `停止${kind}作业「${j.name}」？`,
+      detail: "将终止编码进程（已编码分片保留，后续可续算）。",
+      confirmText: "停止作业",
+      danger: true,
+    };
+  }
+
+  const confirmed = await confirmDialog(dialogOpts);
+  if (!confirmed) return;
+
   try {
     if (j.type === "train") {
       await postJSON(`/api/run/${encodeURIComponent(j.name)}/stop`);
@@ -230,6 +324,13 @@ async function stopJob(j) {
 function renderSummary(jobs, monitorTasks) {
   const el = $("activity-summary");
   if (!el) return;
+
+  // 仅有 1 个作业（如单训练）时隐藏冗余汇总行；多任务或混跑时再展示合计
+  if (!jobs || jobs.length <= 1) {
+    el.hidden = true;
+    return;
+  }
+
   const parts = [];
   const enc = jobs.filter((j) => j.type === "encode");
   if (enc.length) {
@@ -258,7 +359,8 @@ function renderSummary(jobs, monitorTasks) {
   }
   if (parts.length) {
     el.hidden = false;
-    el.textContent = parts.join(" · ");
+    const text = parts.join(" · ");
+    if (el.textContent !== text) el.textContent = text;
   } else {
     el.hidden = true;
   }

@@ -25,7 +25,7 @@
 
 项目分两层：**模型层**（被设计调试的模型架构）与**基座层**（其余一切）。
 
-模型层由 `src/model.py` 承载，装的是被反复迭代的架构本身——结构定义、前向（loss 计算）、采样。基座层承载其余全部——配置、数据、训练、评估、检查点、运行记录、控制台——并保证一条纪律：**新增一个模型架构，只动模型文件，基座文件不动**。
+模型层由 `src/model.py`（基线 GPT）与 `src/loop_omni.py`（Loop-Omni-∞ 模型族）承载，装的是被反复迭代的架构本身——结构定义、前向（loss 计算）、采样。基座层承载其余全部——配置、数据、训练、评估、检查点、运行记录、控制台——并保证一条纪律：**新增一个模型架构，只需新增/修改模型侧并在配置与装配工厂接入，基座其余主干流程不变**。
 
 分界判断原则：某个组件会不会随模型架构的调整而改变？会，归模型侧；不会，归基座侧。基座对模型的使用完全通过下文的「模型契约」，不依赖任何其他假设。
 
@@ -48,41 +48,46 @@ python -m src.train --config configs/<配置名>.json
 
 | 模块 | 职责 | 关键接口 |
 |---|---|---|
-| `src/config.py` | 配置三层：意图 → 推导 → 快照；校验 | `load_config(path)` |
+| `src/config.py` | 配置三层（意图 → 推导 → 快照）与纯 Python `DEFAULT_LOOP_OMNI_PARAMS` 校验（零 `torch` 依赖） | `load_config(path)` / `derive()` |
 | `src/common.py` | 设备探测、计算精度开关、随机种子、计时 | `COMPUTE_DTYPE` / `seed_all()` |
 | `src/experiment.py` | run 目录、指标记录（jsonl）、日志、控制协议（stop.flag） | `RunLogger.create()` |
 | `src/tokenizer.py` | 分词器加载工厂（byte / bpe 两种实现） | `load_tokenizer(kind, dir)` |
 | `src/bpe.py` | 自实现 byte-level BPE & 两阶段 SuperBPE（训练 / 编码含 Dropout / 存储 / 独立单数字切分） | `BPETokenizer.train()` / `.load()` |
-| `src/_bpe_native.py` / `.cpp` | MSVC C++17 BPE 合并与 Stage-2 展开原生加速（可选，失败自动回退纯 Python） | `train_merges_native()` |
+| `src/_bpe_native.py` / `.cpp` | MSVC C++17 BPE 合并与 Stage-2 展开原生加速（可选，失败自动回退纯 Python） | `train_stage()` / `train_stage2_from_chunks()` |
 | `src/corpus_io.py` | 统一语料发现与流式读取（`.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC） | `iter_corpus_files()` / `iter_texts_from_file()` |
 | `src/tok_encode.py` | BPE 批量编码入口（`.jsonl` / `.jsonl.gz` / `.parquet` → npy，多进程并行） | `python -m src.tok_encode` |
 | `src/tok_train.py` | BPE / SuperBPE 词表训练入口（多域语料均衡抽样 + 实时 `progress.json`） | `python -m src.tok_train` |
+| `scripts/prepare_50m_mix.py` | 50M 四域均衡 SuperBPE-64k 语料打包（Schema 预检 / 去污 / 自然切块 / 256 槽蓄水池交错 / 五道 `mix_manifest.json` 门禁） | `build_mix()` / `split_long_doc_natural()` |
 | `src/dataset.py` | 语料 → 分词 → uint16 分片（离线管线） | `prepare_corpus()` |
-| `src/dataloader.py` | 文档流顺序切窗 → 批次流（零丢弃、精确位置恢复） | `TokenStream.next_batch()` |
-| `src/model.py` | 基线 GPT（模型层样板） | `build_model(config)` |
+| `src/dataloader.py` | 文档流顺序切窗（`TokenStream` 零丢弃精确恢复）+ 双缓冲 pinned CPU→GPU 异步预取（`AsyncCudaPrefetcher`） | `TokenStream.next_batch()` / `AsyncCudaPrefetcher` |
+| `src/model.py` | 基线 GPT（模型层样板，含分块交叉熵与生成基座） | `build_model(config)` |
+| `src/loop_omni.py` | Loop-Omni-∞ 模型族（`(P,C,D)` 三明治 / 3:1 `KDA:MLA` / 4:1 `GDLA` / 有界零初 AdaLN / `InfiLoop` / `IsoExp MoE` / 计划槽 / `KDA-MTP`） | `build_loop_omni_model()` |
+| `src/kda_nvrtc.py` | 零外依 NVRTC CUDA C++ KDA 前/反向递归核（`float2` 载入 / 可配 `CKPT_STEP` 8 或 16 / 0B spill / CPU 回退） | `kda_recurrence()` / `get_kda_kernel_info()` |
+| `src/moe_nvrtc.py` | 零外依 NVRTC MoE 核（零同步 `scatter_add_+cumsum` 计数偏移 / PTX `mma.sync` Grouped BF16 GEMM / 融合 SwiGLU） | `expert_counts_and_offsets()` / `grouped_swiglu_nvrtc()` |
+| `src/fused_ops_nvrtc.py` | 零外依 NVRTC 核心融合算子（分块在线 Softmax CE / k=4 因果深度卷积+SiLU / AnchorRMSNorm+AdaLN） | `fused_cross_entropy_linear()` / `fused_anchor_rmsnorm()` |
 | `src/fp8.py` | 线性层 FP8 动态缩放矩阵乘（实验路径） | `fp8_linear(x, weight)` |
-| `src/optim.py` | 参数分组、优化器与学习率调度装配 | `build_optimizer()` |
-| `src/checkpoint.py` | 检查点：原子保存 / 加载（含数据位置与随机状态） | `save_checkpoint()` / `load_checkpoint()` |
+| `src/optim.py` | 参数分组（AdamW 与 5 组白/黑名单 `NorMuon`）、批量 `bmm` Polar Express + `_foreach` CWD + `_fused_adamw_` | `build_optimizer()` / `MUON_ALLOWED_LEAVES` |
+| `src/checkpoint.py` | 检查点：原子保存 / 加载（含数据位置、RNG 与 `_EXEC_EQUIV_FIELDS` 等价微批放行） | `save_checkpoint()` / `assert_matches()` |
 | `src/evaluate.py` | 验证集 bpb 计算、采样输出 | `evaluate_bpb()` |
-| `src/train.py` | 训练循环与命令行入口（停止协议、终态事件） | `python -m src.train` |
+| `src/train.py` | 训练循环与 CLI 入口（WDDM `CUDAGraph` 共享池、三层结构健康探针与熔断、`--micro-batch-size`/`--grad-checkpoint`/`--no-cuda-graph`） | `python -m src.train` |
 | `src/sample.py` | 从检查点采样 / 评估（薄入口） | `python -m src.sample` |
 | `src/generate.py` | 从检查点续写生成（简易推理入口；stdout 单行 JSON / `--stream` 事件流） | `python -m src.generate` |
 | `src/activity.py` | 作业活性：进程快照 + 命令行解析 + 三源合并（进度 / 速率 / 预计完成） | `snapshot()` |
-| `src/compare.py` | 对比数据组装（序列 / 摘要 / 配置差异；纯函数） | `build_comparison()` |
+| `src/compare.py` | 对比数据组装（序列 / 摘要〔`train_time_s` 对齐 `dt_s` 累加〕/ 配置差异；纯函数） | `build_comparison()` |
 | `src/monitor.py` | 资源监视采样（CPU / 内存 / 进程 IO / 磁盘；Win32 ctypes） | `MonitorSampler.sample()` |
 | `src/files.py` | 文件资源管理：四资产域白名单（列目录 / 打开 / 删除） | `list_dir()` / `delete_file()` |
 | `src/queue.py` | 训练队列（排队 / 重排 / 泵 / 持久化） | `TrainingQueue` |
-| `src/dashboard.py` | 控制台后端：单屏工作台（活跃条 / 数据 / 训练 + 控制 + 配置库） | `python -m src.dashboard` |
-| `src/stream.py` | 控制台推送流：per-客户端消息序列（编号 / 缺口重发 / 全量重建）+ 流式 gzip 封装 | `StreamHub` / `ClientSession` |
+| `src/dashboard.py` | 控制台后端（零 `torch` 懒加载、`_FileLRUCache` + gzip 缓存、GPU 浮点兼容、流式生成断连清理） | `python -m src.dashboard` |
+| `src/stream.py` | 控制台推送流：per-客户端消息序列（编号 / 缺口重发 / 过期 `rebuild` 标记）+ 流式 gzip 封装 | `StreamHub` / `ClientSession` |
 | `src/console_data.py` | 控制台数据域：数据源登记 / 编码产物 / 词表 / 磁盘 / 阶段推导 | `scan_derived()` / `stages_overview()` |
-| `src/jobs.py` | 作业控制：游离启动 / 停止 / 强杀（进程树）；训练 + 编码 | `start_training()` / `start_encode()` |
+| `src/jobs.py` | 作业控制：游离启动 / 停止 / 强杀（进程树）；训练 + 编码 + 词表 | `start_training()` / `start_encode()` |
 
 ### 模型契约
 
 基座与模型之间的全部界面只有四条约定：
 
 ```python
-# 模型模块（src/model.py）只需满足四条：
+# 模型模块（src/model.py 与 src/loop_omni.py）只需满足四条：
 ① build_model(config) -> nn.Module          # 构造期完成参数初始化
 ② forward(idx, targets=None) -> (logits, loss)
    # idx 为 [B, T] int64；targets 存在时 loss 为 fp32 标量（均值），否则为 None
@@ -98,17 +103,19 @@ python -m src.train --config configs/<配置名>.json
 
 ### 关键机制
 
-**配置三层与零兜底。** 意图层只写训练要动的量（depth、序列长度、token 预算、数据源、输出名）；推导层从意图算出完整配置（例如由 depth 换算宽度与头数；学习率、批大小与训练时长的幂律推导待标定后接入）；快照层把生效配置原样写入 run 目录。校验失败立即报错并指出字段路径，绝不静默兜底。JSON 的 1 与 1.0 跨语言往返不可区分：float 字段接受 int 并统一为 float。
+**配置三层与零兜底。** 意图层只写训练要动的量（depth、序列长度、token 预算、数据源、输出名）；推导层从意图算出完整配置（例如由 depth 换算宽度与头数；`DEFAULT_LOOP_OMNI_PARAMS` 存放于纯 Python `src/config.py`，确保配置与控制台校验全程不引入 `torch`）；快照层把生效配置原样写入 run 目录。校验失败立即报错并指出字段路径，绝不静默兜底。JSON 的 1 与 1.0 跨语言往返不可区分：float 字段接受 int 并统一为 float。
 
-**精度。** 权重统一以 fp32 存储，前向内部转换到 bf16 计算（不用 autocast，让「什么在什么精度下运行」完全可见）；损失在 fp32 下计算。线性层的矩阵乘可选 FP8 实验路径（`train.compute`：bf16 | fp8）——tensorwise 动态缩放、e4m3/e5m2 搭配、torch._scaled_mm；权重与优化器状态仍为 fp32（检查点 / 续训不受影响）；需要 CUDA 算力 ≥ 8.9 且线性层维度为 16 的倍数（装配期校验）。损失计算按位置分块（输出分数不物化全量）——训练显存占用不受批大小主导。fp16 与嵌入表省内存存放留待后续。
+**精度。** 权重统一以 fp32 存储，前向内部转换到 bf16 计算（不用 autocast，让「什么在什么精度下运行」完全可见）；损失与 KDA 递归状态 / MoE 路由 / AdaLN 条件 / InfiLoop 标量态在 fp32 下计算。线性层的矩阵乘可选 FP8 实验路径（`train.compute`：bf16 | fp8）——tensorwise 动态缩放、e4m3/e5m2 搭配、torch._scaled_mm；权重与优化器状态仍为 fp32（检查点 / 续训不受影响）；需要 CUDA 算力 ≥ 8.9 且线性层维度为 16 的倍数（装配期校验）。损失计算按位置分块（输出分数不物化全量，Loop-Omni 默认走 NVRTC 在线 Softmax CE 核）——训练显存占用不受批大小主导。
 
-**数据管线。** 离线分词一次、训练多次复用：分片以 uint16 `.npy` 落盘，目录名包含分词器指纹，避免不同分词器的数据混用。已编码产物目录经「文档索引」（每文件 BOS 位置表）装载——首次扫描建立、之后缓存复用（分片变动时自动重建）；验证集从语料尾部按文档边界回数划出（切点落在文档起点，不截断文档）。装载与消费为「文档流顺序切窗」：一组分片视为一条文档流（跨文件自然拼接），从流上按序切窗（行 = sequence_len + 1 个连续 token），每个 token 恰好被消费一次（零丢弃，仅区间末端不足一行的残段例外）。位置状态 = 流位置 + epoch + 语料前缀指纹（已消费区涉及的分片），恢复逐位一致（无重放、无遗漏）；语料前缀变化时恢复显式报错，语料追加不受影响。
+**Loop-Omni-∞ 架构与全栈 NVRTC 内核。** `src/loop_omni.py` 实现三明治拓扑 `(P, C, D)` + `3:1 KDA:MLA` + 因子化 `4:1 GDLA` + C3 文档块对角掩码 + 有界零初 AdaLN（`0.5·tanh`，仅作用于块内归一化支路）+ `InfiLoop` 双保险（硬锁 $D_0 \equiv 0$ + `2.0·tanh(raw/2.0)`）+ 可选瓶颈计划槽 `PreludePlanSlots` + `IsoExp MoE`（`sigmoid+bias` 与真物理 3-Phase）+ `Dense SwiGLU KDA-MTP`。CUDA BF16 热点全部走零第三方依赖 NVRTC `.cubin` 核函数（全核 `0B` local spill、兼容 `CUDAGraph`、CPU 自动回退）：`src/kda_nvrtc.py`（`float2` 合并载入 + 可配 `CKPT_STEP=8|16`）、`src/moe_nvrtc.py`（`scatter_add_+cumsum` 零 DtoH 计数偏移 + PTX `mma.sync` Grouped BF16 GEMM + 融合 SwiGLU）与 `src/fused_ops_nvrtc.py`（分块在线 Softmax CE、k=4 因果卷积+SiLU、AnchorRMSNorm/AdaLN）；配合 `src/optim.py` 5 组白名单 `NorMuon`（同形矩阵打包 `torch.bmm` 批量 Polar Express + `_foreach` CWD + `_fused_adamw_`）。
 
-**优化与调度。** 三组参数（矩阵 / 嵌入 / 标量）各自独立学习率，由基座自动分桶。一期使用 AdamW；Muon 作为后续项接入。学习率调度为线性预热 → 峰值 → 线性衰减。
+**数据管线与异步预取。** 离线分词一次、训练多次复用：分片以 uint16 `.npy` 落盘，目录名包含分词器指纹，避免不同分词器的数据混用。`scripts/prepare_50m_mix.py` 执行 Schema 预检、机械去污、自然边界切块与 256 槽蓄水池文档级缺口交错写入，并生成五道门禁审计 `mix_manifest.json`（`src/train.py` 装载时校验 `gate_passed`）。已编码产物目录经「文档索引」（每文件 BOS 位置表）装载——首次扫描建立、之后缓存复用（分片变动时自动重建）；验证集从语料尾部按文档边界回数划出（切点落在文档起点，不截断文档）。装载与消费为「文档流顺序切窗」（`TokenStream`）：一组分片视为一条文档流（跨文件自然拼接），从流上按序切窗（行 = sequence_len + 1 个连续 token），每个 token 恰好被消费一次（零丢弃，仅区间末端不足一行的残段例外）。位置状态 = 流位置 + epoch + 语料前缀指纹（已消费区涉及的分片），恢复逐位一致（无重放、无遗漏）；语料前缀变化时恢复显式报错，语料追加不受影响。训练侧通过 `AsyncCudaPrefetcher`（双缓冲 pinned CPU→GPU 异步预取）重叠 H2D 传输，同时严格锁死 `TokenStream` 游标仅对应已消费批。
 
-**训练循环。** 微批次前向 → 反向传播 → 梯度累积 →（裁剪）→ 优化步 →（按步设定学习率）→ 记录 → 步边界检查停止请求。周期动作按步触发：验证评估、检查点、采样。中断时保存后退出。
+**优化与调度。** 三组（AdamW）或五组（`NorMuon`：`muon_pc` / `muon_core` / `adamw_embed` / `adamw_ctrl` / `adamw_nodcy`，带 `MUON_ALLOWED_LEAVES` 装配期硬断言）各自独立学习率，由基座自动分桶。学习率调度为线性预热 → 峰值 → 退火衰减到 `final_lr_frac`（支持 WSD 退火与 `core_lr_scale`）。
 
-**检查点与续训。** 检查点自包含（模型 / 优化器 / 数据流位置 / 随机状态 / 配置快照 + 分词器指纹），原子写为 `checkpoints/step_XXXXXX.pt`；周期保存由 `checkpoint.save_every` 控制，收尾（正常完成 / 停止 / 异常）恒保存一次。续训以 run 目录的 `intent.json` 重推导配置、与检查点校验后恢复全部状态并从已完成步数继续；校验分层——「计划字段」（total_tokens / num_steps）允许演化（延长训练），其余任何差异仍立即报错。**训练计划演化（延长）**：修改 intent 的 total_tokens 后 resume 即开启「接管段」——数据续点按「已训 token 数」恒等式（每步推进 = 行数 × 行长；旧代位置记录自动识别并弃用），学习率按段坐标调度并以「检查点末步倍率」为起点连续接入（无跳变），run 记录 `extend` 事件。
+**训练循环与 WDDM 护栏。** 微批次前向 → 反向传播 → 梯度累积 → 裁剪 → 优化步（+ 无同步 `post_step`）→ 调度 → 指标与 Tier-1/2/3 结构健康探针记录 → 步边界检查停止请求。CUDA 上默认启用 WDDM 安全微步 `torch.cuda.CUDAGraph`（`_CudaGraphMicroStep`：2 步侧流预热、紧缩活跃 `p.grad`、同流共享 `MemPool` 给优化器、`thread_local` 捕获模式及评估/探针/采样前 `pause()` 释放并在下步即时重捕，非目标形状或异常自动无缝回退 eager）；支持 `--micro-batch-size`、`--grad-checkpoint/--no-grad-checkpoint` 与 `--no-cuda-graph` 开关，独立进程下对 8GB WDDM 锁定 `0.75` 显存上限与三级换页防线。
+
+**检查点与续训。** 检查点自包含（模型 / 优化器 / 数据流位置 / 随机状态 / 配置快照 + 分词器指纹），原子写为 `checkpoints/step_XXXXXX.pt`；周期保存由 `checkpoint.save_every` 控制，收尾（正常完成 / 停止 / 异常）恒保存一次。续训以 run 目录的 `intent.json` 重推导配置、与检查点校验后恢复全部状态并从已完成步数继续；校验分层——「计划字段」（`total_tokens` / `num_steps`）允许演化（延长训练），「监控字段」（评估/采样参数）直接忽略，「执行等价字段」`_EXEC_EQUIV_FIELDS`（`train.micro_batch_size` / `train.grad_accum_steps` / `model.loop_omni.grad_checkpoint`）在 `batch_tokens`、`rows_per_batch` 与 `sequence_len` 三者不变时直接放行，允许续训跨档切换显存参数，其余任何差异仍立即报错。**训练计划演化（延长）**：修改 intent 的 total_tokens 后 resume 即开启「接管段」——数据续点按「已训 token 数」恒等式（每步推进 = 行数 × 行长；旧代位置记录自动识别并弃用），学习率按段坐标调度并以「检查点末步倍率」为起点连续接入（无跳变），run 记录 `extend` 事件。
 
 **评估。** 主指标为 bpb（bits per byte），按预测 token 的 UTF-8 字节数精确加权计算，固定评估集，跨分词器与跨配置可比。评估集大小 = `eval.eval_batches × EVAL_BATCH_ROWS`（每批 8 行，常量）——**与训练 `micro_batch_size` 无关**，改 micro 不改变评估口径。评估按行前向（行间独立），批行数只决定取数粒度。采样使用固定提示集合，产出存入 run 目录供检查；采样默认带解码约束（重复惩罚 1.15 + 禁重复 3-gram）——小模型的重复倾向在解码层抑制（理由与扫值见 CHANGELOG v0.19.2）。
 
@@ -124,9 +131,9 @@ python -m src.train --config configs/<配置名>.json
 
 **设计原则。** ① 状态以机器事实为准：作业自述记录（`job.json`，进程自写）与毫秒级存活探测是第一来源，文件活动（产物增长 / metrics 增长）与终态事件是进度与「刚结束」判定的证据——无论作业由谁发起（控制台 / 命令行 / 脚本），只要在本机运行即可见、可管理（无进程表扫描）；② 导航即流程：左侧导航就是模型生产的四个步骤（数据准备 → 词表 → 预训练 → 后训练）——每一步是一个工作区，用户不需要猜任何区块的含义；③ 操作覆盖全工作流：发起、停止、续训、管理均为界面内动作，且支持预填与直链。
 
-**布局与交互。** 左侧「工作流程」导航（四个步骤：数据准备 / 词表 / 预训练 / 后训练；每步显示当前状态与对象计数，点击切换），右侧为当前步骤的工作区——每个工作区由「大标题 + 一句话说明 + 资产卡片 + 操作按钮」构成；后训练为占位（尚未开放）。顶部为全局区（跨步骤）：品牌标识、磁盘 / 资源 / GPU、通知铃铛与「正在运行」条（全部运行中作业：进度 / 速率 / 预计完成 / 查看 / 停止；空闲时显示最近完成摘要）。预训练工作区内再分三种子模式：训练记录（默认；正式记录 + 测试记录折叠）→ 训练详情 → 对比。右侧为训练队列栏（300px）：任务卡片按「运行中置顶 → 等待中（调度顺序）→ 已结束（灰显）」排列——拖拽等待卡片改变顺序（拖到队头即下个启动），按住拖动时栏底浮现红色渐变删除区、拖入即删除；顶部「＋ 添加任务」为统一入口（新建训练 / 续训）。窄屏（<1100px）自动隐藏。发起与低频管理以右侧抽屉呈现（不嵌套；Esc 或点击外部关闭）。
+**布局、前端模块化与交互。** 左侧「工作流程」导航（四个步骤：数据准备 / 词表 / 预训练 / 后训练；每步显示当前状态与对象计数，点击切换），右侧为当前步骤的工作区——每个工作区由「大标题 + 一句话说明 + 资产卡片 + 操作按钮」构成；后训练为占位（尚未开放）。顶部为全局区（跨步骤）：品牌标识、磁盘 / 资源 / GPU（兼容浮点 GPU 温度解析）、通知铃铛与「正在运行」条（全部运行中作业：进度 / 速率 / 预计完成 / 查看 / 停止；空闲时显示最近完成摘要）。预训练工作区内再分三种子模式：训练记录（默认；正式记录 + 测试记录折叠）→ 训练详情 → 对比。右侧为训练队列栏（300px）：任务卡片按「运行中置顶 → 等待中（调度顺序）→ 已结束（灰显）」排列——拖拽等待卡片改变顺序（拖到队头即下个启动），按住拖动时栏底浮现红色渐变删除区、拖入即删除；顶部「＋ 添加任务」为统一入口（新建训练 / 续训）。窄屏（<1100px）自动隐藏。右侧抽屉（`webui/launch-drawer.js` 统一再导出）按职责拆分为四个独立子模块：`train-drawer.js`（训练发起/续训）、`tok-train-drawer.js`（词表训练）、`encode-drawer.js`（编码发起）、`asset-drawers.js`（数据源/编码产物/词表/数据集管理，均带代际令牌与关闭前防丢草稿保护）。全站所有需要确认的操作统一使用非阻塞暗色确认弹窗（`confirmDialog`），取代原生 `confirm()`；详情页「试跑 / 采样最新 / 评估最新」按钮在无检查点时保持可见禁用并悬停提示原因；Canvas 图表组件（`webui/chart.js`）采用纯循环统计与降采样（消除大步数栈溢出并锁定非负纵轴），内建 EMA 平滑（0 / 0.9 / 0.98）与 P2–P98 去尖峰纵轴开关；流式试跑支持中断及客户端断连时自动终止回收子进程。
 
-**数据流（2026-10-15 推送改造：统一 gzip + per-客户端消息序列）。** 推送为数据主通道：客户端经 `GET /api/stream?client=&last=`（Server-Sent Events 下行长流）接收推送——**每个客户端一条独立序列**（独立编号与发送进度；不广播）。**架构为单一写者 + 消息传递（零锁）**：观察线程（唯一生产者）独占全部「数据 → 消息」状态——域组装、run 增量读取、每客户端编号器 / 已发历史 / 发送队列 / 数据位置；每连接一个发送循环（只消费自己的队列、只写自己的 socket）；handler 只投递连接事件。连接建立：先给主页面数据（域快照消息），再推运行中训练（`run-static` / `run-files` / `run-metrics` / `run-log` / `run-sample`——**全量 = 前缀为零的增量**：初次交付即普通分段消息，不做巨型帧）；其后每有更新增量推送；冷的训练不动。客户端只维护一个数字 `last`（已收最大 id）：跳号即 `POST /api/stream/resync` 请求重发缺口；重连带 `client`/`last` 续推（重发依据 = 服务端每客户端已发窗口；窗口外 / 重启 → `rebuild` 标记 + 初始批次重建）。**统一编码管线**：所有响应（REST / SSE / NDJSON / 静态）经同一出口按 `Accept-Encoding` 协商 gzip（不按大小 / 类型区分）；流式响应帧级实时压缩（Z_SYNC_FLUSH）。前端持有全量缓存空间（六域 + 运行中 run 详情——数据自连接起持续流入）——数据与显示分离、切页零请求、打开详情零请求；冷 run 打开时 REST 拉取、关闭清理。观察层不做收集：作业发现为「读三域 job.json 记录 + 毫秒级存活探测」（无进程表扫描）；首屏先出壳、数据异步填充；加载失败有内联监测（自动重试一次 + 明确提示）。资源采样为连接驱动（无客户端连接时不采样）。
+**数据流与缓存机制。** 推送为数据主通道：客户端经 `GET /api/stream?client=&last=`（Server-Sent Events 下行长流）接收推送——**每个客户端一条独立序列**（独立编号与发送进度；不广播）。**架构为单一写者 + 消息传递（零锁）**：观察线程（唯一生产者）独占全部「数据 → 消息」状态——域组装、run 增量读取、每客户端编号器 / 已发历史 / 发送队列 / 数据位置；每连接一个发送循环（只消费自己的队列、只写自己的 socket）；handler 只投递连接事件。连接建立：先给主页面数据（域快照消息），再推运行中训练（`run-static` / `run-files` / `run-metrics` / `run-log` / `run-sample`——**全量 = 前缀为零的增量**：初次交付即普通分段消息，不做巨型帧）；其后每有更新增量推送；冷的训练不动。客户端只维护一个数字 `last`（已收最大 id）：跳号即 `POST /api/stream/resync` 请求重发缺口；重连带 `client`/`last` 续推（重发依据 = 服务端每客户端已发窗口；窗口外 / 会话过期 / 重启 → 先发 `rebuild` 标记 + 初始批次重建）。**统一编码管线**：所有响应（REST / SSE / NDJSON / 静态）经同一出口按 `Accept-Encoding` 协商 gzip（不按大小 / 类型区分）；流式响应帧级实时压缩（`Z_SYNC_FLUSH`）。后端进程彻底零 `torch` 懒加载（Windows 提交内存保持轻量化），大 run `metrics.jsonl` 解析与 HTTP gzip 载荷经线程安全 `_FileLRUCache(maxsize=6)` 按 `(path, size, mtime_ns)` 精确缓存并走单次 C 侧 `json.loads` 快路径。前端持有全量缓存空间（六域 + 运行中 run 详情），各面板与列表采用 **keyed 原位 DOM 更新 + 视图脏标记惰性渲染门控**（仅对当前可见视图按 key 局部更新，不整表重建、不吞点击与滚动条）；冷 run 打开时 REST 拉取、关闭清理。观察层不做收集：作业发现为「读三域 job.json 记录 + 毫秒级存活探测」（无进程表扫描）；首屏先出壳、数据异步填充；加载失败有内联监测（自动重试一次 + 明确提示）。资源采样为连接驱动（无客户端连接时不采样）。
 
 **状态引擎。** 作业信息从三个来源合并：作业自述记录（job.json——进程自写，含 pid / 启动时间 / 参数快照）、存活探测（pid + 创建时间校验，ctypes 毫秒级）、文件活动（产物增长 / metrics 增长 / 修改时间——进度与「刚结束」判定的证据）。状态判定顺序：① 存活 → 运行中；② 无存活但有终态事件 → 已完成 / 已停止 / 出错；③ 无存活无终态但产物达目标 → 已完成（补判）；④ 其余 → 已结束（未记录终态）。进度口径：训练为当前步数 / 目标步数（目标优先取 `--max-steps`，否则按配置推导）；编码为完成分片 / 目标分片；速率窗口为最近 5 分钟；无法推导目标时只显示步数与速率。
 
@@ -136,7 +143,7 @@ python -m src.train --config configs/<配置名>.json
 |---|---|---|---|---|---|
 | 训练 run | ✅ + 从检查点续训（resume）+ 克隆配置 | ✅ + 对比 | ✅ 停 / 强杀 + 手动采样 / 评估 | ✅ checkpoint 管理 | ✅ |
 | 编码产物 | ✅ + 全参数（workers / pin / 段长 / limit / overwrite） | ✅ + 速度 | ✅ 续编 / 停 | ✅ 校验（对账 / 抽样 decode） | ✅ |
-| `文件资源管理` | 数据集区块与详情抽屉（分片清单 / 分桶占比 / 抽样只读预览 / 导航 / 打开 / 删除文件）；产物校验（对账 + 抽样 decode）；词表打开 / 删除 / 实验室试切 | — |
+| `文件资源管理` | — | 数据集分片清单 / 分桶占比 / 抽样只读预览 / 导航 | 在资源管理器中打开 | 产物校验（对账 + 抽样 decode）；词表实验室试切 | 单文件删除（强确认 + 运行中拒绝） |
 | `数据源` | 登记 | ✅ + 分片/格式/分桶 + 原文只读抽样 | — | — | 注销 / 删文件 |
 | `词表` | 词表训练发起（支持 SuperBPE 预设与多桶勾选） | ✅（含训练实时进度 + 分词实验室对比） | 停 / 强杀 | — | ✅ |
 | 资源 | — | ✅ 实时（CPU / GPU / 内存 / 磁盘） | — | — | — |
@@ -153,23 +160,30 @@ python -m src.train --config configs/<配置名>.json
 
 ### 测试
 
+全库共 **30 个测试文件**（`.venv\Scripts\python.exe -m pytest -q` 实测 **`598 passed`**，0 失败 / 0 跳过）：
+
 | 文件 | 覆盖点 |
 |---|---|
-| `test/test_config.py` | 推导换算、非法配置必须报错、int/float 边界 |
+| `test/test_config.py` | 推导换算、非法配置必须报错、int/float 边界、`loop_omni` 推导与控制台零 `torch` 导入隔离 |
 | `test/test_tokenizer.py` | 编解码往返、特殊 token、字节表 |
-| `test/test_dataloader.py` | 窗口流性质（跨文件拼接、区间回绕、零丢弃恒等式、精确恢复、前缀指纹） |
+| `test/test_dataloader.py` | 窗口流性质（跨文件拼接、区间回绕、零丢弃恒等式、精确恢复、前缀指纹）+ `AsyncCudaPrefetcher` 游标一致与关闭回收 |
 | `test/test_model.py` | 前向形状、loss 有限、参数量、采样形状 |
-| `test/test_train_smoke.py` | 单批过拟合（loss 显著下降）、端到端微跑、终态事件、停止协议 |
-| `test/test_checkpoint.py` | 检查点原子保存/加载（含 RNG）、一致性校验、监控/计划字段分级 |
-| `test/test_train_resume.py` | 中断续训位级等价（黄金验收）、停止保存、计划延长接管段 |
+| `test/test_loop_omni.py` | Loop-Omni-∞ 三明治架构、C3/C4/C8/C15 契约、有界零初 AdaLN、`InfiLoop`、计划槽、`IsoExp MoE`、5 组 `NorMuon` 与三层健康探针/熔断 |
+| `test/test_kda_nvrtc.py` | NVRTC CUDA C++ KDA 递归核（CPU 回退、前/反向数值等价、可配 `CKPT_STEP`、0B spill 与确定性） |
+| `test/test_moe_nvrtc.py` | NVRTC MoE 核（零同步计数偏移、TensorCore `mma.sync` Grouped BF16 GEMM、空专家与奇数边界、融合 SwiGLU、0B spill 与 `CUDAGraph`） |
+| `test/test_fused_ops_nvrtc.py` | NVRTC 核心融合算子（分块在线 Softmax CE、k=4 因果卷积+SiLU、AnchorRMSNorm+AdaLN、0B spill 与 `CUDAGraph`） |
+| `test/test_prepare_50m_mix.py` | 50M 四域均衡打包（Arrow Schema 预检、机械退化过滤、自然边界切块、256 槽蓄水池交错、`mix_manifest.json` 五道门禁） |
+| `test/test_train_smoke.py` | 单批过拟合、端到端微跑、终态事件、停止协议、`--micro-batch-size`/`--no-cuda-graph` 覆写与 `CUDAGraph` 捕获/回退 |
+| `test/test_checkpoint.py` | 检查点原子保存/加载（含 RNG）、一致性校验、监控/计划/执行等价（`_EXEC_EQUIV_FIELDS`）分级 |
+| `test/test_train_resume.py` | 中断续训位级等价（黄金验收）、停止保存、计划延长接管段、`--micro-batch-size`/`--grad-checkpoint` 续训切档 |
 | `test/test_sample.py` | 离线采样入口端到端、manual 命名、`--eval` 写入 metrics |
 | `test/test_experiment.py` | run 目录规划、控制协议（stop.flag）、启动元信息 |
 | `test/test_jobs.py` | 启动参数校验、run 目录与意图落盘、停止协议、强杀（含进程树清除）、进程存活（含僵尸态）、作业聚合扫描 |
 | `test/test_activity.py` | 命令行解析、进程分组、进度取证、快照合并 |
-| `test/test_dashboard.py` | 状态分类、数据读取、路径安全、HTTP 冒烟（读取 + 控制 + 数据域 + activity + SSE）+ serve 装配路径 |
-| `test/test_stream.py` | per-客户端序列（编号 / 初始批次与分段 / 增量 / 新 run 出生 / 域更新 / 重写 reset / 缺口重发 / 窗口外重建 / 连接替换 / resync / 心跳 / 会话清理）与流式 gzip |
+| `test/test_dashboard.py` | 状态分类、`_FileLRUCache` 与 gzip 载荷缓存、GPU 浮点温度解析、流式生成断连子进程回收、路径安全、HTTP/SSE 冒烟 |
+| `test/test_stream.py` | per-客户端序列（编号 / 分段 / 增量 / 缺口重发 / 窗口外与过期会话 `rebuild` / 连接替换 / resync / 心跳 / 会话清理）与流式 gzip |
 | `test/test_console_data.py` | 数据源登记、产物扫描与状态、词表指纹一致性、磁盘、路径安全、阶段推导 |
-| `test/test_compare.py` | 对比组装（序列 / 摘要 / 配置差异——纯函数） |
+| `test/test_compare.py` | 对比组装（序列 / 摘要〔`train_time_s` 对齐 `dt_s` 累加〕/ 配置差异——纯函数） |
 | `test/test_monitor.py` | 资源采样（CPU / IO 差分、磁盘域与缓存、并发安全） |
 | `test/test_files.py` | 文件域白名单（解析 / 越界 / 删除保护） |
 | `test/test_queue.py` | 训练队列（入队 / 重排 / 泵判定 / 事件衔接 / 终态记录 / 持久化） |
@@ -177,15 +191,16 @@ python -m src.train --config configs/<配置名>.json
 | `test/test_dataset.py` | 编码产物装载（指纹校验 / 索引缓存 / val 切点） |
 | `test/test_fp8.py` | FP8 量化边界 / 矩阵乘数值与梯度对拍 / 端到端（GPU，算力 ≥ 8.9） |
 | `test/test_generate.py` | 生成入口（JSON 输出 / 缺检查点 / 参数校验） |
-| `test/test_optim.py` | 参数自动分桶（`wte` / `nn.Embedding` / `lm_head` 归无衰减嵌入组） |
-| `test/test_bpe.py` | BPE 训练 / 编解码往返（fuzz）/ 单数字切分 / uint16 边界 / 存储 / 字节表 |
+| `test/test_optim.py` | 参数自动分桶（AdamW 与 5 组 `NorMuon` 白名单断言）、批量 `bmm` Polar Express + `_foreach` CWD + `_fused_adamw_` 对拍 |
+| `test/test_bpe.py` | BPE / SuperBPE 训练、编解码往返（fuzz）、单数字切分、uint16 边界、BPE-Dropout、原生/Python 双路径逐位一致 |
 | `test/test_tok_encode.py` | 批量编码（`.jsonl`/`.jsonl.gz`/`.parquet`/MNBVC、BOS 拼接、防覆盖命名、跳过逻辑） |
 
 ## 现状
 
-- **实施进度**：期 1（骨架：配置 / common / experiment / 测试）与期 2（通电直路：byte 分词 / 数据管线 / 基线 GPT / 优化器 / 训练循环 / 评估 / 采样）已落地；BPE 分词器已完成首个 `bpe-32k` 词表（10M 字符 SkyPile）及新一代 **`64k SuperBPE`**（`assets/tokenizer/superbpe-64k/`：`version=2`, `65,536` 词表, `t=57,344` 两阶段跨词合并, `256` 原生控制槽 `bos_id=65280`, 严格单数字隔离, 5% BPE-Dropout, MSVC C++17 原生加速在 16 桶 100M 去官话多域语料上耗时 35.42s 完训, `fingerprint=bpe-65536-6f668b5f`）；训练控制台已完成流程导航与升级（数据准备〔格式/分桶占比 + 原文抽样预览〕/ 词表〔训练实时进度 + 分词实验室 + 双词表对比 + SuperBPE 预设多桶抽屉〕/ 预训练 / 后训练占位）；检查点 / 续训与采样入口已落地；d4-100m / d12-200m / d12-10b 正式训练均已完成。
-- **验证**：**`288 passed`**（2026-12-15，含 64k SuperBPE 原生加速/Py 双路径对拍、单数字隔离与 Dropout 无损往返、实时进度/词表试切/多桶预览后端及 HTTP/SSE 实测）；先前里程碑验证包括 d4-100m / d12-200m / d12-10b 完训与清理验收、推送架构 4.0× gzip 实测、v0.19.1 评估口径解耦与 v0.19.2 解码约束。
-- **控制台（v0.19.2+，推送架构）**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——左侧「工作流程」导航 + 顶部全局区（磁盘 / 资源 / GPU + 通知 + 「正在运行」条〔含 `tok_train` 分阶段进度〕）+ 右侧训练队列栏；「1 · 数据准备」支持多格式分桶统计与原文抽样预览；「2 · 词表」支持 `64k SuperBPE` 特性徽章、分词实验室 4 色胶囊试切与双词表对比、预设抽屉与多桶勾选；「3 · 预训练」含列表/过滤/详情 4 曲线/试跑/对比与全表单配置编辑器；per-客户端独立消息序列 SSE + 统一 gzip 推送管线，暗室仪表盘视觉。
-- **批量编码**：`python -m src.tok_encode`——jsonl → uint16 npy（多进程文件级并行；每文档 [BOS] + tokens 拼接；已存在时跳过）。输出采用「占位 header + 段级追加写 + 回填」，编码缓存按段清理（`--segment-chars`，默认 2500 万字符）——内存与文件大小解耦。可从控制台发起 / 停止 / 续编（作业记录与参数快照存产物目录 job.json）。`--pin` 将 worker 逐个绑定专属逻辑核（Windows；避免被系统集中调度到 E 核，建议 `--workers` = 逻辑核数）。实测（8 分片 × 85MB / 8 worker）：总吞吐 10.08 MB/s；大文件（1.2GB 级）单 worker 约 0.68 MB/s（8 worker 并行同步推进，首分片约 31 分钟）；全核（20 worker / `--pin`）：合计 21 MB/s（2026-10-03）。
-- **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pytest。
+- **实施进度**：期 1/2 基座、两版分词器（`bpe-32k` 与 `superbpe-64k`，`65,536` 词表 / `t=57,344` / 256 控制槽 / 5% BPE-Dropout / 16 桶 100M 去官话语料 35.42s 完训）与 `d4-100m` / `d12-200m` / `d12-10b` 基线训练均已完成；`scripts/prepare_50m_mix.py` 已产出 `268.4M` tokens 四域均衡分片 `data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f/`；**`Loop-Omni-∞ 50M` 首轮正式训练（`runs/loop-omni-50m-20261215-161533`）已零崩溃零红线完成 6,400/6,400 步（209,715,200 tokens，总耗时 9.09h：前 3484 步 6.98h 中位 5,022 tok/s，后半场续训接入新内核 2.11h 中位 13,076 / 峰值 16,158 tok/s），`val_bpb` 由 `2.3972` 降至 `1.3334`（WSD 20% 退火段净降 `-0.1074 bpb`），终盘 `step_006400.pt` 循环深度扩展 `R=1→4` 净降 `-0.2092 bpb`（`1.5426 → 1.3334`）且外推 `R=5/6/8` 稳定零发散**。
+- **性能与内存状态**：全栈零外依 NVRTC 内核（`kda_nvrtc` / `moe_nvrtc` / `fused_ops_nvrtc` 全核 `0B` spill）、批量 `torch.bmm` NorMuon、`AsyncCudaPrefetcher` 与 WDDM 共享 `MemPool` `CUDAGraph` 已全面落地，`configs/loop-omni-50m.json` 默认配置甜点定格为 `micro_batch_size=8 + grad_checkpoint=true`（峰值显存仅 `~2.30 GiB`，稳态 16.5k–18.5k tok/s）；`src.dashboard` 彻底去 `torch` 化使 Windows 提交内存降至 `642.4 MB`（`WorkingSet 43.2 MB`）。
+- **验证**：全库回归实测 **`598 passed`**（30 个 `test/test_*.py`，0 失败 / 0 跳过；`node --check webui/*.js` 19 个 JS 文件 0 语法错误；全 NVRTC 核 `0B` spill，真卡 `step_003484.pt` 副本续训与控制面全部通过）。
+- **控制台（推送架构）**：`python -m src.dashboard`（127.0.0.1:8901，零依赖）——左侧四步「工作流程」导航 + 顶部全局区（磁盘 / 资源 / GPU 浮点温度兼容 + 通知 + 「正在运行」条）+ 右侧队列栏；per-客户端独立消息序列 SSE（带过期会话 `rebuild`）+ `_FileLRUCache(maxsize=6)` + 统一 gzip 管线；WebUI 已拆分 4 抽屉模块，支持 keyed 原位更新与脏标记门控、Chart EMA/去尖峰与非阻塞暗色确认弹窗。
+- **批量编码**：`python -m src.tok_encode`——`.jsonl` / `.jsonl.gz` / `.parquet` / MNBVC → uint16 npy（多进程文件级并行；每文档 [BOS] + tokens 拼接；已存在时跳过）。输出采用「占位 header + 段级追加写 + 回填」，编码缓存按段清理（`--segment-chars`，默认 2500 万字符）——内存与文件大小解耦。可从控制台发起 / 停止 / 续编（作业记录与参数快照存产物目录 job.json）。`--pin` 将 worker 逐个绑定专属逻辑核（Windows；避免被系统集中调度到 E 核，建议 `--workers` = 逻辑核数）。
+- **环境**：Python 3.14.5 venv（`.venv`）；torch 2.14.1+cu130（官方 CUDA 频道）；numpy / pyarrow / pytest。
 - **命令**：见 `README.md`。

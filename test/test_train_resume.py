@@ -244,3 +244,109 @@ def test_resume_config_conflict(tmp_path):
         train_mod.main(["--resume", "--config", "x.json", "--run-dir", "y"])
     with pytest.raises(SystemExit):
         train_mod.main(["--resume"])
+
+
+def test_resume_switch_micro_batch_size_cli(tmp_path, monkeypatch):
+    """通过 --resume --micro-batch-size 4 从 micro=2 检查点无缝切换微批续训，数据游标与 loss 严格连续。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    intent_path = _write_intent(tmp_path, corpus)  # batch_tokens=256, seq=32 -> rows=8, micro=2, accum=4
+
+    # 连续跑 6 步（始终 micro=2）作为参考
+    run_ref = tmp_path / "runs" / "ref"
+    train_mod.main(["--config", str(intent_path), "--run-dir", str(run_ref), "--device", "cpu"])
+
+    # 前 3 步 micro=2，后 3 步通过 CLI --micro-batch-size 4 (accum=2) 续训
+    run_sw = tmp_path / "runs" / "switch"
+    train_mod.main(["--config", str(intent_path), "--run-dir", str(run_sw),
+                    "--device", "cpu", "--max-steps", "3"])
+    train_mod.main(["--run-dir", str(run_sw), "--device", "cpu", "--resume",
+                    "--micro-batch-size", "4"])
+
+    ref_losses = _step_losses(run_ref)
+    sw_losses = _step_losses(run_sw)
+    assert len(ref_losses) == 6 and len(sw_losses) == 6
+    for i in range(6):
+        assert sw_losses[i] == pytest.approx(ref_losses[i], abs=1e-5), (i, sw_losses[i], ref_losses[i])
+
+    ck_ref = load_checkpoint(run_ref / "checkpoints" / "step_000006.pt")
+    ck_sw = load_checkpoint(run_sw / "checkpoints" / "step_000006.pt")
+    assert ck_ref["data_state"] == ck_sw["data_state"]
+    assert ck_sw["config"]["train"]["micro_batch_size"] == 4
+    assert ck_sw["config"]["train"]["grad_accum_steps"] == 2
+
+
+def test_resume_switch_micro_batch_and_grad_checkpoint_cli(tmp_path, monkeypatch):
+    """校验 loop_omni 通过 --micro-batch-size 8 --grad-checkpoint 与 --no-grad-checkpoint 无缝续训切换。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = _write_corpus(tmp_path)
+    omni_intent = {
+        "name": "omni-resume-gckpt",
+        "model": {
+            "arch": "loop_omni",
+            "depth": 6,
+            "sequence_len": 32,
+            "aspect_ratio": 32,
+            "head_dim": 32,
+            "n_kv_heads": None,
+            "loop_omni": {
+                "prelude_layers": 2, "core_layers": 2, "coda_layers": 2,
+                "loop_steps": 2, "mla_every": 2, "mla_dc": 32, "mla_rope_dim": 16,
+                "gdla_group": 2, "moe_shared": 1, "moe_shared_dim": 64,
+                "moe_routed_pc": 4, "moe_routed_core": 8, "moe_routed_dim": 64,
+                "moe_topk": 2, "use_plan_slots": False, "use_mtp": False,
+                "grad_checkpoint": False,
+            },
+        },
+        "data": {"kind": "byte", "corpus": str(corpus), "val_fraction": 0.2},
+        "train": {
+            "total_tokens": 1536, "batch_tokens": 256, "micro_batch_size": 2,
+            "lr": 0.005, "warmup_steps": 1, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
+            "grad_clip": 1.0, "weight_decay": 0.1, "log_every": 1, "seed": 0,
+            "compute": "bf16", "optimizer": "normuon",
+        },
+        "eval": {"eval_every": 100000, "eval_batches": 1, "sample_every": -1, "sample_prompts": ["hi"]},
+        "checkpoint": {"save_every": -1},
+    }
+    intent_path = tmp_path / "omni_intent.json"
+    intent_path.write_text(json.dumps(omni_intent), encoding="utf-8")
+
+    # 参考连续跑 6 步（micro=2, grad_checkpoint=False）
+    run_ref = tmp_path / "runs" / "omni-ref"
+    train_mod.main(["--config", str(intent_path), "--run-dir", str(run_ref), "--device", "cpu"])
+
+    # 段 1 (step 1..2): micro=2, gckpt=False
+    # 段 2 (step 3..4): --resume --micro-batch-size 8 --grad-checkpoint (gckpt=True, accum=1)
+    # 段 3 (step 5..6): --resume --micro-batch-size 4 --no-grad-checkpoint (gckpt=False, accum=2)
+    run_sw = tmp_path / "runs" / "omni-sw"
+    train_mod.main([
+        "--config", str(intent_path), "--run-dir", str(run_sw),
+        "--device", "cpu", "--max-steps", "2",
+    ])
+    train_mod.main([
+        "--run-dir", str(run_sw), "--device", "cpu", "--resume",
+        "--micro-batch-size", "8", "--grad-checkpoint", "--max-steps", "4",
+    ])
+    ck4 = load_checkpoint(run_sw / "checkpoints" / "step_000004.pt")
+    assert ck4["config"]["train"]["micro_batch_size"] == 8
+    assert ck4["config"]["train"]["grad_accum_steps"] == 1
+    assert ck4["config"]["model"]["loop_omni"]["grad_checkpoint"] is True
+
+    train_mod.main([
+        "--run-dir", str(run_sw), "--device", "cpu", "--resume",
+        "--micro-batch-size", "4", "--no-grad-checkpoint",
+    ])
+    ck6 = load_checkpoint(run_sw / "checkpoints" / "step_000006.pt")
+    ck_ref = load_checkpoint(run_ref / "checkpoints" / "step_000006.pt")
+    assert ck6["config"]["train"]["micro_batch_size"] == 4
+    assert ck6["config"]["train"]["grad_accum_steps"] == 2
+    assert ck6["config"]["model"]["loop_omni"]["grad_checkpoint"] is False
+    assert ck6["data_state"] == ck_ref["data_state"]
+
+    ref_losses = _step_losses(run_ref)
+    sw_losses = _step_losses(run_sw)
+    assert len(ref_losses) == 6 and len(sw_losses) == 6
+    for i in range(6):
+        assert sw_losses[i] == pytest.approx(ref_losses[i], abs=1e-4), (i, sw_losses[i], ref_losses[i])
+
+
