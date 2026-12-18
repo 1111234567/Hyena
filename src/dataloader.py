@@ -61,6 +61,7 @@ class TokenStream:
         self.epoch = 0
         self._fi: int | None = None
         self._mm_cache: dict[int, np.ndarray] = {}
+        self._prefix_hash_cache: dict[int, str] = {}
 
     # ---- 位置换算 ----
 
@@ -130,6 +131,7 @@ class TokenStream:
         clone.epoch = self.epoch
         clone._fi = None
         clone._mm_cache = {}
+        clone._prefix_hash_cache = dict(self._prefix_hash_cache)
         return clone
 
     # ---- 对外协议 ----
@@ -168,11 +170,16 @@ class TokenStream:
         }
 
     def _prefix_hash(self, k: int) -> str:
-        """前 k 个分片的 (name, size) 指纹。"""
+        """前 k 个分片的 (name, size) 指纹（按分片数 k 缓存，消除每批重复 SHA-256 开销）。"""
+        cached = self._prefix_hash_cache.get(k)
+        if cached is not None:
+            return cached
         h = hashlib.sha256()
         for i in range(k):
             h.update(f"{self.files[i].name}:{self._sizes[i]}\n".encode("utf-8"))
-        return h.hexdigest()
+        digest = h.hexdigest()
+        self._prefix_hash_cache[k] = digest
+        return digest
 
     def load_state(self, s: dict) -> None:
         """恢复位置状态；语料前缀变化或格式不符时显式报错。"""
@@ -264,7 +271,7 @@ class AsyncCudaPrefetcher:
         n_rows: int | None = None,
         *,
         device: str | torch.device | None = None,
-        num_buffers: int = 2,
+        num_buffers: int = 4,
     ):
         if num_buffers < 1:
             raise ValueError(f"num_buffers 必须 >= 1，得到 {num_buffers}")

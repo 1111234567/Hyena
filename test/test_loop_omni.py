@@ -15,11 +15,12 @@ import torch.nn.functional as F
 import scripts.calibrate_voi as voi_mod
 import src.train as train_mod
 from src.checkpoint import assert_matches, load_checkpoint, save_checkpoint
-from src.config import ConfigError, ModelConfig, TrainConfig, derive
+from src.config import ConfigError, ModelConfig, TrainConfig, derive, load_config
 from src.experiment import RunLogger
 from src.loop_omni import (
     AnchorRMSNorm,
     DEFAULT_LOOP_OMNI_PARAMS,
+    DynPKM,
     IsoExpMoE,
     KDAAttention,
     LoopOmniConfig,
@@ -35,7 +36,7 @@ from src.optim import MUON_ALLOWED_LEAVES, NorMuon, build_optimizer, optimizer_g
 from src.tokenizer import load_tokenizer
 from src.train import HealthAbortError, evaluate_health_probe, run_training
 
-EXPECTED_22_KEYS = frozenset({
+EXPECTED_32_KEYS = frozenset({
     "prelude_layers", "core_layers", "coda_layers",
     "loop_steps", "loop_train_min", "loop_train_max", "loop_train_decay",
     "mla_every", "mla_dc", "mla_rope_dim",
@@ -43,6 +44,9 @@ EXPECTED_22_KEYS = frozenset({
     "moe_routed_dim", "moe_topk",
     "tie_embeddings", "grad_checkpoint",
     "muon_clip_tau", "router_bias_lr", "core_lr_scale", "infi_beta",
+    "loop_train_peak", "anchor_orth_decay", "infi_unit_d1",
+    "moe_core_shared_dim", "moe_core_routed_dim", "moe_core_unnorm_gate",
+    "pkm_grid", "pkm_val_dim", "pkm_topk", "pkm_bias_lr",
 })
 
 EXPECTED_DIAG_14_KEYS = frozenset({
@@ -52,6 +56,11 @@ EXPECTED_DIAG_14_KEYS = frozenset({
     "moe_core_max_load", "moe_core_entropy_norm",
     "moe_window_tokens", "moe_bias_abs_max", "moe_core_loop_jaccard",
     "mla_max_logit_peak", "muon_clip_rate",
+})
+
+EXPECTED_DIAG_V21_20_KEYS = EXPECTED_DIAG_14_KEYS | frozenset({
+    "pkm_slot_active_ratio", "pkm_slot_max_load", "pkm_bias_abs_max",
+    "pkm_gate_prelude", "pkm_gate_core_mean", "pkm_adj_query_cos",
 })
 
 
@@ -109,9 +118,9 @@ def _train_cfg(optimizer: str = "normuon", lr: float = 0.008) -> TrainConfig:
 # 1. 22 项精简配置、50M v2 参数与键数、固定交替 RoPE/NoPE 与 C4/纯核红线
 # ---------------------------------------------------------------------------
 
-def test_config_derive_loop_omni_v2_22_params():
-    assert set(DEFAULT_LOOP_OMNI_PARAMS) == EXPECTED_22_KEYS
-    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 22
+def test_config_derive_loop_omni_v2_32_params():
+    assert set(DEFAULT_LOOP_OMNI_PARAMS) == EXPECTED_32_KEYS
+    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 32
     assert DEFAULT_LOOP_OMNI_PARAMS["muon_clip_tau"] == pytest.approx(0.0)
     assert DEFAULT_LOOP_OMNI_PARAMS["infi_beta"] == pytest.approx(0.9)
 
@@ -119,14 +128,14 @@ def test_config_derive_loop_omni_v2_22_params():
     cfg = derive(raw)
     assert cfg.model.arch == "loop_omni"
     assert cfg.model.n_embd == 256 and cfg.model.n_head == 4
-    assert set(cfg.model.loop_omni) == EXPECTED_22_KEYS
+    assert set(cfg.model.loop_omni) == EXPECTED_32_KEYS
     assert cfg.model.loop_omni["grad_checkpoint"] is True
     assert cfg.model.loop_omni["muon_clip_tau"] == pytest.approx(0.0)
     assert cfg.model.loop_omni["router_bias_lr"] == pytest.approx(0.002)
 
     raw_ext = json.loads(Path("configs/loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
     cfg_ext = derive(raw_ext)
-    assert set(cfg_ext.model.loop_omni) == EXPECTED_22_KEYS
+    assert set(cfg_ext.model.loop_omni) == EXPECTED_32_KEYS
     assert cfg_ext.model.loop_omni["loop_train_min"] == 1
     assert cfg_ext.model.loop_omni["loop_train_max"] == 8
     assert cfg_ext.model.loop_omni["loop_train_decay"] == pytest.approx(0.75)
@@ -880,3 +889,278 @@ def test_calibrate_voi_end_to_end_api_and_cli(tmp_path):
     reloaded.load_state_dict(art["state_dict"])
     pg, hl = reloaded(torch.randn(2, 16, d_m))
     assert pg.shape == (2, 16) and hl.shape == (2, 16)
+
+
+# ---------------------------------------------------------------------------
+# 9. Loop-Omni v2.1：DynPKM MoE 风格双层路由、6 组优化器、阻尼锚点与检查点闭环
+# ---------------------------------------------------------------------------
+
+def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
+    """全面验证 v2.1 配置装配、6 组 NorMuon 清账、DynPKM 双层路由/防抵消门控/偏置平衡、阻尼锚点与检查点。"""
+    # 1. Peak=4 对称采样概率
+    probs_p4 = train_mod._build_geometric_loop_probs(1, 8, 0.72, peak=4)
+    assert probs_p4.shape == (8,)
+    assert float(probs_p4.sum().item()) == pytest.approx(1.0, abs=1e-12)
+    assert int(torch.argmax(probs_p4).item()) == 3  # R=4 为最大峰值
+    assert float(probs_p4[2].item()) == pytest.approx(float(probs_p4[4].item()), rel=1e-12)  # R=3 与 R=5 对称
+    assert float(probs_p4[0].item()) == pytest.approx(float(probs_p4[6].item()), rel=1e-12)  # R=1 与 R=7 对称
+
+    # 2. 50M v2.1 装配 + 6 组 NorMuon（adamw_mem_table == 5x adamw_lr, wd=0）
+    raw_v21 = json.loads(Path("configs/loop-omni-50m-v21.json").read_text(encoding="utf-8"))
+    cfg_v21 = derive(raw_v21)
+    cfg_v21.model.vocab_size = 65536
+    m50 = build_model(cfg_v21.model, compute_dtype=torch.float32)
+    assert isinstance(m50, LoopOmniModel) and isinstance(m50.dyn_pkm, DynPKM)
+    assert m50.core[0].moe.d_shared == 512 and m50.core[0].moe.d_routed == 128
+    assert m50.core[0].moe.unnorm_gate is True and m50.prelude[0].moe.unnorm_gate is False
+    opt50 = build_optimizer(m50, cfg_v21.train)
+    assert isinstance(opt50, NorMuon) and len(opt50.param_groups) == 6
+    by_name = {g["name"]: g for g in opt50.param_groups}
+    assert by_name["adamw_mem_table"]["base_lr"] == pytest.approx(5.0 * cfg_v21.train.lr * m50.cfg.adamw_lr_scale)
+    assert by_name["adamw_mem_table"]["weight_decay"] == pytest.approx(0.0)
+    ids50 = {k: {id(p) for p in g["params"]} for k, g in by_name.items()}
+    assert id(m50.dyn_pkm.values.weight) in ids50["adamw_mem_table"]
+    assert id(m50.dyn_pkm.q_proj.weight) in ids50["adamw_ctrl"]
+    assert id(m50.dyn_pkm.k1) in ids50["adamw_ctrl"]
+    assert id(m50.dyn_pkm.out_norm.weight) in ids50["adamw_nodcy"]
+    assert id(m50.dyn_pkm.log_scale) in ids50["adamw_nodcy"]
+    assert sum(row["params"] for row in optimizer_group_ledger(opt50)) == m50.num_params()
+
+    # 3. 小模型 DynPKM 动力学、防抵消门控红线、两级 update_bias 与阻尼正交锚点
+    torch.manual_seed(0)
+    mc_v21 = _small_loop_omni_cfg(
+        seq_len=16, vocab_size=64, loop_steps=4,
+        loop_train_min=1, loop_train_max=8, loop_train_peak=4, loop_train_decay=0.72,
+        anchor_orth_decay=0.55, infi_unit_d1=True, infi_beta=0.88,
+        moe_core_shared_dim=128, moe_core_routed_dim=32, moe_core_unnorm_gate=True,
+        pkm_grid=12, pkm_val_dim=64, pkm_topk=8, pkm_bias_lr=0.05,
+    )
+    m = build_model(mc_v21, compute_dtype=torch.float32).train()
+    assert m.dyn_pkm is not None
+    # 防抵消门控红线：out_norm 在 g 之内，read_gate 极大负偏置 (g->0) 时输出严格恒等 h
+    with torch.no_grad():
+        h_in = torch.randn(2, 16, 64)
+        m.dyn_pkm.read_gate.bias.fill_(-100.0)
+        h_closed = m.dyn_pkm(h_in, delta_h_feat=torch.randn_like(h_in), record_stats=False)
+        assert torch.allclose(h_closed, h_in, atol=1e-6)
+        m.dyn_pkm.read_gate.bias.zero_()
+
+    # 两级 update_bias(): 制造唯一极热子键 k1[:, 0] 与 k2[:, 0]，验证 10 步后热键偏置降、冷键偏置升
+    with torch.no_grad():
+        m.dyn_pkm.bias1.zero_()
+        m.dyn_pkm.bias2.zero_()
+        m.dyn_pkm.slot_bias.zero_()
+        m.dyn_pkm._step_k1_counts.zero_()
+        m.dyn_pkm._step_k2_counts.zero_()
+        m.dyn_pkm._step_slot_counts.zero_()
+        m.dyn_pkm._step_k1_counts[0] = 5000.0
+        m.dyn_pkm._step_k2_counts[0] = 5000.0
+        m.dyn_pkm._step_slot_counts[0] = 5000.0
+        m.dyn_pkm.update_bias()
+        assert m.dyn_pkm.bias1[0, 0] < 0.0 and m.dyn_pkm.bias1[0, 1] > 0.0
+        assert m.dyn_pkm.slot_bias[0] < 0.0 and m.dyn_pkm.slot_bias[1] > 0.0
+        assert float(m.dyn_pkm._step_k1_counts.sum().item()) == 0.0
+
+    # 4. 完整前向/反向 + diagnostic_stats 20 键 + 跨轮查询差分 + R=1..24 外推有界性
+    idx = torch.randint(0, 64, (2, 16))
+    _, loss = m(idx, idx, loop_steps=4)
+    assert loss is not None and torch.isfinite(loss)
+    loss.backward()
+    m.post_step()
+    assert m.dyn_pkm.values.weight.grad is not None and m.dyn_pkm.k1.grad is not None
+    assert float(m.dyn_pkm.q_mean_pre.abs().sum().item()) > 0.0
+    assert float(m.dyn_pkm.q_mean_core.abs().sum().item()) > 0.0
+
+    # 严格因果性：修改后半段 token 不得影响前半段前向输出（q_mean 仅读上步因果 EMA）
+    m.eval()
+    with torch.no_grad():
+        idx_alt = idx.clone()
+        idx_alt[:, 8:] = (idx_alt[:, 8:] + 17) % 64
+        out_a, _ = m(idx, loop_steps=4)
+        out_b, _ = m(idx_alt, loop_steps=4)
+        assert torch.allclose(out_a[:, :8, :], out_b[:, :8, :], atol=1e-5)
+
+    stats = m.diagnostic_stats(idx, loop_steps=4)
+    assert set(stats) == EXPECTED_DIAG_V21_20_KEYS
+    assert stats["infi_gamma_r"][0] == pytest.approx(1.0, abs=1e-6)
+    assert 0.0 < stats["pkm_slot_active_ratio"] <= 1.0
+    assert stats["pkm_adj_query_cos"] < 0.999
+    ratios = [m.diagnostic_stats(idx, loop_steps=r)["h_orth_ratio"] for r in (1, 4, 16, 24)]
+    assert all(math.isfinite(v) and 0.0 <= v < 2.0 for v in ratios), ratios
+
+    # 5. 检查点往返 + 历史 v2 快照向后兼容
+    tok = load_tokenizer("byte")
+    full_v21 = derive({
+        "name": "omni-v21-ckpt",
+        "model": {
+            "arch": "loop_omni", "depth": 6, "sequence_len": 16,
+            "aspect_ratio": 32, "head_dim": 32, "n_kv_heads": None,
+            "loop_omni": dict(mc_v21.loop_omni),
+        },
+        "data": {"kind": "byte", "corpus": "assets/toy-corpus.txt", "val_fraction": 0.1},
+        "train": {
+            "total_tokens": 512, "batch_tokens": 128, "micro_batch_size": 2,
+            "lr": 0.008, "warmup_steps": 1, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
+            "grad_clip": 1.0, "weight_decay": 0.1, "log_every": 1, "seed": 0,
+            "compute": "bf16", "optimizer": "normuon",
+        },
+        "eval": {"eval_every": 4, "eval_batches": 1, "sample_every": -1, "sample_prompts": ["a"]},
+        "checkpoint": {"save_every": -1},
+    })
+    full_v21.model.vocab_size = tok.vocab_size
+    m_s = build_model(full_v21.model, compute_dtype=torch.float32).train()
+    opt_s = build_optimizer(m_s, full_v21.train)
+    _, ck_loss = m_s(idx, idx, loop_steps=4)
+    ck_loss.backward()
+    opt_s.step()
+    m_s.post_step()
+    assert float(m_s.dyn_pkm.q_mean_pre.abs().sum().item()) > 0.0
+    assert float(m_s.dyn_pkm.q_mean_core.abs().sum().item()) > 0.0
+    ckpt_v21 = tmp_path / "v21_step1.pt"
+    save_checkpoint(ckpt_v21, step=1, model=m_s, optimizer=opt_s,
+                    data_state={"kind": "stream-position", "pos": 0}, cfg=full_v21, tokenizer=tok)
+    pl = load_checkpoint(ckpt_v21)
+    assert assert_matches(pl, cfg=full_v21, tokenizer=tok) == []
+    m_r = build_model(full_v21.model, compute_dtype=torch.float32)
+    m_r.load_state_dict(pl["model"])
+    for k, v in m_s.state_dict().items():
+        assert torch.equal(m_r.state_dict()[k], v), k
+
+    # 校验现网 v2 extrap 完训检查点 (若存在) 与 v2 配置 100% 向后兼容
+    extrap_ckpt = Path("runs/loop-omni-50m-extrap-20261216-225721/checkpoints/step_006400.pt")
+    if extrap_ckpt.is_file():
+        pl_v2 = load_checkpoint(extrap_ckpt)
+        tok_64k = load_tokenizer("bpe", Path("assets/tokenizer/superbpe-64k"))
+        cfg_ext = load_config("configs/loop-omni-50m-extrap.json")
+        cfg_ext.model.vocab_size = tok_64k.vocab_size
+        assert assert_matches(pl_v2, cfg=cfg_ext, tokenizer=tok_64k) == []
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 2 接线回归：5 种选择性重算模式 / grad_scale / last_token_only / 缓存与影子
+# ---------------------------------------------------------------------------
+
+def test_wave2_selective_ckpt_modes_grad_scale_last_token_and_shadows(monkeypatch):
+    """验证 5 种 set_ckpt_mode 梯度与统计精确等价、无嵌套重算、grad_scale、last_token_only 及影子刷新。"""
+    import inspect
+    import src.loop_omni as lo_mod
+
+    torch.manual_seed(123)
+    mc = _small_loop_omni_cfg(
+        seq_len=16, vocab_size=64, loop_steps=4,
+        anchor_orth_decay=0.55, infi_unit_d1=True, infi_beta=0.88,
+        moe_core_shared_dim=128, moe_core_routed_dim=32, moe_core_unnorm_gate=True,
+        pkm_grid=12, pkm_val_dim=64, pkm_topk=8, pkm_bias_lr=0.02,
+        grad_checkpoint=False,
+    )
+    m_ref = build_model(mc, compute_dtype=torch.float32).train()
+    m_ref.set_bos_id(60)
+    assert m_ref.ckpt_mode == "none"
+    assert "_causal_tril" not in m_ref.state_dict()
+    assert len(m_ref._mla_modules) == 3
+    assert len(m_ref._kda_modules) == 3
+    assert len(m_ref._moe_modules) == 6
+    assert len(m_ref._pkm_modules) == 1
+
+    with pytest.raises(ValueError, match="非法 ckpt_mode"):
+        m_ref.set_ckpt_mode("bogus")
+
+    idx = torch.randint(0, 60, (2, 16))
+    idx[:, 0] = 60
+    idx[0, 8] = 60
+    y = torch.roll(idx, shifts=-1, dims=1)
+
+    _, loss_ref = m_ref(idx, y, loop_steps=4)
+    loss_ref.backward()
+    ref_grads = {n: p.grad.detach().clone() for n, p in m_ref.named_parameters() if p.grad is not None}
+    ref_moe_steps = [m._step_counts.clone() for m in m_ref._moe_modules]
+    ref_pkm_slot = m_ref.dyn_pkm._step_slot_counts.clone()
+    ref_pkm_q_pre = m_ref.dyn_pkm._step_q_pre_cnt.clone()
+    ref_pkm_q_core = m_ref.dyn_pkm._step_q_core_cnt.clone()
+
+    # 1. 校验 5 种 ckpt_mode 精确重算调用次数、loss、全参数梯度与单次统计计数
+    # 模型拓扑：prelude=2(1 KDA, 1 MLA)+1 PKM, core=2(1 KDA, 1 MLA)+1 PKM × R=4, coda=2(1 KDA, 1 MLA)
+    expected_ckpt_calls = {
+        "none": 0,
+        "kda": 1 + 4 * 1 + 1,           # 6 次 KDA 重算（含 Prelude/Core×4/Coda）
+        "deep3": 2 * (2 + 1),           # 6 次（仅 r=2,3 的 2 Core blocks + 1 PKM）
+        "kda+deep3": (1 + 2 * 1 + 1) + 2 * (2 + 1),  # 4 次 KDA (pre/r=0,1/coda) + 6 次整块/PKM (r=2,3)，无嵌套
+        "all": (2 + 1) + 4 * (2 + 1) + 2,            # 17 次（全部 12 块 + 5 次 PKM；InfiLoop 后壳已融合不重算）
+    }
+    orig_grad_ckpt = lo_mod.grad_ckpt
+    for mode, exp_calls in expected_ckpt_calls.items():
+        m_cmp = build_model(mc, compute_dtype=torch.float32).train()
+        m_cmp.set_bos_id(60)
+        m_cmp.load_state_dict(m_ref.state_dict(), strict=True)
+        m_cmp.set_ckpt_mode(mode)
+        assert m_cmp.ckpt_mode == mode
+        assert m_cmp.cfg.grad_checkpoint is (mode != "none")
+
+        call_count = [0]
+
+        def _counting_ckpt(fn, *args, **kwargs):
+            call_count[0] += 1
+            return orig_grad_ckpt(fn, *args, **kwargs)
+
+        monkeypatch.setattr(lo_mod, "grad_ckpt", _counting_ckpt)
+        _, loss_m = m_cmp(idx, y, loop_steps=4)
+        loss_m.backward()
+        monkeypatch.setattr(lo_mod, "grad_ckpt", orig_grad_ckpt)
+
+        assert call_count[0] == exp_calls, f"mode={mode}: got {call_count[0]} != {exp_calls}"
+        assert abs(float(loss_m.item()) - float(loss_ref.item())) < 1e-6, mode
+        for n, p in m_cmp.named_parameters():
+            assert (n in ref_grads) == (p.grad is not None), (mode, n)
+            if p.grad is not None:
+                diff = (p.grad - ref_grads[n]).abs().max().item()
+                assert diff < 1e-5, f"mode={mode} param={n} diff={diff}"
+        for mi, moe in enumerate(m_cmp._moe_modules):
+            assert torch.equal(moe._step_counts, ref_moe_steps[mi]), (mode, mi)
+        assert torch.equal(m_cmp.dyn_pkm._step_slot_counts, ref_pkm_slot), mode
+        assert torch.equal(m_cmp.dyn_pkm._step_q_pre_cnt, ref_pkm_q_pre), mode
+        assert torch.equal(m_cmp.dyn_pkm._step_q_core_cnt, ref_pkm_q_core), mode
+
+    # 2. grad_scale 透传（loss 保持未缩放、全参数梯度精确乘 0.25）及 _CudaGraphMicroStep 探测
+    assert "grad_scale" in inspect.signature(m_ref.forward).parameters
+    assert "last_token_only" in inspect.signature(m_ref.forward).parameters
+    assert "last_token_only" in inspect.signature(m_ref.generate).parameters
+    m_gs = build_model(mc, compute_dtype=torch.float32).train()
+    m_gs.set_bos_id(60)
+    m_gs.load_state_dict(m_ref.state_dict(), strict=True)
+    _, loss_gs = m_gs(idx, y, loop_steps=4, grad_scale=0.25)
+    loss_gs.backward()
+    assert abs(float(loss_gs.item()) - float(loss_ref.item())) < 1e-6
+    for n, p in m_gs.named_parameters():
+        if p.grad is not None:
+            diff = (p.grad - 0.25 * ref_grads[n]).abs().max().item()
+            assert diff < 1e-5, f"grad_scale param={n} diff={diff}"
+
+    cg = train_mod._CudaGraphMicroStep(m_gs, device=torch.device("cpu"), target_shape=(2, 16), accum=4, enabled=False)
+    assert cg._supports_grad_scale is True
+
+    # 3. last_token_only 与全量 logits[:, -1:, :] 精确一致，且 post_step 刷新影子不改 state_dict
+    m_gs.eval()
+    with torch.no_grad():
+        logits_full, _ = m_gs(idx, loop_steps=4, last_token_only=False)
+        logits_last, _ = m_gs(idx, loop_steps=4, last_token_only=True)
+        assert logits_full is not None and logits_last is not None
+        assert logits_last.shape == (2, 1, 64)
+        assert torch.allclose(logits_last, logits_full[:, -1:, :], atol=1e-6, rtol=1e-6)
+
+        torch.manual_seed(7)
+        gen_last = m_gs.generate(idx[:1, :6], max_new_tokens=4, temperature=0.8, top_k=10, last_token_only=True)
+        torch.manual_seed(7)
+        gen_full = m_gs.generate(idx[:1, :6], max_new_tokens=4, temperature=0.8, top_k=10, last_token_only=False)
+        assert torch.equal(gen_last, gen_full)
+
+    sd_keys_before = list(m_gs.state_dict().keys())
+    m_gs.post_step()
+    for moe in m_gs._moe_modules:
+        assert hasattr(moe, "_w_gate_bf16") and moe._w_gate_bf16.dtype == torch.bfloat16
+        assert hasattr(moe, "_w_s_gu_bf16") and moe._w_s_gu_bf16.dtype == torch.bfloat16
+    sd_after = m_gs.state_dict()
+    assert list(sd_after.keys()) == sd_keys_before
+    # 验证 post_step 确实通过缓存元组更新了 MoE 偏置与 PKM q_mean，且无额外持久化键
+    assert any(moe.expert_bias.abs().sum().item() > 0.0 for moe in m_gs._moe_modules)
+    assert float(m_gs.dyn_pkm.q_mean_pre.abs().sum().item()) > 0.0
+    assert float(m_gs.dyn_pkm.q_mean_core.abs().sum().item()) > 0.0

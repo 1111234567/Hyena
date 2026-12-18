@@ -38,6 +38,16 @@ DEFAULT_LOOP_OMNI_PARAMS: dict[str, Any] = {
     "router_bias_lr": 0.002,
     "core_lr_scale": 0.5,
     "infi_beta": 0.9,
+    "loop_train_peak": 0,
+    "anchor_orth_decay": 0.0,
+    "infi_unit_d1": False,
+    "moe_core_shared_dim": 0,
+    "moe_core_routed_dim": 0,
+    "moe_core_unnorm_gate": False,
+    "pkm_grid": 0,
+    "pkm_val_dim": 384,
+    "pkm_topk": 8,
+    "pkm_bias_lr": 0.005,
 }
 
 
@@ -250,6 +260,36 @@ def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> di
     _check(merged["router_bias_lr"] >= 0.0, "router_bias_lr 必须 >= 0", "model.loop_omni")
     _check(0.0 < merged["core_lr_scale"] <= 2.0, "core_lr_scale 必须在 (0, 2] 范围内", "model.loop_omni")
     _check(0.0 < merged["infi_beta"] <= 1.0, "infi_beta 必须在 (0, 1] 范围内", "model.loop_omni")
+    _check(merged["loop_train_peak"] >= 0, "loop_train_peak 必须 >= 0", "model.loop_omni")
+    if merged["loop_train_peak"] > 0:
+        _check(
+            merged["loop_train_decay"] > 0.0
+            and merged["loop_train_min"] <= merged["loop_train_peak"] <= merged["loop_train_max"],
+            "启用对称峰值采样 (loop_train_peak > 0) 时必须启用 loop_train_decay > 0 且满足 loop_train_min <= loop_train_peak <= loop_train_max",
+            "model.loop_omni",
+        )
+    _check(0.0 <= merged["anchor_orth_decay"] < 1.0, "anchor_orth_decay 必须在 [0, 1) 范围内", "model.loop_omni")
+    _check(
+        merged["moe_core_shared_dim"] == 0 or (merged["moe_core_shared_dim"] >= 16 and merged["moe_core_shared_dim"] % 16 == 0),
+        "moe_core_shared_dim 必须为 0 或 >=16 的 16 倍数",
+        "model.loop_omni",
+    )
+    _check(
+        merged["moe_core_routed_dim"] == 0 or (merged["moe_core_routed_dim"] >= 16 and merged["moe_core_routed_dim"] % 16 == 0),
+        "moe_core_routed_dim 必须为 0 或 >=16 的 16 倍数",
+        "model.loop_omni",
+    )
+    _check(merged["pkm_grid"] >= 0, "pkm_grid 必须 >= 0", "model.loop_omni")
+    _check(merged["pkm_val_dim"] >= 16 and merged["pkm_val_dim"] % 16 == 0, "pkm_val_dim 必须是 >=16 的 16 倍数", "model.loop_omni")
+    _check(merged["pkm_topk"] >= 2 and merged["pkm_topk"] % 2 == 0, "pkm_topk 必须是 >=2 的偶数", "model.loop_omni")
+    _check(merged["pkm_bias_lr"] >= 0.0, "pkm_bias_lr 必须 >= 0", "model.loop_omni")
+    if merged["pkm_grid"] > 0:
+        _check(merged["pkm_grid"] >= 8, "启用 DynPKM 时 pkm_grid 必须 >= 8", "model.loop_omni")
+        _check(
+            merged["pkm_topk"] <= 2 * merged["pkm_grid"] * merged["pkm_grid"],
+            "pkm_topk 不能超过 2 * pkm_grid^2",
+            "model.loop_omni",
+        )
     return merged
 
 

@@ -149,6 +149,16 @@ _LOOP_OMNI_ADDED_DEFAULTS = {
     "loop_train_min": 0,
     "loop_train_max": 0,
     "loop_train_decay": 0.0,
+    "loop_train_peak": 0,
+    "anchor_orth_decay": 0.0,
+    "infi_unit_d1": False,
+    "moe_core_shared_dim": 0,
+    "moe_core_routed_dim": 0,
+    "moe_core_unnorm_gate": False,
+    "pkm_grid": 0,
+    "pkm_val_dim": 384,
+    "pkm_topk": 8,
+    "pkm_bias_lr": 0.005,
 }
 
 
@@ -197,6 +207,7 @@ _EXEC_EQUIV_FIELDS = {
     "train.micro_batch_size",
     "train.grad_accum_steps",
     "model.loop_omni.grad_checkpoint",
+    "model.loop_omni.ckpt_mode",
 }
 _EXEC_EQUIV_LOCK_FIELDS = (
     "train.batch_tokens",

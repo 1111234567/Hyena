@@ -6,6 +6,7 @@ bpb 按预测 token 的 UTF-8 字节数加权计算：
 """
 from __future__ import annotations
 
+import inspect
 import math
 from pathlib import Path
 
@@ -49,7 +50,19 @@ def evaluate_bpb(
     model.eval()
     total_loss = torch.zeros((), device=token_bytes.device)
     total_bytes = torch.zeros((), device=token_bytes.device)
+    use_fused_ce = getattr(model, "ce_chunk_size", None) is not None
     for x, y in batches:
+        if use_fused_ce:
+            if y.numel() == 0:
+                continue
+            if loop_steps is not None:
+                _, mean_loss = model(x, y, loop_steps=loop_steps)
+            else:
+                _, mean_loss = model(x, y)
+            if mean_loss is not None:
+                total_loss += mean_loss.float() * float(y.numel())
+                total_bytes += token_bytes[y.reshape(-1)].sum()
+                continue
         for i in range(x.size(0)):
             if loop_steps is not None:
                 logits, _ = model(x[i:i + 1], loop_steps=loop_steps)   # 行级多深度前向
@@ -72,16 +85,23 @@ def sample_and_save(model, tokenizer, prompts: list[str], device: torch.device,
                     suffix: str = "") -> Path:
     """用固定提示集合采样并把结果写入 samples 目录（suffix 用于区分手动检视）。"""
     model.eval()
+    gen_kwargs: dict[str, object] = {
+        "max_new_tokens": max_new_tokens,
+        "temperature": SAMPLE_TEMPERATURE,
+        "top_k": SAMPLE_TOP_K,
+        "repetition_penalty": SAMPLE_REPETITION_PENALTY,
+        "no_repeat_ngram_size": SAMPLE_NO_REPEAT_NGRAM_SIZE,
+    }
+    try:
+        if "last_token_only" in inspect.signature(model.generate).parameters:
+            gen_kwargs["last_token_only"] = True
+    except (TypeError, ValueError):
+        pass
     lines = []
     for i, prompt in enumerate(prompts):
         ids = tokenizer.encode(prompt) or [tokenizer.bos_id]
         idx = torch.tensor([ids], dtype=torch.long, device=device)
-        out = model.generate(
-            idx, max_new_tokens=max_new_tokens,
-            temperature=SAMPLE_TEMPERATURE, top_k=SAMPLE_TOP_K,
-            repetition_penalty=SAMPLE_REPETITION_PENALTY,
-            no_repeat_ngram_size=SAMPLE_NO_REPEAT_NGRAM_SIZE,
-        )
+        out = model.generate(idx, **gen_kwargs)
         text = tokenizer.decode(out[0].tolist())
         lines.append(f"### prompt {i}: {prompt!r}\n{text}\n")
     samples_dir = Path(samples_dir)

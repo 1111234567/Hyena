@@ -38,11 +38,18 @@ from .common import pick_compute_dtype, pick_device
 from .config import DEFAULT_LOOP_OMNI_PARAMS
 from .fp8 import fp8_linear
 from .fused_ops_nvrtc import (
+    fused_anchor_orth_decay_nvrtc,
     fused_anchor_rmsnorm,
     fused_causal_dwconv_k4_silu,
     fused_cross_entropy_linear,
+    fused_infiloop_post_core_nvrtc,
+    fused_soft_floor_norm_nvrtc,
 )
-from .kda_nvrtc import kda_recurrence
+from .kda_nvrtc import (
+    kda_out_gate_nvrtc,
+    kda_prep_qkvab_nvrtc,
+    kda_recurrence,
+)
 from .model import (
     GPT,
     Linear,
@@ -51,9 +58,21 @@ from .model import (
     chunked_cross_entropy,
 )
 from .moe_nvrtc import (
+    ensure_moe_bf16_shadows,
     expert_counts_and_offsets,
+    fused_moe_dispatch_swiglu_nvrtc,
+    fused_moe_router_topk_nvrtc,
+    fused_shared_swiglu_nvrtc,
     fused_swiglu,
     grouped_swiglu_nvrtc,
+    refresh_moe_bf16_shadows,
+)
+from .pkm_nvrtc import (
+    pkm_center_l2norm_nvrtc,
+    pkm_gather_swiglu_nvrtc,
+    pkm_outnorm_gate_res_nvrtc,
+    pkm_prep_input_nvrtc,
+    pkm_route_2level_nvrtc,
 )
 
 # ---------------------------------------------------------------------------
@@ -61,6 +80,7 @@ from .moe_nvrtc import (
 # ---------------------------------------------------------------------------
 
 _DELTA_H_SOFT_FLOOR_SQ = 0.05 ** 2
+_VALID_CKPT_MODES = ("all", "kda", "deep3", "kda+deep3", "none")
 
 
 @dataclass
@@ -93,8 +113,20 @@ class LoopOmniConfig:
     router_bias_lr: float = 0.002
     core_lr_scale: float = 0.5
     infi_beta: float = 0.9
+    loop_train_peak: int = 0
+    anchor_orth_decay: float = 0.0
+    infi_unit_d1: bool = False
+    moe_core_shared_dim: int = 0
+    moe_core_routed_dim: int = 0
+    moe_core_unnorm_gate: bool = False
+    pkm_grid: int = 0
+    pkm_val_dim: int = 384
+    pkm_topk: int = 8
+    pkm_bias_lr: float = 0.005
     # 内部固定常量（不在 JSON 配置白名单暴露）
     adamw_lr_scale: float = 0.125
+    pkm_table_lr_scale: float = 5.0
+    pkm_bias_clamp: float = 1.5
     adamw_eps: float = 1e-8
     bias_clamp: float = 2.0
     rope_base: float = 10000.0
@@ -136,8 +168,35 @@ class LoopOmniConfig:
             raise ValueError("LoopOmniConfig: muon_clip_tau 与 router_bias_lr 必须 >= 0")
         if not (0.0 < self.core_lr_scale <= 2.0) or not (0.0 < self.infi_beta <= 1.0):
             raise ValueError("LoopOmniConfig: core_lr_scale 须在 (0, 2]、infi_beta 须在 (0, 1]")
-        if self.adamw_lr_scale <= 0.0 or self.adamw_eps <= 0.0 or self.bias_clamp <= 0.0 or self.rope_base <= 0.0:
-            raise ValueError("LoopOmniConfig: adamw_lr_scale / adamw_eps / bias_clamp / rope_base 必须 > 0")
+        if self.loop_train_peak < 0:
+            raise ValueError("LoopOmniConfig: loop_train_peak 必须 >= 0")
+        if self.loop_train_peak > 0 and not (
+            self.loop_train_decay > 0.0 and self.loop_train_min <= self.loop_train_peak <= self.loop_train_max
+        ):
+            raise ValueError("LoopOmniConfig: 启用 loop_train_peak > 0 时须设 loop_train_decay > 0 且 min <= peak <= max")
+        if not (0.0 <= self.anchor_orth_decay < 1.0):
+            raise ValueError("LoopOmniConfig: anchor_orth_decay 必须在 [0, 1) 范围内")
+        if self.moe_core_shared_dim != 0 and (self.moe_core_shared_dim < 16 or self.moe_core_shared_dim % 16 != 0):
+            raise ValueError("LoopOmniConfig: moe_core_shared_dim 必须为 0 或 >= 16 的 16 倍数")
+        if self.moe_core_routed_dim != 0 and (self.moe_core_routed_dim < 16 or self.moe_core_routed_dim % 16 != 0):
+            raise ValueError("LoopOmniConfig: moe_core_routed_dim 必须为 0 或 >= 16 的 16 倍数")
+        if self.pkm_grid < 0 or self.pkm_bias_lr < 0.0:
+            raise ValueError("LoopOmniConfig: pkm_grid 与 pkm_bias_lr 必须 >= 0")
+        if self.pkm_val_dim < 16 or self.pkm_val_dim % 16 != 0:
+            raise ValueError("LoopOmniConfig: pkm_val_dim 必须是 >= 16 的 16 倍数")
+        if self.pkm_topk < 2 or self.pkm_topk % 2 != 0:
+            raise ValueError("LoopOmniConfig: pkm_topk 必须是 >= 2 的偶数")
+        if self.pkm_grid > 0 and (self.pkm_grid < 8 or self.pkm_topk > 2 * self.pkm_grid * self.pkm_grid):
+            raise ValueError("LoopOmniConfig: 启用 DynPKM 时须满足 pkm_grid >= 8 且 pkm_topk <= 2 * pkm_grid^2")
+        if (
+            self.adamw_lr_scale <= 0.0
+            or self.pkm_table_lr_scale <= 0.0
+            or self.pkm_bias_clamp <= 0.0
+            or self.adamw_eps <= 0.0
+            or self.bias_clamp <= 0.0
+            or self.rope_base <= 0.0
+        ):
+            raise ValueError("LoopOmniConfig: 内部固定超参必须 > 0")
 
 
 # ---------------------------------------------------------------------------
@@ -164,12 +223,15 @@ class AnchorRMSNorm(nn.Module):
 
 def _soft_floor_delta_h(delta_h: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
     """零参软地板归一化：收敛期 delta_h 趋零时平滑归零、不放大噪声。"""
-    dh_f = delta_h.float()
-    denom = torch.sqrt(dh_f.pow(2).mean(dim=-1, keepdim=True) + _DELTA_H_SOFT_FLOOR_SQ)
-    return (dh_f / denom).to(dtype=target_dtype)
+    out = fused_soft_floor_norm_nvrtc(delta_h, None, floor=_DELTA_H_SOFT_FLOOR_SQ)
+    return out if out.dtype == target_dtype else out.to(dtype=target_dtype)
 
 
-def _build_doc_causal_mask(reset_mask: torch.Tensor | None) -> torch.Tensor | None:
+def _build_doc_causal_mask(
+    reset_mask: torch.Tensor | None,
+    *,
+    causal_tril: torch.Tensor | None = None,
+) -> torch.Tensor | None:
     """构造 C3 文档块对角因果 bool 掩码 [B, 1, T, T]（True=允许注意，全程零 D2H 同步）。"""
     if reset_mask is None:
         return None
@@ -179,7 +241,15 @@ def _build_doc_causal_mask(reset_mask: torch.Tensor | None) -> torch.Tensor | No
     r = reset_mask.to(dtype=torch.bool)
     doc_id = r.to(dtype=torch.int32).cumsum(dim=1)        # [B, T]
     same_doc = doc_id.unsqueeze(2) == doc_id.unsqueeze(1)  # [B, T, T]
-    causal = torch.tril(torch.ones((T, T), dtype=torch.bool, device=reset_mask.device))
+    if (
+        causal_tril is not None
+        and causal_tril.device == reset_mask.device
+        and causal_tril.size(0) >= T
+        and causal_tril.size(1) >= T
+    ):
+        causal = causal_tril[:T, :T]
+    else:
+        causal = torch.tril(torch.ones((T, T), dtype=torch.bool, device=reset_mask.device))
     return (same_doc & causal).unsqueeze(1)                # [B, 1, T, T]
 
 
@@ -311,25 +381,25 @@ class KDAAttention(nn.Module):
         init_state: torch.Tensor | None = None,
         return_state: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        B, T, _ = x.shape
-        H, dh = self.n_head, self.head_dim
-
         q = fused_causal_dwconv_k4_silu(self.wq(x), self.q_conv, reset_mask=reset_mask)
         k = fused_causal_dwconv_k4_silu(self.wk(x), self.k_conv, reset_mask=reset_mask)
         v = fused_causal_dwconv_k4_silu(self.wv(x), self.v_conv, reset_mask=reset_mask)
 
-        q = q.view(B, T, H, dh).transpose(1, 2)
-        k = k.view(B, T, H, dh).transpose(1, 2)
-        v = v.view(B, T, H, dh).transpose(1, 2)
+        a_logits = self.w_a2(F.silu(self.w_a1(x)))
+        beta_logits = self.w_beta(x.float())
 
-        # FP32 L2 归一化保证 Delta 状态转移算子谱范数 <= 1 永不发散
-        q_f = F.normalize(q.float(), p=2, dim=-1, eps=1e-6)
-        k_f = F.normalize(k.float(), p=2, dim=-1, eps=1e-6)
-        v_f = v.float()
-
-        a_logits = self.w_a2(F.silu(self.w_a1(x))).view(B, T, H, dh).transpose(1, 2).float()
-        alpha = torch.sigmoid(a_logits + self.a_bias.view(1, H, 1, dh))
-        beta = torch.sigmoid(self.w_beta(x.float())).transpose(1, 2)  # [B, H, T]
+        # 融合转置 + FP32 L2 归一化（保证 Delta 状态转移算子谱范数 <= 1 永不发散）+ alpha/beta sigmoid
+        q_f, k_f, v_f, alpha, beta = kda_prep_qkvab_nvrtc(
+            q,
+            k,
+            v,
+            a_logits,
+            self.a_bias,
+            beta_logits,
+            n_head=self.n_head,
+            head_dim=self.head_dim,
+            eps=1e-6,
+        )
 
         rec_out, final_state = kda_recurrence(
             q_f, k_f, v_f, alpha, beta,
@@ -338,9 +408,8 @@ class KDAAttention(nn.Module):
             return_final_state=return_state,
             ckpt_step=self.kda_ckpt_step,
         )
-        y = rec_out.transpose(1, 2).reshape(B, T, self.d_model).to(dtype=x.dtype)
-        gate = torch.sigmoid(self.wg2(F.silu(self.wg1(x))))
-        out = self.wo(y * gate)
+        g_logits = self.wg2(F.silu(self.wg1(x)))
+        out = self.wo(kda_out_gate_nvrtc(rec_out, g_logits))
         return out, final_state
 
 
@@ -536,6 +605,7 @@ class IsoExpMoE(nn.Module):
         is_core: bool,
         bias_lr: float,
         bias_clamp: float = 2.0,
+        unnorm_gate: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -547,6 +617,7 @@ class IsoExpMoE(nn.Module):
         self.is_core = is_core
         self.bias_lr = float(bias_lr)
         self.bias_clamp = float(bias_clamp)
+        self.unnorm_gate = bool(unnorm_gate)
         self.use_fp8 = False
 
         if self.d_shared > 0:
@@ -592,14 +663,72 @@ class IsoExpMoE(nn.Module):
         B, T, d = x.shape
         N = B * T
         x_flat = x.reshape(N, d)
+        delta_flat = (
+            delta_h_feat.reshape(N, d)
+            if (self.is_core and delta_h_feat is not None)
+            else None
+        )
+        do_stats = bool(record_stats and self.training and torch.is_grad_enabled())
+
+        if not self.use_fp8:
+            if x_flat.is_cuda and x_flat.dtype == torch.bfloat16:
+                ensure_moe_bf16_shadows(self)
+
+            topk_idx, weights, _ = fused_moe_router_topk_nvrtc(
+                x_flat,
+                delta_flat,
+                self.router.weight,
+                self.expert_bias,
+                topk=self.topk,
+                unnorm_gate=self.unnorm_gate,
+            )
+
+            if (not do_stats) and diag_out is not None and layer_key is not None:
+                topk_i64 = topk_idx.detach().to(dtype=torch.long)
+                if self.is_core:
+                    diag_out.setdefault("core_topk_hist", {}).setdefault(layer_key, []).append(
+                        topk_i64
+                    )
+                counts, _ = expert_counts_and_offsets(topk_i64.reshape(-1), self.n_routed)
+                diag_out.setdefault("eval_moe_counts", {}).setdefault(
+                    layer_key, torch.zeros(self.n_routed, dtype=torch.long, device=x.device)
+                )
+                diag_out["eval_moe_counts"][layer_key] = (
+                    diag_out["eval_moe_counts"][layer_key] + counts.detach()
+                )
+
+            y_shared: torch.Tensor | None = None
+            if self.d_shared > 0:
+                y_shared = fused_shared_swiglu_nvrtc(
+                    x_flat,
+                    self.w_s_gate.weight,
+                    self.w_s_up.weight,
+                    self.w_s_down.weight,
+                    w_gu_bf16=getattr(self, "_w_s_gu_bf16", None),
+                    w_down_bf16=getattr(self, "_w_s_down_bf16", None),
+                )
+
+            y_out = fused_moe_dispatch_swiglu_nvrtc(
+                x_flat,
+                topk_idx,
+                weights,
+                self.w_gate,
+                self.w_up,
+                self.w_down,
+                self.n_routed,
+                y_shared=y_shared,
+                w_gate_bf16=getattr(self, "_w_gate_bf16", None),
+                w_up_bf16=getattr(self, "_w_up_bf16", None),
+                w_down_bf16=getattr(self, "_w_down_bf16", None),
+                step_counts=self._step_counts,
+                window_counts=self._window_counts,
+                record_stats=do_stats,
+            )
+            return y_out.view(B, T, d)
 
         if self.is_core:
-            delta_flat = (
-                torch.zeros_like(x_flat)
-                if delta_h_feat is None
-                else delta_h_feat.reshape(N, d)
-            )
-            r_in = torch.cat([x_flat, delta_flat], dim=-1).float()
+            df = torch.zeros_like(x_flat) if delta_flat is None else delta_flat
+            r_in = torch.cat([x_flat, df], dim=-1).float()
         else:
             r_in = x_flat.float()
 
@@ -609,14 +738,18 @@ class IsoExpMoE(nn.Module):
 
         _, topk_idx = sel_scores.topk(self.topk, dim=-1)  # [N, k]
         raw_sig = raw_scores.gather(-1, topk_idx)
-        weights = raw_sig / (raw_sig.sum(dim=-1, keepdim=True) + 1e-6)
+        weights = (
+            raw_sig
+            if self.unnorm_gate
+            else raw_sig / (raw_sig.sum(dim=-1, keepdim=True) + 1e-6)
+        )
 
         flat_idx = topk_idx.reshape(-1)
         flat_w = weights.reshape(-1)
         tok_idx = torch.arange(N, device=x.device).repeat_interleave(self.topk)
 
         counts, offs = expert_counts_and_offsets(flat_idx, self.n_routed)
-        if record_stats and self.training and torch.is_grad_enabled():
+        if do_stats:
             self._step_counts.add_(counts)
             self._window_counts.add_(counts)
         elif diag_out is not None and layer_key is not None:
@@ -637,7 +770,7 @@ class IsoExpMoE(nn.Module):
         xe = x_flat[tok_ord]
 
         out_ord = _grouped_swiglu(
-            xe, counts, self.w_gate, self.w_up, self.w_down, use_fp8=self.use_fp8, offs=offs
+            xe, counts, self.w_gate, self.w_up, self.w_down, use_fp8=True, offs=offs
         )
         out_weighted = (out_ord * w_ord.unsqueeze(-1).to(dtype=out_ord.dtype)).to(dtype=x_flat.dtype)
 
@@ -679,16 +812,19 @@ class LoopOmniBlock(nn.Module):
         self.pre_mlp_norm = AnchorRMSNorm(cfg.n_embd, init_scale=1.0)
         self.post_mlp_norm = AnchorRMSNorm(cfg.n_embd, init_scale=beta_dl)
         n_routed = cfg.moe_routed_core if is_core else cfg.moe_routed_pc
+        d_shared = (cfg.moe_core_shared_dim or cfg.moe_shared_dim) if is_core else cfg.moe_shared_dim
+        d_routed = (cfg.moe_core_routed_dim or cfg.moe_routed_dim) if is_core else cfg.moe_routed_dim
         self.moe = IsoExpMoE(
             cfg.n_embd,
             n_shared=cfg.moe_shared,
-            d_shared=cfg.moe_shared_dim,
+            d_shared=d_shared,
             n_routed=n_routed,
-            d_routed=cfg.moe_routed_dim,
+            d_routed=d_routed,
             topk=cfg.moe_topk,
             is_core=is_core,
             bias_lr=cfg.router_bias_lr,
             bias_clamp=cfg.bias_clamp,
+            unnorm_gate=bool(cfg.moe_core_unnorm_gate) if is_core else False,
         )
 
     def forward(
@@ -703,6 +839,7 @@ class LoopOmniBlock(nn.Module):
         diag_out: dict[str, Any] | None = None,
         layer_key: str | None = None,
         record_stats: bool = True,
+        ckpt_kda: bool = False,
     ) -> torch.Tensor:
         xn = self.pre_attn_norm(x)
         if self.use_mla:
@@ -714,6 +851,11 @@ class LoopOmniBlock(nn.Module):
                 diag_out=diag_out,
                 record_stats=record_stats,
             )
+        elif ckpt_kda:
+            def _ckpt_kda(h_kda: torch.Tensor) -> torch.Tensor:
+                return self.attn(h_kda, reset_mask=reset_mask)[0]
+
+            attn_out = grad_ckpt(_ckpt_kda, xn, use_reentrant=False)
         else:
             attn_out, _ = self.attn(xn, reset_mask=reset_mask)
         x = x + self.post_attn_norm(attn_out)
@@ -729,8 +871,228 @@ class LoopOmniBlock(nn.Module):
         return x + self.post_mlp_norm(moe_out)
 
 
+class DynPKM(nn.Module):
+    """全局共享动态 Product-Key 记忆库（双头 MoE 式双层无辅损均衡 + delta_h 跨轮感知 + 门控融合）。"""
+
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        k_grid: int,
+        key_dim: int,
+        val_dim: int,
+        topk: int,
+        n_heads: int = 2,
+        bias_lr: float = 0.005,
+        bias_clamp: float = 1.5,
+        init_scale: float = 0.1,
+    ):
+        super().__init__()
+        if topk % n_heads != 0:
+            raise ValueError(f"DynPKM: topk ({topk}) 必须整除 n_heads ({n_heads})")
+        self.d_model = d_model
+        self.k_grid = k_grid
+        self.key_dim = key_dim
+        self.val_dim = val_dim
+        self.topk = topk
+        self.n_heads = n_heads
+        self.k_per_head = topk // n_heads
+        self.cand_m = min(k_grid, max(4, self.k_per_head))
+        self.n_slots = k_grid * k_grid
+        self.bias_lr = float(bias_lr)
+        self.bias_clamp = float(bias_clamp)
+
+        self.k1 = nn.Parameter(torch.empty(n_heads, k_grid, key_dim, dtype=torch.float32))
+        self.k2 = nn.Parameter(torch.empty(n_heads, k_grid, key_dim, dtype=torch.float32))
+        self.values = nn.Embedding(self.n_slots, val_dim)
+        self.log_scale = nn.Parameter(torch.tensor(math.log(4.0), dtype=torch.float32))
+
+        self.q_proj = Linear(2 * d_model, n_heads * 2 * key_dim, bias=False)
+        self.v_gate = Linear(d_model, val_dim, bias=False)
+        self.v_out = Linear(val_dim, d_model, bias=False)
+        self.read_gate = nn.Linear(2 * d_model, 1, bias=True)
+        self.out_norm = AnchorRMSNorm(d_model, init_scale=init_scale)
+
+        self.register_buffer("bias1", torch.zeros(n_heads, k_grid, dtype=torch.float32))
+        self.register_buffer("bias2", torch.zeros(n_heads, k_grid, dtype=torch.float32))
+        self.register_buffer("slot_bias", torch.zeros(self.n_slots, dtype=torch.float32))
+        self.register_buffer("q_mean_pre", torch.zeros(n_heads, 2, key_dim, dtype=torch.float32))
+        self.register_buffer("q_mean_core", torch.zeros(n_heads, 2, key_dim, dtype=torch.float32))
+
+        self.register_buffer(
+            "_head_off",
+            torch.arange(n_heads, dtype=torch.long).view(1, n_heads, 1) * k_grid,
+            persistent=False,
+        )
+        self.register_buffer("_step_k1_counts", torch.zeros(n_heads * k_grid, dtype=torch.float32), persistent=False)
+        self.register_buffer("_step_k2_counts", torch.zeros(n_heads * k_grid, dtype=torch.float32), persistent=False)
+        self.register_buffer("_step_slot_counts", torch.zeros(self.n_slots, dtype=torch.float32), persistent=False)
+        self.register_buffer("_window_slot_counts", torch.zeros(self.n_slots, dtype=torch.long), persistent=False)
+        self.register_buffer("_step_q_pre_sum", torch.zeros(n_heads, 2, key_dim, dtype=torch.float32), persistent=False)
+        self.register_buffer("_step_q_pre_cnt", torch.zeros(1, dtype=torch.float32), persistent=False)
+        self.register_buffer("_step_q_core_sum", torch.zeros(n_heads, 2, key_dim, dtype=torch.float32), persistent=False)
+        self.register_buffer("_step_q_core_cnt", torch.zeros(1, dtype=torch.float32), persistent=False)
+
+    @torch.no_grad()
+    def update_bias(self) -> None:
+        """因果查询 EMA 去锥 + 两级零 `.item()` 平滑 tanh 无辅损偏置更新（兼容 CUDAGraph 复放）。"""
+        has_pre = (self._step_q_pre_cnt > 0.5).view(1, 1, 1)
+        mean_pre = self._step_q_pre_sum / self._step_q_pre_cnt.clamp_min(1.0).view(1, 1, 1)
+        self.q_mean_pre.copy_(torch.where(has_pre, self.q_mean_pre.lerp(mean_pre, 0.1), self.q_mean_pre))
+        self._step_q_pre_sum.zero_()
+        self._step_q_pre_cnt.zero_()
+
+        has_core = (self._step_q_core_cnt > 0.5).view(1, 1, 1)
+        mean_core = self._step_q_core_sum / self._step_q_core_cnt.clamp_min(1.0).view(1, 1, 1)
+        self.q_mean_core.copy_(torch.where(has_core, self.q_mean_core.lerp(mean_core, 0.1), self.q_mean_core))
+        self._step_q_core_sum.zero_()
+        self._step_q_core_cnt.zero_()
+
+        if self.bias_lr <= 0.0:
+            self._step_k1_counts.zero_()
+            self._step_k2_counts.zero_()
+            self._step_slot_counts.zero_()
+            return
+        H, K, M = self.n_heads, self.k_grid, self.n_slots
+
+        c1 = self._step_k1_counts.view(H, K)
+        tot1 = c1.sum()
+        avg1 = tot1 / float(H * K)
+        upd1 = self.bias1 + self.bias_lr * torch.tanh((avg1 - c1) / (0.25 * avg1 + 1.0))
+        upd1 = (upd1 - upd1.mean(dim=-1, keepdim=True)).clamp(-self.bias_clamp, self.bias_clamp)
+        self.bias1.copy_(torch.where(tot1 >= float(4 * K), upd1, self.bias1))
+
+        c2 = self._step_k2_counts.view(H, K)
+        tot2 = c2.sum()
+        avg2 = tot2 / float(H * K)
+        upd2 = self.bias2 + self.bias_lr * torch.tanh((avg2 - c2) / (0.25 * avg2 + 1.0))
+        upd2 = (upd2 - upd2.mean(dim=-1, keepdim=True)).clamp(-self.bias_clamp, self.bias_clamp)
+        self.bias2.copy_(torch.where(tot2 >= float(4 * K), upd2, self.bias2))
+
+        cs = self._step_slot_counts
+        tots = cs.sum()
+        avgs = tots / float(M)
+        upds = self.slot_bias + 0.5 * self.bias_lr * torch.tanh((avgs - cs) / (0.5 * avgs + 1.0))
+        upds = (upds - upds.mean()).clamp(-0.8, 0.8)
+        self.slot_bias.copy_(torch.where(tots >= float(4 * M), upds, self.slot_bias))
+
+        self._step_k1_counts.zero_()
+        self._step_k2_counts.zero_()
+        self._step_slot_counts.zero_()
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        *,
+        delta_h_feat: torch.Tensor | None = None,
+        stage: str = "prelude",
+        diag_out: dict[str, Any] | None = None,
+        record_stats: bool = True,
+    ) -> torch.Tensor:
+        B, T, d = h.shape
+        N = B * T
+        H = self.n_heads
+        h_flat = h.reshape(N, d)
+        dh_flat = None if delta_h_feat is None else delta_h_feat.reshape(N, d)
+        do_stats = bool(record_stats and self.training and torch.is_grad_enabled())
+
+        # 1. 融合 RMSNorm(h) + r_in[N, 2*d] 拼接（Prelude 传 dh_flat=None 省 zeros_like）+ FP32 read_gate sigmoid
+        r_in, g = pkm_prep_input_nvrtc(
+            h_flat,
+            dh_flat,
+            self.read_gate.weight,
+            self.read_gate.bias,
+        )
+        h_norm = r_in[:, :d]
+
+        # 2. Q 投影 + 融合去中心/L2-norm/转置输出 (q1, q2) 形状 [H, N, key_dim] + 因果 EMA 统计
+        q_raw = self.q_proj(r_in)
+        if stage == "prelude":
+            q_mean = self.q_mean_pre
+            step_q_sum = self._step_q_pre_sum
+            step_q_cnt = self._step_q_pre_cnt
+        else:
+            q_mean = self.q_mean_core
+            step_q_sum = self._step_q_core_sum
+            step_q_cnt = self._step_q_core_cnt
+
+        q1, q2 = pkm_center_l2norm_nvrtc(
+            q_raw,
+            q_mean,
+            step_q_sum=step_q_sum,
+            step_q_cnt=step_q_cnt,
+            record_stats=do_stats,
+            eps=1e-6,
+        )
+        k1 = F.normalize(self.k1.float(), dim=-1, eps=1e-6)
+        k2 = F.normalize(self.k2.float(), dim=-1, eps=1e-6)
+
+        # 3. 批量子键点积 [H, N, K] + 融合两级无辅损均衡路由 + SMEM 统计 + 稀疏反向
+        s1_raw = torch.bmm(q1, k1.transpose(1, 2))
+        s2_raw = torch.bmm(q2, k2.transpose(1, 2))
+        top_idx, attn_w = pkm_route_2level_nvrtc(
+            s1_raw,
+            s2_raw,
+            self.log_scale,
+            self.bias1,
+            self.bias2,
+            self.slot_bias,
+            step_k1=self._step_k1_counts,
+            step_k2=self._step_k2_counts,
+            step_slot=self._step_slot_counts,
+            win_slot=self._window_slot_counts,
+            record_stats=do_stats,
+            cand_m=self.cand_m,
+            topk=self.topk,
+            eps=1e-6,
+        )
+
+        if (not do_stats) and diag_out is not None:
+            flat_slot = top_idx.reshape(-1)
+            sc = diag_out.get("pkm_eval_slot_counts")
+            if sc is None:
+                sc = torch.zeros(self.n_slots, dtype=torch.long, device=h.device)
+                diag_out["pkm_eval_slot_counts"] = sc
+            sc.scatter_add_(0, flat_slot.detach(), torch.ones_like(flat_slot, dtype=torch.long))
+
+        # 4. 无 [N, topk, V] 物化 L2 常驻加权 Gather + SwiGLU
+        mem_act = pkm_gather_swiglu_nvrtc(
+            self.values.weight,
+            top_idx,
+            attn_w,
+            self.v_gate(h_norm),
+        )
+
+        # 5. out_norm 严格置于门控 g 之内，防缩放抵消 + 残差写回
+        out_flat = pkm_outnorm_gate_res_nvrtc(
+            self.v_out(mem_act),
+            self.out_norm.weight,
+            h_flat,
+            g,
+            init_scale=self.out_norm.init_scale,
+            eps=self.out_norm.eps,
+        )
+
+        if diag_out is not None:
+            g_mean = float(g.mean().item())
+            if stage == "prelude":
+                diag_out["pkm_gate_prelude"] = g_mean
+            else:
+                diag_out.setdefault("pkm_gate_core", []).append(g_mean)
+                q_cat = torch.cat(
+                    [
+                        q1.transpose(0, 1).reshape(N, H * self.key_dim),
+                        q2.transpose(0, 1).reshape(N, H * self.key_dim),
+                    ],
+                    dim=-1,
+                ).detach()
+                diag_out.setdefault("pkm_core_queries", []).append(q_cat)
+
+        return out_flat.reshape(B, T, d)
+
+
 # ---------------------------------------------------------------------------
-# 主模型 LoopOmniModel（Arm 7b 极简纯核）
+# 主模型 LoopOmniModel（Arm 7b 极简纯核 / v2.1 DynPKM）
 # ---------------------------------------------------------------------------
 
 def _build_stage_mla_flags(cfg: LoopOmniConfig) -> tuple[
@@ -786,6 +1148,7 @@ class LoopOmniModel(nn.Module):
         self.matmul_fp8 = False
         self.kda_ckpt_step: int | None = None
         self.ce_chunk_size: int = 512
+        self._ckpt_mode_override: str | None = None
 
         d = cfg.n_embd
         self.wte = nn.Embedding(cfg.vocab_size, d)
@@ -823,6 +1186,22 @@ class LoopOmniModel(nn.Module):
         if cfg.tie_embeddings:
             self.lm_head.weight = self.wte.weight
 
+        if cfg.pkm_grid > 0:
+            beta_dl = 1.0 / math.sqrt(8.0 * cfg.n_eff_layers)
+            self.dyn_pkm: DynPKM | None = DynPKM(
+                d,
+                k_grid=cfg.pkm_grid,
+                key_dim=max(32, cfg.head_dim),
+                val_dim=cfg.pkm_val_dim,
+                topk=cfg.pkm_topk,
+                n_heads=2,
+                bias_lr=cfg.pkm_bias_lr,
+                bias_clamp=cfg.pkm_bias_clamp,
+                init_scale=beta_dl,
+            )
+        else:
+            self.dyn_pkm = None
+
         if cfg.mla_rope_dim > 0:
             cos, sin = build_rotary(cfg.sequence_len, cfg.mla_rope_dim, base=cfg.rope_base)
             self.register_buffer("cos", cos, persistent=False)
@@ -831,15 +1210,47 @@ class LoopOmniModel(nn.Module):
             self.cos = None
             self.sin = None
 
+        # 缓存持久化无关的因果下三角掩码（避免每微批分配 [T, T] tril）与子模块元组（加速 post_step/统计）
+        self.register_buffer(
+            "_causal_tril",
+            torch.tril(torch.ones((cfg.sequence_len, cfg.sequence_len), dtype=torch.bool)),
+            persistent=False,
+        )
+        self._mla_modules: tuple[MLAAttention, ...] = tuple(
+            m for m in self.modules() if isinstance(m, MLAAttention)
+        )
+        self._kda_modules: tuple[KDAAttention, ...] = tuple(
+            m for m in self.modules() if isinstance(m, KDAAttention)
+        )
+        self._moe_modules: tuple[IsoExpMoE, ...] = tuple(
+            m for m in self.modules() if isinstance(m, IsoExpMoE)
+        )
+        self._pkm_modules: tuple[DynPKM, ...] = tuple(
+            m for m in self.modules() if isinstance(m, DynPKM)
+        )
+
+    @property
+    def ckpt_mode(self) -> str:
+        """当前生效的选择性重算模式（默认由 cfg.grad_checkpoint 映射到 all/none）。"""
+        if self._ckpt_mode_override is not None:
+            return self._ckpt_mode_override
+        return "all" if self.cfg.grad_checkpoint else "none"
+
+    def set_ckpt_mode(self, mode: str) -> None:
+        """动态切换选择性梯度重算模式：all / kda / deep3 / kda+deep3 / none。"""
+        if mode not in _VALID_CKPT_MODES:
+            raise ValueError(f"非法 ckpt_mode={mode!r}，必须为 {_VALID_CKPT_MODES} 之一")
+        self._ckpt_mode_override = mode
+        self.cfg.grad_checkpoint = (mode != "none")
+
     def set_bos_id(self, bos_id: int | None) -> None:
         self.cfg.bos_id = int(bos_id) if bos_id is not None else None
 
     def set_kda_ckpt_step(self, ckpt_step: int | None) -> None:
         """动态切换全模型所有 KDA 层的 NVRTC 分块重算步长（如 8 或 16；None 走默认/环境变量）。"""
         self.kda_ckpt_step = int(ckpt_step) if ckpt_step is not None else None
-        for m in self.modules():
-            if isinstance(m, KDAAttention):
-                m.kda_ckpt_step = self.kda_ckpt_step
+        for m in self._kda_modules:
+            m.kda_ckpt_step = self.kda_ckpt_step
 
     def init_weights(self) -> None:
         n_eff = max(1, self.cfg.n_eff_layers)
@@ -860,7 +1271,7 @@ class LoopOmniModel(nn.Module):
                         1.0, 5.0, self.cfg.head_dim, dtype=p.dtype, device=p.device
                     ).repeat(self.cfg.n_head)
                     p.copy_(init_a)
-            elif name.endswith("wo.weight") or name.endswith("w_s_down.weight") or name.endswith("w_down"):
+            elif name.endswith("wo.weight") or name.endswith("w_s_down.weight") or name.endswith("w_down") or name.endswith("v_out.weight"):
                 nn.init.normal_(p, mean=0.0, std=res_std)
             elif name.endswith(".bias"):
                 nn.init.zeros_(p)
@@ -869,6 +1280,15 @@ class LoopOmniModel(nn.Module):
 
         # InfiLoop scorer 零初无偏置：initial s_r = 0 -> e_r = 1
         nn.init.zeros_(self.infi_scorer.weight)
+        if self.dyn_pkm is not None:
+            with torch.no_grad():
+                self.dyn_pkm.log_scale.fill_(math.log(4.0))
+                nn.init.zeros_(self.dyn_pkm.read_gate.bias)
+                self.dyn_pkm.bias1.zero_()
+                self.dyn_pkm.bias2.zero_()
+                self.dyn_pkm.slot_bias.zero_()
+                self.dyn_pkm.q_mean_pre.zero_()
+                self.dyn_pkm.q_mean_core.zero_()
 
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -878,14 +1298,16 @@ class LoopOmniModel(nn.Module):
 
     @torch.no_grad()
     def post_step(self) -> None:
-        """训练步结束钩子（零 `.item()` 同步）：按需执行 MLA MuonClip 与 MoE 单相偏置更新。"""
+        """训练步结束钩子（零 `.item()` 同步）：按需执行 MLA MuonClip、MoE/PKM 偏置更新与 BF16 权重影子刷新。"""
         tau = float(self.cfg.muon_clip_tau)
-        for m in self.modules():
-            if isinstance(m, MLAAttention):
-                if tau > 0.0:
-                    m.apply_muon_clip(tau)
-            elif isinstance(m, IsoExpMoE):
-                m.update_bias()
+        if tau > 0.0:
+            for m in self._mla_modules:
+                m.apply_muon_clip(tau)
+        for m in self._moe_modules:
+            m.update_bias()
+        for m in self._pkm_modules:
+            m.update_bias()
+        refresh_moe_bf16_shadows(self)
 
     @torch.no_grad()
     def step_window_stats(self, *, reset: bool = True) -> dict[str, Any]:
@@ -893,15 +1315,14 @@ class LoopOmniModel(nn.Module):
         peak = 0.0
         triggers = 0
         steps = 0
-        for m in self.modules():
-            if isinstance(m, MLAAttention):
-                peak = max(peak, float(m._peak_logit_window.item()))
-                triggers += int(m._clip_triggers.item())
-                steps += int(m._clip_steps.item())
-                if reset:
-                    m._peak_logit_window.zero_()
-                    m._clip_triggers.zero_()
-                    m._clip_steps.zero_()
+        for m in self._mla_modules:
+            peak = max(peak, float(m._peak_logit_window.item()))
+            triggers += int(m._clip_triggers.item())
+            steps += int(m._clip_steps.item())
+            if reset:
+                m._peak_logit_window.zero_()
+                m._clip_triggers.zero_()
+                m._clip_steps.zero_()
         return {
             "mla_max_logit_peak": peak,
             "muon_clip_triggers": triggers,
@@ -946,7 +1367,8 @@ class LoopOmniModel(nn.Module):
         diag: dict[str, Any] = {}
         try:
             self.forward(
-                idx, targets=None, loop_steps=loop_steps, reset_mask=reset_mask, _diag=diag
+                idx, targets=None, loop_steps=loop_steps, reset_mask=reset_mask,
+                last_token_only=True, _diag=diag,
             )
         finally:
             self.train(was_training)
@@ -1013,16 +1435,16 @@ class LoopOmniModel(nn.Module):
         # 4. MLA Logit 峰值与 MuonClip 触发率
         mla_diag_peak = max(diag.get("mla_max_logits", [0.0]))
         mla_win_peak = max(
-            (float(m._peak_logit_window.item()) for m in self.modules() if isinstance(m, MLAAttention)),
+            (float(m._peak_logit_window.item()) for m in self._mla_modules),
             default=0.0,
         )
         mla_max_logit_peak = max(mla_diag_peak, mla_win_peak)
 
-        clip_trigs = sum(int(m._clip_triggers.item()) for m in self.modules() if isinstance(m, MLAAttention))
-        clip_steps = sum(int(m._clip_steps.item()) for m in self.modules() if isinstance(m, MLAAttention))
+        clip_trigs = sum(int(m._clip_triggers.item()) for m in self._mla_modules)
+        clip_steps = sum(int(m._clip_steps.item()) for m in self._mla_modules)
         muon_clip_rate = (clip_trigs / clip_steps) if clip_steps > 0 else 0.0
 
-        return {
+        out = {
             "infi_gamma_r": [round(g, 6) for g in infi_gamma_r],
             "infi_s_abs_mean": round(infi_s_abs_mean, 6),
             "core_rel_diff": round(core_rel_diff, 6),
@@ -1039,6 +1461,34 @@ class LoopOmniModel(nn.Module):
             "muon_clip_rate": round(muon_clip_rate, 6),
         }
 
+        if self.dyn_pkm is not None:
+            pkm = self.dyn_pkm
+            sc = pkm._window_slot_counts
+            if int(sc.sum().item()) == 0 and "pkm_eval_slot_counts" in diag:
+                sc = diag["pkm_eval_slot_counts"]
+            pkm_act, pkm_load, _, _ = self._moe_counts_metrics(sc)
+            pkm_bias_max = max(
+                float(pkm.bias1.abs().max().item()),
+                float(pkm.bias2.abs().max().item()),
+                float(pkm.slot_bias.abs().max().item()),
+            )
+            cg = diag.get("pkm_gate_core", [])
+            qs = diag.get("pkm_core_queries", [])
+            q_cos_vals = [
+                float(F.cosine_similarity(qs[r], qs[r + 1], dim=-1).mean().item())
+                for r in range(len(qs) - 1)
+            ]
+            out["pkm_slot_active_ratio"] = round(pkm_act, 6)
+            out["pkm_slot_max_load"] = round(pkm_load, 4)
+            out["pkm_bias_abs_max"] = round(pkm_bias_max, 6)
+            out["pkm_gate_prelude"] = round(float(diag.get("pkm_gate_prelude", 0.0)), 6)
+            out["pkm_gate_core_mean"] = round(sum(cg) / len(cg), 6) if cg else 0.0
+            out["pkm_adj_query_cos"] = round(sum(q_cos_vals) / len(q_cos_vals), 6) if q_cos_vals else 0.0
+            if reset_moe_window:
+                pkm._window_slot_counts.zero_()
+
+        return out
+
     def _run_block(
         self,
         blk: LoopOmniBlock,
@@ -1049,8 +1499,13 @@ class LoopOmniModel(nn.Module):
         delta_h_feat: torch.Tensor | None,
         diag_out: dict[str, Any] | None = None,
         layer_key: str | None = None,
+        core_step_idx: int | None = None,
     ) -> torch.Tensor:
-        if self.cfg.grad_checkpoint and self.training and torch.is_grad_enabled() and diag_out is None:
+        can_ckpt = self.training and torch.is_grad_enabled() and diag_out is None
+        mode = self.ckpt_mode if can_ckpt else "none"
+        is_deep = core_step_idx is not None and core_step_idx >= 2
+        ckpt_block = (mode == "all") or (mode in ("deep3", "kda+deep3") and is_deep)
+        if ckpt_block:
             # 仅前向首次执行记录 MoE/MLA 统计，防止反向重算期双倍累计与冗余计数 kernel 开销
             first_call = [True]
 
@@ -1060,12 +1515,53 @@ class LoopOmniModel(nn.Module):
                 return blk(
                     h_in, cos=self.cos, sin=self.sin, attn_mask=attn_mask,
                     reset_mask=reset_mask, delta_h_feat=delta_h_feat, record_stats=rec,
+                    ckpt_kda=False,
                 )
 
             return grad_ckpt(_ckpt_blk, x, use_reentrant=False)
+        ckpt_kda = (not blk.use_mla) and (mode in ("kda", "kda+deep3"))
         return blk(
             x, cos=self.cos, sin=self.sin, attn_mask=attn_mask, reset_mask=reset_mask,
             delta_h_feat=delta_h_feat, diag_out=diag_out, layer_key=layer_key,
+            ckpt_kda=ckpt_kda,
+        )
+
+    def _run_dynpkm(
+        self,
+        x: torch.Tensor,
+        *,
+        delta_h_feat: torch.Tensor | None,
+        stage: str,
+        diag_out: dict[str, Any] | None = None,
+        core_step_idx: int | None = None,
+    ) -> torch.Tensor:
+        assert self.dyn_pkm is not None
+        can_ckpt = self.training and torch.is_grad_enabled() and diag_out is None
+        mode = self.ckpt_mode if can_ckpt else "none"
+        is_deep = core_step_idx is not None and core_step_idx >= 2
+        ckpt_pkm = (mode == "all") or (mode in ("deep3", "kda+deep3") and is_deep)
+        if ckpt_pkm:
+            first_call = [True]
+            if delta_h_feat is None:
+                def _ckpt_pkm_no_dh(h_in: torch.Tensor) -> torch.Tensor:
+                    rec = first_call[0]
+                    first_call[0] = False
+                    return self.dyn_pkm(
+                        h_in, delta_h_feat=None, stage=stage, record_stats=rec,
+                    )
+
+                return grad_ckpt(_ckpt_pkm_no_dh, x, use_reentrant=False)
+
+            def _ckpt_pkm(h_in: torch.Tensor, dh_in: torch.Tensor) -> torch.Tensor:
+                rec = first_call[0]
+                first_call[0] = False
+                return self.dyn_pkm(
+                    h_in, delta_h_feat=dh_in, stage=stage, record_stats=rec,
+                )
+
+            return grad_ckpt(_ckpt_pkm, x, delta_h_feat, use_reentrant=False)
+        return self.dyn_pkm(
+            x, delta_h_feat=delta_h_feat, stage=stage, diag_out=diag_out, record_stats=True,
         )
 
     def _forward_prelude(
@@ -1075,22 +1571,29 @@ class LoopOmniModel(nn.Module):
         x = self.wte(idx)
         if x.dtype != self.compute_dtype:
             x = x.to(self.compute_dtype)
+        pkm_idx = 1 if len(self.prelude) >= 2 else 0
         for li, blk in enumerate(self.prelude):
             x = self._run_block(
                 blk, x, attn_mask=attn_mask, reset_mask=reset_mask, delta_h_feat=None,
                 diag_out=diag_out, layer_key=f"prelude.{li}" if diag_out is not None else None,
             )
+            if self.dyn_pkm is not None and li == pkm_idx:
+                x = self._run_dynpkm(x, delta_h_feat=None, stage="prelude", diag_out=diag_out)
         return self.prelude_norm(x)
 
     def _forward_core_step(
         self, h: torch.Tensor, e_anchor: torch.Tensor, delta_h: torch.Tensor, D_state: torch.Tensor,
         *, is_first: bool, attn_mask: torch.Tensor | None,
         reset_mask: torch.Tensor | None, diag_out: dict[str, Any] | None = None,
+        step_idx: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        use_ckpt = self.cfg.grad_checkpoint and self.training and torch.is_grad_enabled() and diag_out is None
+        core_step_idx = (0 if is_first else 1) if step_idx is None else int(step_idx)
 
-        # 1. 收缩锚点重注入 + 零参软地板 delta_h 路由特征
-        h_in = 0.5 * (h + e_anchor)
+        # 1. 阻尼正交锚点（v2.1 融合 NVRTC）或 0.5*(h+e) 收缩锚点（v2）+ 零参软地板 delta_h 路由特征
+        if self.cfg.anchor_orth_decay > 0.0:
+            h_in = fused_anchor_orth_decay_nvrtc(e_anchor, h, self.cfg.anchor_orth_decay)
+        else:
+            h_in = 0.5 * (h + e_anchor)
         dh_feat = _soft_floor_delta_h(delta_h, h.dtype)
 
         # 2. Core 层组：保持单层 _run_block 非嵌套重计算（防 MoE 计次翻倍）
@@ -1099,31 +1602,50 @@ class LoopOmniModel(nn.Module):
             z = self._run_block(
                 blk, z, attn_mask=attn_mask, reset_mask=reset_mask, delta_h_feat=dh_feat,
                 diag_out=diag_out, layer_key=f"core.{li}" if diag_out is not None else None,
+                core_step_idx=core_step_idx,
             )
 
-        # 3. InfiLoop 后壳：硬锁 D_0=0 (r=1 必通 gamma_1=1) + 2.0*tanh(raw/2.0) 软上限
-        def _post_core(
-            z_: torch.Tensor, h_: torch.Tensor, D_: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            h_f = h_.float()
-            raw_s = self.infi_scorer(self.infi_norm(z_).float())
-            s_r = 2.0 * torch.tanh(raw_s / 2.0)
-            e_r = torch.exp(s_r)
-            if is_first:
-                D_new, gamma_r, h_new_f = e_r, torch.ones_like(e_r), z_.float()
-            else:
-                D_new = self.cfg.infi_beta * D_ + e_r
-                gamma_r = e_r / D_new
-                h_new_f = h_f + gamma_r * (z_.float() - h_f)
-            h_new = h_new_f.to(dtype=h_.dtype)
-            if diag_out is not None:
-                diag_out.setdefault("infi_gamma_r", []).append(float(gamma_r.mean().item()))
-                diag_out.setdefault("infi_s_abs", []).append(float(s_r.abs().mean().item()))
-            return h_new, h_new - h_, D_new
+        if self.dyn_pkm is not None:
+            dz_pkm = fused_soft_floor_norm_nvrtc(z, h_in, floor=_DELTA_H_SOFT_FLOOR_SQ)
+            if dz_pkm.dtype != z.dtype:
+                dz_pkm = dz_pkm.to(dtype=z.dtype)
+            z = self._run_dynpkm(
+                z, delta_h_feat=dz_pkm, stage="core", diag_out=diag_out,
+                core_step_idx=core_step_idx,
+            )
 
-        if use_ckpt:
-            return grad_ckpt(_post_core, z, h, D_state, use_reentrant=False)
-        return _post_core(z, h, D_state)
+        # 3. InfiLoop 后壳：融合 NVRTC 原语（移除多余外层 grad_ckpt），诊断期回退采集 gamma_r/s_r
+        if diag_out is None:
+            return fused_infiloop_post_core_nvrtc(
+                z,
+                h,
+                D_state,
+                self.infi_norm.weight,
+                self.infi_scorer.weight,
+                self.infi_scorer.bias,
+                self.cfg.infi_beta,
+                self.cfg.infi_unit_d1,
+                core_step_idx,
+                is_first=is_first,
+                eps=self.infi_norm.eps,
+                init_scale=self.infi_norm.init_scale,
+            )
+
+        h_f = h.float()
+        raw_s = self.infi_scorer(self.infi_norm(z).float())
+        s_r = torch.tanh(raw_s) if self.cfg.infi_unit_d1 else 2.0 * torch.tanh(raw_s / 2.0)
+        e_r = torch.exp(s_r)
+        if is_first:
+            D_new = torch.ones_like(e_r) if self.cfg.infi_unit_d1 else e_r
+            gamma_r, h_new_f = torch.ones_like(e_r), z.float()
+        else:
+            D_new = self.cfg.infi_beta * D_state + e_r
+            gamma_r = e_r / D_new
+            h_new_f = h_f + gamma_r * (z.float() - h_f)
+        h_new = h_new_f.to(dtype=h.dtype)
+        diag_out.setdefault("infi_gamma_r", []).append(float(gamma_r.mean().item()))
+        diag_out.setdefault("infi_s_abs", []).append(float(s_r.abs().mean().item()))
+        return h_new, h_new - h, D_new
 
     def _forward_coda(
         self, h: torch.Tensor, *, attn_mask: torch.Tensor | None,
@@ -1143,6 +1665,8 @@ class LoopOmniModel(nn.Module):
         *,
         loop_steps: int | None = None,
         reset_mask: torch.Tensor | None = None,
+        grad_scale: float | None = None,
+        last_token_only: bool = False,
         _diag: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         B, T = idx.shape
@@ -1151,7 +1675,7 @@ class LoopOmniModel(nn.Module):
 
         if reset_mask is None and self.cfg.bos_id is not None:
             reset_mask = (idx == self.cfg.bos_id)
-        mla_attn_mask = _build_doc_causal_mask(reset_mask)
+        mla_attn_mask = _build_doc_causal_mask(reset_mask, causal_tril=self._causal_tril)
 
         R = self.cfg.loop_steps if loop_steps is None else int(loop_steps)
         if R < 1:
@@ -1174,6 +1698,7 @@ class LoopOmniModel(nn.Module):
                 attn_mask=mla_attn_mask,
                 reset_mask=reset_mask,
                 diag_out=_diag,
+                step_idx=r,
             )
             if r == 0:
                 h_loop1 = h
@@ -1208,15 +1733,21 @@ class LoopOmniModel(nn.Module):
                     targets.reshape(-1),
                     use_fp8=True,
                 )
+                if grad_scale is not None and float(grad_scale) != 1.0:
+                    gs = float(grad_scale)
+                    loss = loss * gs + loss.detach() * (1.0 - gs)
             else:
                 loss = fused_cross_entropy_linear(
                     out_h.reshape(-1, out_h.size(-1)),
                     lm_weight,
                     targets.reshape(-1),
                     chunk_size=self.ce_chunk_size,
+                    grad_scale=grad_scale,
                 )
             return None, loss
 
+        if last_token_only:
+            out_h = out_h[:, -1:, :]
         logits = (
             F.linear(out_h, self.wte.weight.to(dtype=out_h.dtype))
             if self.cfg.tie_embeddings
@@ -1235,6 +1766,7 @@ class LoopOmniModel(nn.Module):
         repetition_penalty: float = 1.0,
         no_repeat_ngram_size: int = 0,
         loop_steps: int | None = None,
+        last_token_only: bool = True,
     ):
         if repetition_penalty < 1.0:
             raise ValueError("repetition_penalty 必须 >= 1.0")
@@ -1242,7 +1774,7 @@ class LoopOmniModel(nn.Module):
             raise ValueError("no_repeat_ngram_size 必须 >= 0")
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -self.cfg.sequence_len:]
-            logits, _ = self(idx_cond, loop_steps=loop_steps)
+            logits, _ = self(idx_cond, loop_steps=loop_steps, last_token_only=last_token_only)
             assert logits is not None
             logits = logits[:, -1, :].float()
             if repetition_penalty != 1.0:
@@ -1268,6 +1800,7 @@ class LoopOmniModel(nn.Module):
         repetition_penalty: float = 1.0,
         no_repeat_ngram_size: int = 0,
         loop_steps: int | None = None,
+        last_token_only: bool = True,
     ) -> torch.Tensor:
         new_ids = list(self.generate_iter(
             idx, max_new_tokens,
@@ -1275,6 +1808,7 @@ class LoopOmniModel(nn.Module):
             repetition_penalty=repetition_penalty,
             no_repeat_ngram_size=no_repeat_ngram_size,
             loop_steps=loop_steps,
+            last_token_only=last_token_only,
         ))
         if not new_ids:
             return idx

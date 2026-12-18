@@ -23,7 +23,7 @@ const BLANK_TEMPLATE = {
   checkpoint: { save_every: -1 },
 };
 
-// 与 src/config.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（22 项白名单）
+// 与 src/config.py DEFAULT_LOOP_OMNI_PARAMS 严格对齐（32 项白名单）
 const DEFAULT_LOOP_OMNI = {
   prelude_layers: 4,
   core_layers: 4,
@@ -47,6 +47,16 @@ const DEFAULT_LOOP_OMNI = {
   router_bias_lr: 0.002,
   core_lr_scale: 0.5,
   infi_beta: 0.9,
+  loop_train_peak: 0,
+  anchor_orth_decay: 0.0,
+  infi_unit_d1: false,
+  moe_core_shared_dim: 0,
+  moe_core_routed_dim: 0,
+  moe_core_unnorm_gate: false,
+  pkm_grid: 0,
+  pkm_val_dim: 384,
+  pkm_topk: 8,
+  pkm_bias_lr: 0.005,
 };
 
 const LOOP_OMNI_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI));
@@ -58,19 +68,25 @@ const LOOP_CORE_NUM_FIELDS = [
   { key: "loop_steps", label: "循环步数 (loop_steps)", type: "int", min: 1 },
   { key: "loop_train_min", label: "随机深度下界 (loop_train_min，0=关)", type: "int", min: 0 },
   { key: "loop_train_max", label: "随机深度上界 (loop_train_max，0=关)", type: "int", min: 0 },
+  { key: "loop_train_peak", label: "对称峰值 (loop_train_peak，0=峰值1)", type: "int", min: 0 },
   { key: "loop_train_decay", label: "几何衰减率 λ (loop_train_decay，0=均匀)", type: "float", min: 0, max: 0.99, step: 0.02 },
+  { key: "anchor_orth_decay", label: "正交锚点阻尼 (anchor_orth_decay，0=0.5缩)", type: "float", min: 0, max: 0.99, step: 0.05 },
   { key: "infi_beta", label: "InfiLoop 衰减 β (infi_beta)", type: "float", min: 0.0001, max: 1, step: 0.05 },
   { key: "mla_every", label: "MLA 间隔 (mla_every)", type: "int", min: 1 },
   { key: "mla_dc", label: "MLA 压缩维 (mla_dc，16 倍数)", type: "int", min: 16, step: 16 },
   { key: "moe_topk", label: "MoE Top-K (moe_topk)", type: "int", min: 1 },
   { key: "moe_routed_pc", label: "P/C 路由专家数 (moe_routed_pc)", type: "int", min: 1 },
   { key: "moe_routed_core", label: "Core 路由专家数 (moe_routed_core)", type: "int", min: 1 },
+  { key: "pkm_grid", label: "DynPKM 网格边长 (pkm_grid，0=关)", type: "int", min: 0 },
+  { key: "pkm_bias_lr", label: "DynPKM 偏置步长 (pkm_bias_lr)", type: "float", min: 0, max: 0.1, step: 0.001 },
   { key: "core_lr_scale", label: "Core 学习率倍率 (core_lr_scale)", type: "float", min: 0.0001, max: 2, step: 0.1 },
 ];
 
 const LOOP_CORE_BOOL_FIELDS = [
   { key: "tie_embeddings", label: "共享词嵌入 (tie_embeddings)" },
   { key: "grad_checkpoint", label: "激活重计算 (grad_checkpoint)" },
+  { key: "infi_unit_d1", label: "InfiLoop 去分母墙 (infi_unit_d1)" },
+  { key: "moe_core_unnorm_gate", label: "Core 无归一软门控 (moe_core_unnorm_gate)" },
 ];
 
 const FIELD_SPECS = [
@@ -1192,6 +1208,33 @@ function readForm(body, state) {
     if (typeof lo.infi_beta !== "number" || !Number.isFinite(lo.infi_beta) || lo.infi_beta <= 0 || lo.infi_beta > 1) {
       throw makeFieldErr("infi_beta 必须在 (0, 1] 范围内", body.querySelector("#d-lo-infi_beta"));
     }
+    if (!Number.isInteger(lo.loop_train_peak) || lo.loop_train_peak < 0) {
+      throw makeFieldErr("loop_train_peak 必须是 >= 0 的整数", body.querySelector("#d-lo-loop_train_peak"));
+    }
+    if (lo.loop_train_peak > 0 && (lo.loop_train_decay <= 0 || lo.loop_train_peak < lo.loop_train_min || lo.loop_train_peak > lo.loop_train_max)) {
+      throw makeFieldErr("启用对称峰值 (loop_train_peak > 0) 须启用 λ>0 且满足 min <= peak <= max", body.querySelector("#d-lo-loop_train_peak"));
+    }
+    if (typeof lo.anchor_orth_decay !== "number" || !Number.isFinite(lo.anchor_orth_decay) || lo.anchor_orth_decay < 0 || lo.anchor_orth_decay >= 1) {
+      throw makeFieldErr("anchor_orth_decay 必须在 [0, 1) 范围内", body.querySelector("#d-lo-anchor_orth_decay"));
+    }
+    if (!Number.isInteger(lo.moe_core_shared_dim) || (lo.moe_core_shared_dim !== 0 && (lo.moe_core_shared_dim < 16 || lo.moe_core_shared_dim % 16 !== 0))) {
+      throw makeFieldErr("moe_core_shared_dim 必须为 0 或 >= 16 的 16 倍数", jsonTa);
+    }
+    if (!Number.isInteger(lo.moe_core_routed_dim) || (lo.moe_core_routed_dim !== 0 && (lo.moe_core_routed_dim < 16 || lo.moe_core_routed_dim % 16 !== 0))) {
+      throw makeFieldErr("moe_core_routed_dim 必须为 0 或 >= 16 的 16 倍数", jsonTa);
+    }
+    if (!Number.isInteger(lo.pkm_grid) || lo.pkm_grid < 0 || (lo.pkm_grid > 0 && lo.pkm_grid < 8)) {
+      throw makeFieldErr("pkm_grid 必须为 0 或 >= 8 的整数", body.querySelector("#d-lo-pkm_grid"));
+    }
+    if (!Number.isInteger(lo.pkm_val_dim) || lo.pkm_val_dim < 16 || lo.pkm_val_dim % 16 !== 0) {
+      throw makeFieldErr("pkm_val_dim 必须是 >= 16 的 16 倍数", jsonTa);
+    }
+    if (!Number.isInteger(lo.pkm_topk) || lo.pkm_topk < 2 || lo.pkm_topk % 2 !== 0 || (lo.pkm_grid > 0 && lo.pkm_topk > 2 * lo.pkm_grid * lo.pkm_grid)) {
+      throw makeFieldErr("pkm_topk 必须是 >= 2 的偶数且 <= 2*pkm_grid^2", jsonTa);
+    }
+    if (typeof lo.pkm_bias_lr !== "number" || !Number.isFinite(lo.pkm_bias_lr) || lo.pkm_bias_lr < 0) {
+      throw makeFieldErr("pkm_bias_lr 必须 >= 0", body.querySelector("#d-lo-pkm_bias_lr"));
+    }
     intent.model.loop_omni = lo;
   }
 
@@ -1239,6 +1282,7 @@ function updateHintsAndJson(body, state) {
     const steps = Number(body.querySelector("#d-lo-loop_steps")?.value);
     const loMin = Number(body.querySelector("#d-lo-loop_train_min")?.value);
     const loMax = Number(body.querySelector("#d-lo-loop_train_max")?.value);
+    const loPeak = Number(body.querySelector("#d-lo-loop_train_peak")?.value);
     const loDecay = Number(body.querySelector("#d-lo-loop_train_decay")?.value);
     const depth = Number(body.querySelector("#d-f-model-depth")?.value);
     if (Number.isInteger(p) && Number.isInteger(c) && Number.isInteger(d) && Number.isInteger(steps)) {
@@ -1247,9 +1291,16 @@ function updateHintsAndJson(body, state) {
       const match = sum === depth ? `已同步 model.depth=${depth}` : `⚠ 与 model.depth=${depth} 不一致`;
       let randNote = "";
       if (Number.isFinite(loDecay) && loDecay > 0) {
-        randNote = (loDecay < 1 && Number.isInteger(loMin) && Number.isInteger(loMax) && loMin >= 1 && loMin <= steps && steps <= loMax && loMax > loMin)
-          ? ` · 几何递减 [${loMin}, ${loMax}], λ=${loDecay}`
-          : " · ⚠ 启用 λ>0 须满足 0<λ<1 且 1 <= loop_train_min <= loop_steps <= loop_train_max 且 max > min";
+        const validBounds = loDecay < 1 && Number.isInteger(loMin) && Number.isInteger(loMax) && loMin >= 1 && loMin <= steps && steps <= loMax && loMax > loMin;
+        if (Number.isInteger(loPeak) && loPeak > 0) {
+          randNote = (validBounds && loMin <= loPeak && loPeak <= loMax)
+            ? ` · 对称峰值=${loPeak} [${loMin}, ${loMax}], λ=${loDecay}`
+            : " · ⚠ 对称峰值须满足 min <= peak <= max 且 0<λ<1";
+        } else {
+          randNote = validBounds
+            ? ` · 几何递减 [${loMin}, ${loMax}], λ=${loDecay}`
+            : " · ⚠ 启用 λ>0 须满足 0<λ<1 且 1 <= loop_train_min <= loop_steps <= loop_train_max 且 max > min";
+        }
       } else if (Number.isInteger(loMin) && Number.isInteger(loMax) && (loMin > 0 || loMax > 0)) {
         randNote = (loMin >= 1 && loMin <= steps && steps <= loMax)
           ? ` · 训练随机 R∈[${loMin}, ${loMax}]`

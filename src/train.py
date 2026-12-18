@@ -13,6 +13,7 @@ import argparse
 from collections import deque
 from dataclasses import replace
 import gc
+import inspect
 import json
 import math
 import os
@@ -332,6 +333,20 @@ def _apply_micro_batch_override(cfg: Config, micro_batch_size: int | None) -> Co
     )
 
 
+VALID_CKPT_MODES: tuple[str, ...] = ("all", "kda", "deep3", "kda+deep3", "none")
+
+
+@torch.no_grad()
+def _compute_grad_norm(parameters) -> torch.Tensor:
+    """仅计算梯度 L2 范数（复用 torch.nn.utils.get_total_norm，不原地改写 p.grad）。"""
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return torch.tensor(0.0)
+    return torch.nn.utils.get_total_norm(
+        grads, norm_type=2.0, error_if_nonfinite=False, foreach=None,
+    )
+
+
 def _apply_grad_checkpoint_override(cfg: Config, grad_checkpoint: bool | None) -> Config:
     """按 CLI --grad-checkpoint / --no-grad-checkpoint 覆写 model.loop_omni.grad_checkpoint。
 
@@ -348,6 +363,29 @@ def _apply_grad_checkpoint_override(cfg: Config, grad_checkpoint: bool | None) -
             loop_omni={**cfg.model.loop_omni, "grad_checkpoint": bool(grad_checkpoint)},
         ),
     )
+
+
+def _resolve_ckpt_mode(
+    cfg: Config,
+    grad_checkpoint: bool | None,
+    ckpt_mode: str | None,
+) -> tuple[Config, str | None]:
+    """校验并合并 --grad-checkpoint 与 --ckpt-mode，不向 config.loop_omni 写入未声明键。"""
+    if ckpt_mode is None:
+        return _apply_grad_checkpoint_override(cfg, grad_checkpoint), None
+    mode = str(ckpt_mode)
+    if mode not in VALID_CKPT_MODES:
+        raise ValueError(
+            f"--ckpt-mode={mode!r} 非法：仅支持 {', '.join(VALID_CKPT_MODES)}"
+        )
+    if cfg.model.arch != "loop_omni" or cfg.model.loop_omni is None:
+        raise ValueError("--ckpt-mode 仅适用于 arch=loop_omni 模型")
+    mode_enables_ckpt = (mode != "none")
+    if grad_checkpoint is not None and bool(grad_checkpoint) != mode_enables_ckpt:
+        raise ValueError(
+            f"--ckpt-mode={mode} 与 --{'grad-checkpoint' if grad_checkpoint else 'no-grad-checkpoint'} 冲突"
+        )
+    return _apply_grad_checkpoint_override(cfg, mode_enables_ckpt), mode
 
 
 class _CudaGraphMicroStep:
@@ -405,6 +443,11 @@ class _CudaGraphMicroStep:
         self._capture_count = 0
         self._logged_loop_steps: set[int | None] = set()
         self.failed = False
+        try:
+            self._supports_grad_scale = "grad_scale" in inspect.signature(model.forward).parameters
+        except (TypeError, ValueError):
+            self._supports_grad_scale = False
+        self._micro_grad_scale = 1.0 / float(self.accum)
 
     @property
     def is_captured(self) -> bool:
@@ -423,11 +466,18 @@ class _CudaGraphMicroStep:
         *,
         loop_steps: int | None = None,
     ) -> None:
-        if loop_steps is not None:
-            _, loss = self.model(x, y, loop_steps=loop_steps)
+        if self._supports_grad_scale:
+            if loop_steps is not None:
+                _, loss = self.model(x, y, loop_steps=loop_steps, grad_scale=self._micro_grad_scale)
+            else:
+                _, loss = self.model(x, y, grad_scale=self._micro_grad_scale)
+            loss.backward()
         else:
-            _, loss = self.model(x, y)
-        (loss / self.accum).backward()
+            if loop_steps is not None:
+                _, loss = self.model(x, y, loop_steps=loop_steps)
+            else:
+                _, loss = self.model(x, y)
+            (loss / self.accum).backward()
         loss_acc.add_(loss.detach())
         del loss
 
@@ -539,11 +589,23 @@ class _CudaGraphMicroStep:
             if self.pool is not None:
                 graph_kwargs["pool"] = self.pool
             with torch.cuda.graph(graph, **graph_kwargs):
-                if loop_steps is not None:
-                    _, g_loss = self.model(self.static_x, self.static_y, loop_steps=loop_steps)
+                if self._supports_grad_scale:
+                    if loop_steps is not None:
+                        _, g_loss = self.model(
+                            self.static_x, self.static_y,
+                            loop_steps=loop_steps, grad_scale=self._micro_grad_scale,
+                        )
+                    else:
+                        _, g_loss = self.model(
+                            self.static_x, self.static_y, grad_scale=self._micro_grad_scale,
+                        )
+                    g_loss.backward()
                 else:
-                    _, g_loss = self.model(self.static_x, self.static_y)
-                (g_loss / self.accum).backward()
+                    if loop_steps is not None:
+                        _, g_loss = self.model(self.static_x, self.static_y, loop_steps=loop_steps)
+                    else:
+                        _, g_loss = self.model(self.static_x, self.static_y)
+                    (g_loss / self.accum).backward()
                 loss_acc.add_(g_loss.detach())
                 del g_loss
             self.graphs[loop_steps] = graph
@@ -571,20 +633,32 @@ class _CudaGraphMicroStep:
         # 捕获本身仅录制不执行：立即复放完成当前微批
         graph.replay()
 
-    def run_optimizer_and_post_step(self, optimizer, post_step_fn=None) -> None:
+    def run_optimizer_and_post_step(
+        self,
+        optimizer,
+        post_step_fn=None,
+        *,
+        grad_scale: torch.Tensor | float | None = None,
+    ) -> None:
         """在图就绪时于同流共享 MemPool 内执行 optimizer.step() + post_step()，避免默认池双份峰值。"""
+        def _do_step() -> None:
+            if grad_scale is not None:
+                optimizer.step(grad_scale=grad_scale)
+            else:
+                optimizer.step()
+            if post_step_fn is not None:
+                post_step_fn()
+
         if bool(self.graphs) and self.pool is not None and self.capture_stream is not None:
             cur = torch.cuda.current_stream(self.device)
             self.capture_stream.wait_stream(cur)
+            if isinstance(grad_scale, torch.Tensor) and grad_scale.is_cuda:
+                grad_scale.record_stream(self.capture_stream)
             with torch.cuda.stream(self.capture_stream), torch.cuda.use_mem_pool(self.pool):
-                optimizer.step()
-                if post_step_fn is not None:
-                    post_step_fn()
+                _do_step()
             cur.wait_stream(self.capture_stream)
             return
-        optimizer.step()
-        if post_step_fn is not None:
-            post_step_fn()
+        _do_step()
 
     def pause(self) -> None:
         """在评估/健康探针/采样前临时释放图私有显存池（保留预热态，下步首微批即时重捕）。"""
@@ -611,9 +685,14 @@ class _CudaGraphMicroStep:
         self.capture_stream = None
 
 
-def _build_geometric_loop_probs(r_min: int, r_max: int, decay: float) -> torch.Tensor:
-    """构造峰值=1 截断几何递减采样概率（CPU float64 归一化，严格无记忆时间齐次）。"""
-    exps = torch.arange(0, r_max - r_min + 1, dtype=torch.float64)
+def _build_geometric_loop_probs(
+    r_min: int, r_max: int, decay: float, peak: int = 0,
+) -> torch.Tensor:
+    """构造几何采样概率：peak>0 时为中心对称衰减 w_r=λ^|r-peak|；peak=0 时峰值=1 单调递减。"""
+    if peak > 0:
+        exps = (torch.arange(r_min, r_max + 1, dtype=torch.float64) - peak).abs()
+    else:
+        exps = torch.arange(0, r_max - r_min + 1, dtype=torch.float64)
     weights = float(decay) ** exps
     return weights / weights.sum()
 
@@ -623,7 +702,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                  project_root: Path | None = None,
                  resume: bool = False,
                  use_cuda_graph: bool = True,
-                 kda_ckpt_step: int | None = None) -> dict:
+                 kda_ckpt_step: int | None = None,
+                 ckpt_mode: str | None = None) -> dict:
     """跑一次完整训练。max_steps 非空时截断步数（冒烟 / 测试用）。
 
     resume=True 时从 run 目录的最新检查点恢复全部状态（模型 / 优化器 / 数据流
@@ -668,6 +748,19 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     model = build_model(cfg.model, compute_dtype=compute_dtype).to(device)
     if hasattr(model, "set_bos_id"):
         model.set_bos_id(tokenizer.bos_id)
+    effective_ckpt_mode = ckpt_mode
+    if effective_ckpt_mode is None and isinstance(cfg.model.loop_omni, dict):
+        cfg_cm = cfg.model.loop_omni.get("ckpt_mode")
+        if cfg_cm is not None:
+            effective_ckpt_mode = str(cfg_cm)
+    if effective_ckpt_mode is not None:
+        if effective_ckpt_mode not in VALID_CKPT_MODES:
+            raise ValueError(
+                f"ckpt_mode={effective_ckpt_mode!r} 非法：仅支持 {', '.join(VALID_CKPT_MODES)}"
+            )
+        if hasattr(model, "set_ckpt_mode"):
+            model.set_ckpt_mode(effective_ckpt_mode)
+            run.log_line(f"[loop_omni] ckpt_mode={effective_ckpt_mode}")
     if hasattr(model, "set_kda_ckpt_step"):
         if kda_ckpt_step is not None:
             model.set_kda_ckpt_step(kda_ckpt_step)
@@ -767,6 +860,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     loop_steps_val = int(loop_omni_cfg.get("loop_steps", 1))
     loop_train_min = int(loop_omni_cfg.get("loop_train_min", 0))
     loop_train_max = int(loop_omni_cfg.get("loop_train_max", 0))
+    loop_train_peak = int(loop_omni_cfg.get("loop_train_peak", 0))
     loop_train_decay = float(loop_omni_cfg.get("loop_train_decay", 0.0))
     muon_clip_tau_val = float(loop_omni_cfg.get("muon_clip_tau", 0.0))
     use_random_loop_steps = bool(
@@ -775,7 +869,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         and loop_train_max > loop_train_min
     )
     loop_probs = (
-        _build_geometric_loop_probs(loop_train_min, loop_train_max, loop_train_decay)
+        _build_geometric_loop_probs(
+            loop_train_min, loop_train_max, loop_train_decay, peak=loop_train_peak,
+        )
         if (use_random_loop_steps and loop_train_decay > 0.0)
         else None
     )
@@ -789,10 +885,16 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         if loop_probs is not None:
             r_vals = torch.arange(loop_train_min, loop_train_max + 1, dtype=torch.float64)
             mean_r = float((r_vals * loop_probs).sum().item())
-            loop_desc = (
-                f"峰值=1 几何递减 [{loop_train_min}, {loop_train_max}] "
-                f"(decay={loop_train_decay}, E[R]={mean_r:.2f})"
-            )
+            if loop_train_peak > 0:
+                loop_desc = (
+                    f"峰值={loop_train_peak} 对称衰减 [{loop_train_min}, {loop_train_max}] "
+                    f"(decay={loop_train_decay}, E[R]={mean_r:.2f})"
+                )
+            else:
+                loop_desc = (
+                    f"峰值=1 几何递减 [{loop_train_min}, {loop_train_max}] "
+                    f"(decay={loop_train_decay}, E[R]={mean_r:.2f})"
+                )
         elif use_random_loop_steps:
             loop_desc = f"随机循环 [{loop_train_min}, {loop_train_max}] (基准 {loop_steps_val})"
         else:
@@ -847,25 +949,33 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     last_saved = start_step if resume else 0
 
-    def save_step(step_done: int) -> None:
+    def save_step(step_done: int, *, data_state_override: dict | None = None) -> None:
         """保存一次检查点（原子写；更新 last_saved 供收尾去重）。"""
         nonlocal last_saved
         path = run.run_dir / "checkpoints" / checkpoint_name(step_done)
+        ds = data_state_override if data_state_override is not None else train_stream.state()
         save_checkpoint(path, step=step_done, model=model, optimizer=optimizer,
-                        data_state=train_stream.state(), cfg=cfg, tokenizer=tokenizer)
+                        data_state=ds, cfg=cfg, tokenizer=tokenizer)
         last_saved = step_done
         run.log_line(f"[ckpt] step {step_done} -> {path.name}")
         run.log_metrics({"event": "ckpt", "step": step_done, "file": path.name})
         _empty_cuda_cache()
 
-    def abort_with_checkpoint(step_done: int, reasons: list[str], stats: dict[str, Any]) -> None:
+    def abort_with_checkpoint(
+        step_done: int,
+        reasons: list[str],
+        stats: dict[str, Any],
+        *,
+        data_state_override: dict | None = None,
+    ) -> None:
         """Tier-3 自动熔断：落盘 step_XXXXXX_abort.pt，写 health_abort 事件并抛 HealthAbortError。"""
         nonlocal last_saved
         abort_path = run.run_dir / "checkpoints" / f"step_{step_done:06d}_abort.pt"
+        ds = data_state_override if data_state_override is not None else train_stream.state()
         try:
             save_checkpoint(
                 abort_path, step=step_done, model=model, optimizer=optimizer,
-                data_state=train_stream.state(), cfg=cfg, tokenizer=tokenizer,
+                data_state=ds, cfg=cfg, tokenizer=tokenizer,
             )
             last_saved = step_done
         except Exception as exc:
@@ -999,6 +1109,15 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         depth_str = f"{delta_bpb:+.4f}" if delta_bpb is not None else "n/a"
         extrap_str = f"{extrap_delta_bpb:+.4f}"
         extrap16_str = f"{extrap16_delta_bpb:+.4f}"
+        pkm_str = ""
+        if "pkm_slot_active_ratio" in stats:
+            pkm_str = (
+                f" | pkm_act={float(stats['pkm_slot_active_ratio']):.2f} "
+                f"mload={float(stats.get('pkm_slot_max_load', 0.0)):.2f}x "
+                f"bmax={float(stats.get('pkm_bias_abs_max', 0.0)):.3f} "
+                f"g={float(stats.get('pkm_gate_prelude', 0.0)):.2f}/{float(stats.get('pkm_gate_core_mean', 0.0)):.2f} "
+                f"qcos={float(stats.get('pkm_adj_query_cos', 0.0)):.3f}"
+            )
         run.log_line(
             f"[health] step {step_done} | status={status} | "
             f"core_rd={float(stats.get('core_rel_diff', 0.0)):.3f} h_orth={h_orth_str} | "
@@ -1008,7 +1127,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             f"bmax={float(stats.get('moe_bias_abs_max', 0.0)):.3f} "
             f"jacc={float(stats.get('moe_core_loop_jaccard', 0.0)):.2f} | "
             f"mla_pk={float(stats.get('mla_max_logit_peak', 0.0)):.1f} | "
-            f"dbpb(1->R/R->2R/R->4R)={depth_str}/{extrap_str}/{extrap16_str}"
+            f"dbpb(1->R/R->2R/R->4R)={depth_str}/{extrap_str}/{extrap16_str}{pkm_str}"
         )
         _empty_cuda_cache()
 
@@ -1030,7 +1149,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     final_bpb: float | None = None
     completed = start_step
     stopped = False
-    prefetcher = AsyncCudaPrefetcher(train_stream, micro, device=device, num_buffers=2)
+    prefetcher = AsyncCudaPrefetcher(train_stream, micro, device=device, num_buffers=4)
     cg_enabled = bool(
         use_cuda_graph
         and device.type == "cuda"
@@ -1049,19 +1168,198 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     )
     loss_acc = torch.zeros((), dtype=torch.float32, device=device)
     post_step_fn = model.post_step if hasattr(model, "post_step") else None
+    use_folded_clip = bool(getattr(optimizer, "supports_grad_scale", False))
+
+    use_async_cuda_readback = (device.type == "cuda")
+    gpu_scalars: list[torch.Tensor] = []
+    host_scalars: list[torch.Tensor] = []
+    start_evts: list[torch.cuda.Event] = []
+    end_evts: list[torch.cuda.Event] = []
+    if use_async_cuda_readback:
+        gpu_scalars = [torch.empty(2, dtype=torch.float32, device=device) for _ in range(2)]
+        host_scalars = [torch.empty(2, dtype=torch.float32, pin_memory=True) for _ in range(2)]
+        start_evts = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        end_evts = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+
+    pending_step: dict[str, Any] | None = None
+    defer_wddm_pause = False
+
+    def _should_pause_graph_for_aux() -> bool:
+        if device.type != "cuda" or not cg_runner.is_captured:
+            return False
+        return (torch.cuda.memory_reserved(device) / (1024 ** 3)) > 3.5
+
+    def _run_with_graph_oom_fallback(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except torch.OutOfMemoryError:
+            if device.type == "cuda" and cg_runner.is_captured:
+                run.log_line("[cuda-graph] 辅助阶段 OOM，释放图池并清理缓存后重试")
+                cg_runner.pause()
+                _empty_cuda_cache()
+                return fn(*args, **kwargs)
+            raise
+
+    def _finalize_step_record(
+        meta: dict[str, Any],
+        loss_val: float,
+        grad_norm_val: float,
+        dt: float,
+        *,
+        allow_pause_now: bool,
+    ) -> tuple[float, float]:
+        nonlocal wddm_warn_last_step, defer_wddm_pause
+        dt_safe = max(float(dt), 1e-6)
+        tok_per_sec = cfg.train.batch_tokens / dt_safe
+        step_done = int(meta["completed"])
+        lr_now = float(meta["lr_now"])
+        step_loop_steps_m = meta["step_loop_steps"]
+        eff_layers = int(meta["eff_layers"])
+        is_log_m = bool(meta["is_log_step"])
+        ds_override = meta.get("data_state")
+
+        step_record: dict[str, Any] = {
+            "event": "step",
+            "step": step_done,
+            "loss": loss_val,
+            "lr": lr_now,
+            "tok_per_sec": tok_per_sec,
+            "epoch": int(meta["epoch"]),
+            "dt_s": dt_safe,
+            "grad_norm": round(grad_norm_val, 4) if math.isfinite(grad_norm_val) else None,
+        }
+        if cfg.model.arch == "loop_omni":
+            eff_r = step_loop_steps_m if step_loop_steps_m is not None else loop_steps_val
+            step_record["loop_steps"] = eff_r
+
+        # Tier-1 WDDM 显存与外部抢占监控（纯分配器查询，按等效层数归一化）
+        if device.type == "cuda":
+            vram_alloc = torch.cuda.memory_allocated(device) / (1024 ** 3)
+            vram_res = torch.cuda.memory_reserved(device) / (1024 ** 3)
+            step_record["vram_alloc_gib"] = round(vram_alloc, 3)
+            step_record["vram_res_gib"] = round(vram_res, 3)
+            if is_wddm_8gb:
+                wddm = _assess_wddm_step(
+                    dt_s=dt_safe,
+                    tok_per_sec=tok_per_sec,
+                    eff_layers=eff_layers,
+                    vram_res_gib=vram_res,
+                    norm_tps_window=norm_tps_window,
+                    dt_per_layer_window=dt_per_layer_window,
+                )
+                if wddm["vram_warn"]:
+                    step_record["vram_warn"] = True
+                if wddm["wddm_paging_risk"]:
+                    step_record["wddm_paging_risk"] = True
+                    if step_done - wddm_warn_last_step >= max(1, cfg.train.log_every):
+                        wddm_warn_last_step = step_done
+                        run.log_line(
+                            f"[WDDM-PAGING-RISK] step {step_done} | reserved={vram_res:.2f} GiB "
+                            f"alloc={vram_alloc:.2f} GiB | L_eff={eff_layers} {tok_per_sec:,.0f} tok/s — 强制清理缓存"
+                        )
+                    if allow_pause_now:
+                        cg_runner.pause()
+                        _empty_cuda_cache()
+                    else:
+                        # 图复放已在流上排队：延迟至本步末尾同步后再释放图池，避免释放正在执行的图内存
+                        defer_wddm_pause = True
+                if wddm["ext_gpu_contention"]:
+                    step_record["ext_gpu_contention"] = True
+                    run.log_line(
+                        f"[WDDM-EXT-CONTENTION] step {step_done} | dt={dt_safe:.1f}s "
+                        f"(med≈{wddm['med_dt']:.2f}s, L_eff={eff_layers}) | "
+                        f"reserved={vram_res:.2f} GiB alloc={vram_alloc:.2f} GiB — 外部进程抢占 GPU/显存"
+                    )
+                else:
+                    norm_tps_window.append(wddm["norm_tps"])
+                    dt_per_layer_window.append(wddm["dt_per_layer"])
+
+        if math.isfinite(loss_val):
+            loss_window.append(loss_val)
+        if math.isfinite(grad_norm_val):
+            grad_high_window.append(1 if grad_norm_val > 15.0 else 0)
+
+        if is_log_m and has_step_stats:
+            s1 = _collect_tier1_mla(step_done)
+            if s1 is not None:
+                step_record["mla_max_logit_peak"] = round(float(s1["mla_max_logit_peak"]), 3)
+                step_record["muon_clip_triggers"] = int(s1["muon_clip_triggers"])
+                if float(s1["mla_max_logit_peak"]) > 200.0:
+                    run.log_metrics(step_record)
+                    abort_with_checkpoint(
+                        step_done,
+                        [f"mla_max_logit_peak={float(s1['mla_max_logit_peak']):.2f} > 200"],
+                        {"mla_max_logit_peak": float(s1["mla_max_logit_peak"]), "loss": loss_val},
+                        data_state_override=ds_override,
+                    )
+
+        run.log_metrics(step_record)
+        if is_log_m:
+            run.log_line(f"step {step_done}/{total_steps} | loss {loss_val:.4f} | "
+                         f"lr {lr_now:.2e} | {tok_per_sec:,.0f} tok/s")
+
+        # Tier-1 致命数值熔断（NaN/Inf 立即落盘退出）
+        if not math.isfinite(loss_val) or not math.isfinite(grad_norm_val):
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            abort_with_checkpoint(
+                step_done,
+                [f"数值溢出 loss={loss_val}, grad_norm={grad_norm_val}"],
+                {"loss": loss_val, "grad_norm": grad_norm_val},
+                data_state_override=ds_override,
+            )
+        return loss_val, grad_norm_val
+
+    def _flush_pending_step(*, allow_pause_now: bool) -> tuple[float, float] | None:
+        nonlocal pending_step
+        if pending_step is None:
+            return None
+        meta = pending_step
+        pending_step = None
+        pslot = int(meta["slot"])
+        end_evts[pslot].synchronize()
+        dt_p = max(float(start_evts[pslot].elapsed_time(end_evts[pslot])) / 1000.0, 1e-6)
+        loss_p = float(host_scalars[pslot][0].item()) / accum
+        gn_p = float(host_scalars[pslot][1].item())
+        return _finalize_step_record(
+            meta, loss_p, gn_p, dt_p, allow_pause_now=allow_pause_now,
+        )
+
     try:
         for step in range(start_step, total_steps):
             set_lr(optimizer, lr_at(step))
-            optimizer.zero_grad(set_to_none=cg_runner.zero_grad_set_to_none)
-            timer.start()
-            loss_acc.zero_()
             step_in_run = step - start_step
+            slot = step_in_run & 1
             if loop_probs is not None:
                 step_loop_steps = loop_train_min + int(torch.multinomial(loop_probs, 1).item())
             elif use_random_loop_steps:
                 step_loop_steps = int(torch.randint(loop_train_min, loop_train_max + 1, (1,)).item())
             else:
                 step_loop_steps = None
+
+            if use_async_cuda_readback and pending_step is not None:
+                # 首次捕获新 R 的图会触发流同步：提前清空上一步挂起读回，避免中段 WDDM 冲突
+                will_capture_new = (
+                    cg_runner.enabled
+                    and not cg_runner.failed
+                    and step_in_run >= cg_runner.warmup_steps
+                    and (
+                        cg_runner.max_graph_loop_steps is None
+                        or step_loop_steps is None
+                        or step_loop_steps <= cg_runner.max_graph_loop_steps
+                    )
+                    and step_loop_steps not in cg_runner.graphs
+                )
+                if will_capture_new:
+                    _flush_pending_step(allow_pause_now=True)
+
+            optimizer.zero_grad(set_to_none=cg_runner.zero_grad_set_to_none)
+            if use_async_cuda_readback:
+                start_evts[slot].record()
+            else:
+                timer.start()
+            loss_acc.zero_()
+
             for mb_idx in range(accum):
                 x, y = prefetcher.next_batch(micro)
                 cg_runner.run_micro_step(
@@ -1069,109 +1367,31 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     step_index=step_in_run, mb_index=mb_idx,
                     loop_steps=step_loop_steps,
                 )
-            grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
-            cg_runner.run_optimizer_and_post_step(optimizer, post_step_fn)
-            dt = timer.stop()
-            # 延迟步尾同步：在 optimizer.step() + post_step() + timer.stop() 之后再读取标量
-            grad_norm_val = float(grad_norm_t)
-            loss_val = float(loss_acc) / accum
-            tok_per_sec = cfg.train.batch_tokens / dt
+                if use_async_cuda_readback and mb_idx == 0 and pending_step is not None:
+                    # 下一步首微批已入 GPU 队列，此时同步并读回上一步标量零空闲气泡
+                    _flush_pending_step(allow_pause_now=False)
+
+            if use_folded_clip:
+                grad_norm_t = _compute_grad_norm(model.parameters())
+                clip_coef_t = torch.clamp(
+                    float(cfg.train.grad_clip) / (grad_norm_t + 1e-6), max=1.0,
+                )
+                cg_runner.run_optimizer_and_post_step(
+                    optimizer, post_step_fn, grad_scale=clip_coef_t,
+                )
+            else:
+                grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
+                cg_runner.run_optimizer_and_post_step(optimizer, post_step_fn)
 
             lr_now = max(g["lr"] for g in optimizer.param_groups)
             completed = step + 1
-            step_record: dict[str, Any] = {
-                "event": "step",
-                "step": completed,
-                "loss": loss_val,
-                "lr": lr_now,
-                "tok_per_sec": tok_per_sec,
-                "epoch": train_stream.epoch,
-                "dt_s": dt,
-                "grad_norm": round(grad_norm_val, 4) if math.isfinite(grad_norm_val) else None,
-            }
             if cfg.model.arch == "loop_omni":
                 eff_r = step_loop_steps if step_loop_steps is not None else loop_steps_val
-                step_record["loop_steps"] = eff_r
                 eff_layers = prelude_layers_val + core_layers_val * eff_r + coda_layers_val
             else:
                 eff_layers = cfg.model.depth
 
-            # Tier-1 WDDM 显存与外部抢占监控（纯分配器查询，按等效层数归一化）
-            if device.type == "cuda":
-                vram_alloc = torch.cuda.memory_allocated(device) / (1024 ** 3)
-                vram_res = torch.cuda.memory_reserved(device) / (1024 ** 3)
-                step_record["vram_alloc_gib"] = round(vram_alloc, 3)
-                step_record["vram_res_gib"] = round(vram_res, 3)
-                if is_wddm_8gb:
-                    wddm = _assess_wddm_step(
-                        dt_s=dt,
-                        tok_per_sec=tok_per_sec,
-                        eff_layers=eff_layers,
-                        vram_res_gib=vram_res,
-                        norm_tps_window=norm_tps_window,
-                        dt_per_layer_window=dt_per_layer_window,
-                    )
-                    if wddm["vram_warn"]:
-                        step_record["vram_warn"] = True
-                    if wddm["wddm_paging_risk"]:
-                        step_record["wddm_paging_risk"] = True
-                        if completed - wddm_warn_last_step >= max(1, cfg.train.log_every):
-                            wddm_warn_last_step = completed
-                            run.log_line(
-                                f"[WDDM-PAGING-RISK] step {completed} | reserved={vram_res:.2f} GiB "
-                                f"alloc={vram_alloc:.2f} GiB | L_eff={eff_layers} {tok_per_sec:,.0f} tok/s — 强制清理缓存"
-                            )
-                        cg_runner.pause()
-                        _empty_cuda_cache()
-                    if wddm["ext_gpu_contention"]:
-                        step_record["ext_gpu_contention"] = True
-                        run.log_line(
-                            f"[WDDM-EXT-CONTENTION] step {completed} | dt={dt:.1f}s "
-                            f"(med≈{wddm['med_dt']:.2f}s, L_eff={eff_layers}) | "
-                            f"reserved={vram_res:.2f} GiB alloc={vram_alloc:.2f} GiB — 外部进程抢占 GPU/显存"
-                        )
-                    else:
-                        norm_tps_window.append(wddm["norm_tps"])
-                        dt_per_layer_window.append(wddm["dt_per_layer"])
-
-            if math.isfinite(loss_val):
-                loss_window.append(loss_val)
-            if math.isfinite(grad_norm_val):
-                grad_high_window.append(1 if grad_norm_val > 15.0 else 0)
-
             is_log_step = (step % cfg.train.log_every == 0 or step == total_steps - 1)
-            if is_log_step and has_step_stats:
-                s1 = _collect_tier1_mla(completed)
-                if s1 is not None:
-                    step_record["mla_max_logit_peak"] = round(float(s1["mla_max_logit_peak"]), 3)
-                    step_record["muon_clip_triggers"] = int(s1["muon_clip_triggers"])
-                    if float(s1["mla_max_logit_peak"]) > 200.0:
-                        run.log_metrics(step_record)
-                        abort_with_checkpoint(
-                            completed,
-                            [f"mla_max_logit_peak={float(s1['mla_max_logit_peak']):.2f} > 200"],
-                            {"mla_max_logit_peak": float(s1["mla_max_logit_peak"]), "loss": loss_val},
-                        )
-
-            run.log_metrics(step_record)
-            if is_log_step:
-                run.log_line(f"step {completed}/{total_steps} | loss {loss_val:.4f} | "
-                             f"lr {lr_now:.2e} | {tok_per_sec:,.0f} tok/s")
-
-            # Tier-1 致命数值熔断（NaN/Inf 立即落盘退出）
-            if not math.isfinite(loss_val) or not math.isfinite(grad_norm_val):
-                abort_with_checkpoint(
-                    completed,
-                    [f"数值溢出 loss={loss_val}, grad_norm={grad_norm_val}"],
-                    {"loss": loss_val, "grad_norm": grad_norm_val},
-                )
-
-            if run.stop_requested():
-                stopped = True
-                run.log_line("收到停止请求，提前收尾")
-                break
-
-            did_eval = False
             need_eval = (completed % cfg.eval.eval_every == 0 or step == total_steps - 1)
             is_warmup_probe = (cfg.train.warmup_steps > 0 and completed == cfg.train.warmup_steps)
             need_health = bool(has_diag and (need_eval or is_warmup_probe))
@@ -1179,32 +1399,107 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 cfg.eval.sample_every > 0
                 and (completed % cfg.eval.sample_every == 0 or step == total_steps - 1)
             )
-            if need_eval or need_health or need_sample:
-                # 评估 / 探针 / 采样前释放 CUDAGraph 私有池，避免默认池叠加触发 WDDM 换页
+            need_save = bool(
+                cfg.checkpoint.save_every > 0
+                and completed % cfg.checkpoint.save_every == 0
+                and completed > last_saved
+            )
+            stop_now = run.stop_requested()
+
+            if use_async_cuda_readback:
+                gn_dev = grad_norm_t.to(device=device, dtype=torch.float32, non_blocking=True)
+                torch.stack((loss_acc, gn_dev), out=gpu_scalars[slot])
+                host_scalars[slot].copy_(gpu_scalars[slot], non_blocking=True)
+                end_evts[slot].record()
+                must_sync_now = bool(
+                    step_in_run < cg_runner.warmup_steps
+                    or is_log_step
+                    or need_eval
+                    or need_health
+                    or need_sample
+                    or need_save
+                    or stop_now
+                    or step == total_steps - 1
+                    or defer_wddm_pause
+                )
+                pending_step = {
+                    "slot": slot,
+                    "step": step,
+                    "completed": completed,
+                    "lr_now": lr_now,
+                    "epoch": train_stream.epoch,
+                    "step_loop_steps": step_loop_steps,
+                    "eff_layers": eff_layers,
+                    "is_log_step": is_log_step,
+                    "data_state": None if must_sync_now else train_stream.state(),
+                }
+                if not must_sync_now:
+                    continue
+                flushed = _flush_pending_step(allow_pause_now=True)
+                assert flushed is not None
+                loss_val, grad_norm_val = flushed
+                if defer_wddm_pause:
+                    defer_wddm_pause = False
+                    cg_runner.pause()
+                    _empty_cuda_cache()
+            else:
+                dt = timer.stop()
+                grad_norm_val = float(grad_norm_t)
+                loss_val = float(loss_acc) / accum
+                meta_cpu = {
+                    "step": step,
+                    "completed": completed,
+                    "lr_now": lr_now,
+                    "epoch": train_stream.epoch,
+                    "step_loop_steps": step_loop_steps,
+                    "eff_layers": eff_layers,
+                    "is_log_step": is_log_step,
+                    "data_state": None,
+                }
+                loss_val, grad_norm_val = _finalize_step_record(
+                    meta_cpu, loss_val, grad_norm_val, dt, allow_pause_now=True,
+                )
+
+            if stop_now:
+                stopped = True
+                run.log_line("收到停止请求，提前收尾")
+                break
+
+            did_eval = False
+            if (need_eval or need_health or need_sample) and _should_pause_graph_for_aux():
+                # 仅在显存保留量 > 3.5 GiB 时主动释放 CUDAGraph 私有池，避免每次 eval/sample 白白重捕
                 cg_runner.pause()
 
             if need_eval:
-                final_bpb = do_eval(completed)
+                final_bpb = _run_with_graph_oom_fallback(do_eval, completed)
                 did_eval = True
 
             # Tier-2 健康探针：warmup_steps 首次 + eval_every（及末步）执行
             if has_diag and (did_eval or is_warmup_probe):
-                do_health_probe(completed, loss_val, grad_norm_val)
+                _run_with_graph_oom_fallback(do_health_probe, completed, loss_val, grad_norm_val)
 
             if (cfg.checkpoint.save_every > 0
                     and completed % cfg.checkpoint.save_every == 0
                     and completed > last_saved):
                 save_step(completed)
             if need_sample:
-                do_sample(completed)
+                _run_with_graph_oom_fallback(do_sample, completed)
     finally:
+        fallback_data_state = None
+        if use_async_cuda_readback and pending_step is not None:
+            fallback_data_state = pending_step.get("data_state")
+            pending_step = None
+            try:
+                torch.cuda.synchronize(device)
+            except Exception:
+                pass
         # 先释放 CUDAGraph 私有显存池并安全停止后台预取线程（确保 TokenStream 游标严格对齐最后消费批）
         cg_runner.close()
         prefetcher.close()
         # 收尾检查点：正常完成 / 停止 / 异常均尽力保存（失败不影响退出流程）
         if completed > last_saved:
             try:
-                save_step(completed)
+                save_step(completed, data_state_override=fallback_data_state)
             except Exception as exc:
                 run.log_line(f"[ckpt] 收尾保存失败（不影响退出）：{exc!r}")
 
@@ -1250,6 +1545,8 @@ def main(argv=None) -> None:
                         help="覆盖配置微批大小并自动重算 grad_accum_steps（需整除 batch_tokens / sequence_len；支持 --resume 一键切换微批）")
     parser.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=None,
                         help="覆盖 model.loop_omni.grad_checkpoint（--grad-checkpoint 开启 / --no-grad-checkpoint 关闭；支持 --resume 切换）")
+    parser.add_argument("--ckpt-mode", default=None, choices=list(VALID_CKPT_MODES),
+                        help="覆盖 Loop-Omni 选择性激活重算模式（all/kda/deep3/kda+deep3/none；支持 --resume 切换）")
     parser.add_argument("--no-cuda-graph", action="store_true", default=False,
                         help="禁用 CUDA 训练微步 CUDAGraph 捕获，回退至 eager 执行（调试/对账用）")
     parser.add_argument(
@@ -1288,9 +1585,10 @@ def main(argv=None) -> None:
             cfg = _apply_micro_batch_override(cfg, args.micro_batch_size)
         except ValueError as exc:
             parser.error(str(exc))
-    if args.grad_checkpoint is not None:
+    effective_ckpt_mode: str | None = None
+    if args.grad_checkpoint is not None or args.ckpt_mode is not None:
         try:
-            cfg = _apply_grad_checkpoint_override(cfg, args.grad_checkpoint)
+            cfg, effective_ckpt_mode = _resolve_ckpt_mode(cfg, args.grad_checkpoint, args.ckpt_mode)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -1300,16 +1598,19 @@ def main(argv=None) -> None:
     if not args.resume:
         intent = _read_intent(Path(args.config))
         if intent is not None:
-            if args.micro_batch_size is not None or args.grad_checkpoint is not None:
+            if args.micro_batch_size is not None or args.grad_checkpoint is not None or args.ckpt_mode is not None:
                 intent = json.loads(json.dumps(intent))
             if args.micro_batch_size is not None and isinstance(intent.get("train"), dict):
                 intent["train"]["micro_batch_size"] = cfg.train.micro_batch_size
             if (
-                args.grad_checkpoint is not None
+                (args.grad_checkpoint is not None or args.ckpt_mode is not None)
                 and isinstance(intent.get("model"), dict)
                 and isinstance(intent["model"].get("loop_omni"), dict)
+                and isinstance(cfg.model.loop_omni, dict)
             ):
-                intent["model"]["loop_omni"]["grad_checkpoint"] = bool(args.grad_checkpoint)
+                intent["model"]["loop_omni"]["grad_checkpoint"] = bool(
+                    cfg.model.loop_omni["grad_checkpoint"]
+                )
             run.write_intent(intent)
     run.write_job_info()
     run.clear_stale_stop_flag(t_started)
@@ -1324,7 +1625,8 @@ def main(argv=None) -> None:
                 f"[cuda] 独立训练进程显存上限已锁定 device=cuda:{dev_idx} fraction={args.cuda_mem_fraction:.2f}"
             )
         result = run_training(cfg, run, device=device, max_steps=args.max_steps,
-                              resume=args.resume, use_cuda_graph=(not args.no_cuda_graph))
+                              resume=args.resume, use_cuda_graph=(not args.no_cuda_graph),
+                              ckpt_mode=effective_ckpt_mode)
         if result["stopped"]:
             reason = "stopped"
     except HealthAbortError as exc:

@@ -1,0 +1,80 @@
+{
+  "name": "loop-omni-50m-v21-1.5b",
+  "model": {
+    "arch": "loop_omni",
+    "depth": 12,
+    "sequence_len": 1024,
+    "aspect_ratio": 20,
+    "head_dim": 64,
+    "n_kv_heads": null,
+    "loop_omni": {
+      "prelude_layers": 4,
+      "core_layers": 4,
+      "coda_layers": 4,
+      "loop_steps": 4,
+      "loop_train_min": 1,
+      "loop_train_max": 8,
+      "loop_train_peak": 4,
+      "loop_train_decay": 0.72,
+      "anchor_orth_decay": 0.55,
+      "infi_unit_d1": true,
+      "infi_beta": 0.88,
+      "mla_every": 4,
+      "mla_dc": 128,
+      "mla_rope_dim": 32,
+      "moe_shared": 1,
+      "moe_shared_dim": 256,
+      "moe_routed_pc": 8,
+      "moe_routed_core": 12,
+      "moe_routed_dim": 256,
+      "moe_core_shared_dim": 512,
+      "moe_core_routed_dim": 128,
+      "moe_core_unnorm_gate": true,
+      "moe_topk": 2,
+      "pkm_grid": 128,
+      "pkm_val_dim": 384,
+      "pkm_topk": 8,
+      "pkm_bias_lr": 0.005,
+      "tie_embeddings": true,
+      "grad_checkpoint": true,
+      "muon_clip_tau": 0.0,
+      "router_bias_lr": 0.002,
+      "core_lr_scale": 0.5
+    }
+  },
+  "data": {
+    "kind": "bpe",
+    "corpus": "data/derived/loop-omni-1.5b-mix-bpe-65536-6f668b5f",
+    "val_fraction": 0.02,
+    "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+  },
+  "train": {
+    "total_tokens": 1507328000,
+    "batch_tokens": 32768,
+    "micro_batch_size": 4,
+    "lr": 0.008,
+    "warmup_steps": 500,
+    "warmdown_ratio": 0.2,
+    "final_lr_frac": 0.01,
+    "grad_clip": 1.0,
+    "weight_decay": 0.1,
+    "log_every": 50,
+    "seed": 0,
+    "compute": "bf16",
+    "optimizer": "normuon"
+  },
+  "eval": {
+    "eval_every": 1000,
+    "eval_batches": 32,
+    "sample_every": 2000,
+    "sample_prompts": [
+      "关于量子计算的本质，核心在于",
+      "In distributed consensus protocols, the key challenge is",
+      "def binary_search(arr: list[int], target: int) -> int:\n",
+      "已知等差数列前 n 项和为 S_n = 2n^2 + 3n，求"
+    ]
+  },
+  "checkpoint": {
+    "save_every": 2000
+  }
+}

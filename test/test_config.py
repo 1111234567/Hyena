@@ -137,12 +137,16 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
         "import sys, src.dashboard, src.config\n"
         "cfg = src.config.load_config('configs/loop-omni-50m.json')\n"
         "assert cfg.model.arch == 'loop_omni'\n"
-        "assert len(cfg.model.loop_omni) == 22\n"
+        "assert len(cfg.model.loop_omni) == 32\n"
         "assert cfg.model.loop_omni['muon_clip_tau'] == 0.0\n"
         "cfg2 = src.config.load_config('configs/loop-omni-50m-extrap.json')\n"
         "assert cfg2.model.loop_omni['loop_train_min'] == 1\n"
         "assert cfg2.model.loop_omni['loop_train_max'] == 8\n"
         "assert cfg2.model.loop_omni['loop_train_decay'] == 0.75\n"
+        "cfg21 = src.config.load_config('configs/loop-omni-50m-v21.json')\n"
+        "assert len(cfg21.model.loop_omni) == 32 and cfg21.model.loop_omni['pkm_grid'] == 128\n"
+        "cfg21_15b = src.config.load_config('configs/loop-omni-50m-v21-1.5b.json')\n"
+        "assert cfg21_15b.train.num_steps == 46000 and cfg21_15b.model.loop_omni['pkm_grid'] == 128\n"
         "assert 'torch' not in sys.modules, f'unexpected torch import: {list(k for k in sys.modules if k.startswith(\"torch\"))}'\n"
     )
     proc = subprocess.run(
@@ -156,7 +160,7 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
 
 
 def test_loop_omni_v2_config_whitelist_and_boundary_validation():
-    """校验 DEFAULT_LOOP_OMNI_PARAMS (22 项)、50M 配置、WebUI 同步与全部 22 项边界校验。"""
+    """校验 DEFAULT_LOOP_OMNI_PARAMS (32 项)、50M/v2.1 配置、WebUI 同步与全部 32 项边界校验。"""
     expected_keys = {
         "prelude_layers", "core_layers", "coda_layers",
         "loop_steps", "loop_train_min", "loop_train_max", "loop_train_decay",
@@ -165,8 +169,11 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
         "moe_routed_dim", "moe_topk",
         "tie_embeddings", "grad_checkpoint",
         "muon_clip_tau", "router_bias_lr", "core_lr_scale", "infi_beta",
+        "loop_train_peak", "anchor_orth_decay", "infi_unit_d1",
+        "moe_core_shared_dim", "moe_core_routed_dim", "moe_core_unnorm_gate",
+        "pkm_grid", "pkm_val_dim", "pkm_topk", "pkm_bias_lr",
     }
-    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 22
+    assert len(DEFAULT_LOOP_OMNI_PARAMS) == 32
     assert set(DEFAULT_LOOP_OMNI_PARAMS) == expected_keys
     assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_min"] == 0
     assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_max"] == 0
@@ -175,12 +182,26 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert DEFAULT_LOOP_OMNI_PARAMS["router_bias_lr"] == pytest.approx(0.002)
     assert DEFAULT_LOOP_OMNI_PARAMS["core_lr_scale"] == pytest.approx(0.5)
     assert DEFAULT_LOOP_OMNI_PARAMS["infi_beta"] == pytest.approx(0.9)
+    assert DEFAULT_LOOP_OMNI_PARAMS["loop_train_peak"] == 0
+    assert DEFAULT_LOOP_OMNI_PARAMS["anchor_orth_decay"] == 0.0
+    assert DEFAULT_LOOP_OMNI_PARAMS["infi_unit_d1"] is False
+    assert DEFAULT_LOOP_OMNI_PARAMS["moe_core_shared_dim"] == 0
+    assert DEFAULT_LOOP_OMNI_PARAMS["moe_core_routed_dim"] == 0
+    assert DEFAULT_LOOP_OMNI_PARAMS["moe_core_unnorm_gate"] is False
+    assert DEFAULT_LOOP_OMNI_PARAMS["pkm_grid"] == 0
+    assert DEFAULT_LOOP_OMNI_PARAMS["pkm_val_dim"] == 384
+    assert DEFAULT_LOOP_OMNI_PARAMS["pkm_topk"] == 8
+    assert DEFAULT_LOOP_OMNI_PARAMS["pkm_bias_lr"] == pytest.approx(0.005)
 
     root = Path(__file__).resolve().parents[1]
     raw_base = json.loads((root / "configs" / "loop-omni-50m.json").read_text(encoding="utf-8"))
     raw_extrap = json.loads((root / "configs" / "loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
-    assert set(raw_base["model"]["loop_omni"]) == expected_keys
-    assert set(raw_extrap["model"]["loop_omni"]) == expected_keys
+    raw_v21 = json.loads((root / "configs" / "loop-omni-50m-v21.json").read_text(encoding="utf-8"))
+    raw_v21_15b = json.loads((root / "configs" / "loop-omni-50m-v21-1.5b.json").read_text(encoding="utf-8"))
+    assert set(raw_base["model"]["loop_omni"]) <= expected_keys
+    assert set(raw_extrap["model"]["loop_omni"]) <= expected_keys
+    assert set(raw_v21["model"]["loop_omni"]) == expected_keys
+    assert set(raw_v21_15b["model"]["loop_omni"]) == expected_keys
 
     base_cfg = load_config(root / "configs" / "loop-omni-50m.json")
     assert base_cfg.model.loop_omni["loop_steps"] == 4
@@ -202,7 +223,26 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert extrap_cfg.train.micro_batch_size == base_cfg.train.micro_batch_size
     assert extrap_cfg.train.seed == base_cfg.train.seed
 
-    # WebUI DEFAULT_LOOP_OMNI 与后端 22 项白名单完全同步
+    v21_cfg = load_config(root / "configs" / "loop-omni-50m-v21.json")
+    assert v21_cfg.name == "loop-omni-50m-v21"
+    assert v21_cfg.model.loop_omni["loop_train_peak"] == 4
+    assert v21_cfg.model.loop_omni["anchor_orth_decay"] == pytest.approx(0.55)
+    assert v21_cfg.model.loop_omni["infi_unit_d1"] is True
+    assert v21_cfg.model.loop_omni["moe_core_shared_dim"] == 512
+    assert v21_cfg.model.loop_omni["moe_core_routed_dim"] == 128
+    assert v21_cfg.model.loop_omni["moe_core_unnorm_gate"] is True
+    assert v21_cfg.model.loop_omni["pkm_grid"] == 128
+    assert v21_cfg.model.loop_omni["pkm_val_dim"] == 384
+    assert v21_cfg.model.loop_omni["pkm_topk"] == 8
+    assert v21_cfg.train.micro_batch_size == 4
+
+    v21_15b_cfg = load_config(root / "configs" / "loop-omni-50m-v21-1.5b.json")
+    assert v21_15b_cfg.name == "loop-omni-50m-v21-1.5b"
+    assert v21_15b_cfg.model.loop_omni == v21_cfg.model.loop_omni
+    assert v21_15b_cfg.train.num_steps == 46000
+    assert v21_15b_cfg.train.micro_batch_size == 4
+
+    # WebUI DEFAULT_LOOP_OMNI 与后端 32 项白名单完全同步
     drawer_js = (root / "webui" / "train-drawer.js").read_text(encoding="utf-8")
     start_marker = "const DEFAULT_LOOP_OMNI = {"
     s_idx = drawer_js.index(start_marker) + len(start_marker)
@@ -241,6 +281,9 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     # 边界合法用例
     for patch in (
         {"loop_train_min": 4, "loop_train_max": 4, "loop_train_decay": 0.0},
+        {"loop_train_min": 1, "loop_train_max": 8, "loop_train_peak": 4, "loop_train_decay": 0.72},
+        {"anchor_orth_decay": 0.55, "infi_unit_d1": True, "moe_core_shared_dim": 64, "moe_core_routed_dim": 32, "moe_core_unnorm_gate": True},
+        {"pkm_grid": 16, "pkm_val_dim": 64, "pkm_topk": 8, "pkm_bias_lr": 0.0},
         {"mla_rope_dim": 0, "moe_shared": 0, "muon_clip_tau": 0.0, "router_bias_lr": 0.0},
         {"core_lr_scale": 2.0, "infi_beta": 1.0, "muon_clip_tau": 100},
     ):
@@ -248,8 +291,21 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
         ok["model"]["loop_omni"].update(patch)
         derive(ok)
 
-    # 全部 22 项非法值与越界均须抛出 ConfigError
+    # 全部 32 项非法值与越界均须抛出 ConfigError
     invalid_cases = [
+        {"loop_train_peak": -1},
+        {"loop_train_peak": 4},  # 未设置随机衰减分布
+        {"loop_train_min": 1, "loop_train_max": 8, "loop_train_decay": 0.72, "loop_train_peak": 9},
+        {"anchor_orth_decay": -0.1},
+        {"anchor_orth_decay": 1.0},
+        {"moe_core_shared_dim": 24},
+        {"moe_core_routed_dim": 24},
+        {"pkm_grid": -1},
+        {"pkm_grid": 4},  # >0 时须 >= 8
+        {"pkm_val_dim": 24},
+        {"pkm_topk": 7},
+        {"pkm_grid": 8, "pkm_topk": 130},  # > 2 * 8^2
+        {"pkm_bias_lr": -0.01},
         {"prelude_layers": 0, "core_layers": 8},
         {"core_layers": 0, "coda_layers": 8},
         {"coda_layers": 0, "prelude_layers": 8},

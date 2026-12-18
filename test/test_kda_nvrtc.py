@@ -104,7 +104,7 @@ def test_kda_nvrtc_zero_spill_cache_and_deterministic():
     grads = []
     for _ in range(2):
         qt, kt, vt, at, bt = [t.clone().requires_grad_(True) for t in (q, k, v, a, b)]
-        o, _ = kda_recurrence(qt, kt, vt, at, bt)
+        o, _ = kda_recurrence(qt, kt, vt, at, bt, deterministic=True)
         o.sum().backward()
         outs.append(o.detach())
         grads.append([t.grad.detach() for t in (qt, kt, vt, at, bt)])
@@ -112,6 +112,14 @@ def test_kda_nvrtc_zero_spill_cache_and_deterministic():
     assert torch.equal(outs[0], outs[1])
     for g0, g1 in zip(grads[0], grads[1]):
         assert torch.equal(g0, g1)
+
+    # 校验默认 L2 原子快速路径与确定性模式精度一致
+    qf, kf, vf, af, bf = [t.clone().requires_grad_(True) for t in (q, k, v, a, b)]
+    of, _ = kda_recurrence(qf, kf, vf, af, bf)
+    of.sum().backward()
+    assert torch.equal(of.detach(), outs[0])
+    for gf, gd in zip((qf.grad, kf.grad, vf.grad, af.grad, bf.grad), grads[0]):
+        assert torch.allclose(gf, gd, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
