@@ -328,6 +328,9 @@ class _ChunkedFP8CrossEntropy(torch.autograd.Function):
         return grad_x, grad_weight, None, None, None
 
 
+_KDA_WY_SUPPORTS_DETACH: dict[Any, bool] = {}
+
+
 def _run_kda_plus_wy(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -340,6 +343,7 @@ def _run_kda_plus_wy(
     initial_state: torch.Tensor | None = None,
     chunk_size: int = 64,
     return_final_state: bool = False,
+    detach_final_state: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """调用契约 A (`src.kda_plus_nvrtc`): CUDA NVRTC 可用则走 NVRTC，否则走 eager 参考核。"""
     from . import kda_plus_nvrtc as kda_mod
@@ -348,12 +352,22 @@ def _run_kda_plus_wy(
         fn = kda_mod.kda_plus_chunk_wy_nvrtc
     else:
         fn = kda_mod.kda_plus_chunk_wy_eager
-    return fn(
-        q, k, v, log_alpha, beta_e, beta_w, reset_mask,
-        initial_state=initial_state,
-        chunk_size=chunk_size,
-        return_final_state=return_final_state,
-    )
+    kwargs: dict[str, Any] = {
+        "initial_state": initial_state,
+        "chunk_size": chunk_size,
+        "return_final_state": return_final_state,
+    }
+    if detach_final_state:
+        supports = _KDA_WY_SUPPORTS_DETACH.get(fn)
+        if supports is None:
+            try:
+                supports = "detach_final_state" in inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                supports = False
+            _KDA_WY_SUPPORTS_DETACH[fn] = supports
+        if supports:
+            kwargs["detach_final_state"] = True
+    return fn(q, k, v, log_alpha, beta_e, beta_w, reset_mask, **kwargs)
 
 
 def _run_slot_compress_and_attn(
@@ -588,6 +602,7 @@ class KDAPlusAttention(nn.Module):
         c_t: torch.Tensor | None = None,
         q_zero_mask: torch.Tensor | None = None,
         return_final_state: bool = False,
+        detach_final_state: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """x: [B, T, d], c_t: [B, T] (缺省全 1), dt_phys: [B, T], dn_skip: [B, T]."""
         B, T, _ = x.shape
@@ -642,6 +657,7 @@ class KDAPlusAttention(nn.Module):
             log_alpha, beta_e, beta_w,
             reset_mask,
             return_final_state=return_final_state,
+            detach_final_state=detach_final_state,
         )
 
         with torch.no_grad():
@@ -1836,6 +1852,7 @@ class LoopOmniV3Model(nn.Module):
                     c_t=c_t,
                     q_zero_mask=q_zero_mask,
                     return_final_state=ret_state,
+                    detach_final_state=True,
                 )
                 return o_t, eta_t
 
@@ -1848,6 +1865,7 @@ class LoopOmniV3Model(nn.Module):
             c_t=c_t,
             q_zero_mask=q_zero_mask,
             return_final_state=True,
+            detach_final_state=True,
         )
         return o_t, eta_t
 
