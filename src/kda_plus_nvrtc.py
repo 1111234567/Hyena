@@ -4371,6 +4371,7 @@ def kda_plus_chunk_wy_eager(
     initial_state: torch.Tensor | None = None,
     chunk_size: int = 64,
     return_final_state: bool = False,
+    detach_final_state: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """KDA+ Chunkwise Parallel WY 纯 PyTorch FP32 参考实现。
 
@@ -4407,7 +4408,8 @@ def kda_plus_chunk_wy_eager(
     if T == 0:
         y_empty = torch.empty((B, 0, H, dh), dtype=out_dtype, device=device)
         eta_empty = torch.empty((B, 0, H), dtype=torch.float32, device=device)
-        return y_empty, eta_empty, (S if return_final_state else None)
+        s_out = (S.detach() if detach_final_state else S) if return_final_state else None
+        return y_empty, eta_empty, s_out
 
     q_f = q.permute(0, 2, 1, 3).float()           # [B, H, T, dh]
     k_f = k.permute(0, 2, 1, 3).float()
@@ -4500,7 +4502,8 @@ def kda_plus_chunk_wy_eager(
         den = torch.linalg.vector_norm(v_raw_f, dim=-1) + torch.linalg.vector_norm(vh_det, dim=-1) + 1e-6
         eta_tilde = (num / den).clamp(0.0, 1.0)
 
-    return y_all.to(dtype=out_dtype), eta_tilde.detach(), (S if return_final_state else None)
+    s_out = (S.detach() if detach_final_state else S) if return_final_state else None
+    return y_all.to(dtype=out_dtype), eta_tilde.detach(), s_out
 
 
 # ---------------------------------------------------------------------------
@@ -4531,6 +4534,7 @@ class _KDAPlusChunkWYNVRTC(torch.autograd.Function):
         initial_state: torch.Tensor | None,
         chunk_size: int,
         return_final_state: bool,
+        detach_final_state: bool = False,
     ):
         B, T, H, dh = q.shape
         device = q.device
@@ -4898,6 +4902,7 @@ class _KDAPlusChunkWYBF16NVRTC(torch.autograd.Function):
         initial_state: torch.Tensor | None,
         chunk_size: int,
         return_final_state: bool,
+        detach_final_state: bool = False,
     ):
         B, T, H, dh = q.shape
         device = q.device
@@ -5070,9 +5075,11 @@ class _KDAPlusChunkWYBF16NVRTC(torch.autograd.Function):
                     final_state.zero_()
 
         ctx.mark_non_differentiable(eta_tilde)
+        if detach_final_state or not return_final_state:
+            ctx.mark_non_differentiable(final_state)
         ctx.save_for_backward(q_c, k_c, v_c, la_f, be_f, bw_f, r_u8, S_chunks, U_buf, g_last_exp)
         ctx.meta = (
-            B, T, H, dh, C, N_c, has_reset, has_init,
+            B, T, H, dh, C, N_c, has_reset, has_init, bool(detach_final_state),
             k.dtype, v.dtype, log_alpha.dtype, beta_e.dtype, beta_w.dtype,
             initial_state.dtype if initial_state is not None else None,
         )
@@ -5082,7 +5089,7 @@ class _KDAPlusChunkWYBF16NVRTC(torch.autograd.Function):
     def backward(ctx, grad_y: torch.Tensor, _grad_eta: torch.Tensor | None, grad_final: torch.Tensor | None):
         q_c, k_c, v_c, la_f, be_f, bw_f, r_u8, S_chunks, U_buf, g_last_exp = ctx.saved_tensors
         (
-            B, T, H, dh, C, N_c, has_reset, has_init,
+            B, T, H, dh, C, N_c, has_reset, has_init, detach_final_state,
             dt_k, dt_v, dt_la, dt_be, dt_bw, dt_init,
         ) = ctx.meta
         device = q_c.device
@@ -5091,7 +5098,7 @@ class _KDAPlusChunkWYBF16NVRTC(torch.autograd.Function):
         if B == 0 or T == 0 or H == 0:
             d_init = None
             if has_init:
-                if grad_final is not None and grad_final.numel() > 0:
+                if (not detach_final_state) and grad_final is not None and grad_final.numel() > 0:
                     d_init = grad_final.to(dtype=dt_init)
                 else:
                     d_init = torch.zeros((B, H, dh, dh), dtype=dt_init, device=device)
@@ -5106,6 +5113,7 @@ class _KDAPlusChunkWYBF16NVRTC(torch.autograd.Function):
                 d_init,
                 None,
                 None,
+                None,
             )
 
         dy_c = (
@@ -5113,7 +5121,7 @@ class _KDAPlusChunkWYBF16NVRTC(torch.autograd.Function):
             if grad_y is None
             else (grad_y if (grad_y.dtype == bf16 and grad_y.is_contiguous()) else grad_y.to(dtype=bf16).contiguous())
         )
-        has_d_final = 1 if (grad_final is not None and grad_final.numel() > 0) else 0
+        has_d_final = 1 if ((not detach_final_state) and grad_final is not None and grad_final.numel() > 0) else 0
         if has_d_final:
             df_f = grad_final if (grad_final.dtype == torch.float32 and grad_final.is_contiguous()) else grad_final.to(dtype=torch.float32).contiguous()
             df_ptr = int(df_f.data_ptr())
@@ -5275,6 +5283,7 @@ class _KDAPlusChunkWYBF16NVRTC(torch.autograd.Function):
             (d_init_f if dt_init == torch.float32 else d_init_f.to(dtype=dt_init)) if has_init else None,
             None,
             None,
+            None,
         )
 
 
@@ -5289,6 +5298,7 @@ def kda_plus_chunk_wy_nvrtc(
     initial_state: torch.Tensor | None = None,
     chunk_size: int = 64,
     return_final_state: bool = False,
+    detach_final_state: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """KDA+ Chunkwise Parallel WY 统一加速入口：CUDA 且 dh in (64, 128) 且 chunk_size <= 64 走 NVRTC，否则安全回退 eager。"""
     if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape or log_alpha.shape != q.shape:
@@ -5309,16 +5319,19 @@ def kda_plus_chunk_wy_nvrtc(
         and 1 <= chunk_size <= 64
         and q.dtype in (torch.float32, torch.bfloat16, torch.float16)
     ):
-        if q.dtype == torch.bfloat16 and not (return_final_state and torch.is_grad_enabled()):
+        if q.dtype == torch.bfloat16 and (detach_final_state or not (return_final_state and torch.is_grad_enabled())):
             y, eta, fin = _KDAPlusChunkWYBF16NVRTC.apply(
-                q, k, v, log_alpha, beta_e, beta_w, reset_mask, initial_state, int(chunk_size), bool(return_final_state)
+                q, k, v, log_alpha, beta_e, beta_w, reset_mask, initial_state,
+                int(chunk_size), bool(return_final_state), bool(detach_final_state),
             )
         else:
             # FP32 / FP16，以及需要反传 FP32 grad_final 的 return_final_state=True 路径保持全 FP32 状态精度
             y, eta, fin = _KDAPlusChunkWYNVRTC.apply(
                 q, k, v, log_alpha, beta_e, beta_w, reset_mask, initial_state, int(chunk_size), bool(return_final_state)
             )
-        return y, eta, (fin if return_final_state else None)
+        if not return_final_state:
+            return y, eta, None
+        return y, eta, (fin.detach() if detach_final_state else fin)
 
     return kda_plus_chunk_wy_eager(
         q, k, v, log_alpha, beta_e, beta_w,
@@ -5326,6 +5339,7 @@ def kda_plus_chunk_wy_nvrtc(
         initial_state=initial_state,
         chunk_size=chunk_size,
         return_final_state=return_final_state,
+        detach_final_state=detach_final_state,
     )
 
 
