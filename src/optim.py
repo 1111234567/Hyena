@@ -41,6 +41,17 @@ _CTRL_EXACT_SEGMENTS: frozenset[str] = frozenset({
 })
 _CONV_SEGMENTS: frozenset[str] = frozenset({"q_conv", "k_conv", "v_conv"})
 
+# Loop-Omni v0.3.0 兼容扩展白/黑名单（严格隔离，绝不影响 v0.2.1 现有五/六组硬断言）
+V3_MUON_ALLOWED_LEAVES: frozenset[str] = MUON_ALLOWED_LEAVES | frozenset({
+    "w_raw_mqa.weight",
+    "g_raw.weight",
+    "attn.q_raw_proj",
+    "proj.weight",
+})
+_V3_CTRL_EXACT_SEGMENTS: frozenset[str] = _CTRL_EXACT_SEGMENTS | frozenset({
+    "w_beta_e", "w_beta_w", "w_b", "w_eta0", "w_eta1", "w_w", "w_core",
+})
+
 
 _POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
     (3.4445, -4.7750, 2.0315),
@@ -782,6 +793,13 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
         raise ValueError(f"不支持的 optimizer={opt_kind!r}（仅支持 'adamw' 或 'normuon'）")
 
     m_cfg = getattr(model, "cfg", None)
+    is_v3 = bool(
+        getattr(model, "_is_loop_omni_v3", False)
+        or (m_cfg is not None and getattr(m_cfg, "arch", None) == "loop_omni_v3")
+    )
+    ctrl_segments = _V3_CTRL_EXACT_SEGMENTS if is_v3 else _CTRL_EXACT_SEGMENTS
+    muon_whitelist = V3_MUON_ALLOWED_LEAVES if is_v3 else MUON_ALLOWED_LEAVES
+
     core_scale = float(getattr(m_cfg, "core_lr_scale", 0.5)) if m_cfg is not None else 0.5
     adamw_lr_scale = float(getattr(m_cfg, "adamw_lr_scale", 0.125)) if m_cfg is not None else 0.125
     pkm_table_lr_scale = float(getattr(m_cfg, "pkm_table_lr_scale", 5.0)) if m_cfg is not None else 5.0
@@ -841,11 +859,11 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
             continue
 
         # 3. 2D 控制 / 门控 / 路由黑名单 → adamw_ctrl (wd=0.01)
-        if any(seg in _CTRL_EXACT_SEGMENTS for seg in parts):
+        if any(seg in ctrl_segments for seg in parts):
             adamw_ctrl.append(p)
             continue
 
-        # 4. 其余归入 NorMuon 骨干组（随后接受 MUON_ALLOWED_LEAVES 硬断言）
+        # 4. 其余归入 NorMuon 骨干组（随后接受白名单硬断言）
         muon_assigned.append((name, p))
         if ".core." in low or low.startswith("core."):
             muon_core.append(p)
@@ -856,7 +874,7 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
     disallowed = [
         f"{n} (ndim={p.ndim}, leaf={_param_leaf_name(n)})"
         for n, p in muon_assigned
-        if p.ndim not in (2, 3) or _param_leaf_name(n) not in MUON_ALLOWED_LEAVES
+        if p.ndim not in (2, 3) or _param_leaf_name(n) not in muon_whitelist
     ]
     if disallowed:
         raise ValueError(
@@ -960,12 +978,43 @@ def format_optimizer_ledger(optimizer: torch.optim.Optimizer) -> str:
 def lr_multiplier(step: int, cfg: TrainConfig, start_frac: float = 0.0) -> float:
     """第 step 步（0 起）的学习率倍率（乘在每组 base_lr 上）。
 
+    支持 linear（默认 v0.2.1 梯形线性）/ cosine / wsd（Warmup -> Stable -> Cosine Decay）。
     start_frac：warmup 的起始倍率（默认 0——从零预热；训练延长的接管段传入
     旧段终点倍率，使新旧段落衔接连续）。
     """
     if step < cfg.warmup_steps:
         t = (step + 1) / max(cfg.warmup_steps, 1)
         return start_frac + (1.0 - start_frac) * t
+
+    sched = str(getattr(cfg, "lr_schedule", "linear")).lower()
+    if sched == "wsd":
+        num_steps = int(cfg.num_steps)
+        decay_steps = getattr(cfg, "wsd_decay_steps", None)
+        if decay_steps is not None:
+            d_steps = max(0, int(decay_steps))
+        elif getattr(cfg, "wsd_decay_ratio", None) is not None:
+            d_steps = max(0, int(round(num_steps * float(cfg.wsd_decay_ratio))))
+        elif getattr(cfg, "wsd_stable_ratio", None) is not None:
+            stable_steps = int(round(num_steps * float(cfg.wsd_stable_ratio)))
+            d_steps = max(0, num_steps - int(cfg.warmup_steps) - stable_steps)
+        else:
+            d_steps = max(0, int(round(num_steps * float(cfg.warmdown_ratio))))
+        decay_start = num_steps if d_steps <= 0 else max(int(cfg.warmup_steps), min(num_steps, num_steps - d_steps))
+        if step < decay_start or decay_start >= num_steps:
+            return 1.0
+        if step >= num_steps - 1:
+            return float(cfg.final_lr_frac)
+        t = (step - decay_start) / max(num_steps - 1 - decay_start, 1)
+        cos_d = 0.5 * (1.0 + math.cos(math.pi * t))
+        return float(cfg.final_lr_frac) + (1.0 - float(cfg.final_lr_frac)) * cos_d
+
+    if sched == "cosine":
+        num_steps = int(cfg.num_steps)
+        if step >= num_steps - 1:
+            return float(cfg.final_lr_frac)
+        t = (step - int(cfg.warmup_steps)) / max(num_steps - 1 - int(cfg.warmup_steps), 1)
+        cos_d = 0.5 * (1.0 + math.cos(math.pi * t))
+        return float(cfg.final_lr_frac) + (1.0 - float(cfg.final_lr_frac)) * cos_d
 
     warmdown_steps = int(round(cfg.num_steps * cfg.warmdown_ratio))
     warmdown_start = cfg.num_steps - warmdown_steps

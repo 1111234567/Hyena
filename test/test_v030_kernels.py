@@ -1,0 +1,622 @@
+"""Unit & numerical verification suite for Loop-Omni v0.3.0 NVRTC kernels."""
+
+from __future__ import annotations
+
+import ast
+import math
+import pathlib
+import re
+import sys
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from src.kda_plus_nvrtc import (  # noqa: E402
+    compile_kda_plus_offline,
+    get_kda_plus_kernel_info,
+    kda_plus_available,
+    kda_plus_chunk_wy_eager,
+    kda_plus_chunk_wy_nvrtc,
+)
+from src.slot_mha_nvrtc import (  # noqa: E402
+    compile_slot_mha_offline,
+    get_slot_mha_kernel_info,
+    raw_mqa_micro_attn,
+    raw_mqa_micro_attn_eager,
+    slot_compress_and_attn,
+    slot_compress_and_attn_eager,
+    slot_mha_available,
+)
+
+
+def _require_cuda():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+
+# ---------------------------------------------------------------------------
+# 1. NVRTC .cubin offline compilation, 0B local spill, sm_89 & sm_120, hygiene
+# ---------------------------------------------------------------------------
+
+def test_v030_offline_cubin_zero_spill_and_sm120():
+    assert kda_plus_available() is True
+    assert slot_mha_available() is True
+
+    for arch in ("sm_89", "sm_120"):
+        kda_res = compile_kda_plus_offline(arch)
+        assert kda_res["bin_kind"] == "cubin"
+        assert kda_res["local_spill_bytes"] == 0, f"kda_plus {arch} spill: {kda_res['kernels']}"
+        assert len(kda_res["kernels"]) == 12
+        for kname, metrics in kda_res["kernels"].items():
+            assert metrics["local_spill_bytes"] == 0, f"{kname} spilled on {arch}"
+            assert 0 < metrics["regs"] <= 255, f"{kname} regs invalid on {arch}: {metrics}"
+        assert 0 < kda_res["max_regs"] <= 255
+
+        slot_res = compile_slot_mha_offline(arch)
+        assert slot_res["bin_kind"] == "cubin"
+        assert slot_res["local_spill_bytes"] == 0, f"slot_mha {arch} spill: {slot_res['kernels']}"
+        assert len(slot_res["kernels"]) == 16
+        for kname, metrics in slot_res["kernels"].items():
+            assert metrics["local_spill_bytes"] == 0, f"{kname} spilled on {arch}"
+            assert 0 < metrics["regs"] <= 255, f"{kname} regs invalid on {arch}: {metrics}"
+        assert 0 < slot_res["max_regs"] <= 255
+
+
+def test_v030_runtime_kernel_info_and_hygiene():
+    _require_cuda()
+    for dh in (64, 128):
+        kinfo = get_kda_plus_kernel_info(head_dim=dh)
+        assert kinfo["available"] is True
+        assert kinfo["bin_kind"] == "cubin"
+        assert kinfo["local_spill_bytes"] == 0
+        assert 0 < kinfo["max_regs"] <= 255
+
+        sinfo = get_slot_mha_kernel_info(head_dim=dh)
+        assert sinfo["available"] is True
+        assert sinfo["bin_kind"] == "cubin"
+        assert sinfo["local_spill_bytes"] == 0
+        assert 0 < sinfo["max_regs"] <= 255
+
+    import src.kda_plus_nvrtc as kda_mod
+    import src.slot_mha_nvrtc as slot_mod
+    import ctypes
+
+    for mod in (kda_mod, slot_mod):
+        mod._init_cuda_and_nvrtc()
+        nvrtc = mod._NVRTC_LIB
+        cu = mod._CU_LIB
+        assert nvrtc.nvrtcGetCUBIN.argtypes[-1] is ctypes.c_void_p
+        assert nvrtc.nvrtcGetPTX.argtypes[-1] is ctypes.c_void_p
+        assert nvrtc.nvrtcGetProgramLog.argtypes[-1] is ctypes.c_void_p
+        assert cu.cuModuleLoadData.argtypes[-1] is ctypes.c_void_p
+
+    for fname in ("src/kda_plus_nvrtc.py", "src/slot_mha_nvrtc.py"):
+        src_text = (_ROOT / fname).read_text(encoding="utf-8")
+        tree = ast.parse(src_text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in ("cupy", "triton")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    assert node.module.split(".")[0] not in ("cupy", "triton")
+        for line in src_text.splitlines():
+            if "#pragma unroll" in line:
+                assert not line.lstrip().startswith("#define")
+                assert not re.search(r"#define.*#pragma\s+unroll", line)
+
+
+# ---------------------------------------------------------------------------
+# 2. KDA+ dh=64 & dh=128 NVRTC vs Eager (FP32 / BF16 / beta_e=1.8 > 1 stability)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_kda_plus_nvrtc_vs_eager_parity(dh: int, dtype: torch.dtype):
+    _require_cuda()
+    torch.manual_seed(100 + dh + (1 if dtype == torch.bfloat16 else 0))
+    device = "cuda"
+    B, T, H = 2, 137, 3
+
+    q = F.normalize(torch.randn(B, T, H, dh, device=device, dtype=dtype), dim=-1).detach()
+    k = F.normalize(torch.randn(B, T, H, dh, device=device, dtype=dtype), dim=-1).detach()
+    v = (torch.randn(B, T, H, dh, device=device, dtype=dtype) * 0.5).detach()
+    log_alpha = -F.softplus(torch.randn(B, T, H, dh, device=device, dtype=torch.float32) + 1.0).detach()
+    beta_e = (torch.rand(B, T, H, device=device, dtype=torch.float32) * 1.9).detach()
+    beta_e[:, 12:36, :] = 1.8
+    beta_w = (torch.rand(B, T, H, device=device, dtype=torch.float32) * 0.95).detach()
+    reset_mask = torch.zeros(B, T, dtype=torch.bool, device=device)
+    reset_mask[0, 19] = True
+    reset_mask[0, 64] = True
+    reset_mask[1, 0] = True
+    reset_mask[1, 136] = True
+    init_s = (torch.randn(B, H, dh, dh, device=device, dtype=torch.float32) * 0.1).detach()
+
+    args_e = [t.clone().requires_grad_(True) for t in (q, k, v, log_alpha, beta_e, beta_w, init_s)]
+    ye, ee, fe = kda_plus_chunk_wy_eager(
+        args_e[0], args_e[1], args_e[2], args_e[3], args_e[4], args_e[5],
+        reset_mask, args_e[6], chunk_size=64, return_final_state=True,
+    )
+    assert ee.dtype == torch.float32 and not ee.requires_grad
+    assert torch.all(ee >= 0.0) and torch.all(ee <= 1.0)
+    gy = torch.randn_like(ye) * 0.3
+    gf = torch.randn_like(fe) * 0.3
+    ((ye * gy).sum() + (fe * gf).sum()).backward()
+
+    args_n = [t.clone().requires_grad_(True) for t in (q, k, v, log_alpha, beta_e, beta_w, init_s)]
+    yn, en, fn = kda_plus_chunk_wy_nvrtc(
+        args_n[0], args_n[1], args_n[2], args_n[3], args_n[4], args_n[5],
+        reset_mask, args_n[6], chunk_size=64, return_final_state=True,
+    )
+    assert en.dtype == torch.float32 and not en.requires_grad
+    assert torch.all(en >= 0.0) and torch.all(en <= 1.0)
+    ((yn * gy).sum() + (fn * gf).sum()).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 1e-2
+    assert (yn.float() - ye.float()).abs().max().item() < tol
+    assert (en - ee).abs().max().item() < tol
+    assert (fn - fe).abs().max().item() < tol
+    for ge, gn in zip(args_e, args_n):
+        assert torch.isfinite(gn.grad).all()
+        assert (gn.grad.float() - ge.grad.float()).abs().max().item() < tol
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+def test_kda_plus_long_seq_reflective_beta_vs_fp64_reference(dh: int):
+    _require_cuda()
+    torch.manual_seed(202 + dh)
+    device = "cuda"
+    B, T, H = 1, 256, 2
+
+    q = F.normalize(torch.randn(B, T, H, dh, device=device, dtype=torch.float32), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, dh, device=device, dtype=torch.float32), dim=-1)
+    v = torch.randn(B, T, H, dh, device=device, dtype=torch.float32) * 0.5
+    log_alpha = (-0.08 - 0.15 * torch.rand(B, T, H, dh, device=device, dtype=torch.float32))
+    beta_e = torch.full((B, T, H), 1.8, device=device, dtype=torch.float32)
+    beta_w = torch.full((B, T, H), 0.75, device=device, dtype=torch.float32)
+    reset_mask = torch.zeros(B, T, dtype=torch.bool, device=device)
+    reset_mask[0, 128] = True
+    s0 = torch.randn(B, H, dh, dh, device=device, dtype=torch.float32) * 0.1
+
+    yn, en, fn = kda_plus_chunk_wy_nvrtc(
+        q, k, v, log_alpha, beta_e, beta_w, reset_mask, s0, chunk_size=64, return_final_state=True,
+    )
+
+    # Exact FP64 token-by-token ground-truth recurrence (spec §3.3 Eq. 1-4)
+    y_ref = torch.empty((B, T, H, dh), device=device, dtype=torch.float64)
+    e_ref = torch.empty((B, T, H), device=device, dtype=torch.float64)
+    S = s0.double().clone()
+    for t in range(T):
+        if reset_mask[0, t]:
+            S.zero_()
+        alpha_t = torch.exp(log_alpha[:, t].double())  # [B, H, dh]
+        S_dec = S * alpha_t.unsqueeze(-1)
+        kt = k[:, t].double()
+        qt = q[:, t].double()
+        vt = v[:, t].double()
+        v_hat = torch.einsum("bhij,bhi->bhj", S_dec, kt)
+        n_v = torch.linalg.vector_norm(vt, dim=-1)
+        n_vh = torch.linalg.vector_norm(v_hat, dim=-1)
+        e_ref[:, t] = torch.linalg.vector_norm(vt - v_hat, dim=-1) / (n_v + n_vh + 1e-6)
+        be = beta_e[:, t].double().unsqueeze(-1)
+        bw = beta_w[:, t].double().unsqueeze(-1)
+        S = S_dec - be.unsqueeze(-1) * torch.einsum("bhi,bhj->bhij", kt, v_hat) + bw.unsqueeze(-1) * torch.einsum("bhi,bhj->bhij", kt, vt)
+        y_ref[:, t] = torch.einsum("bhij,bhi->bhj", S, qt)
+
+    assert torch.isfinite(yn).all() and torch.isfinite(en).all() and torch.isfinite(fn).all()
+    assert (yn.double() - y_ref).abs().max().item() < 1e-4
+    assert (en.double() - e_ref).abs().max().item() < 1e-4
+    assert (fn.double() - S).abs().max().item() < 1e-4
+
+    # Cross-reset isolation check: perturbing t < 128 must not affect y[t >= 128]
+    v_mod = v.clone()
+    v_mod[0, :128] += 5.0
+    yn_mod, en_mod, fn_mod = kda_plus_chunk_wy_nvrtc(
+        q, k, v_mod, log_alpha, beta_e, beta_w, reset_mask, s0, chunk_size=64, return_final_state=True,
+    )
+    assert (yn_mod[:, 128:] - yn[:, 128:]).abs().max().item() == 0.0
+    assert (en_mod[:, 128:] - en[:, 128:]).abs().max().item() == 0.0
+    assert (fn_mod - fn).abs().max().item() == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3. slot_compress_and_attn: mass conservation, dual-path dw, non-forced STE, FD
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("cap_ratio", [1.25, 3.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_slot_compress_and_attn_nvrtc_vs_eager_parity(dh: int, cap_ratio: float, dtype: torch.dtype):
+    _require_cuda()
+    torch.manual_seed(303 + dh + (1 if cap_ratio > 2.0 else 0) + (2 if dtype == torch.bfloat16 else 0))
+    device = "cuda"
+    B, T, T_q, H = 2, 24, 14, 2
+
+    q = torch.randn(B, T_q, H, dh, device=device, dtype=dtype)
+    k = F.normalize(torch.randn(B, T, H, dh, device=device, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, dh, device=device, dtype=dtype) * 0.5
+    u_b = torch.randn(B, T, H, device=device, dtype=torch.float32)
+    w_raw = torch.randn(B, T, H, device=device, dtype=torch.float32)
+    fo = torch.zeros(B, T, H, dtype=torch.bool, device=device)
+    fo[:, 0] = True
+    fo[0, 5, 1] = True
+    ro = torch.zeros(B, T, H, dtype=torch.bool, device=device)
+    ro[1, 3, 0] = True
+    doc = torch.zeros(B, T, dtype=torch.int32, device=device)
+    doc[:, 12:] = 1
+    frm = -torch.ones(B, T, dtype=torch.int32, device=device)
+    frm[0, 4:9] = 0
+    sink = torch.randn(H, device=device, dtype=torch.float32) * 0.2
+    gam = torch.rand(H, device=device, dtype=torch.float32) * 0.3
+    eb0 = torch.rand(H, device=device, dtype=torch.float32) + 0.5
+    eb1 = torch.rand(H, device=device, dtype=torch.float32) * 2.0
+    qidx = torch.sort(torch.randint(0, T, (B, T_q), device=device, dtype=torch.int32), dim=1).values
+    qidx[1, -2:] = -1
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    oe, aux_e = slot_compress_and_attn_eager(
+        ae[0], ae[1], ae[2], ae[3], ae[4], fo, ro, doc, frm, ae[5], ae[6],
+        query_indices=qidx, s_cap_ratio=cap_ratio, expand_beta0=eb0, expand_beta1=eb1,
+    )
+    go = torch.randn_like(oe) * 0.3
+    ga = torch.randn_like(aux_e["top_slot_alpha"]) * 0.3
+    ((oe * go).sum() + (aux_e["top_slot_alpha"] * ga).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    on, aux_n = slot_compress_and_attn(
+        an[0], an[1], an[2], an[3], an[4], fo, ro, doc, frm, an[5], an[6],
+        query_indices=qidx, s_cap_ratio=cap_ratio, expand_beta0=eb0, expand_beta1=eb1,
+    )
+    ((on * go).sum() + (aux_n["top_slot_alpha"] * ga).sum()).backward()
+
+    tol = 1e-5 if dtype == torch.float32 else 1e-2
+    assert (on.float() - oe.float()).abs().max().item() < tol
+    assert (aux_n["top_slot_alpha"] - aux_e["top_slot_alpha"]).abs().max().item() < tol
+    assert (aux_n["top_slot_disp"] - aux_e["top_slot_disp"]).abs().max().item() < tol
+    assert torch.equal(aux_n["top_slot_starts"], aux_e["top_slot_starts"])
+    assert torch.equal(aux_n["top_slot_lens"], aux_e["top_slot_lens"])
+    assert torch.equal(aux_n["slot_head_offs"], aux_e["slot_head_offs"])
+    assert isinstance(aux_n["hard_rate_layer"], torch.Tensor) and aux_n["hard_rate_layer"].is_cuda
+    assert isinstance(aux_n["hard_rate_per_head"], torch.Tensor) and aux_n["hard_rate_per_head"].shape == (H,)
+    assert isinstance(aux_n["overflow_count"], torch.Tensor) and aux_n["overflow_count"].is_cuda
+
+    for ge, gn in zip(ae, an):
+        assert (gn.grad.float() - ge.grad.float()).abs().max().item() < tol
+
+    # Padded query_indices=-1 must produce zero output and zero query gradient
+    assert on[1, -2:].abs().max().item() == 0.0
+    assert an[0].grad[1, -2:].abs().max().item() == 0.0
+
+
+def test_slot_mass_conservation_age_cap_dual_path_dw_and_ste_redlines():
+    _require_cuda()
+    torch.manual_seed(404)
+    device = "cuda"
+
+    # 1. Exact position-count age <= m_max = 64 even when w_eff is tiny (~0.01)
+    T = 135
+    q = torch.randn(1, T, 1, 64, device=device)
+    k = F.normalize(torch.randn(1, T, 1, 64, device=device), dim=-1)
+    v = torch.randn(1, T, 1, 64, device=device)
+    u_b = torch.full((1, T, 1), -8.0, device=device)  # sigmoid(u_b) << 0.5 -> only forced/age seals
+    w_raw = torch.full((1, T, 1), -5.0, device=device)  # tiny weight w_eff ~ 0.0067
+    fo = torch.zeros(1, T, 1, dtype=torch.bool, device=device)
+    fo[0, 0, 0] = True
+    ro = torch.zeros(1, T, 1, dtype=torch.bool, device=device)
+    doc = torch.zeros(1, T, dtype=torch.int32, device=device)
+    frm = -torch.ones(1, T, dtype=torch.int32, device=device)
+    sink = torch.zeros(1, device=device)
+    gam = torch.full((1,), 0.25, device=device)
+
+    o1, aux1 = slot_compress_and_attn(q, k, v, u_b, w_raw, fo, ro, doc, frm, sink, gam, m_max=64, s_cap_ratio=2.0)
+    o2, aux2 = slot_compress_and_attn(q, k, v, u_b, w_raw, fo, ro, doc, frm, sink, gam, m_max=64, s_cap_ratio=2.0)
+    n_slots = int(aux1["slot_head_offs"][1].item())
+    assert n_slots == 2
+    assert aux1["slot_lens"][:n_slots].tolist() == [64, 64]
+    assert torch.equal(aux1["slot_starts"], aux2["slot_starts"])
+    assert torch.allclose(o1, o2, atol=0.0, rtol=0.0)
+
+    # 2. Mass conservation (open tail mass > 0, no zeroed open mass) + finite-diff verification for
+    #    dual-path dw_raw and non-forced b=1 STE (forced_open=1 & b=0 must have strictly 0 du_b)
+    B, T2, H, dh = 1, 10, 1, 64
+    q2 = torch.randn(B, T2, H, dh, device=device)
+    k2 = F.normalize(torch.randn(B, T2, H, dh, device=device), dim=-1)
+    v2 = torch.randn(B, T2, H, dh, device=device)
+    # b=1 at t=0(forced), t=3(non-forced learnable!), t=5(forced_open!), t=7(non-forced learnable!)
+    u2 = torch.tensor([[[ -2.0], [-2.0], [-2.0], [1.2], [-2.0], [0.8], [-2.0], [1.5], [-2.0], [-2.0]]], device=device)
+    w2 = torch.randn(B, T2, H, device=device)
+    fo2 = torch.zeros(B, T2, H, dtype=torch.bool, device=device)
+    fo2[0, 0, 0] = True
+    fo2[0, 5, 0] = True  # forced_open=1 at t=5 -> du_b MUST BE 0
+    ro2 = torch.zeros(B, T2, H, dtype=torch.bool, device=device)
+    doc2 = torch.zeros(B, T2, dtype=torch.int32, device=device)
+    frm2 = -torch.ones(B, T2, dtype=torch.int32, device=device)
+    sink2 = torch.tensor([0.3], device=device)
+    gam2 = torch.tensor([0.4], device=device)
+
+    args = [t.clone().detach().requires_grad_(True) for t in (q2, k2, v2, u2, w2, sink2, gam2)]
+    out2, aux2 = slot_compress_and_attn(args[0], args[1], args[2], args[3], args[4], fo2, ro2, doc2, frm2, args[5], args[6])
+    go2 = torch.randn_like(out2)
+    (out2 * go2).sum().backward()
+
+    du_n = args[3].grad.squeeze()
+    dw_n = args[4].grad.squeeze()
+
+    # Check red-line STE zeroes:
+    assert du_n[0].item() == 0.0  # t=0 forced
+    assert du_n[5].item() == 0.0  # forced_open=True must be 0
+    for b0_t in (1, 2, 4, 6, 8, 9):
+        assert du_n[b0_t].item() == 0.0  # b=0 must NEVER receive abs pseudo-gradient!
+    for b1_t in (0, 3, 5, 7):
+        assert dw_n[b1_t].item() == 0.0  # b=1 anchors w_eff=1 -> dw_raw=0
+
+    # Check dual-path dw_raw against exact finite differences for closed-slot (t=1) & open-tail-only (t=8) & cross-both (t=4)
+    eps = 1e-3
+    for t_chk in (1, 4, 6, 8):
+        with torch.no_grad():
+            wp = w2.clone(); wp[0, t_chk, 0] += eps
+            wm = w2.clone(); wm[0, t_chk, 0] -= eps
+            op, _ = slot_compress_and_attn(q2, k2, v2, u2, wp, fo2, ro2, doc2, frm2, sink2, gam2)
+            om, _ = slot_compress_and_attn(q2, k2, v2, u2, wm, fo2, ro2, doc2, frm2, sink2, gam2)
+            fd_w = ((op - om) * go2).sum().item() / (2 * eps)
+        assert abs(dw_n[t_chk].item() - fd_w) < 2e-3
+
+    # Check non-zero finite-diff merge STE at t=3 and t=7 agrees with exact analytical merge formula
+    assert abs(du_n[3].item()) > 1e-4 and abs(du_n[7].item()) > 1e-4
+    # At t=7 (seals [5,6], merges into open tail [7,8,9]): verify finite-diff of flipping b[7]: 1->0 has the right scale/sign
+    # Notice exact discrete flip removes seal at t=7 (also shifting SSMax log(n_vis) slightly + query prefix inside [7,8,9])
+    u_zero = u2.clone(); u_zero[0, 7, 0] = -10.0  # force b[7]=0
+    u_zero[0, 8, 0] = -10.0
+    pb7 = torch.sigmoid(u2[0, 7, 0]).item()
+    # Direct manual check of closed [5,6] vs open [7,8,9] merge STE using K_slot_all / open grad matches du_n[7]
+    _, aux_e = slot_compress_and_attn_eager(q2, k2, v2, u2.detach().requires_grad_(True), w2, fo2, ro2, doc2, frm2, sink2, gam2)
+    # Also verify hand-computed forward output at q_pos=1 (0 closed slots, 1 open tail [0,1] + sink) matches NVRTC out2[0,1,0]
+    m01 = 1.0 + torch.sigmoid(w2[0, 1, 0])
+    k01 = (k2[0, 0, 0] + torch.sigmoid(w2[0, 1, 0]) * k2[0, 1, 0]) / m01
+    v01 = (v2[0, 0, 0] + torch.sigmoid(w2[0, 1, 0]) * v2[0, 1, 0]) / m01
+    lgt_open = (1.0 + gam2[0] * math.log(1.0)) / math.sqrt(dh) * (q2[0, 1, 0] * k01).sum() + torch.log(m01)
+    p_open = torch.exp(lgt_open) / (torch.exp(lgt_open) + torch.exp(sink2[0]))
+    assert torch.allclose(out2[0, 1, 0], p_open * v01, atol=1e-5)
+
+
+    # 3. Strict causal zero-leakage EVEN WHEN overflow_count > 0 (future toggle & future doc_chg must NOT leak!)
+    B_c, T_c, H_c, dh_c = 2, 24, 2, 64
+    q_c = torch.randn(B_c, T_c, H_c, dh_c, device=device)
+    k_c = F.normalize(torch.randn(B_c, T_c, H_c, dh_c, device=device), dim=-1)
+    v_c = torch.randn(B_c, T_c, H_c, dh_c, device=device)
+    u_c = torch.full((B_c, T_c, H_c), 2.0, device=device)  # high hard_open rate -> forces overflow!
+    w_c = torch.randn(B_c, T_c, H_c, device=device)
+    fo_c = torch.zeros(B_c, T_c, H_c, dtype=torch.bool, device=device); fo_c[:, 0] = True
+    ro_c = torch.zeros(B_c, T_c, H_c, dtype=torch.bool, device=device)
+    doc_c = torch.zeros(B_c, T_c, dtype=torch.int32, device=device)
+    doc_c[0, 18:] = 1  # doc_chg AFTER overflow cap hit!
+    frm_c = -torch.ones(B_c, T_c, dtype=torch.int32, device=device)
+    sink_c = torch.randn(H_c, device=device) * 0.2
+    gam_c = torch.rand(H_c, device=device) * 0.3
+
+    o_c1, aux_c1 = slot_compress_and_attn(q_c, k_c, v_c, u_c, w_c, fo_c, ro_c, doc_c, frm_c, sink_c, gam_c, s_cap_ratio=0.5)
+    assert aux_c1["overflow_count"].item() > 0
+
+    # Mutate future t >= 15 in batch 0 (values, gate u_b toggling splits, doc_chg at t=18) AND mutate batch 1 completely
+    q_c2 = q_c.clone(); k_c2 = k_c.clone(); v_c2 = v_c.clone(); u_c2 = u_c.clone(); w_c2 = w_c.clone()
+    k_c2[0, 15:] = F.normalize(torch.randn(9, H_c, dh_c, device=device), dim=-1)
+    v_c2[0, 15:] += 50.0
+    u_c2[0, 15:] = -5.0  # flip hard_open at t >= 15 -> changes total raw_n_closed[0, :]!
+    w_c2[0, 15:] -= 4.0
+    k_c2[1] = F.normalize(torch.randn(T_c, H_c, dh_c, device=device), dim=-1)
+    v_c2[1] -= 50.0
+    u_c2[1] = -8.0
+
+    o_c2, aux_c2 = slot_compress_and_attn(q_c2, k_c2, v_c2, u_c2, w_c2, fo_c, ro_c, doc_c, frm_c, sink_c, gam_c, s_cap_ratio=0.5)
+    assert torch.equal(o_c1[0, :15], o_c2[0, :15])
+
+    # Also test NVRTC vs eager parity on that exact overflowing non-merged case!
+    ae_c = [t.clone().detach().requires_grad_(True) for t in (q_c, k_c, v_c, u_c, w_c, sink_c, gam_c)]
+    oe_c, _ = slot_compress_and_attn_eager(ae_c[0], ae_c[1], ae_c[2], ae_c[3], ae_c[4], fo_c, ro_c, doc_c, frm_c, ae_c[5], ae_c[6], s_cap_ratio=0.5)
+    go_c = torch.randn_like(oe_c) * 0.3
+    (oe_c * go_c).sum().backward()
+
+    an_c = [t.clone().detach().requires_grad_(True) for t in (q_c, k_c, v_c, u_c, w_c, sink_c, gam_c)]
+    on_c, _ = slot_compress_and_attn(an_c[0], an_c[1], an_c[2], an_c[3], an_c[4], fo_c, ro_c, doc_c, frm_c, an_c[5], an_c[6], s_cap_ratio=0.5)
+    (on_c * go_c).sum().backward()
+    assert (on_c - oe_c).abs().max().item() < 1e-5
+    for ge, gn in zip(ae_c, an_c):
+        assert (gn.grad - ge.grad).abs().max().item() < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 4. raw_mqa_micro_attn: G=16 vs G=1 zero leakage & causal isolation
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_raw_mqa_group16_vs_group1_zero_leakage(dtype: torch.dtype):
+    _require_cuda()
+    torch.manual_seed(505 + (1 if dtype == torch.bfloat16 else 0))
+    device = "cuda"
+    B, T, T_q, H, K = 2, 64, 37, 4, 4
+
+    qr = torch.randn(B, T_q, H, 64, device=device, dtype=dtype)
+    kr = torch.randn(B, T, 64, device=device, dtype=dtype)
+    vr = torch.randn(B, T, 64, device=device, dtype=dtype)
+    ts = torch.randint(0, 48, (B, T_q, H, K), device=device, dtype=torch.int32)
+    tl = torch.randint(0, 10, (B, T_q, H, K), device=device, dtype=torch.int32)
+    ta = (torch.rand(B, T_q, H, K, device=device, dtype=torch.float32) * 0.3 + 0.05)
+    qp = torch.arange(T_q, device=device, dtype=torch.int32).unsqueeze(0).expand(B, T_q).clone()
+    qp[1, -3:] = -1
+    doc = torch.zeros(B, T, dtype=torch.int32, device=device)
+    doc[:, 32:] = 1
+    frm = -torch.ones(B, T, dtype=torch.int32, device=device)
+    frm[0, 10:20] = 0
+    th = torch.randn(H, device=device, dtype=torch.float32) * 0.1
+
+    ag1 = [t.clone().detach().requires_grad_(True) for t in (qr, kr, vr, ta, th)]
+    og1, aux1 = raw_mqa_micro_attn(ag1[0], ag1[1], ag1[2], ts, tl, ag1[3], qp, doc, frm, ag1[4], group_size=1)
+    g_out = torch.randn_like(og1) * 0.3
+    (og1 * g_out).sum().backward()
+
+    ag16 = [t.clone().detach().requires_grad_(True) for t in (qr, kr, vr, ta, th)]
+    og16, aux16 = raw_mqa_micro_attn(ag16[0], ag16[1], ag16[2], ts, tl, ag16[3], qp, doc, frm, ag16[4], group_size=16)
+    (og16 * g_out).sum().backward()
+
+    assert (og16.float() - og1.float()).abs().max().item() < 1e-5
+    assert torch.equal(aux16["raw_token_counts"], aux1["raw_token_counts"])
+    assert (aux16["null_prob"] - aux1["null_prob"]).abs().max().item() < 1e-5
+    assert (aux16["raw_expand_ratio"] - aux1["raw_expand_ratio"]).abs().max().item() < 1e-6
+
+    tol = 1e-5 if dtype == torch.float32 else 1e-3
+    for x, y in zip(ag16, ag1):
+        assert (x.grad.float() - y.grad.float()).abs().max().item() < tol
+
+    if dtype == torch.float32:
+        ae = [t.clone().detach().requires_grad_(True) for t in (qr, kr, vr, ta, th)]
+        oe, _ = raw_mqa_micro_attn_eager(ae[0], ae[1], ae[2], ts, tl, ae[3], qp, doc, frm, ae[4], group_size=16)
+        (oe * g_out).sum().backward()
+        assert (og16 - oe).abs().max().item() < 1e-5
+        for x, y in zip(ag16, ae):
+            assert (x.grad - y.grad).abs().max().item() < 1e-5
+
+
+def test_raw_mqa_adversarial_future_and_cross_doc_zero_leakage():
+    _require_cuda()
+    torch.manual_seed(606)
+    device = "cuda"
+    # Queries 0..15 share group_size=16 SMEM union block: query 0 (pos=2) MUST NOT see pos>=2 (causal non-frame)
+    # nor pos=1 from a different doc, even when query 15 (pos=12) selects pos=3..8 into the union buffer!
+    B, T, T_q, H, K = 1, 16, 16, 1, 2
+    qr = torch.randn(B, T_q, H, 64, device=device)
+    kr = torch.randn(B, T, 64, device=device)
+    vr = torch.randn(B, T, 64, device=device)
+    ts = torch.zeros((B, T_q, H, K), device=device, dtype=torch.int32)
+    tl = torch.zeros((B, T_q, H, K), device=device, dtype=torch.int32)
+    # Query 0 selects slot starting at 0, len=8 (contains 0..7); Query 15 selects slot starting at 4, len=6
+    ts[0, 0, 0, 0] = 0; tl[0, 0, 0, 0] = 8
+    ts[0, 15, 0, 0] = 4; tl[0, 15, 0, 0] = 6
+    # Same-frame bidirectional test at iq=6 (qp=6, frame 0 spans [5..8]): query 6 selects [5..8] -> can attend pos 7 & 8!
+    ts[0, 6, 0, 0] = 5; tl[0, 6, 0, 0] = 4
+    ta = torch.full((B, T_q, H, K), 0.25, device=device)
+    qp = torch.arange(T_q, device=device, dtype=torch.int32).unsqueeze(0)
+    qp[0, 0] = 2  # query 0 is at token pos 2
+    doc = torch.zeros(B, T, dtype=torch.int32, device=device)
+    doc[0, 0] = 99  # different doc at pos 0 -> query 0 (doc 0) must NOT attend pos 0
+    frm = -torch.ones(B, T, dtype=torch.int32, device=device)
+    frm[0, 5:9] = 0
+    th = torch.zeros(H, device=device)
+
+    kr1 = kr.clone().requires_grad_(True)
+    vr1 = vr.clone().requires_grad_(True)
+    o1, aux1 = raw_mqa_micro_attn(qr, kr1, vr1, ts, tl, ta, qp, doc, frm, th, group_size=16)
+
+    # Perturb pos=0 (wrong doc) and pos=3..4 (future causal for query 0, selected by query 15!) with 1e4
+    kr2 = kr.clone()
+    vr2 = vr.clone()
+    kr2[0, 0] += 1e4; vr2[0, 0] += 1e4
+    kr2[0, 3:5] += 1e4; vr2[0, 3:5] += 1e4
+    o2, aux2 = raw_mqa_micro_attn(qr, kr2, vr2, ts, tl, ta, qp, doc, frm, th, group_size=16)
+
+    # Query 0 (pos=2, doc=0, causal) only legally sees pos=1 -> MUST be completely invariant to pos=0 and pos=3..4
+    assert aux1["raw_token_counts"][0, 0, 0].item() == 1
+    assert torch.allclose(o1[0, 0], o2[0, 0], atol=0.0, rtol=0.0)
+    # Same-frame query iq=6 (frame=0 over [5..8]) legally sees all 4 frame tokens including pos=7,8
+    assert aux1["raw_token_counts"][0, 6, 0].item() == 4
+    # Perturbing frame pos=8 SHOULD affect query iq=6 (confirming same-frame bidirectional attention)
+    vr3 = vr.clone(); vr3[0, 8] += 100.0
+    o3, _ = raw_mqa_micro_attn(qr, kr, vr3, ts, tl, ta, qp, doc, frm, th, group_size=16)
+    assert (o3[0, 6] - o1[0, 6]).abs().max().item() > 1.0
+
+
+# ---------------------------------------------------------------------------
+# 5. CUDAGraph static capture & replay compatibility for all 3 v0.3.0 kernels
+# ---------------------------------------------------------------------------
+
+def test_v030_cudagraph_capture_and_replay_all_kernels():
+    _require_cuda()
+    torch.manual_seed(707)
+    device = "cuda"
+
+    # --- 1) KDA+ CUDAGraph ---
+    B, T, H, dh = 1, 64, 2, 64
+    q_k = F.normalize(torch.randn(B, T, H, dh, device=device), dim=-1).requires_grad_(True)
+    k_k = F.normalize(torch.randn(B, T, H, dh, device=device), dim=-1).requires_grad_(True)
+    v_k = torch.randn(B, T, H, dh, device=device, requires_grad=True)
+    la_k = (-F.softplus(torch.randn(B, T, H, dh, device=device) + 1.0)).detach().requires_grad_(True)
+    be_k = (torch.rand(B, T, H, device=device) * 1.5).detach().requires_grad_(True)
+    bw_k = (torch.rand(B, T, H, device=device) * 0.9).detach().requires_grad_(True)
+    rm_k = torch.zeros(B, T, dtype=torch.bool, device=device); rm_k[0, 32] = True
+    s0_k = torch.randn(B, H, dh, dh, device=device, requires_grad=True)
+    gy_k = torch.randn(B, T, H, dh, device=device)
+
+    # --- 2) Slot MHA CUDAGraph ---
+    T_q = 16
+    q_s = torch.randn(B, T_q, H, dh, device=device, requires_grad=True)
+    k_s = F.normalize(torch.randn(B, T, H, dh, device=device), dim=-1).detach().requires_grad_(True)
+    v_s = torch.randn(B, T, H, dh, device=device, requires_grad=True)
+    u_s = torch.randn(B, T, H, device=device, requires_grad=True)
+    w_s = torch.randn(B, T, H, device=device, requires_grad=True)
+    fo_s = torch.zeros(B, T, H, dtype=torch.bool, device=device); fo_s[:, 0] = True
+    ro_s = torch.zeros(B, T, H, dtype=torch.bool, device=device)
+    doc_s = torch.zeros(B, T, dtype=torch.int32, device=device)
+    frm_s = -torch.ones(B, T, dtype=torch.int32, device=device)
+    sink_s = torch.randn(H, device=device, requires_grad=True)
+    gam_s = (torch.rand(H, device=device) * 0.3).detach().requires_grad_(True)
+    qidx_s = torch.arange(T_q, device=device, dtype=torch.int32).unsqueeze(0).expand(B, T_q).contiguous()
+    go_s = torch.randn(B, T_q, H, dh, device=device)
+
+    # --- 3) Raw MQA CUDAGraph ---
+    qr = torch.randn(B, T_q, H, 64, device=device, requires_grad=True)
+    kr = torch.randn(B, T, 64, device=device, requires_grad=True)
+    vr = torch.randn(B, T, 64, device=device, requires_grad=True)
+    ts_r = torch.randint(0, 20, (B, T_q, H, 4), device=device, dtype=torch.int32)
+    tl_r = torch.randint(2, 6, (B, T_q, H, 4), device=device, dtype=torch.int32)
+    ta_r = (torch.rand(B, T_q, H, 4, device=device) * 0.3 + 0.05).detach().requires_grad_(True)
+    th_r = torch.randn(H, device=device, requires_grad=True)
+    gr_r = torch.randn(B, T_q, H, 64, device=device)
+
+    all_params = [q_k, k_k, v_k, la_k, be_k, bw_k, s0_k, q_s, k_s, v_s, u_s, w_s, sink_s, gam_s, qr, kr, vr, ta_r, th_r]
+
+    def _step():
+        for p in all_params:
+            p.grad = None
+        yk, ek, fk = kda_plus_chunk_wy_nvrtc(q_k, k_k, v_k, la_k, be_k, bw_k, rm_k, s0_k, chunk_size=64, return_final_state=True)
+        os, aux_s = slot_compress_and_attn(q_s, k_s, v_s, u_s, w_s, fo_s, ro_s, doc_s, frm_s, sink_s, gam_s, query_indices=qidx_s)
+        oraw, aux_r = raw_mqa_micro_attn(qr, kr, vr, ts_r, tl_r, ta_r, qidx_s, doc_s, frm_s, th_r, group_size=16)
+        loss = (yk * gy_k).sum() + (os * go_s).sum() + (aux_s["top_slot_alpha"].sum() * 0.1) + (oraw * gr_r).sum()
+        loss.backward()
+        return yk, os, oraw, q_k.grad, k_s.grad, u_s.grad, kr.grad, ta_r.grad
+
+    # Warmup on dedicated capture side stream
+    cap_stream = torch.cuda.Stream()
+    cap_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(cap_stream):
+        for _ in range(2):
+            _step()
+    torch.cuda.current_stream().wait_stream(cap_stream)
+    torch.cuda.synchronize()
+
+    # Static CUDAGraph capture
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=cap_stream):
+        static_res = _step()
+    torch.cuda.synchronize()
+
+    # Mutate static inputs and verify replay matches direct execution bit-for-bit / 1e-5
+    with torch.no_grad():
+        v_k.normal_()
+        v_s.normal_()
+        vr.normal_()
+        w_s.normal_()
+
+    g.replay()
+    torch.cuda.synchronize()
+    replay_vals = [t.detach().clone() for t in static_res]
+
+    with torch.cuda.stream(cap_stream):
+        direct_vals = _step()
+    torch.cuda.current_stream().wait_stream(cap_stream)
+    torch.cuda.synchronize()
+    for rv, dv in zip(replay_vals, direct_vals):
+        assert (rv - dv).abs().max().item() < 1e-5

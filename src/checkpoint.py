@@ -142,8 +142,15 @@ def latest_checkpoint(run_dir: str | Path) -> Path | None:
 # 等于该默认值（compute 引入前即 bf16；arch/optimizer 引入前即 gpt/adamw）。比较前
 # 在内存中补齐，不改文件、不掩盖真差异。
 _CONFIG_DEFAULTS = {
-    "model": {"arch": "gpt", "loop_omni": None},
-    "train": {"compute": "bf16", "optimizer": "adamw"},
+    "model": {"arch": "gpt", "loop_omni": None, "loop_omni_v3": None},
+    "train": {
+        "compute": "bf16",
+        "optimizer": "adamw",
+        "lr_schedule": "linear",
+        "wsd_decay_steps": None,
+        "wsd_decay_ratio": None,
+        "wsd_stable_ratio": None,
+    },
 }
 _LOOP_OMNI_ADDED_DEFAULTS = {
     "loop_train_min": 0,
@@ -208,6 +215,7 @@ _EXEC_EQUIV_FIELDS = {
     "train.grad_accum_steps",
     "model.loop_omni.grad_checkpoint",
     "model.loop_omni.ckpt_mode",
+    "model.loop_omni_v3.grad_checkpoint",
 }
 _EXEC_EQUIV_LOCK_FIELDS = (
     "train.batch_tokens",

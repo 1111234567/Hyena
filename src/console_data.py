@@ -152,19 +152,42 @@ def _classify_corpus_format(name: str) -> str | None:
     return None
 
 
+def _dir_shallow_sig(d: Path) -> tuple[int, int, int, int]:
+    """目录浅层快速签名：(dir_mtime_ns, 子项数量, 字节总和, 子项最大 mtime_ns)。
+
+    兼容 Windows NTFS ~15.6ms 目录 mtime 量子化：在同一滴答内新增/删除/写改文件
+    会立即体现在子项数量或字节总和中，避免缓存命中陈旧目录快照。
+    """
+    dir_mtime = d.stat(follow_symlinks=False).st_mtime_ns
+    cnt = 0
+    size_sum = 0
+    max_child_mtime = 0
+    with os.scandir(d) as it:
+        for entry in it:
+            cnt += 1
+            try:
+                st = entry.stat(follow_symlinks=False)
+                size_sum += int(st.st_size)
+                if st.st_mtime_ns > max_child_mtime:
+                    max_child_mtime = int(st.st_mtime_ns)
+            except OSError:
+                continue
+    return (int(dir_mtime), cnt, size_sum, max_child_mtime)
+
+
 def _source_dir_sig(p: Path) -> tuple:
-    """轻量目录签名：根目录 + 顶层子目录的 mtime_ns（单次 scandir，毫秒级）。"""
-    root_mtime = p.stat().st_mtime_ns
-    sub_mtimes: list[tuple[str, int]] = []
+    """轻量目录签名：根目录 + 顶层子目录的浅层签名（单层 scandir，毫秒级）。"""
+    root_sig = _dir_shallow_sig(p)
+    sub_sigs: list[tuple[str, tuple[int, int, int, int]]] = []
     with os.scandir(p) as it:
         for entry in it:
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    sub_mtimes.append((entry.name, entry.stat(follow_symlinks=False).st_mtime_ns))
+                    sub_sigs.append((entry.name, _dir_shallow_sig(Path(entry.path))))
             except OSError:
                 continue
-    sub_mtimes.sort()
-    return (root_mtime, tuple(sub_mtimes))
+    sub_sigs.sort()
+    return (root_sig, tuple(sub_sigs))
 
 
 def _scan_corpus_tree(root: Path) -> tuple[int, int, float, dict[str, int]]:

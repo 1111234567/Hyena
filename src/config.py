@@ -51,6 +51,66 @@ DEFAULT_LOOP_OMNI_PARAMS: dict[str, Any] = {
 }
 
 
+DEFAULT_LOOP_OMNI_V3_PARAMS: dict[str, Any] = {
+    "prelude_layers": 2,
+    "core_layers": 4,
+    "coda_layers": 2,
+    "loop_steps": 4,
+    "loop_train_min": 1,
+    "loop_train_max": 8,
+    "loop_train_peak": 4,
+    "loop_train_decay": 0.72,
+    "anchor_orth_decay": 0.55,
+    "infi_unit_d1": True,
+    "infi_beta": 0.88,
+    "kda_rank": 128,
+    "l1_window": 4096,
+    "d_raw": 128,
+    "m_max": 64,
+    "raw_top_slots": 4,
+    "max_raw_tokens": 64,
+    "raw_group_size": 16,
+    "raw_lambda_route": 0.1,
+    "moe_shared": 1,
+    "moe_shared_dim": 512,
+    "moe_routed_pc": 8,
+    "moe_routed_dim": 384,
+    "moe_pc_topk": 2,
+    "moe_core_shared_dim": 1536,
+    "moe_routed_core": 64,
+    "moe_core_routed_dim": 256,
+    "moe_core_topk": 4,
+    "moe_core_unnorm_gate": True,
+    "pkm_grid": 192,
+    "pkm_key_dim": 64,
+    "pkm_val_dim": 512,
+    "pkm_topk": 8,
+    "pkm_bias_lr": 0.005,
+    "tie_embeddings": True,
+    "grad_checkpoint": False,
+    "router_bias_lr": 0.002,
+    "core_lr_scale": 0.5,
+    "enable_slot_compression": True,
+    "enable_core_skip": True,
+    "enable_raw_expand": True,
+    "enable_multimodal": True,
+    "core_target_rates": [0.65, 0.25, 0.25],
+    "core_min_vis_rate": 0.15,
+    "core_min_aud_rate": 0.15,
+    "core_explore_prob": 0.05,
+    "core_bias_lr": 0.01,
+    "slot_target_rate": 0.125,
+    "slot_warmup_rate": 0.40,
+    "slot_warmup_steps": 1000,
+    "slot_rand_open_prob": 0.02,
+    "slot_min_head_rate": 0.02,
+    "slot_bias_lr": 0.01,
+    "slot_s_cap_ratio": 2.0,
+    "raw_drop_prob": 0.15,
+    "fp8_core_moe_and_head": False,
+}
+
+
 class ConfigError(Exception):
     """配置校验失败。"""
 
@@ -72,16 +132,17 @@ class ModelConfig:
     n_embd: int                 # 推导：depth * aspect_ratio，向上对齐到 head_dim 的倍数
     n_head: int                 # 推导：n_embd // head_dim
     n_head_kv: int              # 推导：n_kv_heads 或 n_head
-    arch: str = "gpt"           # 架构："gpt"（既有基线）| "loop_omni"
+    arch: str = "gpt"           # 架构："gpt"（既有基线）| "loop_omni" | "loop_omni_v3"
     loop_omni: dict | None = None
+    loop_omni_v3: dict | None = None
 
 
 @dataclass
 class DataConfig:
-    kind: str                   # 分词器种类："byte" | "bpe"
+    kind: str                   # 分词器种类："byte" | "bpe" | "mm_v3"
     corpus: str                 # 原始语料路径（相对项目根或绝对路径）
     val_fraction: float         # 语料尾部划作验证集的比例
-    tokenizer_dir: str | None      # kind="bpe" 时的词表目录（相对项目根或绝对）
+    tokenizer_dir: str | None      # kind="bpe"/"mm_v3" 时的词表目录（相对项目根或绝对）
 
 
 @dataclass
@@ -103,6 +164,10 @@ class TrainConfig:
     rows_per_batch: int         # = batch_tokens // sequence_len
     grad_accum_steps: int       # = rows_per_batch // micro_batch_size
     optimizer: str = "adamw"    # 优化器："adamw" | "normuon"
+    lr_schedule: str = "linear" # 学习率调度："linear" | "cosine" | "wsd"
+    wsd_decay_steps: int | None = None
+    wsd_decay_ratio: float | None = None
+    wsd_stable_ratio: float | None = None
 
 
 @dataclass
@@ -293,6 +358,115 @@ def _derive_loop_omni(raw: object, depth: int, n_embd: int, head_dim: int) -> di
     return merged
 
 
+def _derive_loop_omni_v3(raw: object, depth: int, n_embd: int, head_dim: int) -> dict:
+    """校验并补全 model.loop_omni_v3 子配置（严格白名单，绝不静默吞掉未知字段）。"""
+    if raw is None:
+        raw_dict: dict = {}
+    elif isinstance(raw, dict):
+        raw_dict = raw
+    else:
+        raise ConfigError("model.loop_omni_v3 必须是 JSON 对象或 null")
+
+    _no_extra(raw_dict, set(DEFAULT_LOOP_OMNI_V3_PARAMS), "model.loop_omni_v3")
+    merged = {
+        k: (list(v) if isinstance(v, list) else v)
+        for k, v in DEFAULT_LOOP_OMNI_V3_PARAMS.items()
+    }
+    merged.update(raw_dict)
+
+    for k, default in DEFAULT_LOOP_OMNI_V3_PARAMS.items():
+        val = merged[k]
+        if isinstance(default, bool):
+            if not isinstance(val, bool):
+                raise ConfigError(f"model.loop_omni_v3: 字段 {k} 类型不正确（期望 bool）")
+        elif isinstance(default, int):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ConfigError(f"model.loop_omni_v3: 字段 {k} 类型不正确（期望 int）")
+        elif isinstance(default, float):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ConfigError(f"model.loop_omni_v3: 字段 {k} 类型不正确（期望 float）")
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise ConfigError(f"model.loop_omni_v3: 字段 {k} 必须是有限浮点数")
+            merged[k] = fval
+        elif isinstance(default, list):
+            if not isinstance(val, list) or len(val) != len(default):
+                raise ConfigError(f"model.loop_omni_v3: 字段 {k} 必须是长度为 {len(default)} 的列表")
+            parsed: list[float] = []
+            for item in val:
+                if isinstance(item, bool) or not isinstance(item, (int, float)):
+                    raise ConfigError(f"model.loop_omni_v3: 字段 {k} 元素必须是浮点数")
+                fitem = float(item)
+                if not math.isfinite(fitem):
+                    raise ConfigError(f"model.loop_omni_v3: 字段 {k} 元素必须是有限浮点数")
+                parsed.append(fitem)
+            merged[k] = parsed
+
+    _check(n_embd % 16 == 0, "loop_omni_v3 要求 n_embd 必须是 16 的倍数", "model")
+    _check(head_dim % 16 == 0, "loop_omni_v3 要求 head_dim 必须是 16 的倍数", "model")
+    _check(merged["prelude_layers"] >= 2, "prelude_layers 必须 >= 2", "model.loop_omni_v3")
+    _check(merged["core_layers"] >= 2, "core_layers 必须 >= 2", "model.loop_omni_v3")
+    _check(merged["coda_layers"] >= 2, "coda_layers 必须 >= 2", "model.loop_omni_v3")
+    _check(
+        merged["prelude_layers"] + merged["core_layers"] + merged["coda_layers"] == depth,
+        f"prelude_layers + core_layers + coda_layers 必须等于 model.depth ({depth})",
+        "model.loop_omni_v3",
+    )
+    _check(merged["loop_steps"] >= 1, "loop_steps 必须 >= 1", "model.loop_omni_v3")
+    _check(merged["loop_train_min"] >= 0, "loop_train_min 必须 >= 0", "model.loop_omni_v3")
+    _check(merged["loop_train_max"] >= 0, "loop_train_max 必须 >= 0", "model.loop_omni_v3")
+    _check(0.0 <= merged["loop_train_decay"] < 1.0, "loop_train_decay 必须在 [0, 1) 范围内", "model.loop_omni_v3")
+    if merged["loop_train_min"] > 0 or merged["loop_train_max"] > 0:
+        _check(
+            1 <= merged["loop_train_min"] <= merged["loop_steps"] <= merged["loop_train_max"],
+            "启用随机循环深度时必须满足 1 <= loop_train_min <= loop_steps <= loop_train_max",
+            "model.loop_omni_v3",
+        )
+    if merged["loop_train_peak"] > 0:
+        _check(
+            merged["loop_train_decay"] > 0.0
+            and merged["loop_train_min"] <= merged["loop_train_peak"] <= merged["loop_train_max"],
+            "启用对称峰值采样时必须满足 loop_train_decay > 0 且 min <= peak <= max",
+            "model.loop_omni_v3",
+        )
+    _check(0.0 <= merged["anchor_orth_decay"] < 1.0, "anchor_orth_decay 必须在 [0, 1) 范围内", "model.loop_omni_v3")
+    _check(0.0 < merged["infi_beta"] <= 1.0, "infi_beta 必须在 (0, 1] 范围内", "model.loop_omni_v3")
+    _check(merged["kda_rank"] >= 16 and merged["kda_rank"] % 16 == 0, "kda_rank 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["l1_window"] >= 1, "l1_window 必须 >= 1", "model.loop_omni_v3")
+    _check(merged["d_raw"] >= 16 and merged["d_raw"] % 16 == 0, "d_raw 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["m_max"] >= 1, "m_max 必须 >= 1", "model.loop_omni_v3")
+    _check(merged["raw_top_slots"] >= 1, "raw_top_slots 必须 >= 1", "model.loop_omni_v3")
+    _check(merged["max_raw_tokens"] >= 1, "max_raw_tokens 必须 >= 1", "model.loop_omni_v3")
+    _check(merged["raw_group_size"] >= 1, "raw_group_size 必须 >= 1", "model.loop_omni_v3")
+    _check(merged["raw_lambda_route"] >= 0.0, "raw_lambda_route 必须 >= 0", "model.loop_omni_v3")
+    _check(merged["moe_shared"] >= 0, "moe_shared 必须 >= 0", "model.loop_omni_v3")
+    _check(merged["moe_shared_dim"] >= 16 and merged["moe_shared_dim"] % 16 == 0, "moe_shared_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["moe_routed_dim"] >= 16 and merged["moe_routed_dim"] % 16 == 0, "moe_routed_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["moe_pc_topk"] >= 1 and merged["moe_routed_pc"] >= merged["moe_pc_topk"], "moe_routed_pc 不能小于 moe_pc_topk", "model.loop_omni_v3")
+    _check(merged["moe_core_shared_dim"] >= 16 and merged["moe_core_shared_dim"] % 16 == 0, "moe_core_shared_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["moe_core_routed_dim"] >= 16 and merged["moe_core_routed_dim"] % 16 == 0, "moe_core_routed_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["moe_core_topk"] >= 1 and merged["moe_routed_core"] >= merged["moe_core_topk"], "moe_routed_core 不能小于 moe_core_topk", "model.loop_omni_v3")
+    _check(merged["pkm_grid"] >= 0, "pkm_grid 必须 >= 0", "model.loop_omni_v3")
+    _check(merged["pkm_key_dim"] >= 16 and merged["pkm_key_dim"] % 16 == 0, "pkm_key_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["pkm_val_dim"] >= 16 and merged["pkm_val_dim"] % 16 == 0, "pkm_val_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v3")
+    _check(merged["pkm_topk"] >= 2 and merged["pkm_topk"] % 2 == 0, "pkm_topk 必须是 >=2 的偶数", "model.loop_omni_v3")
+    if merged["pkm_grid"] > 0:
+        _check(merged["pkm_grid"] >= 8 and merged["pkm_topk"] <= 2 * merged["pkm_grid"] * merged["pkm_grid"], "pkm_grid 与 pkm_topk 不合法", "model.loop_omni_v3")
+    _check(merged["pkm_bias_lr"] >= 0.0 and merged["router_bias_lr"] >= 0.0, "bias_lr 必须 >= 0", "model.loop_omni_v3")
+    _check(0.0 < merged["core_lr_scale"] <= 2.0, "core_lr_scale 必须在 (0, 2] 范围内", "model.loop_omni_v3")
+    r_txt, r_vis, r_aud = merged["core_target_rates"]
+    _check(0.0 < r_txt <= 1.0 and 0.0 < r_vis <= 1.0 and 0.0 < r_aud <= 1.0, "core_target_rates 各模态目标率必须在 (0, 1] 范围内", "model.loop_omni_v3")
+    _check(0.0 <= merged["core_min_vis_rate"] <= r_vis, "core_min_vis_rate 必须在 [0, core_target_rates[1]] 范围内", "model.loop_omni_v3")
+    _check(0.0 <= merged["core_min_aud_rate"] <= r_aud, "core_min_aud_rate 必须在 [0, core_target_rates[2]] 范围内", "model.loop_omni_v3")
+    _check(0.0 <= merged["core_explore_prob"] <= 1.0 and merged["core_bias_lr"] >= 0.0, "core_explore_prob / core_bias_lr 非法", "model.loop_omni_v3")
+    _check(0.0 < merged["slot_target_rate"] <= 1.0 and 0.0 < merged["slot_warmup_rate"] <= 1.0, "slot_target_rate / slot_warmup_rate 必须在 (0, 1] 范围内", "model.loop_omni_v3")
+    _check(merged["slot_warmup_steps"] >= 0 and merged["slot_bias_lr"] >= 0.0, "slot_warmup_steps / slot_bias_lr 非法", "model.loop_omni_v3")
+    _check(0.0 <= merged["slot_rand_open_prob"] <= 1.0 and 0.0 <= merged["slot_min_head_rate"] <= 1.0, "slot_rand_open_prob / slot_min_head_rate 非法", "model.loop_omni_v3")
+    _check(merged["slot_s_cap_ratio"] >= 1.0, "slot_s_cap_ratio 必须 >= 1.0", "model.loop_omni_v3")
+    _check(0.0 <= merged["raw_drop_prob"] < 1.0, "raw_drop_prob 必须在 [0, 1) 范围内", "model.loop_omni_v3")
+    return merged
+
+
 def derive(intent: dict) -> Config:
     """校验意图并推导完整配置。"""
     _no_extra(intent, {"name", "model", "data", "train", "eval", "checkpoint"}, "根")
@@ -300,7 +474,7 @@ def derive(intent: dict) -> Config:
 
     # ---- 模型段 ----
     m = _get(intent, "model", dict, "根")
-    _no_extra(m, {"depth", "sequence_len", "aspect_ratio", "head_dim", "n_kv_heads", "arch", "loop_omni"}, "model")
+    _no_extra(m, {"depth", "sequence_len", "aspect_ratio", "head_dim", "n_kv_heads", "arch", "loop_omni", "loop_omni_v3"}, "model")
     depth = _get(m, "depth", int, "model")
     sequence_len = _get(m, "sequence_len", int, "model")
     aspect_ratio = _get(m, "aspect_ratio", int, "model")
@@ -309,7 +483,7 @@ def derive(intent: dict) -> Config:
     arch = m.get("arch", "gpt")
     if not isinstance(arch, str):
         raise ConfigError(f"model: 字段 arch 类型不正确（期望 str，得到 {type(arch).__name__}）")
-    _check(arch in {"gpt", "loop_omni"}, f"arch 仅支持 gpt 或 loop_omni，得到 {arch}", "model")
+    _check(arch in {"gpt", "loop_omni", "loop_omni_v3"}, f"arch 仅支持 gpt、loop_omni 或 loop_omni_v3，得到 {arch}", "model")
     _check(depth >= 1, "depth 必须 >= 1", "model")
     _check(sequence_len >= 2, "sequence_len 必须 >= 2", "model")
     _check(aspect_ratio >= 1, "aspect_ratio 必须 >= 1", "model")
@@ -326,23 +500,31 @@ def derive(intent: dict) -> Config:
 
     if arch == "gpt":
         _check(m.get("loop_omni") is None, "arch=gpt 时不接受 loop_omni 子配置", "model")
+        _check(m.get("loop_omni_v3") is None, "arch=gpt 时不接受 loop_omni_v3 子配置", "model")
         loop_omni = None
-    else:
+        loop_omni_v3 = None
+    elif arch == "loop_omni":
+        _check(m.get("loop_omni_v3") is None, "arch=loop_omni 时不接受 loop_omni_v3 子配置", "model")
         loop_omni = _derive_loop_omni(m.get("loop_omni"), depth, n_embd, head_dim)
+        loop_omni_v3 = None
+    else:
+        _check(m.get("loop_omni") is None, "arch=loop_omni_v3 时请使用 loop_omni_v3 子配置", "model")
+        loop_omni = None
+        loop_omni_v3 = _derive_loop_omni_v3(m.get("loop_omni_v3"), depth, n_embd, head_dim)
 
     # ---- 数据段 ----
     d = _get(intent, "data", dict, "根")
     _no_extra(d, {"kind", "corpus", "val_fraction", "tokenizer_dir"}, "data")
     kind = _get(d, "kind", str, "data")
-    _check(kind in {"byte", "bpe"}, f"data.kind 仅支持 byte 或 bpe，得到 {kind}", "data")
+    _check(kind in {"byte", "bpe", "mm_v3"}, f"data.kind 仅支持 byte、bpe 或 mm_v3，得到 {kind}", "data")
     corpus = _get(d, "corpus", str, "data")
     val_fraction = _get(d, "val_fraction", float, "data")
     _check(0.0 < val_fraction < 1.0, "val_fraction 必须在 (0, 1) 范围内", "data")
     tokenizer_dir = d.get("tokenizer_dir")
     if tokenizer_dir is not None and not isinstance(tokenizer_dir, str):
         raise ConfigError("data: 字段 tokenizer_dir 类型不正确（期望 str 或 null）")
-    if kind == "bpe":
-        _check(bool(tokenizer_dir), "kind=bpe 时必须提供 tokenizer_dir", "data")
+    if kind in {"bpe", "mm_v3"}:
+        _check(bool(tokenizer_dir), f"kind={kind} 时必须提供 tokenizer_dir", "data")
     else:
         _check(tokenizer_dir is None, "kind=byte 时不接受 tokenizer_dir", "data")
 
@@ -351,7 +533,8 @@ def derive(intent: dict) -> Config:
     _no_extra(t, {"total_tokens", "batch_tokens", "micro_batch_size", "lr",
                   "warmup_steps", "warmdown_ratio", "final_lr_frac",
                   "grad_clip", "weight_decay", "log_every", "seed", "compute",
-                  "optimizer"}, "train")
+                  "optimizer", "lr_schedule", "wsd_decay_steps",
+                  "wsd_decay_ratio", "wsd_stable_ratio"}, "train")
     total_tokens = _get(t, "total_tokens", int, "train")
     batch_tokens = _get(t, "batch_tokens", int, "train")
     micro_batch_size = _get(t, "micro_batch_size", int, "train")
@@ -375,8 +558,35 @@ def derive(intent: dict) -> Config:
         raise ConfigError(f"train: 字段 optimizer 类型不正确（期望 str，得到 {type(optimizer).__name__}）")
     _check(optimizer in {"adamw", "normuon"},
            f"optimizer 仅支持 adamw 或 normuon，得到 {optimizer}", "train")
+    lr_schedule = t.get("lr_schedule", "linear")
+    if not isinstance(lr_schedule, str):
+        raise ConfigError(f"train: 字段 lr_schedule 类型不正确（期望 str，得到 {type(lr_schedule).__name__}）")
+    _check(lr_schedule in {"linear", "cosine", "wsd"},
+           f"lr_schedule 仅支持 linear、cosine 或 wsd，得到 {lr_schedule}", "train")
+    wsd_decay_steps = t.get("wsd_decay_steps")
+    if wsd_decay_steps is not None:
+        if isinstance(wsd_decay_steps, bool) or not isinstance(wsd_decay_steps, int):
+            raise ConfigError("train: 字段 wsd_decay_steps 类型不正确（期望 int 或 null）")
+        _check(wsd_decay_steps >= 0, "wsd_decay_steps 必须 >= 0", "train")
+    wsd_decay_ratio = t.get("wsd_decay_ratio")
+    if wsd_decay_ratio is not None:
+        if isinstance(wsd_decay_ratio, bool) or not isinstance(wsd_decay_ratio, (int, float)):
+            raise ConfigError("train: 字段 wsd_decay_ratio 类型不正确（期望 float 或 null）")
+        wsd_decay_ratio = float(wsd_decay_ratio)
+        _check(math.isfinite(wsd_decay_ratio) and 0.0 <= wsd_decay_ratio <= 1.0,
+               "wsd_decay_ratio 必须在 [0, 1] 范围内", "train")
+    wsd_stable_ratio = t.get("wsd_stable_ratio")
+    if wsd_stable_ratio is not None:
+        if isinstance(wsd_stable_ratio, bool) or not isinstance(wsd_stable_ratio, (int, float)):
+            raise ConfigError("train: 字段 wsd_stable_ratio 类型不正确（期望 float 或 null）")
+        wsd_stable_ratio = float(wsd_stable_ratio)
+        _check(math.isfinite(wsd_stable_ratio) and 0.0 <= wsd_stable_ratio <= 1.0,
+               "wsd_stable_ratio 必须在 [0, 1] 范围内", "train")
     _check(lr > 0.0, "lr 必须 > 0", "train")
-    _check(0.0 < warmdown_ratio <= 1.0, "warmdown_ratio 必须在 (0, 1] 范围内", "train")
+    if lr_schedule == "linear":
+        _check(0.0 < warmdown_ratio <= 1.0, "warmdown_ratio 必须在 (0, 1] 范围内", "train")
+    else:
+        _check(0.0 <= warmdown_ratio <= 1.0, "warmdown_ratio 必须在 [0, 1] 范围内", "train")
     _check(0.0 < final_lr_frac <= 1.0, "final_lr_frac 必须在 (0, 1] 范围内", "train")
     _check(grad_clip > 0.0, "grad_clip 必须 > 0", "train")
     _check(weight_decay >= 0.0, "weight_decay 必须 >= 0", "train")
@@ -417,7 +627,7 @@ def derive(intent: dict) -> Config:
             depth=depth, sequence_len=sequence_len, aspect_ratio=aspect_ratio,
             head_dim=head_dim, n_kv_heads=n_kv_heads, vocab_size=None,
             n_embd=n_embd, n_head=n_head, n_head_kv=n_head_kv,
-            arch=arch, loop_omni=loop_omni,
+            arch=arch, loop_omni=loop_omni, loop_omni_v3=loop_omni_v3,
         ),
         data=DataConfig(kind=kind, corpus=corpus, val_fraction=val_fraction,
                         tokenizer_dir=tokenizer_dir),
@@ -429,6 +639,10 @@ def derive(intent: dict) -> Config:
             seed=seed, compute=compute, num_steps=num_steps,
             rows_per_batch=rows_per_batch, grad_accum_steps=grad_accum_steps,
             optimizer=optimizer,
+            lr_schedule=lr_schedule,
+            wsd_decay_steps=wsd_decay_steps,
+            wsd_decay_ratio=wsd_decay_ratio,
+            wsd_stable_ratio=wsd_stable_ratio,
         ),
         eval=EvalConfig(
             eval_every=eval_every, eval_batches=eval_batches,

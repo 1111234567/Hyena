@@ -1,0 +1,433 @@
+{
+  "schema_version": 1,
+  "description": "Verified 20-bucket ModelScope dataset manifest config for Loop-Omni v0.3.0 (0 failed buckets in local tree listing). Contains no local paths, tokens, or credentials.",
+  "api_base": "https://www.modelscope.cn/api/v1/datasets",
+  "revision": "master",
+  "ignored_filenames": [
+    ".gitattributes",
+    "README.md",
+    "README_ZH.md",
+    "LICENSE"
+  ],
+  "buckets": {
+    "zh_finepdfs": {
+      "domain": "zh",
+      "repo_id": "HuggingFaceFW/finepdfs",
+      "roots": [
+        "data/cmn_Hani/train"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "zh_ultrafineweb": {
+      "domain": "zh",
+      "repo_id": "openbmb/Ultra-FineWeb",
+      "roots": [
+        "data/ultrafineweb_zh"
+      ],
+      "max_files_per_root": 65,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "zh_industry2": {
+      "domain": "zh",
+      "repo_id": "BAAI/IndustryCorpus2",
+      "roots": [
+        "literature_emotion/chinese/high",
+        "literature_emotion/chinese/middle",
+        "film_entertainment/chinese/high",
+        "film_entertainment/chinese/middle",
+        "game/chinese/high",
+        "computer_programming_code/chinese/high",
+        "computer_programming_code/chinese/middle",
+        "mathematics_statistics/chinese/high",
+        "mathematics_statistics/chinese/middle",
+        "artificial_intelligence_machine_learning/chinese/high",
+        "artificial_intelligence_machine_learning/chinese/middle",
+        "computer_communication/chinese/high",
+        "biomedicine/chinese/high",
+        "aerospace/chinese/high",
+        "electric_power_energy/chinese/high",
+        "medicine_health_psychology_traditional_chinese_medicine/chinese/high",
+        "automobile/chinese/high",
+        "sports/chinese/high"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": 32.0,
+      "recursive": false
+    },
+    "zh_fineweb_edu_v21_45": {
+      "domain": "zh",
+      "repo_id": "opencsg/FineWeb-Edu-Chinese-V2.1",
+      "roots": [
+        "4_5"
+      ],
+      "max_files_per_root": 1500,
+      "max_bucket_gb": 14.0,
+      "recursive": false
+    },
+    "zh_fineweb_edu_v21_34": {
+      "domain": "zh",
+      "repo_id": "opencsg/FineWeb-Edu-Chinese-V2.1",
+      "roots": [
+        "3_4"
+      ],
+      "max_files_per_root": 220,
+      "max_bucket_gb": 26.0,
+      "recursive": false
+    },
+    "zh_fineweb2": {
+      "domain": "zh",
+      "repo_id": "HuggingFaceFW/fineweb-2",
+      "roots": [
+        "data/cmn_Hani/train"
+      ],
+      "max_files_per_root": 5,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "zh_wikipedia": {
+      "domain": "zh",
+      "repo_id": "wikimedia/wikipedia",
+      "roots": [
+        "20231101.zh"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "zh_mnbvc": {
+      "domain": "zh",
+      "repo_id": "liwu/MNBVC",
+      "roots": [
+        "blog/163_blog",
+        "blog/ai_blog",
+        "blog/it_blog",
+        "parallel/subtitle",
+        "forum/20230293",
+        "qa/20230196/wikihow"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": 10.0,
+      "recursive": true
+    },
+    "en_common_pile": {
+      "domain": "en",
+      "repo_id": "common-pile/comma_v0.1_training_dataset",
+      "roots": [
+        "project_gutenberg",
+        "pre_1929_books",
+        "stackexchange",
+        "arxiv_papers",
+        "youtube",
+        "wikimedia",
+        "ubuntu_irc"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "en_finepdfs": {
+      "domain": "en",
+      "repo_id": "HuggingFaceFW/finepdfs",
+      "roots": [
+        "data/eng_Latn/train"
+      ],
+      "max_files_per_root": 8,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "en_ultrafineweb": {
+      "domain": "en",
+      "repo_id": "openbmb/Ultra-FineWeb",
+      "roots": [
+        "data/ultrafineweb_en"
+      ],
+      "max_files_per_root": 20,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "code_starcoder_core": {
+      "domain": "code",
+      "repo_id": "AI-ModelScope/starcoderdata",
+      "roots": [
+        "python",
+        "cpp",
+        "c",
+        "rust",
+        "cuda",
+        "jupyter-scripts-dedup-filtered",
+        "git-commits-cleaned",
+        "github-issues-filtered-structured"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "code_starcoder_js": {
+      "domain": "code",
+      "repo_id": "AI-ModelScope/starcoderdata",
+      "roots": [
+        "javascript"
+      ],
+      "max_files_per_root": 15,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "code_starcoder_md": {
+      "domain": "code",
+      "repo_id": "AI-ModelScope/starcoderdata",
+      "roots": [
+        "markdown"
+      ],
+      "max_files_per_root": 15,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "math_finemath4": {
+      "domain": "math",
+      "repo_id": "HuggingFaceTB/finemath",
+      "roots": [
+        "finemath-4plus"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "math_megamath": {
+      "domain": "math",
+      "repo_id": "LLM360/MegaMath",
+      "roots": [
+        "megamath-web-pro",
+        "megamath-code"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "audio_emilia_zh": {
+      "domain": "audio",
+      "repo_id": "amphion/Emilia-Dataset",
+      "roots": [
+        "Emilia/ZH"
+      ],
+      "max_files_per_root": 25,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "audio_emilia_en": {
+      "domain": "audio",
+      "repo_id": "amphion/Emilia-Dataset",
+      "roots": [
+        "Emilia/EN"
+      ],
+      "max_files_per_root": 15,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "video_finevideo": {
+      "domain": "vision",
+      "repo_id": "AI-ModelScope/finevideo",
+      "roots": [
+        "data"
+      ],
+      "max_files_per_root": 85,
+      "max_bucket_gb": null,
+      "recursive": false
+    },
+    "vision_finevision_ocr": {
+      "domain": "vision",
+      "repo_id": "HuggingFaceM4/FineVision",
+      "roots": [
+        "docvqa",
+        "ocrvqa",
+        "textvqa"
+      ],
+      "max_files_per_root": null,
+      "max_bucket_gb": null,
+      "recursive": false
+    }
+  },
+  "presets": {
+    "p1-text": {
+      "description": "Compact 16-bucket pure-text subset (~15-18 GB raw) for fast Phase 1a/1b/2 text runs (prepare_50m_mix.py -> 1.5B SuperBPE-64k tokens). Minimum shard sizes on ModelScope for zh_fineweb2 (~4.51 GB) and en_finepdfs (~4.50 GB) set the lower bound.",
+      "mode": "text",
+      "target_raw_gb": 17.6,
+      "default_out_name": "loop-omni-1.5b-mix-bpe-65536-6f668b5f",
+      "default_total_tokens": 1507328000,
+      "default_shards": 32,
+      "default_min_free_gb": 40,
+      "bucket_overrides": {
+        "zh_finepdfs": {
+          "max_bucket_gb": 1.2,
+          "prefer_smallest": true
+        },
+        "zh_ultrafineweb": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 1.3
+        },
+        "zh_industry2": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 1.0,
+          "round_robin": true
+        },
+        "zh_fineweb_edu_v21_45": {
+          "max_files_per_root": 40,
+          "max_bucket_gb": 0.35
+        },
+        "zh_fineweb_edu_v21_34": {
+          "max_files_per_root": 3,
+          "max_bucket_gb": 0.35
+        },
+        "zh_fineweb2": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 4.6
+        },
+        "zh_wikipedia": {
+          "max_bucket_gb": 0.25,
+          "prefer_smallest": true
+        },
+        "zh_mnbvc": {
+          "max_files_per_root": 2,
+          "max_bucket_gb": 0.3,
+          "round_robin": true
+        },
+        "en_common_pile": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 0.9,
+          "round_robin": true
+        },
+        "en_finepdfs": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 4.6
+        },
+        "en_ultrafineweb": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 1.3
+        },
+        "code_starcoder_core": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 0.85,
+          "round_robin": true
+        },
+        "code_starcoder_js": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 0.4
+        },
+        "code_starcoder_md": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 0.5
+        },
+        "math_finemath4": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 0.3
+        },
+        "math_megamath": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 0.7,
+          "round_robin": true
+        }
+      }
+    },
+    "50b-compact": {
+      "description": "Balanced 20-bucket raw corpus capped to ~248 GB (220-260 GB target) for AutoDL 500 GB data disk, feeding prepare_v030_50b_corpus.py --format-version 2 --preset 50b-compact (<175 GB compact shards).",
+      "mode": "mm_v2",
+      "target_raw_gb": 245.0,
+      "default_out_name": "loop-omni-v0.3.0-50b-mm",
+      "default_min_free_gb": 280,
+      "bucket_overrides": {
+        "zh_finepdfs": {
+          "max_bucket_gb": 14.0
+        },
+        "zh_ultrafineweb": {
+          "max_files_per_root": 16,
+          "max_bucket_gb": 18.0
+        },
+        "zh_industry2": {
+          "max_files_per_root": 1,
+          "max_bucket_gb": 10.0,
+          "round_robin": true
+        },
+        "zh_fineweb_edu_v21_45": {
+          "max_files_per_root": 1050,
+          "max_bucket_gb": 9.5
+        },
+        "zh_fineweb_edu_v21_34": {
+          "max_files_per_root": 85,
+          "max_bucket_gb": 9.5
+        },
+        "zh_fineweb2": {
+          "max_files_per_root": 2,
+          "max_bucket_gb": 9.2
+        },
+        "zh_wikipedia": {
+          "max_bucket_gb": 1.65
+        },
+        "zh_mnbvc": {
+          "max_bucket_gb": 4.5,
+          "round_robin": true
+        },
+        "en_common_pile": {
+          "max_files_per_root": 16,
+          "max_bucket_gb": 22.0,
+          "round_robin": true
+        },
+        "en_finepdfs": {
+          "max_files_per_root": 3,
+          "max_bucket_gb": 14.0
+        },
+        "en_ultrafineweb": {
+          "max_files_per_root": 9,
+          "max_bucket_gb": 11.0
+        },
+        "code_starcoder_core": {
+          "max_files_per_root": 12,
+          "max_bucket_gb": 22.0,
+          "round_robin": true
+        },
+        "code_starcoder_js": {
+          "max_files_per_root": 13,
+          "max_bucket_gb": 4.5
+        },
+        "code_starcoder_md": {
+          "max_files_per_root": 10,
+          "max_bucket_gb": 4.5
+        },
+        "math_finemath4": {
+          "max_files_per_root": 30,
+          "max_bucket_gb": 8.0
+        },
+        "math_megamath": {
+          "max_files_per_root": 18,
+          "max_bucket_gb": 13.0,
+          "round_robin": true
+        },
+        "audio_emilia_zh": {
+          "max_files_per_root": 11,
+          "max_bucket_gb": 18.0
+        },
+        "audio_emilia_en": {
+          "max_files_per_root": 11,
+          "max_bucket_gb": 18.0
+        },
+        "video_finevideo": {
+          "max_files_per_root": 48,
+          "max_bucket_gb": 22.0
+        },
+        "vision_finevision_ocr": {
+          "max_bucket_gb": 18.9,
+          "round_robin": true
+        }
+      }
+    },
+    "full": {
+      "description": "Uncapped original 20-bucket curated manifest (~693 GB raw) matching build_manifest.py SPECS verbatim. Requires >= 900 GB disk space when compiling shards alongside raw data.",
+      "mode": "mm_v2",
+      "target_raw_gb": 692.9,
+      "default_out_name": "loop-omni-v0.3.0-50b-mm",
+      "default_min_free_gb": 720,
+      "bucket_overrides": {}
+    }
+  }
+}
