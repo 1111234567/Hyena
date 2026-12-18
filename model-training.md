@@ -4,6 +4,7 @@
 > 写：现状 + 设计 ｜ 不写：历史变更（→ `CHANGELOG.md`）
 > 维护：随实现推进更新 ｜ 真源：设计与现状的唯一真源
 > **当前模型标签**：`Loop-Omni v0.2.1`（模型版本统一采用 `0.x.x`，定义于 `src/loop_omni.py::LOOP_OMNI_VERSION`；训练平台版本由 `pyproject.toml` 独立维护）
+> **下一代规划（设计定稿，待落地）**：[`docs/loop_omni_v0.3.0_spec.md`](docs/loop_omni_v0.3.0_spec.md)（`198.98M` 全原生全模态 + `R_t=0` 真连续跳核 + `L1` 滑窗 3D 交错 MRoPE + `L5/L7` 纯 NoPE 每头弹性压槽全 `MHA-8` + 共享 MQA 原文缓存 + Core `64×256 top-4` MoE）
 
 ---
 

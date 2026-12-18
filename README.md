@@ -37,7 +37,7 @@
 | `console/` | 控制台运行时状态（数据源登记 / 队列，不进版本控制） |
 | `webui/` | 训练控制台前端（静态，零依赖，32 键 Loop-Omni 表单同步） |
 | `start.ps1` | 控制台单实例启动脚本（端口占用探测与确认重启） |
-| `docs/` | 下一代架构规划规格书（总纲：[Loop-Omni-∞ 8.3B-A1.3B](docs/loop_omni_infinity_master_spec.md)） |
+| `docs/` | 下一代架构规划规格书（`v0.1.0–v0.2.1` 演进与 `8.3B` MLA 总纲：[Loop-Omni-∞ 8.3B-A1.3B](docs/loop_omni_infinity_master_spec.md)；下一代 `v0.3.0` 200M 全原生全模态设计定稿：[Loop-Omni v0.3.0 Spec](docs/loop_omni_v0.3.0_spec.md)） |
 | `model-training.md` | 主文档（设计 + 现状 + 模块/配置/实验进展清单） |
 | `CHANGELOG.md` | 版本历程 |
 
