@@ -536,3 +536,164 @@ def test_last_token_only_generate_and_selective_fp8_odd_dims():
             assert torch.isfinite(loss)
             loss.backward()
             m_cuda.post_step()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA 验证 _SDPASinkFn 与 D=512/K=192 PKM NVRTC")
+def test_sdpa_sink_lse_exact_parity_cuda():
+    """验证 SlidingWindowMRoPEAttention LSE-gated _SDPASinkFn 与参考 k_sink/v_sink 前反向严格等价。"""
+    from src.loop_omni_v3 import _SDPASinkFn
+
+    torch.manual_seed(53)
+    B, H, T, D = 2, 4, 64, 32
+    q0 = torch.randn(B, H, T, D, device="cuda", dtype=torch.float32)
+    k0 = torch.randn(B, H, T, D, device="cuda", dtype=torch.float32)
+    v0 = torch.randn(B, H, T, D, device="cuda", dtype=torch.float32)
+    s0 = torch.randn(H, device="cuda", dtype=torch.float32) * 0.5
+    pos = torch.arange(T, device="cuda")
+    mask = (pos[None, :] <= pos[:, None]).view(1, 1, T, T).expand(B, 1, T, T)
+    g_out = torch.randn(B, H, T, D, device="cuda", dtype=torch.float32)
+
+    q_r, k_r, v_r, s_r = [t.clone().requires_grad_(True) for t in (q0, k0, v0, s0)]
+    k_s = torch.cat([k_r.new_zeros((B, H, 1, D)), k_r], dim=2)
+    v_s = torch.cat([v_r.new_zeros((B, H, 1, D)), v_r], dim=2)
+    bias_s = q_r.new_full((B, H, T, T + 1), float("-inf"))
+    bias_s[:, :, :, 0] = s_r.view(1, H, 1)
+    bias_s[:, :, :, 1:] = torch.where(mask.expand(B, H, T, T), q_r.new_zeros(()), bias_s[:, :, :, 1:])
+    ref = torch.nn.functional.scaled_dot_product_attention(q_r, k_s, v_s, attn_mask=bias_s, scale=D ** -0.5)
+    (ref * g_out).sum().backward()
+
+    for causal_flag in (True, False):
+        q1, k1, v1, s1 = [t.clone().requires_grad_(True) for t in (q0, k0, v0, s0)]
+        bias_e = None if causal_flag else torch.where(mask, q1.new_zeros(()), q1.new_full((), float("-inf"))).expand(B, H, T, T)
+        y1 = _SDPASinkFn.apply(q1, k1, v1, bias_e, s1, causal_flag, D ** -0.5)
+        (y1 * g_out).sum().backward()
+        assert torch.allclose(y1, ref, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(q1.grad, q_r.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(k1.grad, k_r.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(v1.grad, v_r.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(s1.grad, s_r.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA 验证 v0.3.0 PKM D=512 K=192 NVRTC")
+def test_pkm_v030_d512_k192_gpu_parity_and_zero_spill():
+    """验证 v0.3.0 DynPKM 规格 (D=512, H=2, K=192, V=512) 100% 走 NVRTC 零溢出且与 eager 等价。"""
+    from src.pkm_nvrtc import (
+        get_pkm_kernel_info,
+        pkm_outnorm_gate_res_nvrtc,
+        pkm_prep_input_nvrtc,
+        pkm_route_2level_nvrtc,
+    )
+
+    info = get_pkm_kernel_info(torch.bfloat16)
+    assert info["available"] is True
+    assert info["max_local_spill_bytes"] == 0
+    for fn in (
+        "pkm_prep_fwd_d512_kernel",
+        "pkm_prep_bwd_d512_kernel",
+        "pkm_route_2level_fwd_h2k192_kernel",
+        "pkm_route_2level_bwd_h2k192_kernel",
+        "pkm_outnorm_res_fwd_d512_kernel",
+        "pkm_outnorm_res_bwd_d512_kernel",
+    ):
+        assert fn in info["kernels"]
+        assert info["kernels"][fn]["local_spill_bytes"] == 0
+
+    torch.manual_seed(61)
+    N, D, H, K = 128, 512, 2, 192
+    h = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
+    dh = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
+    w_rg = torch.randn(1, 2 * D, device="cuda", dtype=torch.float32) * 0.05
+    b_rg = torch.randn(1, device="cuda", dtype=torch.float32) * 0.05
+
+    for has_dh in (False, True):
+        h1, w1, b1 = h.clone().requires_grad_(True), w_rg.clone().requires_grad_(True), b_rg.clone().requires_grad_(True)
+        h2, w2, b2 = h.clone().requires_grad_(True), w_rg.clone().requires_grad_(True), b_rg.clone().requires_grad_(True)
+        dh1 = dh.clone().requires_grad_(True) if has_dh else None
+        dh2 = dh.clone().requires_grad_(True) if has_dh else None
+        r1, g1 = pkm_prep_input_nvrtc(h1, dh1, w1, b1)
+        r2, g2 = pkm_prep_input_nvrtc(h2, dh2, w2, b2, force_eager=True)
+        gr, gg = torch.randn_like(r1), torch.randn_like(g1)
+        ((r1 * gr).sum() + (g1 * gg).sum()).backward()
+        ((r2 * gr).sum() + (g2 * gg).sum()).backward()
+        assert torch.allclose(r1.float(), r2.float(), atol=2e-2, rtol=2e-2)
+        assert torch.allclose(g1, g2, atol=2e-4, rtol=2e-4)
+        assert torch.allclose(h1.grad.float(), h2.grad.float(), atol=5e-2, rtol=5e-2)
+        if has_dh:
+            assert torch.allclose(dh1.grad.float(), dh2.grad.float(), atol=5e-2, rtol=5e-2)
+        assert torch.allclose(w1.grad, w2.grad, atol=5e-2, rtol=5e-2)
+        assert torch.allclose(b1.grad, b2.grad, atol=5e-2, rtol=5e-2)
+
+    s1 = torch.randn(H, N, K, device="cuda", dtype=torch.float32)
+    s2 = torch.randn(H, N, K, device="cuda", dtype=torch.float32)
+    ls = torch.tensor(math.log(4.0), device="cuda", dtype=torch.float32)
+    bias1 = torch.randn(H, K, device="cuda") * 0.1
+    bias2 = torch.randn(H, K, device="cuda") * 0.1
+    sb = torch.randn(K * K, device="cuda") * 0.05
+    sk1, sk2 = torch.zeros(H * K, device="cuda"), torch.zeros(H * K, device="cuda")
+    ss, ws = torch.zeros(K * K, device="cuda"), torch.zeros(K * K, device="cuda", dtype=torch.long)
+    sk1e, sk2e, sse, wse = sk1.clone(), sk2.clone(), ss.clone(), ws.clone()
+    s1a, s2a, lsa = [t.clone().requires_grad_(True) for t in (s1, s2, ls)]
+    s1b, s2b, lsb = [t.clone().requires_grad_(True) for t in (s1, s2, ls)]
+    ia, aa = pkm_route_2level_nvrtc(s1a, s2a, lsa, bias1, bias2, sb, step_k1=sk1, step_k2=sk2, step_slot=ss, win_slot=ws, record_stats=True)
+    ib, ab = pkm_route_2level_nvrtc(s1b, s2b, lsb, bias1, bias2, sb, step_k1=sk1e, step_k2=sk2e, step_slot=sse, win_slot=wse, record_stats=True, force_eager=True)
+    ias, pa = ia.view(N, H, -1).sort(dim=-1)
+    ibs, pb = ib.view(N, H, -1).sort(dim=-1)
+    assert torch.equal(ias, ibs)
+    assert torch.allclose(aa.view(N, H, -1).gather(-1, pa), ab.view(N, H, -1).gather(-1, pb), atol=1e-5, rtol=1e-5)
+    assert torch.equal(sk1, sk1e) and torch.equal(sk2, sk2e) and torch.equal(ss, sse) and torch.equal(ws, wse)
+    sp = torch.randn(K * K, device="cuda")
+    (aa * sp[ia]).sum().backward()
+    (ab * sp[ib]).sum().backward()
+    assert torch.allclose(s1a.grad, s1b.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(s2a.grad, s2b.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(lsa.grad, lsb.grad, atol=1e-3, rtol=1e-3)
+
+    vy = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
+    wn = torch.randn(D, device="cuda", dtype=torch.float32) * 0.1
+    gf = torch.sigmoid(torch.randn(N, 1, device="cuda", dtype=torch.float32))
+    vy1, wn1, h3, g3 = [t.clone().requires_grad_(True) for t in (vy, wn, h, gf)]
+    vy2, wn2, h4, g4 = [t.clone().requires_grad_(True) for t in (vy, wn, h, gf)]
+    o1 = pkm_outnorm_gate_res_nvrtc(vy1, wn1, h3, g3, init_scale=0.1)
+    o2 = pkm_outnorm_gate_res_nvrtc(vy2, wn2, h4, g4, init_scale=0.1, force_eager=True)
+    go = torch.randn_like(o1)
+    (o1 * go).sum().backward()
+    (o2 * go).sum().backward()
+    assert torch.allclose(o1.float(), o2.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(vy1.grad.float(), vy2.grad.float(), atol=5e-2, rtol=5e-2)
+    assert torch.allclose(wn1.grad, wn2.grad, atol=5e-2, rtol=5e-2)
+    assert torch.allclose(h3.grad.float(), h4.grad.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(g3.grad, g4.grad, atol=1e-1, rtol=2e-2)
+
+
+def test_ckpt_kda_deep3_and_generate_batch_parity():
+    """验证 ckpt_mode=kda+deep3 真实重算 KDA+ 且与 none 等价，并验证 generate_batch 垫片隔离与缓存释放。"""
+    torch.manual_seed(71)
+    mc = _small_v3_model_cfg(seq_len=32, vocab_size=128, enable_core_skip=False, slot_rand_open_prob=0.0, raw_drop_prob=0.0)
+    m_none = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+    m_ckpt = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+    m_ckpt.load_state_dict(m_none.state_dict())
+    m_ckpt.set_ckpt_mode("kda+deep3")
+
+    x = torch.randint(0, 128, (2, 16))
+    y = torch.randint(0, 128, (2, 16))
+    _, loss_n = m_none(x, y, loop_steps=4)
+    _, loss_c = m_ckpt(x, y, loop_steps=4)
+    assert torch.allclose(loss_n, loss_c, atol=1e-5, rtol=1e-5)
+    loss_n.backward()
+    loss_c.backward()
+    assert torch.allclose(m_none.prelude[0].attn.wq.weight.grad, m_ckpt.prelude[0].attn.wq.weight.grad, atol=1e-4, rtol=1e-4)
+
+    # 验证 generate_batch 右填充因果隔离与缓存清理
+    m_none.eval()
+    p0 = [1, 5, 9, 13]
+    p1 = [2, 6, 10, 14, 18, 22, 26]
+    with torch.no_grad():
+        lo0, _ = m_none(torch.tensor([p0]), loop_steps=2, last_token_only=True)
+        lo1, _ = m_none(torch.tensor([p1]), loop_steps=2, last_token_only=True)
+        exp0 = int(lo0[0, -1].argmax().item())
+        exp1 = int(lo1[0, -1].argmax().item())
+        out_b = m_none.generate_batch([p0, p1], max_new_tokens=1, temperature=1e-6, top_k=1, loop_steps=2)
+    assert out_b[0] == p0 + [exp0]
+    assert out_b[1] == p1 + [exp1]
+    assert not hasattr(m_none, "_eval_wte_cache")
+    assert all(not hasattr(mod, "_eval_w_cache") for mod in m_none.modules())

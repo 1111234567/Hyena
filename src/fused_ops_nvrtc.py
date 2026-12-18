@@ -62,6 +62,7 @@ _CU_CONTEXT = ctypes.c_void_p()
 _TLS = threading.local()
 
 _DEVICE_CAP_CACHE: dict[int, tuple[int, int]] = {}
+_SM_COUNT_CACHE: dict[int, int] = {}
 _MODULE_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
 
 
@@ -246,6 +247,15 @@ def _device_cap(device: torch.device) -> tuple[int, int]:
         cap = torch.cuda.get_device_capability(idx)
         _DEVICE_CAP_CACHE[idx] = cap
     return cap
+
+
+def _device_sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cnt = _SM_COUNT_CACHE.get(idx)
+    if cnt is None:
+        cnt = max(1, int(torch.cuda.get_device_properties(idx).multi_processor_count))
+        _SM_COUNT_CACHE[idx] = cnt
+    return cnt
 
 
 def _cache_dir() -> Path:
@@ -1514,13 +1524,106 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm_fwd_block_kernel(
     __syncthreads();
     const float r = sh_r;
 
-    for (int i = tid; i < D; i += 256) {
-        const float xv = load_scalar(x_row + i);
-        float y = xv * r * (init_scale + w[i]);
-        if (has_scale) y *= (1.0f + load_scalar(s_row + i));
-        if (has_shift) y += load_scalar(b_row + i);
-        store_scalar(o_row + i, y);
+#if USE_BF16
+    const bool vec8_out = vec8
+        && ((((uptr_t)w) & 15u) == 0u)
+        && ((((uptr_t)o_row) & 15u) == 0u)
+        && (!has_scale || ((((uptr_t)s_row) & 15u) == 0u))
+        && (!has_shift || ((((uptr_t)b_row) & 15u) == 0u));
+    if (vec8_out) {
+        const uint4* xp = reinterpret_cast<const uint4*>(x_row);
+        uint4* op = reinterpret_cast<uint4*>(o_row);
+        const int n4 = D >> 3;
+        for (int i = tid; i < n4; i += 256) {
+            const uint4 xv = xp[i];
+            const float4 w0 = reinterpret_cast<const float4*>(w)[i * 2];
+            const float4 w1 = reinterpret_cast<const float4*>(w)[i * 2 + 1];
+            float y0 = __uint_as_float(xv.x << 16) * r * (init_scale + w0.x);
+            float y1 = __uint_as_float(xv.x & 0xFFFF0000u) * r * (init_scale + w0.y);
+            float y2 = __uint_as_float(xv.y << 16) * r * (init_scale + w0.z);
+            float y3 = __uint_as_float(xv.y & 0xFFFF0000u) * r * (init_scale + w0.w);
+            float y4 = __uint_as_float(xv.z << 16) * r * (init_scale + w1.x);
+            float y5 = __uint_as_float(xv.z & 0xFFFF0000u) * r * (init_scale + w1.y);
+            float y6 = __uint_as_float(xv.w << 16) * r * (init_scale + w1.z);
+            float y7 = __uint_as_float(xv.w & 0xFFFF0000u) * r * (init_scale + w1.w);
+            if (has_scale) {
+                const uint4 sv = reinterpret_cast<const uint4*>(s_row)[i];
+                y0 *= (1.0f + __uint_as_float(sv.x << 16));
+                y1 *= (1.0f + __uint_as_float(sv.x & 0xFFFF0000u));
+                y2 *= (1.0f + __uint_as_float(sv.y << 16));
+                y3 *= (1.0f + __uint_as_float(sv.y & 0xFFFF0000u));
+                y4 *= (1.0f + __uint_as_float(sv.z << 16));
+                y5 *= (1.0f + __uint_as_float(sv.z & 0xFFFF0000u));
+                y6 *= (1.0f + __uint_as_float(sv.w << 16));
+                y7 *= (1.0f + __uint_as_float(sv.w & 0xFFFF0000u));
+            }
+            if (has_shift) {
+                const uint4 bv = reinterpret_cast<const uint4*>(b_row)[i];
+                y0 += __uint_as_float(bv.x << 16);
+                y1 += __uint_as_float(bv.x & 0xFFFF0000u);
+                y2 += __uint_as_float(bv.y << 16);
+                y3 += __uint_as_float(bv.y & 0xFFFF0000u);
+                y4 += __uint_as_float(bv.z << 16);
+                y5 += __uint_as_float(bv.z & 0xFFFF0000u);
+                y6 += __uint_as_float(bv.w << 16);
+                y7 += __uint_as_float(bv.w & 0xFFFF0000u);
+            }
+            uint4 ov;
+            ov.x = pack_bf16x2(y0, y1);
+            ov.y = pack_bf16x2(y2, y3);
+            ov.z = pack_bf16x2(y4, y5);
+            ov.w = pack_bf16x2(y6, y7);
+            op[i] = ov;
+        }
+    } else {
+        for (int i = tid; i < D; i += 256) {
+            const float xv = load_scalar(x_row + i);
+            float y = xv * r * (init_scale + w[i]);
+            if (has_scale) y *= (1.0f + load_scalar(s_row + i));
+            if (has_shift) y += load_scalar(b_row + i);
+            store_scalar(o_row + i, y);
+        }
     }
+#else
+    const bool vec4 = ((D & 3) == 0)
+        && ((((uptr_t)x_row) & 15u) == 0u)
+        && ((((uptr_t)w) & 15u) == 0u)
+        && ((((uptr_t)o_row) & 15u) == 0u)
+        && (!has_scale || ((((uptr_t)s_row) & 15u) == 0u))
+        && (!has_shift || ((((uptr_t)b_row) & 15u) == 0u));
+    if (vec4) {
+        const float4* xp = reinterpret_cast<const float4*>(x_row);
+        const float4* wp = reinterpret_cast<const float4*>(w);
+        float4* op = reinterpret_cast<float4*>(o_row);
+        const int n4 = D >> 2;
+        for (int i = tid; i < n4; i += 256) {
+            const float4 xv = xp[i];
+            const float4 wv = wp[i];
+            float y0 = xv.x * r * (init_scale + wv.x);
+            float y1 = xv.y * r * (init_scale + wv.y);
+            float y2 = xv.z * r * (init_scale + wv.z);
+            float y3 = xv.w * r * (init_scale + wv.w);
+            if (has_scale) {
+                const float4 sv = reinterpret_cast<const float4*>(s_row)[i];
+                y0 *= (1.0f + sv.x); y1 *= (1.0f + sv.y);
+                y2 *= (1.0f + sv.z); y3 *= (1.0f + sv.w);
+            }
+            if (has_shift) {
+                const float4 bv = reinterpret_cast<const float4*>(b_row)[i];
+                y0 += bv.x; y1 += bv.y; y2 += bv.z; y3 += bv.w;
+            }
+            op[i] = make_float4(y0, y1, y2, y3);
+        }
+    } else {
+        for (int i = tid; i < D; i += 256) {
+            const float xv = load_scalar(x_row + i);
+            float y = xv * r * (init_scale + w[i]);
+            if (has_scale) y *= (1.0f + load_scalar(s_row + i));
+            if (has_shift) y += load_scalar(b_row + i);
+            store_scalar(o_row + i, y);
+        }
+    }
+#endif
 }
 
 // 反向核 1：D <= 256 网格跨步确定性归约（每线程 1 通道，w 与 dw_acc 全程常驻寄存器，0B spill）
@@ -1604,7 +1707,7 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm_bwd_small_d_kernel(
     }
 }
 
-// 反向核 2：任意大维度 D > 256 网格跨步确定性归约（0B spill，dw_part 按 blockIdx.x 私有累加零原子）
+// 反向核 2：任意大维度 D > 256 向量化 uint4/float4 + SMEM 无冲突 dw 归约 + warp-shuffle（0B spill）
 extern "C" __global__ __launch_bounds__(256) void rmsnorm_bwd_large_d_kernel(
     const scalar_t* __restrict__ x,
     const float* __restrict__ w,
@@ -1627,69 +1730,329 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm_bwd_large_d_kernel(
     const int warp = tid >> 5;
     const float inv_D = 1.0f / (float)D;
 
+    __shared__ float sh_dot[8];
+    __shared__ float sh_mean;
+    __shared__ float sh_dw[2048];
+
+    const bool use_sh_dw = (need_dw && D <= 2048);
     float* dw_blk = need_dw ? (dw_part + (long long)blockIdx.x * D) : nullptr;
-    if (need_dw) {
+    if (use_sh_dw) {
+        for (int i = tid; i < D; i += 256) {
+            sh_dw[i] = 0.0f;
+        }
+    } else if (need_dw) {
         for (int i = tid; i < D; i += 256) {
             dw_blk[i] = 0.0f;
         }
     }
 
-    __shared__ float sh_dot[8];
-    __shared__ float sh_mean;
+#if USE_BF16
+    const bool vec_ok = ((D & 7) == 0)
+        && ((((uptr_t)x) & 15u) == 0u)
+        && ((((uptr_t)w) & 15u) == 0u)
+        && ((((uptr_t)dy) & 15u) == 0u)
+        && (!has_scale || ((((uptr_t)scale) & 15u) == 0u))
+        && (!need_dx || ((((uptr_t)dx) & 15u) == 0u))
+        && (!need_dscale || ((((uptr_t)dscale) & 15u) == 0u));
+    const int n4 = D >> 3;
+#else
+    const bool vec_ok = ((D & 3) == 0)
+        && ((((uptr_t)x) & 15u) == 0u)
+        && ((((uptr_t)w) & 15u) == 0u)
+        && ((((uptr_t)dy) & 15u) == 0u)
+        && (!has_scale || ((((uptr_t)scale) & 15u) == 0u))
+        && (!need_dx || ((((uptr_t)dx) & 15u) == 0u))
+        && (!need_dscale || ((((uptr_t)dscale) & 15u) == 0u));
+    const int n4 = D >> 2;
+#endif
 
-    for (int row = blockIdx.x; row < N; row += gridDim.x) {
-        const long long base = (long long)row * D;
-        const float r = rstd[row];
+    if (vec_ok) {
+        const float4* wp = reinterpret_cast<const float4*>(w);
+        for (int row = blockIdx.x; row < N; row += gridDim.x) {
+            const long long base = (long long)row * D;
+            const float r = rstd[row];
+            float dsum = 0.0f;
+#if USE_BF16
+            const uint4* xp = reinterpret_cast<const uint4*>(x + base);
+            const uint4* dyp = reinterpret_cast<const uint4*>(dy + base);
+            const uint4* sp = has_scale ? reinterpret_cast<const uint4*>(scale + base) : nullptr;
+            uint4* dsp = (has_scale && need_dscale) ? reinterpret_cast<uint4*>(dscale + base) : nullptr;
+            for (int i = tid; i < n4; i += 256) {
+                const uint4 xv = xp[i];
+                const uint4 dv = dyp[i];
+                const float4 w0 = wp[i * 2];
+                const float4 w1 = wp[i * 2 + 1];
+                const float xh0 = __uint_as_float(xv.x << 16) * r;
+                const float xh1 = __uint_as_float(xv.x & 0xFFFF0000u) * r;
+                const float xh2 = __uint_as_float(xv.y << 16) * r;
+                const float xh3 = __uint_as_float(xv.y & 0xFFFF0000u) * r;
+                const float xh4 = __uint_as_float(xv.z << 16) * r;
+                const float xh5 = __uint_as_float(xv.z & 0xFFFF0000u) * r;
+                const float xh6 = __uint_as_float(xv.w << 16) * r;
+                const float xh7 = __uint_as_float(xv.w & 0xFFFF0000u) * r;
+                const float dy0 = __uint_as_float(dv.x << 16);
+                const float dy1 = __uint_as_float(dv.x & 0xFFFF0000u);
+                const float dy2 = __uint_as_float(dv.y << 16);
+                const float dy3 = __uint_as_float(dv.y & 0xFFFF0000u);
+                const float dy4 = __uint_as_float(dv.z << 16);
+                const float dy5 = __uint_as_float(dv.z & 0xFFFF0000u);
+                const float dy6 = __uint_as_float(dv.w << 16);
+                const float dy7 = __uint_as_float(dv.w & 0xFFFF0000u);
+                const float gw0 = init_scale + w0.x, gw1 = init_scale + w0.y;
+                const float gw2 = init_scale + w0.z, gw3 = init_scale + w0.w;
+                const float gw4 = init_scale + w1.x, gw5 = init_scale + w1.y;
+                const float gw6 = init_scale + w1.z, gw7 = init_scale + w1.w;
 
-        // Pass 1：求 mean_j(v_j * x_hat_j)，同时完成 dscale 与 dw_blk 私有累加
-        float dsum = 0.0f;
-        for (int i = tid; i < D; i += 256) {
-            const float xv = load_scalar(x + base + i);
-            const float dyv = load_scalar(dy + base + i);
-            const float x_hat = xv * r;
-            const float gw = init_scale + w[i];
-
-            float m = dyv;
-            if (has_scale) {
-                const float sv = load_scalar(scale + base + i);
-                if (need_dscale) {
-                    store_scalar(dscale + base + i, dyv * x_hat * gw);
+                float m0 = dy0, m1 = dy1, m2 = dy2, m3 = dy3;
+                float m4 = dy4, m5 = dy5, m6 = dy6, m7 = dy7;
+                if (has_scale) {
+                    const uint4 sv = sp[i];
+                    if (need_dscale) {
+                        uint4 dsv;
+                        dsv.x = pack_bf16x2(dy0 * xh0 * gw0, dy1 * xh1 * gw1);
+                        dsv.y = pack_bf16x2(dy2 * xh2 * gw2, dy3 * xh3 * gw3);
+                        dsv.z = pack_bf16x2(dy4 * xh4 * gw4, dy5 * xh5 * gw5);
+                        dsv.w = pack_bf16x2(dy6 * xh6 * gw6, dy7 * xh7 * gw7);
+                        dsp[i] = dsv;
+                    }
+                    m0 *= (1.0f + __uint_as_float(sv.x << 16));
+                    m1 *= (1.0f + __uint_as_float(sv.x & 0xFFFF0000u));
+                    m2 *= (1.0f + __uint_as_float(sv.y << 16));
+                    m3 *= (1.0f + __uint_as_float(sv.y & 0xFFFF0000u));
+                    m4 *= (1.0f + __uint_as_float(sv.z << 16));
+                    m5 *= (1.0f + __uint_as_float(sv.z & 0xFFFF0000u));
+                    m6 *= (1.0f + __uint_as_float(sv.w << 16));
+                    m7 *= (1.0f + __uint_as_float(sv.w & 0xFFFF0000u));
                 }
-                m = dyv * (1.0f + sv);
-            }
-            if (need_dw) {
-                dw_blk[i] += m * x_hat;
+                if (use_sh_dw) {
+                    sh_dw[0 * n4 + i] += m0 * xh0;
+                    sh_dw[1 * n4 + i] += m1 * xh1;
+                    sh_dw[2 * n4 + i] += m2 * xh2;
+                    sh_dw[3 * n4 + i] += m3 * xh3;
+                    sh_dw[4 * n4 + i] += m4 * xh4;
+                    sh_dw[5 * n4 + i] += m5 * xh5;
+                    sh_dw[6 * n4 + i] += m6 * xh6;
+                    sh_dw[7 * n4 + i] += m7 * xh7;
+                } else if (need_dw) {
+                    const int col = i << 3;
+                    dw_blk[col + 0] += m0 * xh0; dw_blk[col + 1] += m1 * xh1;
+                    dw_blk[col + 2] += m2 * xh2; dw_blk[col + 3] += m3 * xh3;
+                    dw_blk[col + 4] += m4 * xh4; dw_blk[col + 5] += m5 * xh5;
+                    dw_blk[col + 6] += m6 * xh6; dw_blk[col + 7] += m7 * xh7;
+                }
+                if (need_dx) {
+                    dsum += (m0 * gw0) * xh0 + (m1 * gw1) * xh1
+                          + (m2 * gw2) * xh2 + (m3 * gw3) * xh3
+                          + (m4 * gw4) * xh4 + (m5 * gw5) * xh5
+                          + (m6 * gw6) * xh6 + (m7 * gw7) * xh7;
+                }
             }
             if (need_dx) {
-                dsum += (m * gw) * x_hat;
+                dsum = warp_sum_f32(dsum);
+                if (lane == 0) sh_dot[warp] = dsum;
+                __syncthreads();
+                if (warp == 0) {
+                    float tot = (lane < 8) ? sh_dot[lane] : 0.0f;
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 4);
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 2);
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+                    if (lane == 0) sh_mean = tot * inv_D;
+                }
+                __syncthreads();
+                const float mean_dot = sh_mean;
+                uint4* dxp = reinterpret_cast<uint4*>(dx + base);
+                for (int i = tid; i < n4; i += 256) {
+                    const uint4 xv = xp[i];
+                    const uint4 dv = dyp[i];
+                    const float4 w0 = wp[i * 2];
+                    const float4 w1 = wp[i * 2 + 1];
+                    const float xh0 = __uint_as_float(xv.x << 16) * r;
+                    const float xh1 = __uint_as_float(xv.x & 0xFFFF0000u) * r;
+                    const float xh2 = __uint_as_float(xv.y << 16) * r;
+                    const float xh3 = __uint_as_float(xv.y & 0xFFFF0000u) * r;
+                    const float xh4 = __uint_as_float(xv.z << 16) * r;
+                    const float xh5 = __uint_as_float(xv.z & 0xFFFF0000u) * r;
+                    const float xh6 = __uint_as_float(xv.w << 16) * r;
+                    const float xh7 = __uint_as_float(xv.w & 0xFFFF0000u) * r;
+                    float m0 = __uint_as_float(dv.x << 16);
+                    float m1 = __uint_as_float(dv.x & 0xFFFF0000u);
+                    float m2 = __uint_as_float(dv.y << 16);
+                    float m3 = __uint_as_float(dv.y & 0xFFFF0000u);
+                    float m4 = __uint_as_float(dv.z << 16);
+                    float m5 = __uint_as_float(dv.z & 0xFFFF0000u);
+                    float m6 = __uint_as_float(dv.w << 16);
+                    float m7 = __uint_as_float(dv.w & 0xFFFF0000u);
+                    if (has_scale) {
+                        const uint4 sv = sp[i];
+                        m0 *= (1.0f + __uint_as_float(sv.x << 16));
+                        m1 *= (1.0f + __uint_as_float(sv.x & 0xFFFF0000u));
+                        m2 *= (1.0f + __uint_as_float(sv.y << 16));
+                        m3 *= (1.0f + __uint_as_float(sv.y & 0xFFFF0000u));
+                        m4 *= (1.0f + __uint_as_float(sv.z << 16));
+                        m5 *= (1.0f + __uint_as_float(sv.z & 0xFFFF0000u));
+                        m6 *= (1.0f + __uint_as_float(sv.w << 16));
+                        m7 *= (1.0f + __uint_as_float(sv.w & 0xFFFF0000u));
+                    }
+                    uint4 ov;
+                    ov.x = pack_bf16x2(r * (m0 * (init_scale + w0.x) - xh0 * mean_dot),
+                                       r * (m1 * (init_scale + w0.y) - xh1 * mean_dot));
+                    ov.y = pack_bf16x2(r * (m2 * (init_scale + w0.z) - xh2 * mean_dot),
+                                       r * (m3 * (init_scale + w0.w) - xh3 * mean_dot));
+                    ov.z = pack_bf16x2(r * (m4 * (init_scale + w1.x) - xh4 * mean_dot),
+                                       r * (m5 * (init_scale + w1.y) - xh5 * mean_dot));
+                    ov.w = pack_bf16x2(r * (m6 * (init_scale + w1.z) - xh6 * mean_dot),
+                                       r * (m7 * (init_scale + w1.w) - xh7 * mean_dot));
+                    dxp[i] = ov;
+                }
             }
+#else
+            const float4* xp = reinterpret_cast<const float4*>(x + base);
+            const float4* dyp = reinterpret_cast<const float4*>(dy + base);
+            const float4* sp = has_scale ? reinterpret_cast<const float4*>(scale + base) : nullptr;
+            float4* dsp = (has_scale && need_dscale) ? reinterpret_cast<float4*>(dscale + base) : nullptr;
+            for (int i = tid; i < n4; i += 256) {
+                const float4 xv = xp[i];
+                const float4 dv = dyp[i];
+                const float4 wv = wp[i];
+                const float xh0 = xv.x * r, xh1 = xv.y * r, xh2 = xv.z * r, xh3 = xv.w * r;
+                const float gw0 = init_scale + wv.x, gw1 = init_scale + wv.y;
+                const float gw2 = init_scale + wv.z, gw3 = init_scale + wv.w;
+                float m0 = dv.x, m1 = dv.y, m2 = dv.z, m3 = dv.w;
+                if (has_scale) {
+                    const float4 sv = sp[i];
+                    if (need_dscale) {
+                        dsp[i] = make_float4(dv.x * xh0 * gw0, dv.y * xh1 * gw1,
+                                             dv.z * xh2 * gw2, dv.w * xh3 * gw3);
+                    }
+                    m0 *= (1.0f + sv.x); m1 *= (1.0f + sv.y);
+                    m2 *= (1.0f + sv.z); m3 *= (1.0f + sv.w);
+                }
+                if (use_sh_dw) {
+                    sh_dw[0 * n4 + i] += m0 * xh0;
+                    sh_dw[1 * n4 + i] += m1 * xh1;
+                    sh_dw[2 * n4 + i] += m2 * xh2;
+                    sh_dw[3 * n4 + i] += m3 * xh3;
+                } else if (need_dw) {
+                    const int col = i << 2;
+                    dw_blk[col + 0] += m0 * xh0; dw_blk[col + 1] += m1 * xh1;
+                    dw_blk[col + 2] += m2 * xh2; dw_blk[col + 3] += m3 * xh3;
+                }
+                if (need_dx) {
+                    dsum += (m0 * gw0) * xh0 + (m1 * gw1) * xh1
+                          + (m2 * gw2) * xh2 + (m3 * gw3) * xh3;
+                }
+            }
+            if (need_dx) {
+                dsum = warp_sum_f32(dsum);
+                if (lane == 0) sh_dot[warp] = dsum;
+                __syncthreads();
+                if (warp == 0) {
+                    float tot = (lane < 8) ? sh_dot[lane] : 0.0f;
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 4);
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 2);
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+                    if (lane == 0) sh_mean = tot * inv_D;
+                }
+                __syncthreads();
+                const float mean_dot = sh_mean;
+                float4* dxp = reinterpret_cast<float4*>(dx + base);
+                for (int i = tid; i < n4; i += 256) {
+                    const float4 xv = xp[i];
+                    const float4 dv = dyp[i];
+                    const float4 wv = wp[i];
+                    float m0 = dv.x, m1 = dv.y, m2 = dv.z, m3 = dv.w;
+                    if (has_scale) {
+                        const float4 sv = sp[i];
+                        m0 *= (1.0f + sv.x); m1 *= (1.0f + sv.y);
+                        m2 *= (1.0f + sv.z); m3 *= (1.0f + sv.w);
+                    }
+                    dxp[i] = make_float4(
+                        r * (m0 * (init_scale + wv.x) - xv.x * r * mean_dot),
+                        r * (m1 * (init_scale + wv.y) - xv.y * r * mean_dot),
+                        r * (m2 * (init_scale + wv.z) - xv.z * r * mean_dot),
+                        r * (m3 * (init_scale + wv.w) - xv.w * r * mean_dot)
+                    );
+                }
+            }
+#endif
         }
-
-        if (need_dx) {
-            dsum = warp_sum_f32(dsum);
-            if (lane == 0) sh_dot[warp] = dsum;
-            __syncthreads();
-            if (warp == 0) {
-                float tot = (lane < 8) ? sh_dot[lane] : 0.0f;
-                tot += __shfl_xor_sync(0xffffffffu, tot, 4);
-                tot += __shfl_xor_sync(0xffffffffu, tot, 2);
-                tot += __shfl_xor_sync(0xffffffffu, tot, 1);
-                if (lane == 0) sh_mean = tot * inv_D;
+        if (use_sh_dw) {
+#if USE_BF16
+            for (int i = tid; i < n4; i += 256) {
+                const int col = i << 3;
+                reinterpret_cast<float4*>(dw_blk + col)[0] = make_float4(
+                    sh_dw[0 * n4 + i], sh_dw[1 * n4 + i], sh_dw[2 * n4 + i], sh_dw[3 * n4 + i]);
+                reinterpret_cast<float4*>(dw_blk + col)[1] = make_float4(
+                    sh_dw[4 * n4 + i], sh_dw[5 * n4 + i], sh_dw[6 * n4 + i], sh_dw[7 * n4 + i]);
             }
-            __syncthreads();
-            const float mean_dot = sh_mean;
+#else
+            for (int i = tid; i < n4; i += 256) {
+                const int col = i << 2;
+                reinterpret_cast<float4*>(dw_blk + col)[0] = make_float4(
+                    sh_dw[0 * n4 + i], sh_dw[1 * n4 + i], sh_dw[2 * n4 + i], sh_dw[3 * n4 + i]);
+            }
+#endif
+        }
+    } else {
+        for (int row = blockIdx.x; row < N; row += gridDim.x) {
+            const long long base = (long long)row * D;
+            const float r = rstd[row];
 
-            // Pass 2：写 dx（L1/L2 命中）
+            float dsum = 0.0f;
             for (int i = tid; i < D; i += 256) {
                 const float xv = load_scalar(x + base + i);
                 const float dyv = load_scalar(dy + base + i);
                 const float x_hat = xv * r;
                 const float gw = init_scale + w[i];
+
                 float m = dyv;
                 if (has_scale) {
-                    m = dyv * (1.0f + load_scalar(scale + base + i));
+                    const float sv = load_scalar(scale + base + i);
+                    if (need_dscale) {
+                        store_scalar(dscale + base + i, dyv * x_hat * gw);
+                    }
+                    m = dyv * (1.0f + sv);
                 }
-                store_scalar(dx + base + i, r * (m * gw - x_hat * mean_dot));
+                if (use_sh_dw) {
+                    sh_dw[i] += m * x_hat;
+                } else if (need_dw) {
+                    dw_blk[i] += m * x_hat;
+                }
+                if (need_dx) {
+                    dsum += (m * gw) * x_hat;
+                }
+            }
+
+            if (need_dx) {
+                dsum = warp_sum_f32(dsum);
+                if (lane == 0) sh_dot[warp] = dsum;
+                __syncthreads();
+                if (warp == 0) {
+                    float tot = (lane < 8) ? sh_dot[lane] : 0.0f;
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 4);
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 2);
+                    tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+                    if (lane == 0) sh_mean = tot * inv_D;
+                }
+                __syncthreads();
+                const float mean_dot = sh_mean;
+
+                for (int i = tid; i < D; i += 256) {
+                    const float xv = load_scalar(x + base + i);
+                    const float dyv = load_scalar(dy + base + i);
+                    const float x_hat = xv * r;
+                    const float gw = init_scale + w[i];
+                    float m = dyv;
+                    if (has_scale) {
+                        m = dyv * (1.0f + load_scalar(scale + base + i));
+                    }
+                    store_scalar(dx + base + i, r * (m * gw - x_hat * mean_dot));
+                }
+            }
+        }
+        if (use_sh_dw) {
+            for (int i = tid; i < D; i += 256) {
+                dw_blk[i] = sh_dw[i];
             }
         }
     }
@@ -1994,6 +2357,262 @@ extern "C" __global__ __launch_bounds__(128) void rmsnorm_bwd_d256_kernel(
             out_row[6] = sh_dw[0][col + 6] + sh_dw[1][col + 6] + sh_dw[2][col + 6] + sh_dw[3][col + 6];
             out_row[7] = sh_dw[0][col + 7] + sh_dw[1][col + 7] + sh_dw[2][col + 7] + sh_dw[3][col + 7];
         }
+    }
+}
+
+// 单遍寄存器常驻前向：D == 512 (v0.3.0 主干标准隐维；1 warp/row, 4 warps/block, 0 SMEM, 0 barrier)
+extern "C" __global__ __launch_bounds__(128) void rmsnorm_fwd_d512_kernel(
+    const scalar_t* __restrict__ x,
+    const float* __restrict__ w,
+    const scalar_t* __restrict__ scale,
+    const scalar_t* __restrict__ shift,
+    scalar_t* __restrict__ out,
+    float* __restrict__ rstd,
+    int N,
+    float eps,
+    float init_scale,
+    int has_scale,
+    int has_shift
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const long long base = (long long)row * 512;
+    float x0, x1, x2, x3, x4, x5, x6, x7;
+    float x8, x9, x10, x11, x12, x13, x14, x15;
+#if USE_BF16
+    const uint4 xv0 = reinterpret_cast<const uint4*>(x + base)[lane];
+    const uint4 xv1 = reinterpret_cast<const uint4*>(x + base + 256)[lane];
+    x0 = __uint_as_float(xv0.x << 16); x1 = __uint_as_float(xv0.x & 0xFFFF0000u);
+    x2 = __uint_as_float(xv0.y << 16); x3 = __uint_as_float(xv0.y & 0xFFFF0000u);
+    x4 = __uint_as_float(xv0.z << 16); x5 = __uint_as_float(xv0.z & 0xFFFF0000u);
+    x6 = __uint_as_float(xv0.w << 16); x7 = __uint_as_float(xv0.w & 0xFFFF0000u);
+    x8 = __uint_as_float(xv1.x << 16); x9 = __uint_as_float(xv1.x & 0xFFFF0000u);
+    x10 = __uint_as_float(xv1.y << 16); x11 = __uint_as_float(xv1.y & 0xFFFF0000u);
+    x12 = __uint_as_float(xv1.z << 16); x13 = __uint_as_float(xv1.z & 0xFFFF0000u);
+    x14 = __uint_as_float(xv1.w << 16); x15 = __uint_as_float(xv1.w & 0xFFFF0000u);
+#else
+    const float4 xv0 = reinterpret_cast<const float4*>(x + base)[lane * 2];
+    const float4 xv1 = reinterpret_cast<const float4*>(x + base)[lane * 2 + 1];
+    const float4 xv2 = reinterpret_cast<const float4*>(x + base + 256)[lane * 2];
+    const float4 xv3 = reinterpret_cast<const float4*>(x + base + 256)[lane * 2 + 1];
+    x0 = xv0.x; x1 = xv0.y; x2 = xv0.z; x3 = xv0.w;
+    x4 = xv1.x; x5 = xv1.y; x6 = xv1.z; x7 = xv1.w;
+    x8 = xv2.x; x9 = xv2.y; x10 = xv2.z; x11 = xv2.w;
+    x12 = xv3.x; x13 = xv3.y; x14 = xv3.z; x15 = xv3.w;
+#endif
+
+    float sq = x0*x0 + x1*x1 + x2*x2 + x3*x3 + x4*x4 + x5*x5 + x6*x6 + x7*x7
+             + x8*x8 + x9*x9 + x10*x10 + x11*x11 + x12*x12 + x13*x13 + x14*x14 + x15*x15;
+    sq = warp_sum_f32(sq);
+    const float r = rsqrtf(sq * (1.0f / 512.0f) + eps);
+    if (lane == 0) {
+        rstd[row] = r;
+    }
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int off = half * 256;
+        const float4 wv0 = reinterpret_cast<const float4*>(w + off)[lane * 2];
+        const float4 wv1 = reinterpret_cast<const float4*>(w + off)[lane * 2 + 1];
+        float y0 = (half == 0 ? x0 : x8) * r * (init_scale + wv0.x);
+        float y1 = (half == 0 ? x1 : x9) * r * (init_scale + wv0.y);
+        float y2 = (half == 0 ? x2 : x10) * r * (init_scale + wv0.z);
+        float y3 = (half == 0 ? x3 : x11) * r * (init_scale + wv0.w);
+        float y4 = (half == 0 ? x4 : x12) * r * (init_scale + wv1.x);
+        float y5 = (half == 0 ? x5 : x13) * r * (init_scale + wv1.y);
+        float y6 = (half == 0 ? x6 : x14) * r * (init_scale + wv1.z);
+        float y7 = (half == 0 ? x7 : x15) * r * (init_scale + wv1.w);
+        if (has_scale) {
+#if USE_BF16
+            const uint4 sv = reinterpret_cast<const uint4*>(scale + base + off)[lane];
+            y0 *= (1.0f + __uint_as_float(sv.x << 16));
+            y1 *= (1.0f + __uint_as_float(sv.x & 0xFFFF0000u));
+            y2 *= (1.0f + __uint_as_float(sv.y << 16));
+            y3 *= (1.0f + __uint_as_float(sv.y & 0xFFFF0000u));
+            y4 *= (1.0f + __uint_as_float(sv.z << 16));
+            y5 *= (1.0f + __uint_as_float(sv.z & 0xFFFF0000u));
+            y6 *= (1.0f + __uint_as_float(sv.w << 16));
+            y7 *= (1.0f + __uint_as_float(sv.w & 0xFFFF0000u));
+#else
+            const float4 sv0 = reinterpret_cast<const float4*>(scale + base + off)[lane * 2];
+            const float4 sv1 = reinterpret_cast<const float4*>(scale + base + off)[lane * 2 + 1];
+            y0 *= (1.0f + sv0.x); y1 *= (1.0f + sv0.y); y2 *= (1.0f + sv0.z); y3 *= (1.0f + sv0.w);
+            y4 *= (1.0f + sv1.x); y5 *= (1.0f + sv1.y); y6 *= (1.0f + sv1.z); y7 *= (1.0f + sv1.w);
+#endif
+        }
+        if (has_shift) {
+#if USE_BF16
+            const uint4 bv = reinterpret_cast<const uint4*>(shift + base + off)[lane];
+            y0 += __uint_as_float(bv.x << 16);
+            y1 += __uint_as_float(bv.x & 0xFFFF0000u);
+            y2 += __uint_as_float(bv.y << 16);
+            y3 += __uint_as_float(bv.y & 0xFFFF0000u);
+            y4 += __uint_as_float(bv.z << 16);
+            y5 += __uint_as_float(bv.z & 0xFFFF0000u);
+            y6 += __uint_as_float(bv.w << 16);
+            y7 += __uint_as_float(bv.w & 0xFFFF0000u);
+#else
+            const float4 bv0 = reinterpret_cast<const float4*>(shift + base + off)[lane * 2];
+            const float4 bv1 = reinterpret_cast<const float4*>(shift + base + off)[lane * 2 + 1];
+            y0 += bv0.x; y1 += bv0.y; y2 += bv0.z; y3 += bv0.w;
+            y4 += bv1.x; y5 += bv1.y; y6 += bv1.z; y7 += bv1.w;
+#endif
+        }
+#if USE_BF16
+        uint4 ov;
+        ov.x = pack_bf16x2(y0, y1);
+        ov.y = pack_bf16x2(y2, y3);
+        ov.z = pack_bf16x2(y4, y5);
+        ov.w = pack_bf16x2(y6, y7);
+        reinterpret_cast<uint4*>(out + base + off)[lane] = ov;
+#else
+        reinterpret_cast<float4*>(out + base + off)[lane * 2] = make_float4(y0, y1, y2, y3);
+        reinterpret_cast<float4*>(out + base + off)[lane * 2 + 1] = make_float4(y4, y5, y6, y7);
+#endif
+    }
+}
+
+// 向量化单遍反向快路径：D == 512 (2 warps/block = 64 threads/row, uint4/float4, 每线程独占 8 列 dw)
+extern "C" __global__ __launch_bounds__(64) void rmsnorm_bwd_d512_kernel(
+    const scalar_t* __restrict__ x,
+    const float* __restrict__ w,
+    const scalar_t* __restrict__ scale,
+    const float* __restrict__ rstd,
+    const scalar_t* __restrict__ dy,
+    scalar_t* __restrict__ dx,
+    float* __restrict__ dw_part,
+    scalar_t* __restrict__ dscale,
+    int N,
+    float init_scale,
+    int has_scale,
+    int need_dx,
+    int need_dw,
+    int need_dscale
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float4 wv0 = reinterpret_cast<const float4*>(w)[tid * 2];
+    const float4 wv1 = reinterpret_cast<const float4*>(w)[tid * 2 + 1];
+    const float gw0 = init_scale + wv0.x, gw1 = init_scale + wv0.y;
+    const float gw2 = init_scale + wv0.z, gw3 = init_scale + wv0.w;
+    const float gw4 = init_scale + wv1.x, gw5 = init_scale + wv1.y;
+    const float gw6 = init_scale + wv1.z, gw7 = init_scale + wv1.w;
+
+    float dw0 = 0.0f, dw1 = 0.0f, dw2 = 0.0f, dw3 = 0.0f;
+    float dw4 = 0.0f, dw5 = 0.0f, dw6 = 0.0f, dw7 = 0.0f;
+
+    __shared__ float sh_dot[2][2];
+
+    int iter = 0;
+    for (int row = blockIdx.x; row < N; row += gridDim.x, ++iter) {
+        const long long base = (long long)row * 512;
+        const float r = rstd[row];
+
+        float x0, x1, x2, x3, x4, x5, x6, x7;
+        float dy0, dy1, dy2, dy3, dy4, dy5, dy6, dy7;
+#if USE_BF16
+        const uint4 xv = reinterpret_cast<const uint4*>(x + base)[tid];
+        x0 = __uint_as_float(xv.x << 16); x1 = __uint_as_float(xv.x & 0xFFFF0000u);
+        x2 = __uint_as_float(xv.y << 16); x3 = __uint_as_float(xv.y & 0xFFFF0000u);
+        x4 = __uint_as_float(xv.z << 16); x5 = __uint_as_float(xv.z & 0xFFFF0000u);
+        x6 = __uint_as_float(xv.w << 16); x7 = __uint_as_float(xv.w & 0xFFFF0000u);
+
+        const uint4 dv = reinterpret_cast<const uint4*>(dy + base)[tid];
+        dy0 = __uint_as_float(dv.x << 16); dy1 = __uint_as_float(dv.x & 0xFFFF0000u);
+        dy2 = __uint_as_float(dv.y << 16); dy3 = __uint_as_float(dv.y & 0xFFFF0000u);
+        dy4 = __uint_as_float(dv.z << 16); dy5 = __uint_as_float(dv.z & 0xFFFF0000u);
+        dy6 = __uint_as_float(dv.w << 16); dy7 = __uint_as_float(dv.w & 0xFFFF0000u);
+#else
+        const float4 xv0 = reinterpret_cast<const float4*>(x + base)[tid * 2];
+        const float4 xv1 = reinterpret_cast<const float4*>(x + base)[tid * 2 + 1];
+        x0 = xv0.x; x1 = xv0.y; x2 = xv0.z; x3 = xv0.w;
+        x4 = xv1.x; x5 = xv1.y; x6 = xv1.z; x7 = xv1.w;
+
+        const float4 dv0 = reinterpret_cast<const float4*>(dy + base)[tid * 2];
+        const float4 dv1 = reinterpret_cast<const float4*>(dy + base)[tid * 2 + 1];
+        dy0 = dv0.x; dy1 = dv0.y; dy2 = dv0.z; dy3 = dv0.w;
+        dy4 = dv1.x; dy5 = dv1.y; dy6 = dv1.z; dy7 = dv1.w;
+#endif
+        const float xh0 = x0 * r, xh1 = x1 * r, xh2 = x2 * r, xh3 = x3 * r;
+        const float xh4 = x4 * r, xh5 = x5 * r, xh6 = x6 * r, xh7 = x7 * r;
+
+        float m0 = dy0, m1 = dy1, m2 = dy2, m3 = dy3;
+        float m4 = dy4, m5 = dy5, m6 = dy6, m7 = dy7;
+
+        if (has_scale) {
+            float s0, s1, s2, s3, s4, s5, s6, s7;
+#if USE_BF16
+            const uint4 sv = reinterpret_cast<const uint4*>(scale + base)[tid];
+            s0 = __uint_as_float(sv.x << 16); s1 = __uint_as_float(sv.x & 0xFFFF0000u);
+            s2 = __uint_as_float(sv.y << 16); s3 = __uint_as_float(sv.y & 0xFFFF0000u);
+            s4 = __uint_as_float(sv.z << 16); s5 = __uint_as_float(sv.z & 0xFFFF0000u);
+            s6 = __uint_as_float(sv.w << 16); s7 = __uint_as_float(sv.w & 0xFFFF0000u);
+#else
+            const float4 sv0 = reinterpret_cast<const float4*>(scale + base)[tid * 2];
+            const float4 sv1 = reinterpret_cast<const float4*>(scale + base)[tid * 2 + 1];
+            s0 = sv0.x; s1 = sv0.y; s2 = sv0.z; s3 = sv0.w;
+            s4 = sv1.x; s5 = sv1.y; s6 = sv1.z; s7 = sv1.w;
+#endif
+            if (need_dscale) {
+                const float ds0 = dy0 * xh0 * gw0, ds1 = dy1 * xh1 * gw1;
+                const float ds2 = dy2 * xh2 * gw2, ds3 = dy3 * xh3 * gw3;
+                const float ds4 = dy4 * xh4 * gw4, ds5 = dy5 * xh5 * gw5;
+                const float ds6 = dy6 * xh6 * gw6, ds7 = dy7 * xh7 * gw7;
+#if USE_BF16
+                uint4 dsv;
+                dsv.x = pack_bf16x2(ds0, ds1); dsv.y = pack_bf16x2(ds2, ds3);
+                dsv.z = pack_bf16x2(ds4, ds5); dsv.w = pack_bf16x2(ds6, ds7);
+                reinterpret_cast<uint4*>(dscale + base)[tid] = dsv;
+#else
+                reinterpret_cast<float4*>(dscale + base)[tid * 2] = make_float4(ds0, ds1, ds2, ds3);
+                reinterpret_cast<float4*>(dscale + base)[tid * 2 + 1] = make_float4(ds4, ds5, ds6, ds7);
+#endif
+            }
+            m0 *= (1.0f + s0); m1 *= (1.0f + s1); m2 *= (1.0f + s2); m3 *= (1.0f + s3);
+            m4 *= (1.0f + s4); m5 *= (1.0f + s5); m6 *= (1.0f + s6); m7 *= (1.0f + s7);
+        }
+
+        if (need_dw) {
+            dw0 += m0 * xh0; dw1 += m1 * xh1; dw2 += m2 * xh2; dw3 += m3 * xh3;
+            dw4 += m4 * xh4; dw5 += m5 * xh5; dw6 += m6 * xh6; dw7 += m7 * xh7;
+        }
+
+        if (need_dx) {
+            const float v0 = m0 * gw0, v1 = m1 * gw1, v2 = m2 * gw2, v3 = m3 * gw3;
+            const float v4 = m4 * gw4, v5 = m5 * gw5, v6 = m6 * gw6, v7 = m7 * gw7;
+            float dsum = warp_sum_f32(
+                v0 * xh0 + v1 * xh1 + v2 * xh2 + v3 * xh3 +
+                v4 * xh4 + v5 * xh5 + v6 * xh6 + v7 * xh7
+            );
+            const int par = iter & 1;
+            if (lane == 0) sh_dot[par][warp] = dsum;
+            __syncthreads();
+            const float md = (sh_dot[par][0] + sh_dot[par][1]) * (1.0f / 512.0f);
+            const float gx0 = r * (v0 - xh0 * md), gx1 = r * (v1 - xh1 * md);
+            const float gx2 = r * (v2 - xh2 * md), gx3 = r * (v3 - xh3 * md);
+            const float gx4 = r * (v4 - xh4 * md), gx5 = r * (v5 - xh5 * md);
+            const float gx6 = r * (v6 - xh6 * md), gx7 = r * (v7 - xh7 * md);
+#if USE_BF16
+            uint4 gxv;
+            gxv.x = pack_bf16x2(gx0, gx1); gxv.y = pack_bf16x2(gx2, gx3);
+            gxv.z = pack_bf16x2(gx4, gx5); gxv.w = pack_bf16x2(gx6, gx7);
+            reinterpret_cast<uint4*>(dx + base)[tid] = gxv;
+#else
+            reinterpret_cast<float4*>(dx + base)[tid * 2] = make_float4(gx0, gx1, gx2, gx3);
+            reinterpret_cast<float4*>(dx + base)[tid * 2 + 1] = make_float4(gx4, gx5, gx6, gx7);
+#endif
+        }
+    }
+
+    if (need_dw) {
+        float* out_row = dw_part + (long long)blockIdx.x * 512;
+        reinterpret_cast<float4*>(out_row)[tid * 2] = make_float4(dw0, dw1, dw2, dw3);
+        reinterpret_cast<float4*>(out_row)[tid * 2 + 1] = make_float4(dw4, dw5, dw6, dw7);
     }
 }
 """
@@ -3307,7 +3926,9 @@ def _get_rmsnorm_v2_module(dtype: torch.dtype, device: torch.device) -> dict[str
         [
             "rmsnorm_fwd_d128_kernel",
             "rmsnorm_fwd_d32_kernel",
+            "rmsnorm_fwd_d512_kernel",
             "rmsnorm_bwd_d256_kernel",
+            "rmsnorm_bwd_d512_kernel",
         ],
         _dtype_code(dtype),
         maj,
@@ -4446,6 +5067,20 @@ class _FusedAnchorRMSNormNVRTC(torch.autograd.Function):
                 pa[9] = sc.i32_addr[1]
                 pa[10] = sc.i32_addr[2]
                 _launch_raw(fwd_fn, (N + 3) >> 2, 1, 1, 128, 1, 1, stream_ptr, pa)
+            elif D == 512 and aligned_16:
+                v2_mod = _get_rmsnorm_v2_module(x_dtype, device)
+                fwd_fn = v2_mod["funcs"]["rmsnorm_fwd_d512_kernel"]
+                i32[0].value = N
+                f32[0].value = float(eps)
+                f32[1].value = float(init_scale)
+                i32[1].value = has_scale
+                i32[2].value = has_shift
+                pa[6] = sc.i32_addr[0]
+                pa[7] = sc.f32_addr[0]
+                pa[8] = sc.f32_addr[1]
+                pa[9] = sc.i32_addr[1]
+                pa[10] = sc.i32_addr[2]
+                _launch_raw(fwd_fn, (N + 3) >> 2, 1, 1, 128, 1, 1, stream_ptr, pa)
             elif D == 128 and aligned_16:
                 v2_mod = _get_rmsnorm_v2_module(x_dtype, device)
                 fwd_fn = v2_mod["funcs"]["rmsnorm_fwd_d128_kernel"]
@@ -4545,16 +5180,23 @@ class _FusedAnchorRMSNormNVRTC(torch.autograd.Function):
         dy_ptr = dy_c.data_ptr()
         dx_ptr = dx.data_ptr() if need_dx else 0
         ds_ptr = dscale.data_ptr() if need_dscale else 0
-        aligned_16_bwd = (
-            D == 256
-            and (x_ptr & 15) == 0
+        aligned_ptr_bwd = (
+            (x_ptr & 15) == 0
             and (w_ptr & 15) == 0
             and (dy_ptr & 15) == 0
             and (not has_scale or (sc_ptr & 15) == 0)
             and (not need_dx or (dx_ptr & 15) == 0)
             and (not need_dscale or (ds_ptr & 15) == 0)
         )
-        n_blocks = min((N + 3) >> 2, 136) if aligned_16_bwd else min(N, 68)
+        aligned_16_bwd = (D == 256 and aligned_ptr_bwd)
+        aligned_16_d512 = (D == 512 and aligned_ptr_bwd)
+        sm_cnt = _device_sm_count(device)
+        if aligned_16_bwd:
+            n_blocks = max(1, min((N + 3) >> 2, sm_cnt * 4))
+        elif aligned_16_d512:
+            n_blocks = max(1, min(N, sm_cnt * 4))
+        else:
+            n_blocks = max(1, min(N, sm_cnt * 2))
         dw_part = torch.empty((n_blocks, D), dtype=torch.float32, device=device) if need_dw else None
 
         mod = _get_rmsnorm_module(x_dtype, device)
@@ -4578,9 +5220,9 @@ class _FusedAnchorRMSNormNVRTC(torch.autograd.Function):
         pa[6] = sc.u64_addr[6]
         pa[7] = sc.u64_addr[7]
 
-        if aligned_16_bwd:
+        if aligned_16_bwd or aligned_16_d512:
             v2_mod = _get_rmsnorm_v2_module(x_dtype, device)
-            bwd_fn = v2_mod["funcs"]["rmsnorm_bwd_d256_kernel"]
+            bwd_fn = v2_mod["funcs"]["rmsnorm_bwd_d256_kernel" if aligned_16_bwd else "rmsnorm_bwd_d512_kernel"]
             i32[0].value = N
             f32[0].value = init_scale
             i32[1].value = has_scale
@@ -4593,7 +5235,7 @@ class _FusedAnchorRMSNormNVRTC(torch.autograd.Function):
             pa[11] = sc.i32_addr[2]
             pa[12] = sc.i32_addr[3]
             pa[13] = sc.i32_addr[4]
-            _launch_raw(bwd_fn, n_blocks, 1, 1, 128, 1, 1, stream_ptr, pa)
+            _launch_raw(bwd_fn, n_blocks, 1, 1, 128 if aligned_16_bwd else 64, 1, 1, stream_ptr, pa)
         else:
             i32[0].value = N
             i32[1].value = D

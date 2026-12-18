@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import inspect
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any, Callable
 
@@ -177,9 +178,13 @@ class LoopOmniV3Config:
 # ---------------------------------------------------------------------------
 
 class BF16Linear(nn.Linear):
-    """非 FP8 路径线性层：权重保持 FP32 供优化器，前向按输入 dtype 运算。"""
+    """非 FP8 路径线性层：权重保持 FP32 供优化器，前向按输入 dtype 运算（支持推理期临时缓存）。"""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = getattr(self, "_eval_w_cache", None)
+        if w is not None and w.dtype == x.dtype:
+            b = getattr(self, "_eval_b_cache", None)
+            return F.linear(x, w, b)
         return F.linear(x, self.weight.to(dtype=x.dtype),
                         None if self.bias is None else self.bias.to(dtype=x.dtype))
 
@@ -220,6 +225,11 @@ class HeadAnchorRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [..., n_head, head_dim]
+        if x.dtype in (torch.bfloat16, torch.float16) and hasattr(F, "rms_norm"):
+            scale = (self.init_scale + self.weight).to(dtype=x.dtype).view(
+                *([1] * (x.ndim - 2)), self.n_head, self.head_dim
+            )
+            return F.rms_norm(x, (self.head_dim,), eps=self.eps) * scale
         xf = x.float()
         rms_inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         scale = (self.init_scale + self.weight).view(
@@ -641,9 +651,9 @@ class KDAPlusAttention(nn.Module):
                 s_norms = final_state.detach().float().norm(dim=(-2, -1))
                 self._last_state_norm_max.copy_(s_norms.amax())
 
-        g_gate = torch.sigmoid(self.wg2(F.silu(self.wg1(x))).float())
-        y_head = self.head_norm(rec_out).float() * g_gate.view(B, T, H, dh)
-        out = self.wo(y_head.reshape(B, T, self.d_model).to(dtype=x.dtype))
+        g_gate = torch.sigmoid(self.wg2(F.silu(self.wg1(x))))
+        y_head = self.head_norm(rec_out) * g_gate.view(B, T, H, dh)
+        out = self.wo(y_head.reshape(B, T, self.d_model))
         return out, eta_tilde, final_state
 
 
@@ -717,6 +727,90 @@ def _apply_interleaved_mrope_3d(
     return _rot(q), _rot(k)
 
 
+_HAS_FLASH_SDPA: bool | None = None
+
+
+def _flash_sdpa_available() -> bool:
+    global _HAS_FLASH_SDPA
+    if _HAS_FLASH_SDPA is not None:
+        return _HAS_FLASH_SDPA
+    if not torch.cuda.is_available() or not hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention"):
+        _HAS_FLASH_SDPA = False
+        return False
+    try:
+        q = torch.empty((1, 1, 8, 16), device="cuda", dtype=torch.bfloat16)
+        torch.ops.aten._scaled_dot_product_flash_attention(q, q, q, 0.0, True, False, scale=0.25)
+        _HAS_FLASH_SDPA = True
+    except RuntimeError:
+        _HAS_FLASH_SDPA = False
+    return _HAS_FLASH_SDPA
+
+
+class _SDPASinkFn(torch.autograd.Function):
+    """Exact LSE-gated SDPA with learnable sink_sigma (zero k_sink/v_sink copies, zero [B,H,Q,K+1] bias)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_bias: torch.Tensor | None,
+        sink_sigma: torch.Tensor,
+        is_causal: bool,
+        scale: float,
+    ) -> torch.Tensor:
+        use_flash = is_causal and (attn_bias is None) and _flash_sdpa_available()
+        if use_flash:
+            out, lse, *rest = torch.ops.aten._scaled_dot_product_flash_attention(
+                q, k, v, 0.0, is_causal, False, scale=scale
+            )
+            # PyTorch flash returns (out, lse, cum_seq_q, cum_seq_k, max_q, max_k, philox_seed, philox_offset, debug_mask)
+            philox_seed, philox_offset = rest[4], rest[5]
+            extra_flash = rest[:4]
+        else:
+            out, lse, philox_seed, philox_offset = torch.ops.aten._scaled_dot_product_efficient_attention(
+                q, k, v, attn_bias, True, 0.0, is_causal, scale=scale
+            )
+            extra_flash = None
+
+        g = torch.sigmoid(lse.float() - sink_sigma.float().view(1, q.size(1), 1))
+        y = (out.float() * g.unsqueeze(-1)).to(dtype=q.dtype)
+        ctx.save_for_backward(q, k, v, attn_bias, y, lse, philox_seed, philox_offset)
+        ctx.use_flash = use_flash
+        ctx.extra_flash = extra_flash
+        ctx.is_causal = is_causal
+        ctx.scale = float(scale)
+        ctx.q_dtype = q.dtype
+        ctx.s_dtype = sink_sigma.dtype
+        ctx.sink_sigma = sink_sigma.detach()
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        q, k, v, attn_bias, y, lse, philox_seed, philox_offset = ctx.saved_tensors
+        dy_c = dy.contiguous()
+        g = torch.sigmoid(lse.float() - ctx.sink_sigma.float().view(1, q.size(1), 1))
+        do = (dy_c.float() * g.unsqueeze(-1)).to(dtype=ctx.q_dtype)
+        # Pass y (= g * out) so D_i = <do, y> = g_i * <dy_i, y_i>, matching exact sink softmax Jacobian
+        if ctx.use_flash:
+            cum_q, cum_k, max_q, max_k = ctx.extra_flash
+            dq, dk, dv = torch.ops.aten._scaled_dot_product_flash_attention_backward(
+                do, q, k, v, y, lse, cum_q, cum_k, max_q, max_k,
+                0.0, ctx.is_causal, philox_seed, philox_offset, scale=ctx.scale,
+            )
+        else:
+            dq, dk, dv, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
+                do, q, k, v, attn_bias, y, lse, philox_seed, philox_offset, 0.0,
+                (ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2], False),
+                ctx.is_causal, scale=ctx.scale,
+            )
+        d_sigma = None
+        if ctx.needs_input_grad[4]:
+            d_sigma = -((dy_c.float() * y.float()).sum(dim=-1) * (1.0 - g)).sum(dim=(0, 2)).to(dtype=ctx.s_dtype)
+        return dq, dk, dv, None, d_sigma, None, None
+
+
 class SlidingWindowMRoPEAttention(nn.Module):
     """L1 全 MHA-8：4096 滑窗 + 帧内全双向 + 3D 交错 MRoPE + sink_sigma + Post-SDPA 门控。"""
 
@@ -749,10 +843,30 @@ class SlidingWindowMRoPEAttention(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        vis_mask: torch.Tensor,
+        vis_mask: torch.Tensor | None,
+        *,
+        is_causal: bool = False,
     ) -> torch.Tensor:
-        """q:[B,H,Q,dh], k/v:[B,H,K,dh], vis_mask:[B,1,Q,K] bool。"""
+        """q:[B,H,Q,dh], k/v:[B,H,K,dh], vis_mask:[B,1,Q,K] bool 或 None (is_causal=True)。"""
         B, H, Q_len, dh = q.shape
+        if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+            try:
+                if is_causal and vis_mask is None:
+                    return _SDPASinkFn.apply(q, k, v, None, self.sink_sigma, True, self.attn_scale)
+                assert vis_mask is not None
+                # [B, 1, Q, K] BF16 stride-0 expand to [B, H, Q, K]: 8x smaller than [B,H,Q,K+1]
+                neg_inf = q.new_full((), float("-inf"))
+                zero = q.new_zeros(())
+                bias_e = torch.where(vis_mask, zero, neg_inf).expand(B, H, Q_len, k.size(2))
+                return _SDPASinkFn.apply(q, k, v, bias_e, self.sink_sigma, False, self.attn_scale)
+            except RuntimeError:
+                pass
+
+        if vis_mask is None:
+            pos_q = torch.arange(Q_len, device=q.device)[:, None]
+            pos_k = torch.arange(k.size(2), device=q.device)[None, :]
+            vis_mask = (pos_k <= pos_q).view(1, 1, Q_len, k.size(2)).expand(B, 1, Q_len, k.size(2))
+
         K_len = k.size(2)
         k_sink = torch.cat([k.new_zeros((B, H, 1, dh)), k], dim=2)
         v_sink = torch.cat([v.new_zeros((B, H, 1, dh)), v], dim=2)
@@ -793,8 +907,20 @@ class SlidingWindowMRoPEAttention(nn.Module):
         q, k = _apply_interleaved_mrope_3d(q, k, tc, hc, wc, self.inv_freq)
 
         W = self.window_size
+        use_fast_lse = q.is_cuda and q.dtype in (torch.bfloat16, torch.float16)
+        is_capturing = q.is_cuda and torch.cuda.is_current_stream_capturing()
+
+        # Single-doc pure causal fast path (0 bytes mask, native Flash/Efficient causal)
+        if use_fast_lse and (not has_frames) and T <= W and T >= 512 and (not is_capturing):
+            if bool((doc_id[:, 0:1] == doc_id).all().item()):
+                o_head = self._sdpa_with_sink(q, k, v, None, is_causal=True)
+                o_flat = o_head.transpose(1, 2).contiguous().view(B, T, self.d_model)
+                gate = torch.sigmoid(self.w_gate(x))
+                return self.wo(o_flat * gate)
+
         pos = torch.arange(T, device=x.device)
-        if T <= 2048:
+        no_tile_limit = (T <= 4096 and B * T * T <= 4 * 4096 * 4096) if use_fast_lse else (T <= 2048)
+        if no_tile_limit:
             qi = pos[:, None]
             kj = pos[None, :]
             causal_win = (kj <= qi) & (qi - kj < W)
@@ -808,7 +934,7 @@ class SlidingWindowMRoPEAttention(nn.Module):
                 vis = causal_win.unsqueeze(0) & same_doc
             o_head = self._sdpa_with_sink(q, k, v, vis.unsqueeze(1))
         else:
-            q_tile = 256
+            q_tile = 512 if use_fast_lse else 256
             frame_tail = 2048 if has_frames else 0
             outs: list[torch.Tensor] = []
             for qs in range(0, T, q_tile):
@@ -1052,7 +1178,7 @@ class SlotElasticAttention(nn.Module):
         o_coarse_flat = o_coarse.reshape(B, T_q, d) * torch.sigmoid(self.w_gate(x_q))
 
         if enable_raw_expand and k_raw is not None and v_raw is not None and T_q > 0:
-            q_raw = torch.einsum("bqhd,hde->bqhe", q.float(), self.q_raw_proj.float()).to(dtype=q.dtype)
+            q_raw = torch.einsum("bqhd,hde->bqhe", q, self.q_raw_proj.to(dtype=q.dtype))
             top_starts = aux["top_slot_starts"]
             top_lens = aux["top_slot_lens"]
             top_alpha = aux["top_slot_alpha"]
@@ -1434,6 +1560,8 @@ class LoopOmniV3Model(nn.Module):
             self.dyn_pkm = None
 
         self.register_buffer("_opt_step", torch.zeros((), dtype=torch.long))
+        self.register_buffer("_last_core_active_num", torch.zeros(3, dtype=torch.float32), persistent=False)
+        self.register_buffer("_last_core_active_den", torch.zeros(3, dtype=torch.float32), persistent=False)
         self.last_probes: dict[str, torch.Tensor] = {}
 
         # 子模块索引缓存
@@ -1650,13 +1778,22 @@ class LoopOmniV3Model(nn.Module):
         self, z: torch.Tensor, h: torch.Tensor, D_state: torch.Tensor, *, is_first: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         d = self.cfg.n_embd
-        z_n = F.rms_norm(z.float(), (d,), eps=1e-6)
-        h_n = F.rms_norm(h.float(), (d,), eps=1e-6)
-        raw_s = F.linear(
-            torch.cat([z_n, h_n], dim=-1),
-            self.infi_scorer.weight.float(),
-            self.infi_scorer.bias.float(),
-        )
+        if z.dtype in (torch.bfloat16, torch.float16) and hasattr(F, "rms_norm"):
+            z_n = F.rms_norm(z, (d,), eps=1e-6)
+            h_n = F.rms_norm(h, (d,), eps=1e-6)
+            raw_s = F.linear(
+                torch.cat([z_n, h_n], dim=-1),
+                self.infi_scorer.weight.to(dtype=z.dtype),
+                self.infi_scorer.bias.to(dtype=z.dtype),
+            ).float()
+        else:
+            z_n = F.rms_norm(z.float(), (d,), eps=1e-6)
+            h_n = F.rms_norm(h.float(), (d,), eps=1e-6)
+            raw_s = F.linear(
+                torch.cat([z_n, h_n], dim=-1),
+                self.infi_scorer.weight.float(),
+                self.infi_scorer.bias.float(),
+            )
         s_r = torch.tanh(raw_s) if self.cfg.infi_unit_d1 else (2.0 * torch.tanh(0.5 * raw_s))
         e_r = torch.exp(s_r)
         if is_first:
@@ -1669,6 +1806,75 @@ class LoopOmniV3Model(nn.Module):
             h_new_f = h.float() + gamma_r * (z.float() - h.float())
         h_new = h_new_f.to(dtype=h.dtype)
         return h_new, h_new - h, D_new, gamma_r
+
+    def _run_kda(
+        self,
+        blk: LoopOmniV3Block,
+        x: torch.Tensor,
+        *,
+        reset_mask: torch.Tensor,
+        dt_phys: torch.Tensor | None = None,
+        dn_skip: torch.Tensor | None = None,
+        c_t: torch.Tensor | None = None,
+        q_zero_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """按 ckpt_mode 对 KDAPlusAttention 执行激活重算（all / kda / kda+deep3）。"""
+        assert isinstance(blk.attn, KDAPlusAttention)
+        can_ckpt = self.training and torch.is_grad_enabled()
+        mode = self.ckpt_mode if can_ckpt else "none"
+        if mode in ("all", "kda", "kda+deep3"):
+            first_call = [True]
+
+            def _kda_fn(x_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                ret_state = first_call[0]
+                first_call[0] = False
+                o_t, eta_t, _ = blk.attn(
+                    x_in,
+                    reset_mask=reset_mask,
+                    dt_phys=dt_phys,
+                    dn_skip=dn_skip,
+                    c_t=c_t,
+                    q_zero_mask=q_zero_mask,
+                    return_final_state=ret_state,
+                )
+                return o_t, eta_t
+
+            return grad_ckpt(_kda_fn, x, use_reentrant=False)
+        o_t, eta_t, _ = blk.attn(
+            x,
+            reset_mask=reset_mask,
+            dt_phys=dt_phys,
+            dn_skip=dn_skip,
+            c_t=c_t,
+            q_zero_mask=q_zero_mask,
+            return_final_state=True,
+        )
+        return o_t, eta_t
+
+    @contextmanager
+    def eval_bf16_cache(self):
+        """推理期临时缓存 BF16Linear / wte 低精度权重副本，退出时彻底释放（零常驻显存/零权重布局变更）。"""
+        cached_mods: list[BF16Linear] = []
+        had_wte = hasattr(self, "_eval_wte_cache")
+        dt = self.compute_dtype
+        try:
+            if dt in (torch.bfloat16, torch.float16) and not torch.is_grad_enabled():
+                for m in self.modules():
+                    if isinstance(m, BF16Linear):
+                        m._eval_w_cache = m.weight.detach().to(dtype=dt)
+                        m._eval_b_cache = m.bias.detach().to(dtype=dt) if m.bias is not None else None
+                        cached_mods.append(m)
+                if self.wte.weight.dtype != dt:
+                    self._eval_wte_cache = self.wte.weight.detach().to(dtype=dt)
+            yield
+        finally:
+            for m in cached_mods:
+                if hasattr(m, "_eval_w_cache"):
+                    delattr(m, "_eval_w_cache")
+                if hasattr(m, "_eval_b_cache"):
+                    delattr(m, "_eval_b_cache")
+            if (not had_wte) and hasattr(self, "_eval_wte_cache"):
+                delattr(self, "_eval_wte_cache")
 
     def _run_dynpkm(self, x: torch.Tensor, *, delta_h_feat: torch.Tensor | None, stage: str, core_step_idx: int | None = None) -> torch.Tensor:
         assert self.dyn_pkm is not None
@@ -1716,6 +1922,8 @@ class LoopOmniV3Model(nn.Module):
 
     def _dummy_tie(self, ref: torch.Tensor, *mods_or_params: nn.Module | nn.Parameter) -> torch.Tensor:
         """零值挂图：确保启用了 requires_grad=True 但在当前微批未命中的多模态分支对 DDP 给出 0.0 梯度。"""
+        if not torch.is_grad_enabled():
+            return ref.new_zeros((), dtype=ref.dtype)
         acc = ref.new_zeros((), dtype=torch.float32)
         for item in mods_or_params:
             if isinstance(item, nn.Parameter):
@@ -1736,6 +1944,7 @@ class LoopOmniV3Model(nn.Module):
         reset_mask: torch.Tensor | None = None,
         grad_scale: float | None = None,
         last_token_only: bool = False,
+        query_last_idx: torch.Tensor | None = None,
         modality_id: torch.Tensor | None = None,
         doc_id: torch.Tensor | None = None,
         frame_id: torch.Tensor | None = None,
@@ -1819,7 +2028,11 @@ class LoopOmniV3Model(nn.Module):
 
         # 1. 三模态输入嵌入与独立 AnchorRMSNorm
         d = self.cfg.n_embd
-        x = self.text_norm(self.wte(idx).to(dtype=self.compute_dtype))
+        wte_cached = getattr(self, "_eval_wte_cache", None)
+        if wte_cached is not None and wte_cached.dtype == self.compute_dtype:
+            x = self.text_norm(F.embedding(idx, wte_cached))
+        else:
+            x = self.text_norm(self.wte(idx).to(dtype=self.compute_dtype))
         ddp_zero = x.new_zeros(())
 
         vis_rms = x.new_zeros((), dtype=torch.float32)
@@ -1862,7 +2075,7 @@ class LoopOmniV3Model(nn.Module):
         for blk in self.prelude:
             xn = blk.pre_attn_norm(x)
             if blk.attn_kind == "kda_plus":
-                attn_out, _, _ = blk.attn(xn, reset_mask=reset_mask, dt_phys=dt_full, dn_skip=None, c_t=None, return_final_state=True)
+                attn_out, _ = self._run_kda(blk, xn, reset_mask=reset_mask, dt_phys=dt_full, dn_skip=None, c_t=None)
             else:
                 attn_out = blk.attn(
                     xn, doc_id=doc_id, frame_id=frame_id, modality_id=modality_id,
@@ -1917,8 +2130,11 @@ class LoopOmniV3Model(nn.Module):
                 for m_idx in range(3):
                     m_sel = (modality_id == m_idx).float()
                     denom = m_sel.sum()
+                    num_m = (a_f * m_sel).sum()
+                    self._last_core_active_num[m_idx].copy_(num_m)
+                    self._last_core_active_den[m_idx].copy_(denom)
                     has_m = denom > 0.0
-                    rate_m = (a_f * m_sel).sum() / denom.clamp_min(1.0)
+                    rate_m = num_m / denom.clamp_min(1.0)
                     rate_per_mod.append(torch.where(has_m, rate_m, a_f.new_full((), -1.0)))
                 mm_sel = (modality_id != 0)
                 mm_skip_cnt = (mm_sel & (~a_mask)).sum()
@@ -1928,10 +2144,13 @@ class LoopOmniV3Model(nn.Module):
             a_mask = torch.ones((B, T), dtype=torch.bool, device=dev)
             c_t = torch.ones((B, T), dtype=torch.float32, device=dev)
             core_rate_all = c_t.new_ones(())
-            rate_per_mod = [
-                torch.where((modality_id == m_idx).any(), c_t.new_ones(()), c_t.new_full((), -1.0))
-                for m_idx in range(3)
-            ]
+            rate_per_mod = []
+            with torch.no_grad():
+                for m_idx in range(3):
+                    denom = (modality_id == m_idx).float().sum()
+                    self._last_core_active_num[m_idx].copy_(denom)
+                    self._last_core_active_den[m_idx].copy_(denom)
+                    rate_per_mod.append(torch.where(denom > 0.0, c_t.new_ones(()), c_t.new_full((), -1.0)))
             mm_skip_cnt = torch.zeros((), dtype=torch.long, device=dev)
             mm_act_cnt = (modality_id != 0).sum()
 
@@ -2013,10 +2232,9 @@ class LoopOmniV3Model(nn.Module):
                 for li, blk in enumerate(self.core):
                     if blk.attn_kind == "kda_plus":
                         xn = blk.pre_attn_norm(z)
-                        attn_out, eta_t, _ = blk.attn(
-                            xn, reset_mask=reset_act, dt_phys=dt_phys_act,
+                        attn_out, eta_t = self._run_kda(
+                            blk, xn, reset_mask=reset_act, dt_phys=dt_phys_act,
                             dn_skip=dn_skip_act, c_t=c_act,
-                            return_final_state=True,
                         )
                         z = z + blk.post_attn_norm(attn_out)
                         z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r)
@@ -2097,10 +2315,9 @@ class LoopOmniV3Model(nn.Module):
         assert isinstance(l7_blk.attn, SlotElasticAttention)
 
         xn6 = l6_blk.pre_attn_norm(h_post_core)
-        out6, eta_l6, _ = l6_blk.attn(
-            xn6, reset_mask=reset_mask, dt_phys=dt_full, dn_skip=None,
+        out6, eta_l6 = self._run_kda(
+            l6_blk, xn6, reset_mask=reset_mask, dt_phys=dt_full, dn_skip=None,
             c_t=None, q_zero_mask=skip_mm,
-            return_final_state=True,
         )
         # skip_mm 保留 h_post_core (即 e_t) 直通 L7 K/V，跳过 L6 输出残差与 MoE
         keep6 = (~skip_mm).unsqueeze(-1).to(dtype=h_post_core.dtype)
@@ -2113,7 +2330,7 @@ class LoopOmniV3Model(nn.Module):
         for extra_blk in self.coda[1:-1]:
             xn_e = extra_blk.pre_attn_norm(h_coda)
             if extra_blk.attn_kind == "kda_plus":
-                out_e, eta_l6, _ = extra_blk.attn(xn_e, reset_mask=reset_mask, dt_phys=dt_full, return_final_state=True)
+                out_e, eta_l6 = self._run_kda(extra_blk, xn_e, reset_mask=reset_mask, dt_phys=dt_full)
                 h_coda = h_coda + extra_blk.post_attn_norm(out_e)
             h_coda = self._run_moe(extra_blk, h_coda, delta_h_feat=None)
 
@@ -2204,13 +2421,16 @@ class LoopOmniV3Model(nn.Module):
                 )
             return None, loss
 
-        if last_token_only:
+        if query_last_idx is not None:
+            b_idx = torch.arange(B, device=out_h.device)
+            out_h = out_h[b_idx, query_last_idx].unsqueeze(1)
+        elif last_token_only:
             out_h = out_h[:, -1:, :]
-        logits = (
-            F.linear(out_h, self.wte.weight.to(dtype=out_h.dtype))
-            if self.cfg.tie_embeddings
-            else self.lm_head(out_h)
-        )
+        if self.cfg.tie_embeddings:
+            wte_c = wte_cached if (wte_cached is not None and wte_cached.dtype == out_h.dtype) else self.wte.weight.to(dtype=out_h.dtype)
+            logits = F.linear(out_h, wte_c)
+        else:
+            logits = self.lm_head(out_h)
         return logits, None
 
     @torch.no_grad()
@@ -2229,23 +2449,112 @@ class LoopOmniV3Model(nn.Module):
             raise ValueError("repetition_penalty 必须 >= 1.0")
         if no_repeat_ngram_size < 0:
             raise ValueError("no_repeat_ngram_size 必须 >= 0")
-        for _ in range(max_new_tokens):
-            idx_cond = idx[:, -self.cfg.sequence_len:]
-            logits, _ = self(idx_cond, loop_steps=loop_steps, last_token_only=last_token_only)
-            assert logits is not None
-            logits = logits[:, -1, :].float()
-            if repetition_penalty != 1.0:
-                GPT._apply_repetition_penalty(logits[0], idx_cond[0], repetition_penalty)
-            if no_repeat_ngram_size > 0:
-                GPT._ban_repeat_ngrams(idx_cond[0], logits[0], no_repeat_ngram_size)
-            logits = logits / max(temperature, 1e-6)
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = float("-inf")
-            probs = F.softmax(logits, dim=-1)
-            next_id = torch.multinomial(probs, num_samples=1)
-            idx = torch.cat([idx, next_id], dim=1)
-            yield int(next_id.item())
+        with self.eval_bf16_cache():
+            for _ in range(max_new_tokens):
+                idx_cond = idx[:, -self.cfg.sequence_len:]
+                logits, _ = self(idx_cond, loop_steps=loop_steps, last_token_only=last_token_only)
+                assert logits is not None
+                logits = logits[:, -1, :].float()
+                if repetition_penalty != 1.0:
+                    GPT._apply_repetition_penalty(logits[0], idx_cond[0], repetition_penalty)
+                if no_repeat_ngram_size > 0:
+                    GPT._ban_repeat_ngrams(idx_cond[0], logits[0], no_repeat_ngram_size)
+                logits = logits / max(temperature, 1e-6)
+                if top_k is not None:
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits[logits < v[:, [-1]]] = float("-inf")
+                probs = F.softmax(logits, dim=-1)
+                next_id = torch.multinomial(probs, num_samples=1)
+                idx = torch.cat([idx, next_id], dim=1)
+                yield int(next_id.item())
+
+    @torch.no_grad()
+    def generate_batch(
+        self,
+        prompts_ids: list[list[int]],
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        repetition_penalty: float = 1.0,
+        no_repeat_ngram_size: int = 0,
+        loop_steps: int | None = None,
+        device: torch.device | None = None,
+    ) -> list[list[int]]:
+        """右填充锁步批量解码：prompts 并行推进以将前向与内核发射开销缩小 B 倍，严格隔离填充。"""
+        if repetition_penalty < 1.0:
+            raise ValueError("repetition_penalty 必须 >= 1.0")
+        if no_repeat_ngram_size < 0:
+            raise ValueError("no_repeat_ngram_size 必须 >= 0")
+        B = len(prompts_ids)
+        if B == 0:
+            return []
+        dev = device if device is not None else next(self.parameters()).device
+        seq_cap = int(self.cfg.sequence_len)
+        pad_id = CTRL_PAD_ID if self.cfg.vocab_size > CTRL_PAD_ID else 0
+        bos_id = CTRL_BOS_ID if self.cfg.vocab_size > CTRL_BOS_ID else 0
+        seqs = [list(p[-seq_cap:]) if p else [bos_id] for p in prompts_ids]
+        if max_new_tokens <= 0:
+            return seqs
+
+        max_init = max(len(s) for s in seqs)
+        total_cap = min(seq_cap, max_init + max_new_tokens)
+        buf = torch.full((B, total_cap), pad_id, dtype=torch.long, device=dev)
+        doc_buf = torch.ones((B, total_cap), dtype=torch.int32, device=dev)
+        cur_lens = [len(s) for s in seqs]
+        for i, s in enumerate(seqs):
+            buf[i, :len(s)] = torch.tensor(s, dtype=torch.long, device=dev)
+            doc_buf[i, :len(s)] = 0
+
+        with self.eval_bf16_cache():
+            for _ in range(max_new_tokens):
+                # 仅在任一序列达到 sequence_len 上限时左移窗口，否则直接右填充增量推进
+                for i in range(B):
+                    if cur_lens[i] >= seq_cap:
+                        buf[i, :-1] = buf[i, 1:].clone()
+                        doc_buf[i, :-1] = doc_buf[i, 1:].clone()
+                        cur_lens[i] = seq_cap - 1
+                win_len = max(cur_lens)
+                if win_len >= buf.size(1):
+                    # 仅在起始长度+生成步超过预分配（不会发生于 total_cap<seq_cap）时扩容
+                    pad_add = torch.full((B, 1), pad_id, dtype=torch.long, device=dev)
+                    doc_add = torch.ones((B, 1), dtype=torch.int32, device=dev)
+                    buf = torch.cat([buf, pad_add], dim=1)
+                    doc_buf = torch.cat([doc_buf, doc_add], dim=1)
+                idx_cond = buf[:, :win_len]
+                doc_cond = doc_buf[:, :win_len]
+                q_last = torch.tensor([cl - 1 for cl in cur_lens], dtype=torch.long, device=dev)
+
+                logits, _ = self(
+                    idx_cond,
+                    doc_id=doc_cond,
+                    loop_steps=loop_steps,
+                    query_last_idx=q_last,
+                )
+                assert logits is not None
+                logits_f = logits[:, -1, :].float()
+
+                for i in range(B):
+                    cl = cur_lens[i]
+                    seq_row = idx_cond[i, :cl]
+                    if repetition_penalty != 1.0:
+                        GPT._apply_repetition_penalty(logits_f[i], seq_row, repetition_penalty)
+                    if no_repeat_ngram_size > 0:
+                        GPT._ban_repeat_ngrams(seq_row, logits_f[i], no_repeat_ngram_size)
+
+                logits_f = logits_f / max(temperature, 1e-6)
+                if top_k is not None:
+                    v, _ = torch.topk(logits_f, min(top_k, logits_f.size(-1)))
+                    logits_f[logits_f < v[:, [-1]]] = float("-inf")
+                probs = F.softmax(logits_f, dim=-1)
+                next_ids = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                next_list = next_ids.tolist()
+                for i in range(B):
+                    pos = cur_lens[i]
+                    buf[i, pos] = next_ids[i]
+                    doc_buf[i, pos] = 0
+                    cur_lens[i] = pos + 1
+                    seqs[i].append(int(next_list[i]))
+        return seqs
 
     @torch.no_grad()
     def generate(

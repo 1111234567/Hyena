@@ -209,6 +209,45 @@ def _worker_gloo_2rank_ddp(rank: int, world_size: int, port: int, out_dir: str) 
         cleanup_distributed()
 
 
+def _worker_gloo_core_active_rate_ddp(rank: int, world_size: int, port: int, out_dir: str) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+
+    ctx = init_distributed(backend="gloo", prefer_device="cpu")
+    try:
+        # 1) 精确 (num, den) 路径：rank 0 有 100 个视觉 token (活跃率 0.066)，rank 1 无视觉 token (-1.0 哨兵)
+        m_exact = SimpleNamespace(
+            _last_core_active_num=torch.tensor([0.0, 6.6 if rank == 0 else 0.0, 6.0 if rank == 0 else 4.0], dtype=torch.float32),
+            _last_core_active_den=torch.tensor([0.0, 100.0 if rank == 0 else 0.0, 30.0 if rank == 0 else 10.0], dtype=torch.float32),
+            last_probes={
+                "core_active_rate_text": torch.tensor(-1.0),
+                "core_active_rate_vis": torch.tensor(0.066 if rank == 0 else -1.0),
+                "core_active_rate_aud": torch.tensor(0.20 if rank == 0 else 0.40),
+                "kda_state_norm_max": torch.tensor(1.5 if rank == 0 else 2.5),
+            },
+        )
+        exact_out = train_mod._extract_v3_probes(m_exact, ctx)
+
+        # 2) 回退路径（无 _last_core_active_num/den 缓冲，仅含 -1.0 哨兵）：绝不能把 -1.0 混入均值
+        m_fb = SimpleNamespace(
+            last_probes={
+                "core_active_rate_text": torch.tensor(-1.0),
+                "core_active_rate_vis": torch.tensor(0.066 if rank == 0 else -1.0),
+                "core_active_rate_aud": torch.tensor(0.20 if rank == 0 else 0.40),
+            },
+        )
+        fb_out = train_mod._extract_v3_probes(m_fb, ctx)
+
+        Path(out_dir, f"probe_rank_{rank}.json").write_text(
+            json.dumps({"exact": exact_out, "fallback": fb_out}), encoding="utf-8"
+        )
+    finally:
+        cleanup_distributed()
+
+
 # ---------------------------------------------------------------------------
 # 1. 单元测试：单卡直通、WSD 调度、Sync-R、分片流
 # ---------------------------------------------------------------------------
@@ -328,6 +367,25 @@ def test_gloo_2rank_ddp_sync_r_and_controller_mean(tmp_path):
 
     assert r0["ds_global"]["kind"] == "ddp-sharded-state"
     assert len(r0["ds_global"]["ranks"]) == 2
+
+
+def test_gloo_ddp_core_active_rate_no_sentinel_pollution(tmp_path):
+    """回归：部分卡缺失某模态时 (-1.0 哨兵)，DDP 聚合不得产生负数 core_active_rate_*。"""
+    port = _find_free_port()
+    mp.spawn(_worker_gloo_core_active_rate_ddp, args=(2, port, str(tmp_path)), nprocs=2, join=True)
+
+    for rk in (0, 1):
+        res = json.loads((tmp_path / f"probe_rank_{rk}.json").read_text(encoding="utf-8"))
+        ex = res["exact"]
+        assert ex["core_active_rate_text"] == -1.0
+        assert ex["core_active_rate_vis"] == pytest.approx(0.066, abs=1e-6)
+        assert ex["core_active_rate_aud"] == pytest.approx((6.0 + 4.0) / (30.0 + 10.0), abs=1e-6)
+        assert ex["kda_state_norm_max"] == pytest.approx(2.5, abs=1e-6)
+
+        fb = res["fallback"]
+        assert fb["core_active_rate_text"] == -1.0
+        assert fb["core_active_rate_vis"] == pytest.approx(0.066, abs=1e-6)
+        assert fb["core_active_rate_aud"] == pytest.approx(0.30, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

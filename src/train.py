@@ -53,7 +53,16 @@ from .ddp_utils import (
     wrap_ddp_model,
     wsd_decay_start_step,
 )
-from .evaluate import EVAL_BATCH_ROWS, evaluate_bpb, sample_and_save
+from .evaluate import (
+    EVAL_BATCH_ROWS,
+    SAMPLE_MAX_NEW_TOKENS,
+    SAMPLE_NO_REPEAT_NGRAM_SIZE,
+    SAMPLE_REPETITION_PENALTY,
+    SAMPLE_TEMPERATURE,
+    SAMPLE_TOP_K,
+    evaluate_bpb,
+    sample_and_save,
+)
 from .experiment import RunLogger, plan_run_dir
 from .model import build_model, enable_matmul_fp8
 from .optim import build_optimizer, format_optimizer_ledger, lr_multiplier, set_lr
@@ -852,19 +861,69 @@ def _to_python_probe_value(val: Any) -> Any:
     return val
 
 
+_CORE_ACTIVE_RATE_MOD_KEYS = (
+    "core_active_rate_text",
+    "core_active_rate_vis",
+    "core_active_rate_aud",
+)
+
+
+def _all_reduce_sum_tensor(t: torch.Tensor, dist_ctx: DistContext) -> torch.Tensor:
+    if torch.distributed.get_backend() == "nccl" and not t.is_cuda and torch.cuda.is_available():
+        t_dev = t.to(dist_ctx.device)
+        torch.distributed.all_reduce(t_dev, op=torch.distributed.ReduceOp.SUM)
+        return t_dev.to(t.device)
+    torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM)
+    return t
+
+
 @torch.no_grad()
 def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dict[str, Any]:
-    """收集 LoopOmniV3Model.last_probes（仅在 log/eval 步转换标量，零常驻同步开销）。"""
+    """收集 LoopOmniV3Model.last_probes（仅在 log/eval 步转换标量，零常驻同步开销）。
+
+    DDP 下对 `core_active_rate_{text,vis,aud}` 禁止直接均值归约 `-1.0` 缺失哨兵：
+    优先使用模型记录的 `(num, den)` 做精确全局 token 加权归约；若缺失缓冲则回退有效卡掩码归约。
+    """
     raw = getattr(raw_model, "last_probes", None)
     if not isinstance(raw, dict) or not raw:
         return {}
+
+    global_mod_rates: dict[str, float] = {}
+    if dist_ctx.distributed:
+        c_num = getattr(raw_model, "_last_core_active_num", None)
+        c_den = getattr(raw_model, "_last_core_active_den", None)
+        if torch.is_tensor(c_num) and torch.is_tensor(c_den) and c_num.numel() == 3 and c_den.numel() == 3:
+            packed = torch.cat([c_num.detach().float().reshape(3), c_den.detach().float().reshape(3)], dim=0)
+            packed = _all_reduce_sum_tensor(packed, dist_ctx)
+            g_num, g_den = packed[:3], packed[3:]
+            for idx_m, m_key in enumerate(_CORE_ACTIVE_RATE_MOD_KEYS):
+                d_val = float(g_den[idx_m].item())
+                if d_val > 0.0:
+                    r_val = float(g_num[idx_m].item()) / d_val
+                    global_mod_rates[m_key] = round(r_val, 6) if math.isfinite(r_val) else r_val
+                else:
+                    global_mod_rates[m_key] = -1.0
+
     out: dict[str, Any] = {}
     for k, v in raw.items():
         key = str(k)
+        if key in global_mod_rates:
+            out[key] = global_mod_rates[key]
+            continue
         if torch.is_tensor(v):
             t = v.detach().float().clone()
             if dist_ctx.distributed and t.numel() > 0:
-                if "max" in key and "min" not in key:
+                if key in _CORE_ACTIVE_RATE_MOD_KEYS:
+                    valid = (t >= 0.0).float()
+                    v_sum = torch.where(t >= 0.0, t, torch.zeros_like(t))
+                    packed = torch.stack([v_sum.reshape(()), valid.reshape(())])
+                    packed = _all_reduce_sum_tensor(packed, dist_ctx)
+                    t = torch.where(
+                        packed[1] > 0.0,
+                        packed[0] / packed[1].clamp_min(1.0),
+                        t.new_full((), -1.0),
+                    )
+                elif "max" in key and "min" not in key:
                     if torch.distributed.get_backend() == "nccl" and not t.is_cuda and torch.cuda.is_available():
                         t_dev = t.to(dist_ctx.device)
                         torch.distributed.all_reduce(t_dev, op=torch.distributed.ReduceOp.MAX)
@@ -1774,10 +1833,37 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     def do_sample(step: int) -> None:
         if dist_ctx.is_main:
-            path = sample_and_save(raw_model, tokenizer, cfg.eval.sample_prompts,
-                                   device, run.run_dir / "samples", step)
-            run.log_line(f"[sample] step {step} -> {path.name}")
-            run.log_metrics({"event": "sample", "step": step, "file": path.name})
+            t_samp0 = time.perf_counter()
+            prompts = cfg.eval.sample_prompts
+            samples_dir = run.run_dir / "samples"
+            if len(prompts) > 1 and hasattr(raw_model, "generate_batch"):
+                raw_model.eval()
+                try:
+                    prompt_ids = [tokenizer.encode(p) or [tokenizer.bos_id] for p in prompts]
+                    out_seqs = raw_model.generate_batch(
+                        prompt_ids,
+                        max_new_tokens=SAMPLE_MAX_NEW_TOKENS,
+                        temperature=SAMPLE_TEMPERATURE,
+                        top_k=SAMPLE_TOP_K,
+                        repetition_penalty=SAMPLE_REPETITION_PENALTY,
+                        no_repeat_ngram_size=SAMPLE_NO_REPEAT_NGRAM_SIZE,
+                        device=device,
+                    )
+                    lines = [
+                        f"### prompt {i}: {prompt!r}\n{tokenizer.decode(seq)}\n"
+                        for i, (prompt, seq) in enumerate(zip(prompts, out_seqs))
+                    ]
+                    samples_dir.mkdir(parents=True, exist_ok=True)
+                    path = samples_dir / f"step_{step:06d}.txt"
+                    path.write_text("\n".join(lines), encoding="utf-8")
+                finally:
+                    raw_model.train()
+            else:
+                path = sample_and_save(raw_model, tokenizer, prompts,
+                                       device, samples_dir, step)
+            samp_sec = time.perf_counter() - t_samp0
+            run.log_line(f"[sample] step {step} -> {path.name} ({samp_sec:.2f}s)")
+            run.log_metrics({"event": "sample", "step": step, "file": path.name, "elapsed_sec": round(samp_sec, 3)})
         if dist_ctx.distributed:
             ddp_barrier()
         _empty_cuda_cache()
