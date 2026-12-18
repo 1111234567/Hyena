@@ -143,9 +143,9 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
         "assert cfg2.model.loop_omni['loop_train_min'] == 1\n"
         "assert cfg2.model.loop_omni['loop_train_max'] == 8\n"
         "assert cfg2.model.loop_omni['loop_train_decay'] == 0.75\n"
-        "cfg21 = src.config.load_config('configs/loop-omni-50m-v21.json')\n"
+        "cfg21 = src.config.load_config('configs/loop-omni-50m-v0.2.1.json')\n"
         "assert len(cfg21.model.loop_omni) == 32 and cfg21.model.loop_omni['pkm_grid'] == 128\n"
-        "cfg21_15b = src.config.load_config('configs/loop-omni-50m-v21-1.5b.json')\n"
+        "cfg21_15b = src.config.load_config('configs/loop-omni-50m-v0.2.1-1.5b.json')\n"
         "assert cfg21_15b.train.num_steps == 46000 and cfg21_15b.model.loop_omni['pkm_grid'] == 128\n"
         "assert 'torch' not in sys.modules, f'unexpected torch import: {list(k for k in sys.modules if k.startswith(\"torch\"))}'\n"
     )
@@ -160,7 +160,7 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
 
 
 def test_loop_omni_v2_config_whitelist_and_boundary_validation():
-    """校验 DEFAULT_LOOP_OMNI_PARAMS (32 项)、50M/v2.1 配置、WebUI 同步与全部 32 项边界校验。"""
+    """校验 DEFAULT_LOOP_OMNI_PARAMS (32 项)、50M/v0.2.1 配置、WebUI 同步与全部 32 项边界校验。"""
     expected_keys = {
         "prelude_layers", "core_layers", "coda_layers",
         "loop_steps", "loop_train_min", "loop_train_max", "loop_train_decay",
@@ -196,8 +196,8 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     root = Path(__file__).resolve().parents[1]
     raw_base = json.loads((root / "configs" / "loop-omni-50m.json").read_text(encoding="utf-8"))
     raw_extrap = json.loads((root / "configs" / "loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
-    raw_v21 = json.loads((root / "configs" / "loop-omni-50m-v21.json").read_text(encoding="utf-8"))
-    raw_v21_15b = json.loads((root / "configs" / "loop-omni-50m-v21-1.5b.json").read_text(encoding="utf-8"))
+    raw_v21 = json.loads((root / "configs" / "loop-omni-50m-v0.2.1.json").read_text(encoding="utf-8"))
+    raw_v21_15b = json.loads((root / "configs" / "loop-omni-50m-v0.2.1-1.5b.json").read_text(encoding="utf-8"))
     assert set(raw_base["model"]["loop_omni"]) <= expected_keys
     assert set(raw_extrap["model"]["loop_omni"]) <= expected_keys
     assert set(raw_v21["model"]["loop_omni"]) == expected_keys
@@ -223,8 +223,8 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert extrap_cfg.train.micro_batch_size == base_cfg.train.micro_batch_size
     assert extrap_cfg.train.seed == base_cfg.train.seed
 
-    v21_cfg = load_config(root / "configs" / "loop-omni-50m-v21.json")
-    assert v21_cfg.name == "loop-omni-50m-v21"
+    v21_cfg = load_config(root / "configs" / "loop-omni-50m-v0.2.1.json")
+    assert v21_cfg.name == "loop-omni-50m-v0.2.1"
     assert v21_cfg.model.loop_omni["loop_train_peak"] == 4
     assert v21_cfg.model.loop_omni["anchor_orth_decay"] == pytest.approx(0.55)
     assert v21_cfg.model.loop_omni["infi_unit_d1"] is True
@@ -236,8 +236,8 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert v21_cfg.model.loop_omni["pkm_topk"] == 8
     assert v21_cfg.train.micro_batch_size == 4
 
-    v21_15b_cfg = load_config(root / "configs" / "loop-omni-50m-v21-1.5b.json")
-    assert v21_15b_cfg.name == "loop-omni-50m-v21-1.5b"
+    v21_15b_cfg = load_config(root / "configs" / "loop-omni-50m-v0.2.1-1.5b.json")
+    assert v21_15b_cfg.name == "loop-omni-50m-v0.2.1-1.5b"
     assert v21_15b_cfg.model.loop_omni == v21_cfg.model.loop_omni
     assert v21_15b_cfg.train.num_steps == 46000
     assert v21_15b_cfg.train.micro_batch_size == 4
@@ -254,7 +254,7 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     }
     assert js_keys == expected_keys
 
-    # 已砍掉的 v1 字段一律被严格白名单拒绝
+    # 已砍掉的 v0.1.0 字段一律被严格白名单拒绝
     for legacy_key, legacy_val in (
         ("gdla_group", 4),
         ("use_plan_slots", False),
@@ -356,3 +356,26 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
         bad["model"]["loop_omni"].update(patch)
         with pytest.raises(ConfigError):
             derive(bad)
+
+
+def test_platform_version_independent_from_loop_omni_model_version():
+    """校验平台版本 (0.19.2) 与控制台 server_version 独立于 Loop-Omni 模型版本标签 (0.2.1)，且控制台不导入 torch。"""
+    root = Path(__file__).resolve().parents[1]
+    script = (
+        "import sys, src.dashboard\n"
+        "assert src.dashboard.DashboardHandler.server_version == 'ModelTrainingConsole/0.6', src.dashboard.DashboardHandler.server_version\n"
+        "assert 'torch' not in sys.modules, f'unexpected torch import: {list(k for k in sys.modules if k.startswith(\"torch\"))}'\n"
+        "import tomllib, pathlib\n"
+        "meta = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))\n"
+        "assert meta['project']['version'] == '0.19.2', meta['project']['version']\n"
+        "import src.loop_omni\n"
+        "assert src.loop_omni.LOOP_OMNI_VERSION == '0.2.1', src.loop_omni.LOOP_OMNI_VERSION\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"

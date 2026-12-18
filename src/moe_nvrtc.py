@@ -3665,7 +3665,7 @@ def _launch_args(
 
 
 def _choose_dw_split_k(E: int, N: int, K: int, M_total: int, sm_count: int) -> int:
-    """纯静态整型启发式选择 dw Split-K（100% CUDAGraph 安全，专门解决 v2.1 d_routed=128 仅 96 CTA 欠占用）。"""
+    """纯静态整型启发式选择 dw Split-K（100% CUDAGraph 安全，专门解决 v0.2.1 d_routed=128 仅 96 CTA 欠占用）。"""
     if M_total <= 0 or E <= 0 or N <= 0 or K <= 0:
         return 1
     n_tiles = (N + 63) // 64

@@ -67,7 +67,7 @@ def evaluate_health_probe(
     progress: float = 0.0,
     grad_high_frac_50: float | None = None,
 ) -> dict[str, Any]:
-    """按 Loop-Omni v2 健康探针规则判定结构状态（ok / warn / redline / critical）。"""
+    """按 Loop-Omni v0.2.0 健康探针规则判定结构状态（ok / warn / redline / critical）。"""
     warnings: list[str] = []
     redlines: list[str] = []
     criticals: list[str] = []

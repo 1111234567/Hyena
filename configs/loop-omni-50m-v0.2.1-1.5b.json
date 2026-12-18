@@ -1,5 +1,5 @@
 {
-  "name": "loop-omni-50m-v21-1.5b",
+  "name": "loop-omni-50m-v0.2.1-1.5b",
   "model": {
     "arch": "loop_omni",
     "depth": 12,

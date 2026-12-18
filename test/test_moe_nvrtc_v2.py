@@ -243,11 +243,11 @@ def test_cpu_sim_swizzled_ldmatrix_nt_nn_dw_exact():
 
 
 def test_dw_split_k_heuristic_targets_v21_shapes():
-    """验证 Split-K 启发式对 v2.1 Core (d_routed=128) 与 PC (d_routed=256) 精确生效。"""
-    # Core v2.1: E=12, N=128, K=256 -> base=96 tiles on 34 SMs -> split_k=4 (384 tiles)
+    """验证 Split-K 启发式对 v0.2.1 Core (d_routed=128) 与 PC (d_routed=256) 精确生效。"""
+    # Core v0.2.1: E=12, N=128, K=256 -> base=96 tiles on 34 SMs -> split_k=4 (384 tiles)
     assert _choose_dw_split_k(12, 128, 256, 8192, 34) == 4
     assert _choose_dw_split_k(12, 256, 128, 8192, 34) == 4
-    # PC v2.1: E=8, N=256, K=256 -> base=128 tiles on 34 SMs -> split_k=2 (256 tiles)
+    # PC v0.2.1: E=8, N=256, K=256 -> base=128 tiles on 34 SMs -> split_k=2 (256 tiles)
     assert _choose_dw_split_k(8, 256, 256, 8192, 34) == 2
     # 小批量或高块数场景不强行 split-k
     assert _choose_dw_split_k(12, 128, 256, 64, 34) == 1

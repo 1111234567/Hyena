@@ -381,7 +381,7 @@ def _loop_omni_extrap_intent(corpus_path: str, *, total_tokens: int = 1536, micr
 
 
 def test_loop_omni_random_depth_end_to_end_and_resume_bitwise(tmp_path, monkeypatch):
-    """端到端校验 loop_train_min=2, loop_train_max=4、step_record['loop_steps'] 落盘、v2 健康探针及 --resume 位级等价。"""
+    """端到端校验 loop_train_min=2, loop_train_max=4、step_record['loop_steps'] 落盘、v0.2.0 健康探针及 --resume 位级等价。"""
     monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
     corpus = _write_corpus(tmp_path)
     intent = _loop_omni_extrap_intent(str(corpus), total_tokens=1536, micro=2)
@@ -615,7 +615,7 @@ def test_cuda_graph_hot_cache_and_deep_tail_eager_interleave():
 
 
 def test_evaluate_health_probe_v2_rules():
-    """验证 Loop-Omni v2 健康探针全部规则：jaccard>0.85、50 步高梯度占比、warmup 豁免与 h_orth_ratio。"""
+    """验证 Loop-Omni v0.2.0 健康探针全部规则：jaccard>0.85、50 步高梯度占比、warmup 豁免与 h_orth_ratio。"""
     ok_stats = {
         "infi_gamma_r": [1.0, 0.50, 0.35, 0.28],
         "infi_s_abs_mean": 0.45,

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""Loop-Omni v2 极简纯核（Arm 7b）模型族实现。
+r"""Loop-Omni v0.2.0 极简纯核（Arm 7b）模型族实现。
 
 核心基座（严格对齐 11 组 GPU 实证消融与三路审查结论）：
 1. 三明治拓扑 `(P, C, D)` + `3:1 KDA : MLA` 混合架构（Prelude 与 Coda 一次前向，
@@ -79,6 +79,7 @@ from .pkm_nvrtc import (
 # 配置（22 项白名单由纯 Python 模块 src.config 提供并导出，内部 4 项常量固定默认）
 # ---------------------------------------------------------------------------
 
+LOOP_OMNI_VERSION = "0.2.1"
 _DELTA_H_SOFT_FLOOR_SQ = 0.05 ** 2
 _VALID_CKPT_MODES = ("all", "kda", "deep3", "kda+deep3", "none")
 
@@ -1092,7 +1093,7 @@ class DynPKM(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 主模型 LoopOmniModel（Arm 7b 极简纯核 / v2.1 DynPKM）
+# 主模型 LoopOmniModel（Arm 7b 极简纯核 / v0.2.1 DynPKM）
 # ---------------------------------------------------------------------------
 
 def _build_stage_mla_flags(cfg: LoopOmniConfig) -> tuple[
@@ -1137,7 +1138,7 @@ def _build_stage_mla_flags(cfg: LoopOmniConfig) -> tuple[
 
 
 class LoopOmniModel(nn.Module):
-    """Loop-Omni v2 极简纯核主干模型（兼容 src.train / evaluate / sample / generate）。"""
+    """Loop-Omni v0.2.0 极简纯核主干模型（兼容 src.train / evaluate / sample / generate）。"""
 
     def __init__(self, cfg: LoopOmniConfig, compute_dtype: torch.dtype | None = None):
         super().__init__()
@@ -1589,7 +1590,7 @@ class LoopOmniModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         core_step_idx = (0 if is_first else 1) if step_idx is None else int(step_idx)
 
-        # 1. 阻尼正交锚点（v2.1 融合 NVRTC）或 0.5*(h+e) 收缩锚点（v2）+ 零参软地板 delta_h 路由特征
+        # 1. 阻尼正交锚点（v0.2.1 融合 NVRTC）或 0.5*(h+e) 收缩锚点（v0.2.0）+ 零参软地板 delta_h 路由特征
         if self.cfg.anchor_orth_decay > 0.0:
             h_in = fused_anchor_orth_decay_nvrtc(e_anchor, h, self.cfg.anchor_orth_decay)
         else:

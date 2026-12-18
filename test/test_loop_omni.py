@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Loop-Omni v2 极简纯核（Arm 7b）全栈回归测试：架构契约、收缩锚点、单相 MoE、MuonClip 短路、VoI 离线校准。"""
+"""Loop-Omni v0.2.0 极简纯核（Arm 7b）全栈回归测试：架构契约、收缩锚点、单相 MoE、MuonClip 短路、VoI 离线校准。"""
 from __future__ import annotations
 
 import json
@@ -115,7 +115,7 @@ def _train_cfg(optimizer: str = "normuon", lr: float = 0.008) -> TrainConfig:
 
 
 # ---------------------------------------------------------------------------
-# 1. 22 项精简配置、50M v2 参数与键数、固定交替 RoPE/NoPE 与 C4/纯核红线
+# 1. 22 项精简配置、50M v0.2.0 参数与键数、固定交替 RoPE/NoPE 与 C4/纯核红线
 # ---------------------------------------------------------------------------
 
 def test_config_derive_loop_omni_v2_32_params():
@@ -164,7 +164,7 @@ def test_config_derive_loop_omni_v2_32_params():
 
 
 def test_50m_v2_param_budget_prelude_norm_and_pure_core_redline():
-    """校验 50M v2 精确参数 (51,478,244)、301 键、固定交替 RoPE/NoPE 与彻底移除冗余机制。"""
+    """校验 50M v0.2.0 精确参数 (51,478,244)、301 键、固定交替 RoPE/NoPE 与彻底移除冗余机制。"""
     raw = json.loads(Path("configs/loop-omni-50m.json").read_text(encoding="utf-8"))
     cfg = derive(raw)
     cfg.model.vocab_size = 65536
@@ -211,7 +211,7 @@ def test_50m_v2_param_budget_prelude_norm_and_pure_core_redline():
 # ---------------------------------------------------------------------------
 
 def test_normuon_five_groups_v2_and_whitelist_assertion():
-    """校验 v2 五组归属、统一 adamw_lr_scale 与 MUON_ALLOWED_LEAVES 阻断断言。"""
+    """校验 v0.2.0 五组归属、统一 adamw_lr_scale 与 MUON_ALLOWED_LEAVES 阻断断言。"""
     torch.manual_seed(0)
     mc = _small_loop_omni_cfg(tie_embeddings=False, core_lr_scale=0.5)
     m = build_model(mc, compute_dtype=torch.float32)
@@ -584,7 +584,7 @@ def test_diagnostic_stats_14_keys_h_orth_and_unbounded_extrapolation():
 
 
 def test_short_20step_train_v2_green_probe():
-    """20 步短训证实收敛、core_rel_diff > 0.05、h_orth_ratio 稳态且 v2 健康探针全绿。"""
+    """20 步短训证实收敛、core_rel_diff > 0.05、h_orth_ratio 稳态且 v0.2.0 健康探针全绿。"""
     torch.manual_seed(42)
     mc = _small_loop_omni_cfg(seq_len=32, vocab_size=128, loop_steps=4)
     m = build_model(mc, compute_dtype=torch.float32)
@@ -619,7 +619,7 @@ def test_short_20step_train_v2_green_probe():
 
 
 def test_train_mix_manifest_gate_health_abort_and_redline_two_strikes(tmp_path, monkeypatch):
-    """校验 mix_manifest 门禁、v2 探针事件、CRITICAL 熔断与 REDLINE 连续 2 次熔断。"""
+    """校验 mix_manifest 门禁、v0.2.0 探针事件、CRITICAL 熔断与 REDLINE 连续 2 次熔断。"""
     ok_stats = {
         "infi_gamma_r": [1.0, 0.50, 0.35, 0.28], "infi_s_abs_mean": 0.3,
         "core_rel_diff": 0.25, "prelude_to_loop1_rel_diff": 0.30, "h_orth_ratio": 0.53,
@@ -700,7 +700,7 @@ def test_train_mix_manifest_gate_health_abort_and_redline_two_strikes(tmp_path, 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA GPU")
 def test_cuda_bf16_50m_v2_step_and_vram_green_zone():
-    """在真实 CUDA 上跑通 50M v2 BF16 全链路（NVRTC KDA + MoE + 纯净 MLA + 零同步 post_step）。"""
+    """在真实 CUDA 上跑通 50M v0.2.0 BF16 全链路（NVRTC KDA + MoE + 纯净 MLA + 零同步 post_step）。"""
     device = torch.device("cuda")
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
@@ -892,11 +892,11 @@ def test_calibrate_voi_end_to_end_api_and_cli(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 9. Loop-Omni v2.1：DynPKM MoE 风格双层路由、6 组优化器、阻尼锚点与检查点闭环
+# 9. Loop-Omni v0.2.1：DynPKM MoE 风格双层路由、6 组优化器、阻尼锚点与检查点闭环
 # ---------------------------------------------------------------------------
 
 def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
-    """全面验证 v2.1 配置装配、6 组 NorMuon 清账、DynPKM 双层路由/防抵消门控/偏置平衡、阻尼锚点与检查点。"""
+    """全面验证 v0.2.1 配置装配、6 组 NorMuon 清账、DynPKM 双层路由/防抵消门控/偏置平衡、阻尼锚点与检查点。"""
     # 1. Peak=4 对称采样概率
     probs_p4 = train_mod._build_geometric_loop_probs(1, 8, 0.72, peak=4)
     assert probs_p4.shape == (8,)
@@ -905,8 +905,8 @@ def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
     assert float(probs_p4[2].item()) == pytest.approx(float(probs_p4[4].item()), rel=1e-12)  # R=3 与 R=5 对称
     assert float(probs_p4[0].item()) == pytest.approx(float(probs_p4[6].item()), rel=1e-12)  # R=1 与 R=7 对称
 
-    # 2. 50M v2.1 装配 + 6 组 NorMuon（adamw_mem_table == 5x adamw_lr, wd=0）
-    raw_v21 = json.loads(Path("configs/loop-omni-50m-v21.json").read_text(encoding="utf-8"))
+    # 2. 50M v0.2.1 装配 + 6 组 NorMuon（adamw_mem_table == 5x adamw_lr, wd=0）
+    raw_v21 = json.loads(Path("configs/loop-omni-50m-v0.2.1.json").read_text(encoding="utf-8"))
     cfg_v21 = derive(raw_v21)
     cfg_v21.model.vocab_size = 65536
     m50 = build_model(cfg_v21.model, compute_dtype=torch.float32)
@@ -988,7 +988,7 @@ def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
     ratios = [m.diagnostic_stats(idx, loop_steps=r)["h_orth_ratio"] for r in (1, 4, 16, 24)]
     assert all(math.isfinite(v) and 0.0 <= v < 2.0 for v in ratios), ratios
 
-    # 5. 检查点往返 + 历史 v2 快照向后兼容
+    # 5. 检查点往返 + 历史 v0.2.0 快照向后兼容
     tok = load_tokenizer("byte")
     full_v21 = derive({
         "name": "omni-v21-ckpt",
@@ -1026,7 +1026,7 @@ def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
     for k, v in m_s.state_dict().items():
         assert torch.equal(m_r.state_dict()[k], v), k
 
-    # 校验现网 v2 extrap 完训检查点 (若存在) 与 v2 配置 100% 向后兼容
+    # 校验现网 v0.2.0 extrap 完训检查点 (若存在) 与 v0.2.0 配置 100% 向后兼容
     extrap_ckpt = Path("runs/loop-omni-50m-extrap-20261216-225721/checkpoints/step_006400.pt")
     if extrap_ckpt.is_file():
         pl_v2 = load_checkpoint(extrap_ckpt)
