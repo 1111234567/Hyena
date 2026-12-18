@@ -1004,11 +1004,11 @@ def test_nvrtc_offline_sm89_compile_zero_spill_and_source_contract():
     assert "nvrtcGetPTX.argtypes = [ctypes.c_void_p, ctypes.c_void_p]" in src_text
     assert "cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]" in src_text
 
-    # 纯 CPU 离线编译 sm_89 全部 14 个模块并解析 ELF64 `.nv.local.*` 断言 0B 溢出
+    # 纯 CPU 离线编译 sm_89 全部 20 个模块（10 源 × BF16/FP32）并解析 ELF64 `.nv.local.*` 断言 0B 溢出
     report = compile_all_kernels_offline(sm_major=8, sm_minor=9, dtypes=(1, 0), include_binaries=True)
     assert report["sm"] == "sm_89"
     modules = report["modules"]
-    assert len(modules) == 14, f"期望 14 个模块，得到 {len(modules)}"
+    assert len(modules) == 20, f"期望 20 个模块，得到 {len(modules)}"
     for mod_name, item in modules.items():
         assert item["bin_kind"] == "cubin", (mod_name, item)
         assert item["bytes"] > 0, (mod_name, item)

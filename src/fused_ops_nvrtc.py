@@ -3962,6 +3962,829 @@ def _get_core_glue_module(dtype: torch.dtype, device: torch.device) -> dict[str,
     )
 
 
+_KDA_QKV_NORM_CUDA_SOURCE = _COMMON_CUDA_HEADER + r"""
+static __device__ __forceinline__ float kq_silu_fwd(float u) {
+    if (u >= 0.0f) {
+        const float e = expf(-u);
+        return u / (1.0f + e);
+    }
+    const float e = expf(u);
+    return (u * e) / (1.0f + e);
+}
+
+static __device__ __forceinline__ float kq_silu_bwd(float u, float dy) {
+    if (u >= 0.0f) {
+        const float e = expf(-u);
+        const float inv = 1.0f / (1.0f + e);
+        return dy * inv * (1.0f + u * e * inv);
+    }
+    const float e = expf(u);
+    const float inv = 1.0f / (1.0f + e);
+    const float sig = e * inv;
+    return dy * sig * (1.0f + u * inv);
+}
+
+static __device__ __forceinline__ float block64_sum_f32(float v, float* sh_red, int tid) {
+    v = warp_sum_f32(v);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) sh_red[wid] = v;
+    __syncthreads();
+    const float tot = sh_red[0] + sh_red[1];
+    __syncthreads();
+    return tot;
+}
+
+extern "C" __global__ __launch_bounds__(64) void kda_qkv_dwconv_l2norm_fwd_dh64_kernel(
+    const scalar_t* __restrict__ qkv,
+    const float* __restrict__ qw,
+    const float* __restrict__ kw,
+    const float* __restrict__ vw,
+    const unsigned char* __restrict__ reset_mask,
+    const unsigned char* __restrict__ q_zero_mask,
+    scalar_t* __restrict__ q_out,
+    scalar_t* __restrict__ k_out,
+    scalar_t* __restrict__ v_out,
+    int B,
+    int T,
+    int H,
+    int tiles_per_b,
+    int has_reset,
+    int has_qzero,
+    float eps
+) {
+    __shared__ float sh_red[2];
+    const int tid = threadIdx.x;
+    const int h = blockIdx.y;
+    const int bt_idx = blockIdx.x;
+    const int b = bt_idx / tiles_per_b;
+    const int tile_idx = bt_idx - b * tiles_per_b;
+    if (b >= B || h >= H) return;
+
+    const int D = H * 64;
+    const int d = h * 64 + tid;
+    const int t0 = tile_idx * 32;
+    const int t1 = (t0 + 32 < T) ? (t0 + 32) : T;
+    const long long r_base = (long long)b * T;
+    const long long qkv_stride = (long long)3 * D;
+
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        const float* wp = (s == 0) ? qw : ((s == 1) ? kw : vw);
+        const float w0 = wp[d * 4 + 0];
+        const float w1 = wp[d * 4 + 1];
+        const float w2 = wp[d * 4 + 2];
+        const float w3 = wp[d * 4 + 3];
+        scalar_t* dst = (s == 0) ? q_out : ((s == 1) ? k_out : v_out);
+        const long long s_off = (long long)s * D + d;
+        const bool do_qz = (s == 0) && (has_qzero != 0);
+
+        float x_m3 = 0.0f, x_m2 = 0.0f, x_m1 = 0.0f;
+        if (t0 >= 3) {
+            const long long p = r_base + (t0 - 3);
+            x_m3 = (do_qz && q_zero_mask[p]) ? 0.0f : load_scalar(qkv + p * qkv_stride + s_off);
+        }
+        if (t0 >= 2) {
+            const long long p = r_base + (t0 - 2);
+            x_m2 = (do_qz && q_zero_mask[p]) ? 0.0f : load_scalar(qkv + p * qkv_stride + s_off);
+        }
+        if (t0 >= 1) {
+            const long long p = r_base + (t0 - 1);
+            x_m1 = (do_qz && q_zero_mask[p]) ? 0.0f : load_scalar(qkv + p * qkv_stride + s_off);
+        }
+        unsigned char r_m2 = (has_reset && t0 >= 2) ? (reset_mask[r_base + (t0 - 2)] != 0) : 0;
+        unsigned char r_m1 = (has_reset && t0 >= 1) ? (reset_mask[r_base + (t0 - 1)] != 0) : 0;
+
+        for (int t = t0; t < t1; ++t) {
+            const long long bt = r_base + t;
+            const float x_cur = (do_qz && q_zero_mask[bt]) ? 0.0f : load_scalar(qkv + bt * qkv_stride + s_off);
+            const unsigned char r_cur = has_reset ? (reset_mask[bt] != 0) : 0;
+            const bool m1 = (t >= 1) && (r_cur == 0);
+            const bool m2 = m1 && (t >= 2) && (r_m1 == 0);
+            const bool m3 = m2 && (t >= 3) && (r_m2 == 0);
+
+            float u = w3 * x_cur;
+            if (m1) u += w2 * x_m1;
+            if (m2) u += w1 * x_m2;
+            if (m3) u += w0 * x_m3;
+            const float y = kq_silu_fwd(u);
+            const long long o_off = bt * D + d;
+            if (s < 2) {
+                const float sq = block64_sum_f32(y * y, sh_red, tid);
+                const float inv = 1.0f / fmaxf(sqrtf(sq), eps);
+                store_scalar(dst + o_off, y * inv);
+            } else {
+                store_scalar(dst + o_off, y);
+            }
+            x_m3 = x_m2; x_m2 = x_m1; x_m1 = x_cur;
+            r_m2 = r_m1; r_m1 = r_cur;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64) void kda_qkv_dwconv_l2norm_bwd_dh64_kernel(
+    const scalar_t* __restrict__ qkv,
+    const float* __restrict__ qw,
+    const float* __restrict__ kw,
+    const float* __restrict__ vw,
+    const unsigned char* __restrict__ reset_mask,
+    const unsigned char* __restrict__ q_zero_mask,
+    const scalar_t* __restrict__ dq_out,
+    const scalar_t* __restrict__ dk_out,
+    const scalar_t* __restrict__ dv_out,
+    scalar_t* __restrict__ dqkv,
+    float* __restrict__ dw_part,
+    int B,
+    int T,
+    int H,
+    int tiles_per_b,
+    int has_reset,
+    int has_qzero,
+    float eps
+) {
+    __shared__ float sh_red[2];
+    const int tid = threadIdx.x;
+    const int h = blockIdx.y;
+    const int bt_idx = blockIdx.x;
+    const int b = bt_idx / tiles_per_b;
+    const int tile_idx = bt_idx - b * tiles_per_b;
+    if (b >= B || h >= H) return;
+
+    const int D = H * 64;
+    const int d = h * 64 + tid;
+    const int n_bt = B * tiles_per_b;
+    const int t0 = tile_idx * 64;
+    const int t1 = (t0 + 64 < T) ? (t0 + 64) : T;
+    const int t_end = (t1 + 3 < T) ? (t1 + 3) : T;
+    const long long r_base = (long long)b * T;
+    const long long qkv_stride = (long long)3 * D;
+
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        const float* wp = (s == 0) ? qw : ((s == 1) ? kw : vw);
+        const float w0 = wp[d * 4 + 0];
+        const float w1 = wp[d * 4 + 1];
+        const float w2 = wp[d * 4 + 2];
+        const float w3 = wp[d * 4 + 3];
+        const scalar_t* dy_src = (s == 0) ? dq_out : ((s == 1) ? dk_out : dv_out);
+        const long long s_off = (long long)s * D + d;
+        const bool do_qz = (s == 0) && (has_qzero != 0);
+
+        float x_m3 = 0.0f, x_m2 = 0.0f, x_m1 = 0.0f;
+        if (t0 >= 3) {
+            const long long p = r_base + (t0 - 3);
+            x_m3 = (do_qz && q_zero_mask[p]) ? 0.0f : load_scalar(qkv + p * qkv_stride + s_off);
+        }
+        if (t0 >= 2) {
+            const long long p = r_base + (t0 - 2);
+            x_m2 = (do_qz && q_zero_mask[p]) ? 0.0f : load_scalar(qkv + p * qkv_stride + s_off);
+        }
+        if (t0 >= 1) {
+            const long long p = r_base + (t0 - 1);
+            x_m1 = (do_qz && q_zero_mask[p]) ? 0.0f : load_scalar(qkv + p * qkv_stride + s_off);
+        }
+        unsigned char r_m2 = (has_reset && t0 >= 2) ? (reset_mask[r_base + (t0 - 2)] != 0) : 0;
+        unsigned char r_m1 = (has_reset && t0 >= 1) ? (reset_mask[r_base + (t0 - 1)] != 0) : 0;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+        float dw0 = 0.0f, dw1 = 0.0f, dw2 = 0.0f, dw3 = 0.0f;
+
+        for (int t = t0; t < t_end; ++t) {
+            const long long bt = r_base + t;
+            const float x_cur = (do_qz && q_zero_mask[bt]) ? 0.0f : load_scalar(qkv + bt * qkv_stride + s_off);
+            const unsigned char r_cur = has_reset ? (reset_mask[bt] != 0) : 0;
+            const bool m1 = (t >= 1) && (r_cur == 0);
+            const bool m2 = m1 && (t >= 2) && (r_m1 == 0);
+            const bool m3 = m2 && (t >= 3) && (r_m2 == 0);
+
+            float u = w3 * x_cur;
+            if (m1) u += w2 * x_m1;
+            if (m2) u += w1 * x_m2;
+            if (m3) u += w0 * x_m3;
+            const float dy_t = load_scalar(dy_src + bt * D + d);
+            float dy_raw;
+            if (s < 2) {
+                const float y = kq_silu_fwd(u);
+                const float sq = block64_sum_f32(y * y, sh_red, tid);
+                const float norm = sqrtf(sq);
+                const float inv = 1.0f / fmaxf(norm, eps);
+                const float y_n = y * inv;
+                const float dot = block64_sum_f32(y_n * dy_t, sh_red, tid);
+                dy_raw = (norm > eps) ? (inv * (dy_t - y_n * dot)) : (dy_t * inv);
+            } else {
+                dy_raw = dy_t;
+            }
+            const float du = kq_silu_bwd(u, dy_raw);
+            if (t < t1) {
+                if (m3) dw0 += du * x_m3;
+                if (m2) dw1 += du * x_m2;
+                if (m1) dw2 += du * x_m1;
+                dw3 += du * x_cur;
+            }
+            const float acc_cur = w3 * du;
+            if (m1) acc2 += w2 * du;
+            if (m2) acc1 += w1 * du;
+            if (m3) acc0 += w0 * du;
+            const int pe = t - 3;
+            if (pe >= t0 && pe < t1) {
+                const long long p_bt = r_base + pe;
+                const float v_emit = (do_qz && q_zero_mask[p_bt]) ? 0.0f : acc0;
+                store_scalar(dqkv + p_bt * qkv_stride + s_off, v_emit);
+            }
+            acc0 = acc1; acc1 = acc2; acc2 = acc_cur;
+            x_m3 = x_m2; x_m2 = x_m1; x_m1 = x_cur;
+            r_m2 = r_m1; r_m1 = r_cur;
+        }
+        const int p0 = t_end - 3;
+        if (p0 >= t0 && p0 < t1) {
+            const long long p_bt = r_base + p0;
+            store_scalar(dqkv + p_bt * qkv_stride + s_off, (do_qz && q_zero_mask[p_bt]) ? 0.0f : acc0);
+        }
+        const int p1 = t_end - 2;
+        if (p1 >= t0 && p1 < t1) {
+            const long long p_bt = r_base + p1;
+            store_scalar(dqkv + p_bt * qkv_stride + s_off, (do_qz && q_zero_mask[p_bt]) ? 0.0f : acc1);
+        }
+        const int p2 = t_end - 1;
+        if (p2 >= t0 && p2 < t1) {
+            const long long p_bt = r_base + p2;
+            store_scalar(dqkv + p_bt * qkv_stride + s_off, (do_qz && q_zero_mask[p_bt]) ? 0.0f : acc2);
+        }
+        const long long wp_off = (((long long)s * n_bt + bt_idx) * D + d) * 4;
+        dw_part[wp_off + 0] = dw0;
+        dw_part[wp_off + 1] = dw1;
+        dw_part[wp_off + 2] = dw2;
+        dw_part[wp_off + 3] = dw3;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void kda_qkv_dw_reduce_kernel(
+    const float* __restrict__ dw_part,
+    float* __restrict__ dqw,
+    float* __restrict__ dkw,
+    float* __restrict__ dvw,
+    int n_bt,
+    int D
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = 3 * D * 4;
+    if (idx >= total) return;
+    const int s = idx / (D * 4);
+    const int rem = idx - s * (D * 4);
+    const int d = rem >> 2;
+    const int tap = rem & 3;
+    const long long base = (long long)s * n_bt * D * 4 + (long long)d * 4 + tap;
+    const long long step = (long long)D * 4;
+    float acc = 0.0f;
+    for (int t = 0; t < n_bt; ++t) {
+        acc += dw_part[base + (long long)t * step];
+    }
+    float* dst = (s == 0) ? dqw : ((s == 1) ? dkw : dvw);
+    dst[rem] = acc;
+}
+"""
+
+_KDA_GATE_PREP_CUDA_SOURCE = _COMMON_CUDA_HEADER + r"""
+static __device__ __forceinline__ float kg_sig(float u) {
+    if (u >= 0.0f) {
+        const float e = expf(-u);
+        return 1.0f / (1.0f + e);
+    }
+    const float e = expf(u);
+    return e / (1.0f + e);
+}
+
+static __device__ __forceinline__ float kg_logsig(float u) {
+    if (u >= 0.0f) return -log1pf(expf(-u));
+    return u - log1pf(expf(u));
+}
+
+static __device__ __forceinline__ float kg_softplus(float u) {
+    if (u > 20.0f) return u;
+    return log1pf(expf(u));
+}
+
+extern "C" __global__ __launch_bounds__(64) void kda_gate_prep_fwd_kernel(
+    const scalar_t* __restrict__ a_logits,
+    const scalar_t* __restrict__ be_logits,
+    const scalar_t* __restrict__ bw_logits,
+    const float* __restrict__ a_bias,
+    const float* __restrict__ w_dt,
+    const float* __restrict__ dt_scale,
+    const float* __restrict__ w_n,
+    const float* __restrict__ dt_phys,
+    const void* __restrict__ dn_skip,
+    const float* __restrict__ c_t,
+    float* __restrict__ log_alpha,
+    float* __restrict__ beta_e,
+    float* __restrict__ beta_w,
+    int BT,
+    int H,
+    int dh,
+    int has_dt,
+    int has_dn,
+    int dn_is_i64,
+    int has_c
+) {
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (h >= H) return;
+    const int D = H * dh;
+    const float ds = w_dt[h];
+    const float sc_raw = dt_scale[h];
+    const float sc_c = (sc_raw < -4.0f) ? -4.0f : ((sc_raw > 4.0f) ? 4.0f : sc_raw);
+    const float dt_dec = kg_softplus(ds) * expf(sc_c);
+    const float dn_dec = kg_softplus(w_n[h]);
+
+    for (int bt = blockIdx.x; bt < BT; bt += gridDim.x) {
+        const float dt = has_dt ? fmaxf(dt_phys[bt], 0.0f) : 0.0f;
+        float dn = 1.0f;
+        if (has_dn) {
+            const float dn_raw = dn_is_i64
+                ? (float)(reinterpret_cast<const long long*>(dn_skip)[bt])
+                : (reinterpret_cast<const float*>(dn_skip)[bt]);
+            dn = fmaxf(dn_raw, 0.0f);
+        }
+        const float c = has_c ? c_t[bt] : 1.0f;
+        const float sub = dt_dec * dt + dn_dec * dn;
+        if (tid == 0) {
+            const int bth = bt * H + h;
+            beta_e[bth] = c * 2.0f * kg_sig(load_scalar(be_logits + bth));
+            beta_w[bth] = c * kg_sig(load_scalar(bw_logits + bth));
+        }
+        const long long base = (long long)bt * D + h * dh;
+        for (int i = tid; i < dh; i += 64) {
+            const int d = h * dh + i;
+            const float u = load_scalar(a_logits + base + i) + a_bias[d];
+            const float raw = c * kg_logsig(u) - sub;
+            log_alpha[base + i] = (raw < 0.0f) ? raw : 0.0f;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64) void kda_gate_prep_bwd_kernel(
+    const scalar_t* __restrict__ a_logits,
+    const scalar_t* __restrict__ be_logits,
+    const scalar_t* __restrict__ bw_logits,
+    const float* __restrict__ a_bias,
+    const float* __restrict__ w_dt,
+    const float* __restrict__ dt_scale,
+    const float* __restrict__ w_n,
+    const float* __restrict__ dt_phys,
+    const void* __restrict__ dn_skip,
+    const float* __restrict__ c_t,
+    const float* __restrict__ d_log_alpha,
+    const float* __restrict__ d_be,
+    const float* __restrict__ d_bw,
+    scalar_t* __restrict__ da_logits,
+    scalar_t* __restrict__ dbe_logits,
+    scalar_t* __restrict__ dbw_logits,
+    float* __restrict__ part_a_bias,
+    float* __restrict__ part_w_dt,
+    float* __restrict__ part_dt_scale,
+    float* __restrict__ part_w_n,
+    float* __restrict__ dc_head,
+    int BT,
+    int H,
+    int dh,
+    int has_dt,
+    int has_dn,
+    int dn_is_i64,
+    int has_c,
+    int need_dc
+) {
+    __shared__ float sh_red[2];
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int tx = blockIdx.x;
+    const int n_tiles = gridDim.x;
+    if (h >= H) return;
+    const int D = H * dh;
+    const float wdt = w_dt[h];
+    const float sc_raw = dt_scale[h];
+    const float sc_c = (sc_raw < -4.0f) ? -4.0f : ((sc_raw > 4.0f) ? 4.0f : sc_raw);
+    const float exp_sc = expf(sc_c);
+    const float sp_dt = kg_softplus(wdt);
+    const float dt_dec = sp_dt * exp_sc;
+    const float sig_wdt = kg_sig(wdt);
+    const float sc_alive = (sc_raw >= -4.0f && sc_raw <= 4.0f) ? 1.0f : 0.0f;
+    const float wn = w_n[h];
+    const float dn_dec = kg_softplus(wn);
+    const float sig_wn = kg_sig(wn);
+
+    float acc_wdt = 0.0f;
+    float acc_sc = 0.0f;
+    float acc_wn = 0.0f;
+    float acc_ab0 = 0.0f;
+    float acc_ab1 = 0.0f;
+    const bool fast_dh64 = (dh == 64);
+
+    for (int bt = tx; bt < BT; bt += n_tiles) {
+        const float dt = has_dt ? fmaxf(dt_phys[bt], 0.0f) : 0.0f;
+        float dn = 1.0f;
+        if (has_dn) {
+            const float dn_raw = dn_is_i64
+                ? (float)(reinterpret_cast<const long long*>(dn_skip)[bt])
+                : (reinterpret_cast<const float*>(dn_skip)[bt]);
+            dn = fmaxf(dn_raw, 0.0f);
+        }
+        const float c = has_c ? c_t[bt] : 1.0f;
+        const float sub = dt_dec * dt + dn_dec * dn;
+        const int bth = bt * H + h;
+        float dc_be_bw = 0.0f;
+        if (tid == 0) {
+            const float sig_be = kg_sig(load_scalar(be_logits + bth));
+            const float sig_bw = kg_sig(load_scalar(bw_logits + bth));
+            const float g_be = d_be[bth];
+            const float g_bw = d_bw[bth];
+            store_scalar(dbe_logits + bth, g_be * c * 2.0f * sig_be * (1.0f - sig_be));
+            store_scalar(dbw_logits + bth, g_bw * c * sig_bw * (1.0f - sig_bw));
+            dc_be_bw = g_be * 2.0f * sig_be + g_bw * sig_bw;
+        }
+        float row_draw = 0.0f;
+        float row_dc = 0.0f;
+        const long long base = (long long)bt * D + h * dh;
+        if (fast_dh64) {
+            const int d = h * 64 + tid;
+            const float u = load_scalar(a_logits + base + tid) + a_bias[d];
+            const float la_d = kg_logsig(u);
+            const float raw = c * la_d - sub;
+            const float d_raw = (raw <= 0.0f) ? d_log_alpha[base + tid] : 0.0f;
+            const float du = d_raw * c * kg_sig(-u);
+            store_scalar(da_logits + base + tid, du);
+            acc_ab0 += du;
+            row_draw = d_raw;
+            row_dc = d_raw * la_d;
+        } else {
+            for (int i = tid; i < dh; i += 64) {
+                const int d = h * dh + i;
+                const float u = load_scalar(a_logits + base + i) + a_bias[d];
+                const float la_d = kg_logsig(u);
+                const float raw = c * la_d - sub;
+                const float d_raw = (raw <= 0.0f) ? d_log_alpha[base + i] : 0.0f;
+                const float du = d_raw * c * kg_sig(-u);
+                store_scalar(da_logits + base + i, du);
+                if (i == tid) acc_ab0 += du;
+                else if (i == tid + 64) acc_ab1 += du;
+                else part_a_bias[((long long)tx * D + d)] += du;
+                row_draw += d_raw;
+                row_dc += d_raw * la_d;
+            }
+        }
+        const float sum_draw = warp_sum_f32(row_draw);
+        const float sum_dc = need_dc ? warp_sum_f32(row_dc) : 0.0f;
+        const int wid = tid >> 5;
+        const int lane = tid & 31;
+        if (lane == 0) sh_red[wid] = sum_draw;
+        __syncthreads();
+        if (tid == 0) {
+            const float tot_draw = sh_red[0] + sh_red[1];
+            const float neg_dt = -tot_draw * dt;
+            acc_wdt += neg_dt * sig_wdt * exp_sc;
+            acc_sc += neg_dt * dt_dec * sc_alive;
+            acc_wn += -tot_draw * dn * sig_wn;
+        }
+        __syncthreads();
+        if (need_dc) {
+            if (lane == 0) sh_red[wid] = sum_dc;
+            __syncthreads();
+            if (tid == 0) {
+                dc_head[bth] = sh_red[0] + sh_red[1] + dc_be_bw;
+            }
+            __syncthreads();
+        }
+    }
+    if (fast_dh64) {
+        part_a_bias[(long long)tx * D + h * 64 + tid] = acc_ab0;
+    } else {
+        if (tid < dh) part_a_bias[(long long)tx * D + h * dh + tid] = acc_ab0;
+        if (tid + 64 < dh) part_a_bias[(long long)tx * D + h * dh + tid + 64] = acc_ab1;
+    }
+    if (tid == 0) {
+        const int idx = tx * H + h;
+        part_w_dt[idx] = acc_wdt;
+        part_dt_scale[idx] = acc_sc;
+        part_w_n[idx] = acc_wn;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void kda_gate_prep_reduce_kernel(
+    const float* __restrict__ part_a_bias,
+    const float* __restrict__ part_w_dt,
+    const float* __restrict__ part_dt_scale,
+    const float* __restrict__ part_w_n,
+    const float* __restrict__ dc_head,
+    float* __restrict__ da_bias,
+    float* __restrict__ dw_dt,
+    float* __restrict__ ddt_scale,
+    float* __restrict__ dw_n,
+    float* __restrict__ dc_t,
+    int n_tiles,
+    int D,
+    int H,
+    int BT,
+    int need_dc
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < D) {
+        float acc = 0.0f;
+        for (int tx = 0; tx < n_tiles; ++tx) acc += part_a_bias[(long long)tx * D + idx];
+        da_bias[idx] = acc;
+    }
+    if (idx < H) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        for (int tx = 0; tx < n_tiles; ++tx) {
+            const int o = tx * H + idx;
+            a0 += part_w_dt[o];
+            a1 += part_dt_scale[o];
+            a2 += part_w_n[o];
+        }
+        dw_dt[idx] = a0;
+        ddt_scale[idx] = a1;
+        dw_n[idx] = a2;
+    }
+    if (need_dc && idx < BT) {
+        float acc = 0.0f;
+        const long long base = (long long)idx * H;
+        for (int h = 0; h < H; ++h) acc += dc_head[base + h];
+        dc_t[idx] = acc;
+    }
+}
+"""
+
+_HEAD_NORM_RES_CUDA_SOURCE = _COMMON_CUDA_HEADER + r"""
+static __device__ __forceinline__ float hnr_sig(float u) {
+    if (u >= 0.0f) {
+        const float e = expf(-u);
+        return 1.0f / (1.0f + e);
+    }
+    const float e = expf(u);
+    return e / (1.0f + e);
+}
+
+extern "C" __global__ __launch_bounds__(128) void head_anchor_rmsnorm_fwd_kernel(
+    const scalar_t* __restrict__ x,
+    const float* __restrict__ weight,
+    const scalar_t* __restrict__ gate_logits,
+    scalar_t* __restrict__ out,
+    int N_rows,
+    int H,
+    int dh,
+    float eps,
+    float init_scale,
+    int has_gate
+) {
+    const int h = blockIdx.y;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= N_rows || h >= H) return;
+    const int D = H * dh;
+    const long long base = (long long)row * D + h * dh;
+    const int w_base = h * dh;
+    const float inv_dh = 1.0f / (float)dh;
+
+    float sq = 0.0f;
+    for (int i = lane; i < dh; i += 32) {
+        const float xv = load_scalar(x + base + i);
+        sq += xv * xv;
+    }
+    sq = warp_sum_f32(sq);
+    const float rinv = rsqrtf(sq * inv_dh + eps);
+    for (int i = lane; i < dh; i += 32) {
+        float y = load_scalar(x + base + i) * rinv * (init_scale + weight[w_base + i]);
+        if (has_gate) {
+            y *= hnr_sig(load_scalar(gate_logits + base + i));
+        }
+        store_scalar(out + base + i, y);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void head_anchor_rmsnorm_bwd_kernel(
+    const scalar_t* __restrict__ x,
+    const float* __restrict__ weight,
+    const scalar_t* __restrict__ gate_logits,
+    const scalar_t* __restrict__ dy,
+    scalar_t* __restrict__ dx,
+    scalar_t* __restrict__ dgate,
+    float* __restrict__ dw_part,
+    int N_rows,
+    int H,
+    int dh,
+    float eps,
+    float init_scale,
+    int has_gate,
+    int need_dx,
+    int need_dg
+) {
+    __shared__ float sh_dw[4][128];
+    const int h = blockIdx.y;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int D = H * dh;
+    const int w_base = h * dh;
+    const float inv_dh = 1.0f / (float)dh;
+    if (h >= H) return;
+
+    for (int i = lane; i < dh; i += 32) sh_dw[wid][i] = 0.0f;
+    __syncthreads();
+
+    for (int row = blockIdx.x * 4 + wid; row < N_rows; row += gridDim.x * 4) {
+        const long long base = (long long)row * D + h * dh;
+        float sq = 0.0f;
+        float dot = 0.0f;
+        for (int i = lane; i < dh; i += 32) {
+            const float xv = load_scalar(x + base + i);
+            sq += xv * xv;
+        }
+        sq = warp_sum_f32(sq);
+        const float rinv = rsqrtf(sq * inv_dh + eps);
+        for (int i = lane; i < dh; i += 32) {
+            const float xv = load_scalar(x + base + i);
+            const float dyv = load_scalar(dy + base + i);
+            const float sc = init_scale + weight[w_base + i];
+            const float xn = xv * rinv;
+            float dy_n = dyv;
+            if (has_gate) {
+                const float g = hnr_sig(load_scalar(gate_logits + base + i));
+                dy_n = dyv * g;
+                if (need_dg) {
+                    store_scalar(dgate + base + i, dyv * xn * sc * g * (1.0f - g));
+                }
+            }
+            sh_dw[wid][i] += dy_n * xn;
+            dot += dy_n * sc * xv;
+        }
+        if (need_dx) {
+            dot = warp_sum_f32(dot);
+            const float coeff = dot * (rinv * rinv * inv_dh);
+            for (int i = lane; i < dh; i += 32) {
+                const float xv = load_scalar(x + base + i);
+                const float dyv = load_scalar(dy + base + i);
+                const float dy_n = has_gate ? (dyv * hnr_sig(load_scalar(gate_logits + base + i))) : dyv;
+                const float sc = init_scale + weight[w_base + i];
+                store_scalar(dx + base + i, (dy_n * sc - xv * coeff) * rinv);
+            }
+        }
+    }
+    __syncthreads();
+    const long long out_off = ((long long)blockIdx.x * H + h) * dh;
+    for (int i = threadIdx.x; i < dh; i += 128) {
+        dw_part[out_off + i] = sh_dw[0][i] + sh_dw[1][i] + sh_dw[2][i] + sh_dw[3][i];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void head_anchor_rmsnorm_dw_reduce_kernel(
+    const float* __restrict__ dw_part,
+    float* __restrict__ dw,
+    int n_blocks,
+    int D
+) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float acc = 0.0f;
+    for (int b = 0; b < n_blocks; ++b) acc += dw_part[(long long)b * D + d];
+    dw[d] = acc;
+}
+
+extern "C" __global__ __launch_bounds__(256) void residual_anchor_rmsnorm_fwd_d512_kernel(
+    const scalar_t* __restrict__ residual,
+    const scalar_t* __restrict__ branch,
+    const float* __restrict__ weight,
+    scalar_t* __restrict__ out,
+    int N,
+    float eps,
+    float init_scale
+) {
+    __shared__ float sh_red[8];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int i0 = tid;
+    const int i1 = tid + 256;
+    const float sc0 = init_scale + weight[i0];
+    const float sc1 = init_scale + weight[i1];
+
+    for (int row = blockIdx.x; row < N; row += gridDim.x) {
+        const long long base = (long long)row * 512;
+        const float x0 = load_scalar(branch + base + i0);
+        const float x1 = load_scalar(branch + base + i1);
+        const float sq = warp_sum_f32(x0 * x0 + x1 * x1);
+        if (lane == 0) sh_red[wid] = sq;
+        __syncthreads();
+        const float tot = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]
+                        + sh_red[4] + sh_red[5] + sh_red[6] + sh_red[7];
+        const float rinv = rsqrtf(tot * (1.0f / 512.0f) + eps);
+        const float r0 = load_scalar(residual + base + i0);
+        const float r1 = load_scalar(residual + base + i1);
+        store_scalar(out + base + i0, r0 + x0 * rinv * sc0);
+        store_scalar(out + base + i1, r1 + x1 * rinv * sc1);
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void residual_anchor_rmsnorm_bwd_d512_kernel(
+    const scalar_t* __restrict__ branch,
+    const float* __restrict__ weight,
+    const scalar_t* __restrict__ dy,
+    scalar_t* __restrict__ dbranch,
+    float* __restrict__ dw_part,
+    int N,
+    float eps,
+    float init_scale
+) {
+    __shared__ float sh_red[8];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int i0 = tid;
+    const int i1 = tid + 256;
+    const float sc0 = init_scale + weight[i0];
+    const float sc1 = init_scale + weight[i1];
+    float dw0 = 0.0f, dw1 = 0.0f;
+
+    for (int row = blockIdx.x; row < N; row += gridDim.x) {
+        const long long base = (long long)row * 512;
+        const float x0 = load_scalar(branch + base + i0);
+        const float x1 = load_scalar(branch + base + i1);
+        const float g0 = load_scalar(dy + base + i0);
+        const float g1 = load_scalar(dy + base + i1);
+        const float sq = warp_sum_f32(x0 * x0 + x1 * x1);
+        const float dt = warp_sum_f32(g0 * sc0 * x0 + g1 * sc1 * x1);
+        if (lane == 0) sh_red[wid] = sq;
+        __syncthreads();
+        const float tot_sq = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]
+                           + sh_red[4] + sh_red[5] + sh_red[6] + sh_red[7];
+        __syncthreads();
+        if (lane == 0) sh_red[wid] = dt;
+        __syncthreads();
+        const float tot_dt = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3]
+                           + sh_red[4] + sh_red[5] + sh_red[6] + sh_red[7];
+        __syncthreads();
+        const float rinv = rsqrtf(tot_sq * (1.0f / 512.0f) + eps);
+        const float coeff = tot_dt * (rinv * rinv * (1.0f / 512.0f));
+        dw0 += g0 * x0 * rinv;
+        dw1 += g1 * x1 * rinv;
+        store_scalar(dbranch + base + i0, (g0 * sc0 - x0 * coeff) * rinv);
+        store_scalar(dbranch + base + i1, (g1 * sc1 - x1 * coeff) * rinv);
+    }
+    const long long out_off = (long long)blockIdx.x * 512;
+    dw_part[out_off + i0] = dw0;
+    dw_part[out_off + i1] = dw1;
+}
+"""
+
+
+def _get_kda_qkv_norm_module(dtype: torch.dtype, device: torch.device) -> dict[str, Any]:
+    maj, min_ = _device_cap(device)
+    return _load_module(
+        "kda_qkv_norm",
+        _KDA_QKV_NORM_CUDA_SOURCE,
+        [
+            "kda_qkv_dwconv_l2norm_fwd_dh64_kernel",
+            "kda_qkv_dwconv_l2norm_bwd_dh64_kernel",
+            "kda_qkv_dw_reduce_kernel",
+        ],
+        _dtype_code(dtype),
+        maj,
+        min_,
+    )
+
+
+def _get_kda_gate_prep_module(dtype: torch.dtype, device: torch.device) -> dict[str, Any]:
+    maj, min_ = _device_cap(device)
+    return _load_module(
+        "kda_gate_prep",
+        _KDA_GATE_PREP_CUDA_SOURCE,
+        [
+            "kda_gate_prep_fwd_kernel",
+            "kda_gate_prep_bwd_kernel",
+            "kda_gate_prep_reduce_kernel",
+        ],
+        _dtype_code(dtype),
+        maj,
+        min_,
+    )
+
+
+def _get_head_norm_res_module(dtype: torch.dtype, device: torch.device) -> dict[str, Any]:
+    maj, min_ = _device_cap(device)
+    return _load_module(
+        "head_norm_res",
+        _HEAD_NORM_RES_CUDA_SOURCE,
+        [
+            "head_anchor_rmsnorm_fwd_kernel",
+            "head_anchor_rmsnorm_bwd_kernel",
+            "head_anchor_rmsnorm_dw_reduce_kernel",
+            "residual_anchor_rmsnorm_fwd_d512_kernel",
+            "residual_anchor_rmsnorm_bwd_d512_kernel",
+        ],
+        _dtype_code(dtype),
+        maj,
+        min_,
+    )
+
+
 def _get_normuon_module(dtype: torch.dtype, device: torch.device) -> dict[str, Any]:
     maj, min_ = _device_cap(device)
     return _load_module(
@@ -3993,6 +4816,9 @@ def compile_all_kernels_offline(
         ("anchor_rmsnorm_v2", _RMSNORM_V2_CUDA_SOURCE),
         ("core_glue", _CORE_GLUE_CUDA_SOURCE),
         ("normuon_ops", _NORMUON_CUDA_SOURCE),
+        ("kda_qkv_norm", _KDA_QKV_NORM_CUDA_SOURCE),
+        ("kda_gate_prep", _KDA_GATE_PREP_CUDA_SOURCE),
+        ("head_norm_res", _HEAD_NORM_RES_CUDA_SOURCE),
     ]
     results: dict[str, dict[str, Any]] = {}
     for tag, src in modules_spec:
@@ -4043,6 +4869,9 @@ def get_fused_ops_kernel_info(
             _get_rmsnorm_v2_module(dtype, dev),
             _get_core_glue_module(dtype, dev),
             _get_normuon_module(dtype, dev),
+            _get_kda_qkv_norm_module(dtype, dev),
+            _get_kda_gate_prep_module(dtype, dev),
+            _get_head_norm_res_module(dtype, dev),
         ])
     kernels: dict[str, dict[str, Any]] = {}
     for mod in mods:
@@ -6075,6 +6904,764 @@ def normuon_rowvar_renorm_cwd_nvrtc(
     _launch_raw(fn, N, 1, 1, 256, 1, 1, stream_ptr, pa)
 
 
+# ---------------------------------------------------------------------------
+# 6. Round-2 融合核 Python Autograd 封装（KDA QKV+DWConv+L2Norm / GatePrep / HeadNorm+Gate / ResNorm）
+# ---------------------------------------------------------------------------
+
+def _kda_qkv_dwconv_l2norm_eager(
+    qkv_proj: torch.Tensor,
+    q_conv: torch.Tensor,
+    k_conv: torch.Tensor,
+    v_conv: torch.Tensor,
+    reset_mask: torch.Tensor | None,
+    q_zero_mask: torch.Tensor | None,
+    n_head: int,
+    head_dim: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, _ = qkv_proj.shape
+    D = n_head * head_dim
+    q_p, k_p, v_p = qkv_proj.split(D, dim=-1)
+    if q_zero_mask is not None:
+        q_p = q_p * (~q_zero_mask).unsqueeze(-1).to(dtype=q_p.dtype)
+    q_raw = fused_causal_dwconv_k4_silu(q_p, q_conv, reset_mask=reset_mask)
+    k_raw = fused_causal_dwconv_k4_silu(k_p, k_conv, reset_mask=reset_mask)
+    v_raw = fused_causal_dwconv_k4_silu(v_p, v_conv, reset_mask=reset_mask)
+    q_4d = F.normalize(q_raw.view(B, T, n_head, head_dim).float(), dim=-1, eps=eps).to(dtype=qkv_proj.dtype)
+    k_4d = F.normalize(k_raw.view(B, T, n_head, head_dim).float(), dim=-1, eps=eps).to(dtype=qkv_proj.dtype)
+    v_4d = v_raw.view(B, T, n_head, head_dim)
+    return q_4d, k_4d, v_4d
+
+
+class _FusedKDAQKVDWConvL2NormNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        qkv_proj: torch.Tensor,
+        q_conv: torch.Tensor,
+        k_conv: torch.Tensor,
+        v_conv: torch.Tensor,
+        reset_mask: torch.Tensor | None,
+        q_zero_mask: torch.Tensor | None,
+        n_head: int,
+        head_dim: int,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, three_d = qkv_proj.shape
+        D = n_head * head_dim
+        dtype = qkv_proj.dtype
+        dev = qkv_proj.device
+        qkv_c = qkv_proj.contiguous()
+        qw_c = q_conv.reshape(D, 4).float().contiguous()
+        kw_c = k_conv.reshape(D, 4).float().contiguous()
+        vw_c = v_conv.reshape(D, 4).float().contiguous()
+        r_u8 = (
+            reset_mask.to(dtype=torch.uint8).contiguous()
+            if reset_mask is not None
+            else torch.empty(0, dtype=torch.uint8, device=dev)
+        )
+        qz_u8 = (
+            q_zero_mask.to(dtype=torch.uint8).contiguous()
+            if q_zero_mask is not None
+            else torch.empty(0, dtype=torch.uint8, device=dev)
+        )
+        q_out = torch.empty((B, T, n_head, head_dim), dtype=dtype, device=dev)
+        k_out = torch.empty((B, T, n_head, head_dim), dtype=dtype, device=dev)
+        v_out = torch.empty((B, T, n_head, head_dim), dtype=dtype, device=dev)
+        if B > 0 and T > 0:
+            mod = _get_kda_qkv_norm_module(dtype, dev)
+            fn = mod["funcs"]["kda_qkv_dwconv_l2norm_fwd_dh64_kernel"]
+            tiles_per_b = (T + 31) // 32
+            sc = _get_scratch()
+            u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+            u64[0].value = qkv_c.data_ptr()
+            u64[1].value = qw_c.data_ptr()
+            u64[2].value = kw_c.data_ptr()
+            u64[3].value = vw_c.data_ptr()
+            u64[4].value = r_u8.data_ptr() if reset_mask is not None else 0
+            u64[5].value = qz_u8.data_ptr() if q_zero_mask is not None else 0
+            u64[6].value = q_out.data_ptr()
+            u64[7].value = k_out.data_ptr()
+            u64[8].value = v_out.data_ptr()
+            i32[0].value = B
+            i32[1].value = T
+            i32[2].value = n_head
+            i32[3].value = tiles_per_b
+            i32[4].value = 1 if reset_mask is not None else 0
+            i32[5].value = 1 if q_zero_mask is not None else 0
+            f32[0].value = float(eps)
+            for idx in range(9):
+                pa[idx] = sc.u64_addr[idx]
+            for idx in range(6):
+                pa[9 + idx] = sc.i32_addr[idx]
+            pa[15] = sc.f32_addr[0]
+            stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+            _launch_raw(fn, B * tiles_per_b, n_head, 1, 64, 1, 1, stream_ptr, pa)
+        ctx.save_for_backward(qkv_c, qw_c, kw_c, vw_c, r_u8, qz_u8)
+        ctx.meta = (
+            B, T, n_head, head_dim, float(eps),
+            reset_mask is not None, q_zero_mask is not None,
+            q_conv.shape, k_conv.shape, v_conv.shape,
+            q_conv.dtype, k_conv.dtype, v_conv.dtype,
+        )
+        return q_out, k_out, v_out
+
+    @staticmethod
+    def backward(ctx, dq_out: torch.Tensor, dk_out: torch.Tensor, dv_out: torch.Tensor):
+        qkv_c, qw_c, kw_c, vw_c, r_u8, qz_u8 = ctx.saved_tensors
+        (
+            B, T, n_head, head_dim, eps, has_r, has_qz,
+            q_sh, k_sh, v_sh, q_dt, k_dt, v_dt,
+        ) = ctx.meta
+        D = n_head * head_dim
+        dtype = qkv_c.dtype
+        dev = qkv_c.device
+        if B == 0 or T == 0:
+            return (
+                torch.zeros_like(qkv_c),
+                torch.zeros(q_sh, dtype=q_dt, device=dev),
+                torch.zeros(k_sh, dtype=k_dt, device=dev),
+                torch.zeros(v_sh, dtype=v_dt, device=dev),
+                None, None, None, None, None,
+            )
+        dq_c = dq_out.contiguous() if dq_out.dtype == dtype else dq_out.to(dtype=dtype).contiguous()
+        dk_c = dk_out.contiguous() if dk_out.dtype == dtype else dk_out.to(dtype=dtype).contiguous()
+        dv_c = dv_out.contiguous() if dv_out.dtype == dtype else dv_out.to(dtype=dtype).contiguous()
+        dqkv = torch.empty_like(qkv_c)
+        tiles_per_b = (T + 63) // 64
+        n_bt = B * tiles_per_b
+        dw_part = torch.empty((3, n_bt, D, 4), dtype=torch.float32, device=dev)
+        dqw = torch.empty((D, 4), dtype=torch.float32, device=dev)
+        dkw = torch.empty((D, 4), dtype=torch.float32, device=dev)
+        dvw = torch.empty((D, 4), dtype=torch.float32, device=dev)
+
+        mod = _get_kda_qkv_norm_module(dtype, dev)
+        fn_bwd = mod["funcs"]["kda_qkv_dwconv_l2norm_bwd_dh64_kernel"]
+        fn_red = mod["funcs"]["kda_qkv_dw_reduce_kernel"]
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        sc = _get_scratch()
+        u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+        u64[0].value = qkv_c.data_ptr()
+        u64[1].value = qw_c.data_ptr()
+        u64[2].value = kw_c.data_ptr()
+        u64[3].value = vw_c.data_ptr()
+        u64[4].value = r_u8.data_ptr() if has_r else 0
+        u64[5].value = qz_u8.data_ptr() if has_qz else 0
+        u64[6].value = dq_c.data_ptr()
+        u64[7].value = dk_c.data_ptr()
+        u64[8].value = dv_c.data_ptr()
+        u64[9].value = dqkv.data_ptr()
+        u64[10].value = dw_part.data_ptr()
+        i32[0].value = B
+        i32[1].value = T
+        i32[2].value = n_head
+        i32[3].value = tiles_per_b
+        i32[4].value = 1 if has_r else 0
+        i32[5].value = 1 if has_qz else 0
+        f32[0].value = eps
+        for idx in range(11):
+            pa[idx] = sc.u64_addr[idx]
+        for idx in range(6):
+            pa[11 + idx] = sc.i32_addr[idx]
+        pa[17] = sc.f32_addr[0]
+        _launch_raw(fn_bwd, n_bt, n_head, 1, 64, 1, 1, stream_ptr, pa)
+
+        u64[0].value = dw_part.data_ptr()
+        u64[1].value = dqw.data_ptr()
+        u64[2].value = dkw.data_ptr()
+        u64[3].value = dvw.data_ptr()
+        i32[0].value = n_bt
+        i32[1].value = D
+        for idx in range(4):
+            pa[idx] = sc.u64_addr[idx]
+        pa[4] = sc.i32_addr[0]
+        pa[5] = sc.i32_addr[1]
+        grid_r = (3 * D * 4 + 127) // 128
+        _launch_raw(fn_red, grid_r, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+        dqw_o = dqw.reshape(q_sh)
+        dkw_o = dkw.reshape(k_sh)
+        dvw_o = dvw.reshape(v_sh)
+        if q_dt != torch.float32:
+            dqw_o = dqw_o.to(dtype=q_dt)
+        if k_dt != torch.float32:
+            dkw_o = dkw_o.to(dtype=k_dt)
+        if v_dt != torch.float32:
+            dvw_o = dvw_o.to(dtype=v_dt)
+        return dqkv, dqw_o, dkw_o, dvw_o, None, None, None, None, None
+
+
+def fused_kda_qkv_dwconv_l2norm(
+    qkv_proj: torch.Tensor,
+    q_conv: torch.Tensor,
+    k_conv: torch.Tensor,
+    v_conv: torch.Tensor,
+    reset_mask: torch.Tensor | None,
+    q_zero_mask: torch.Tensor | None,
+    n_head: int,
+    head_dim: int,
+    *,
+    eps: float = 1e-6,
+    force_eager: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """融合 KDA+ q/k/v 切片、q_zero_mask、因果 k=4 DWConv+SiLU 与 Q/K 每头 L2Norm。"""
+    if (
+        (not force_eager)
+        and head_dim == 64
+        and qkv_proj.is_cuda
+        and qkv_proj.dtype in (torch.bfloat16, torch.float32)
+        and (reset_mask is None or reset_mask.is_cuda)
+        and (q_zero_mask is None or q_zero_mask.is_cuda)
+    ):
+        return _FusedKDAQKVDWConvL2NormNVRTC.apply(
+            qkv_proj, q_conv, k_conv, v_conv, reset_mask, q_zero_mask, int(n_head), int(head_dim), float(eps)
+        )
+    return _kda_qkv_dwconv_l2norm_eager(
+        qkv_proj, q_conv, k_conv, v_conv, reset_mask, q_zero_mask, int(n_head), int(head_dim), eps=eps
+    )
+
+
+def _kda_gate_prep_eager(
+    a_logits: torch.Tensor,
+    be_logits: torch.Tensor,
+    bw_logits: torch.Tensor,
+    a_bias: torch.Tensor,
+    w_dt: torch.Tensor,
+    dt_scale: torch.Tensor,
+    w_n: torch.Tensor,
+    dt_phys: torch.Tensor | None,
+    dn_skip: torch.Tensor | None,
+    c_t: torch.Tensor | None,
+    n_head: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, _ = a_logits.shape
+    H, dh = n_head, head_dim
+    la_data = F.logsigmoid(a_logits.float().view(B, T, H, dh) + a_bias.view(1, 1, H, dh))
+    be_raw = 2.0 * torch.sigmoid(be_logits.float())
+    bw_raw = torch.sigmoid(bw_logits.float())
+    if c_t is not None:
+        c4 = c_t.float().view(B, T, 1, 1)
+        c3 = c_t.float().view(B, T, 1)
+        la_data = c4 * la_data
+        be = c3 * be_raw
+        bw = c3 * bw_raw
+    else:
+        be, bw = be_raw, bw_raw
+    dt_dec = (F.softplus(w_dt) * torch.exp(dt_scale.clamp(-4.0, 4.0))).view(1, 1, H, 1)
+    dn_dec = F.softplus(w_n).view(1, 1, H, 1)
+    dt_t = (
+        torch.zeros((B, T, 1, 1), dtype=torch.float32, device=a_logits.device)
+        if dt_phys is None
+        else dt_phys.float().clamp_min(0.0).view(B, T, 1, 1)
+    )
+    dn_t = (
+        torch.ones((B, T, 1, 1), dtype=torch.float32, device=a_logits.device)
+        if dn_skip is None
+        else dn_skip.float().clamp_min(0.0).view(B, T, 1, 1)
+    )
+    log_alpha = (la_data - dt_dec * dt_t - dn_dec * dn_t).clamp_max(0.0)
+    return log_alpha, be, bw
+
+
+class _FusedKDAGatePrepNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        a_logits: torch.Tensor,
+        be_logits: torch.Tensor,
+        bw_logits: torch.Tensor,
+        a_bias: torch.Tensor,
+        w_dt: torch.Tensor,
+        dt_scale: torch.Tensor,
+        w_n: torch.Tensor,
+        dt_phys: torch.Tensor | None,
+        dn_skip: torch.Tensor | None,
+        c_t: torch.Tensor | None,
+        n_head: int,
+        head_dim: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, D = a_logits.shape
+        BT = B * T
+        H, dh = n_head, head_dim
+        dtype = a_logits.dtype
+        dev = a_logits.device
+        a_c = a_logits.contiguous()
+        be_c = be_logits.contiguous() if be_logits.dtype == dtype else be_logits.to(dtype=dtype).contiguous()
+        bw_c = bw_logits.contiguous() if bw_logits.dtype == dtype else bw_logits.to(dtype=dtype).contiguous()
+        ab_c = a_bias.float().contiguous()
+        wdt_c = w_dt.float().contiguous()
+        dsc_c = dt_scale.float().contiguous()
+        wn_c = w_n.float().contiguous()
+        has_dt = dt_phys is not None
+        has_dn = dn_skip is not None
+        has_c = c_t is not None
+        dt_c = dt_phys.float().contiguous() if has_dt else torch.empty(0, dtype=torch.float32, device=dev)
+        if has_dn:
+            if dn_skip.dtype == torch.int64:
+                dn_c = dn_skip.contiguous()
+                dn_i64 = True
+            else:
+                dn_c = dn_skip.float().contiguous()
+                dn_i64 = False
+        else:
+            dn_c = torch.empty(0, dtype=torch.float32, device=dev)
+            dn_i64 = False
+        c_c = c_t.float().contiguous() if has_c else torch.empty(0, dtype=torch.float32, device=dev)
+
+        la_out = torch.empty((B, T, H, dh), dtype=torch.float32, device=dev)
+        be_out = torch.empty((B, T, H), dtype=torch.float32, device=dev)
+        bw_out = torch.empty((B, T, H), dtype=torch.float32, device=dev)
+        if BT > 0:
+            mod = _get_kda_gate_prep_module(dtype, dev)
+            fn = mod["funcs"]["kda_gate_prep_fwd_kernel"]
+            grid_x = min(BT, 256)
+            sc = _get_scratch()
+            u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
+            u64[0].value = a_c.data_ptr()
+            u64[1].value = be_c.data_ptr()
+            u64[2].value = bw_c.data_ptr()
+            u64[3].value = ab_c.data_ptr()
+            u64[4].value = wdt_c.data_ptr()
+            u64[5].value = dsc_c.data_ptr()
+            u64[6].value = wn_c.data_ptr()
+            u64[7].value = dt_c.data_ptr() if has_dt else 0
+            u64[8].value = dn_c.data_ptr() if has_dn else 0
+            u64[9].value = c_c.data_ptr() if has_c else 0
+            u64[10].value = la_out.data_ptr()
+            u64[11].value = be_out.data_ptr()
+            u64[12].value = bw_out.data_ptr()
+            i32[0].value = BT
+            i32[1].value = H
+            i32[2].value = dh
+            i32[3].value = 1 if has_dt else 0
+            i32[4].value = 1 if has_dn else 0
+            i32[5].value = 1 if dn_i64 else 0
+            i32[6].value = 1 if has_c else 0
+            for idx in range(13):
+                pa[idx] = sc.u64_addr[idx]
+            for idx in range(7):
+                pa[13 + idx] = sc.i32_addr[idx]
+            stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+            _launch_raw(fn, grid_x, H, 1, 64, 1, 1, stream_ptr, pa)
+        ctx.save_for_backward(a_c, be_c, bw_c, ab_c, wdt_c, dsc_c, wn_c, dt_c, dn_c, c_c)
+        ctx.meta = (
+            B, T, H, dh, has_dt, has_dn, dn_i64, has_c,
+            be_logits.dtype, bw_logits.dtype, a_bias.dtype, w_dt.dtype, dt_scale.dtype, w_n.dtype,
+            (c_t.dtype if has_c else torch.float32),
+        )
+        return la_out, be_out, bw_out
+
+    @staticmethod
+    def backward(ctx, d_la: torch.Tensor, d_be: torch.Tensor, d_bw: torch.Tensor):
+        a_c, be_c, bw_c, ab_c, wdt_c, dsc_c, wn_c, dt_c, dn_c, c_c = ctx.saved_tensors
+        (
+            B, T, H, dh, has_dt, has_dn, dn_i64, has_c,
+            be_dt, bw_dt, ab_dt, wdt_dt, dsc_dt, wn_dt, ct_dt,
+        ) = ctx.meta
+        BT = B * T
+        D = H * dh
+        dtype = a_c.dtype
+        dev = a_c.device
+        need_dc = bool(has_c and ctx.needs_input_grad[9])
+        if BT == 0:
+            return (
+                torch.zeros_like(a_c),
+                torch.zeros((B, T, H), dtype=be_dt, device=dev),
+                torch.zeros((B, T, H), dtype=bw_dt, device=dev),
+                torch.zeros((D,), dtype=ab_dt, device=dev),
+                torch.zeros((H,), dtype=wdt_dt, device=dev),
+                torch.zeros((H,), dtype=dsc_dt, device=dev),
+                torch.zeros((H,), dtype=wn_dt, device=dev),
+                None, None,
+                torch.zeros((B, T), dtype=ct_dt, device=dev) if need_dc else None,
+                None, None,
+            )
+        dla_c = d_la.float().contiguous()
+        dbe_c = d_be.float().contiguous()
+        dbw_c = d_bw.float().contiguous()
+        da_log = torch.empty_like(a_c)
+        dbe_log = torch.empty_like(be_c)
+        dbw_log = torch.empty_like(bw_c)
+
+        n_tiles = min(BT, 32)
+        part_ab = torch.zeros((n_tiles, D), dtype=torch.float32, device=dev) if dh > 128 else torch.empty((n_tiles, D), dtype=torch.float32, device=dev)
+        part_wdt = torch.empty((n_tiles, H), dtype=torch.float32, device=dev)
+        part_dsc = torch.empty((n_tiles, H), dtype=torch.float32, device=dev)
+        part_wn = torch.empty((n_tiles, H), dtype=torch.float32, device=dev)
+        dc_head = torch.empty((BT, H), dtype=torch.float32, device=dev) if need_dc else torch.empty(0, dtype=torch.float32, device=dev)
+
+        dab = torch.empty((D,), dtype=torch.float32, device=dev)
+        dwdt = torch.empty((H,), dtype=torch.float32, device=dev)
+        ddsc = torch.empty((H,), dtype=torch.float32, device=dev)
+        dwn = torch.empty((H,), dtype=torch.float32, device=dev)
+        dct = torch.empty((B, T), dtype=torch.float32, device=dev) if need_dc else torch.empty(0, dtype=torch.float32, device=dev)
+
+        mod = _get_kda_gate_prep_module(dtype, dev)
+        fn_bwd = mod["funcs"]["kda_gate_prep_bwd_kernel"]
+        fn_red = mod["funcs"]["kda_gate_prep_reduce_kernel"]
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+
+        c_u64 = (ctypes.c_uint64 * 21)(
+            a_c.data_ptr(), be_c.data_ptr(), bw_c.data_ptr(),
+            ab_c.data_ptr(), wdt_c.data_ptr(), dsc_c.data_ptr(), wn_c.data_ptr(),
+            dt_c.data_ptr() if has_dt else 0,
+            dn_c.data_ptr() if has_dn else 0,
+            c_c.data_ptr() if has_c else 0,
+            dla_c.data_ptr(), dbe_c.data_ptr(), dbw_c.data_ptr(),
+            da_log.data_ptr(), dbe_log.data_ptr(), dbw_log.data_ptr(),
+            part_ab.data_ptr(), part_wdt.data_ptr(), part_dsc.data_ptr(), part_wn.data_ptr(),
+            dc_head.data_ptr() if need_dc else 0,
+        )
+        c_i32 = (ctypes.c_int32 * 8)(
+            BT, H, dh,
+            1 if has_dt else 0,
+            1 if has_dn else 0,
+            1 if dn_i64 else 0,
+            1 if has_c else 0,
+            1 if need_dc else 0,
+        )
+        pa_b = (ctypes.c_void_p * 29)()
+        base_u = ctypes.addressof(c_u64)
+        base_i = ctypes.addressof(c_i32)
+        for idx in range(21):
+            pa_b[idx] = base_u + idx * 8
+        for idx in range(8):
+            pa_b[21 + idx] = base_i + idx * 4
+        _launch_raw(fn_bwd, n_tiles, H, 1, 64, 1, 1, stream_ptr, pa_b)
+
+        sc = _get_scratch()
+        u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
+        u64[0].value = part_ab.data_ptr()
+        u64[1].value = part_wdt.data_ptr()
+        u64[2].value = part_dsc.data_ptr()
+        u64[3].value = part_wn.data_ptr()
+        u64[4].value = dc_head.data_ptr() if need_dc else 0
+        u64[5].value = dab.data_ptr()
+        u64[6].value = dwdt.data_ptr()
+        u64[7].value = ddsc.data_ptr()
+        u64[8].value = dwn.data_ptr()
+        u64[9].value = dct.data_ptr() if need_dc else 0
+        i32[0].value = n_tiles
+        i32[1].value = D
+        i32[2].value = H
+        i32[3].value = BT
+        i32[4].value = 1 if need_dc else 0
+        for idx in range(10):
+            pa[idx] = sc.u64_addr[idx]
+        for idx in range(5):
+            pa[10 + idx] = sc.i32_addr[idx]
+        max_n = max(D, H, BT if need_dc else 0)
+        _launch_raw(fn_red, (max_n + 127) // 128, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+        return (
+            da_log,
+            dbe_log if be_dt == dtype else dbe_log.to(dtype=be_dt),
+            dbw_log if bw_dt == dtype else dbw_log.to(dtype=bw_dt),
+            dab if ab_dt == torch.float32 else dab.to(dtype=ab_dt),
+            dwdt if wdt_dt == torch.float32 else dwdt.to(dtype=wdt_dt),
+            ddsc if dsc_dt == torch.float32 else ddsc.to(dtype=dsc_dt),
+            dwn if wn_dt == torch.float32 else dwn.to(dtype=wn_dt),
+            None, None,
+            (dct if ct_dt == torch.float32 else dct.to(dtype=ct_dt)) if need_dc else None,
+            None, None,
+        )
+
+
+def fused_kda_gate_prep(
+    a_logits: torch.Tensor,
+    be_logits: torch.Tensor,
+    bw_logits: torch.Tensor,
+    a_bias: torch.Tensor,
+    w_dt: torch.Tensor,
+    dt_scale: torch.Tensor,
+    w_n: torch.Tensor,
+    dt_phys: torch.Tensor | None,
+    dn_skip: torch.Tensor | None,
+    c_t: torch.Tensor | None,
+    n_head: int,
+    head_dim: int,
+    *,
+    force_eager: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """融合 KDA+ logsigmoid/beta_e/beta_w/c_t/dt_phys/dn_skip/clamp 门控准备。"""
+    if (
+        (not force_eager)
+        and a_logits.is_cuda
+        and a_logits.dtype in (torch.bfloat16, torch.float32)
+        and (dt_phys is None or dt_phys.is_cuda)
+        and (dn_skip is None or (dn_skip.is_cuda and dn_skip.dtype in (torch.float32, torch.bfloat16, torch.int64)))
+        and (c_t is None or c_t.is_cuda)
+    ):
+        return _FusedKDAGatePrepNVRTC.apply(
+            a_logits, be_logits, bw_logits, a_bias, w_dt, dt_scale, w_n,
+            dt_phys, dn_skip, c_t, int(n_head), int(head_dim),
+        )
+    return _kda_gate_prep_eager(
+        a_logits, be_logits, bw_logits, a_bias, w_dt, dt_scale, w_n,
+        dt_phys, dn_skip, c_t, int(n_head), int(head_dim),
+    )
+
+
+class _FusedHeadAnchorRMSNormNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        gate_logits: torch.Tensor | None,
+        eps: float,
+        init_scale: float,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        H, dh = orig_shape[-2], orig_shape[-1]
+        N_rows = x.numel() // (H * dh)
+        dtype = x.dtype
+        dev = x.device
+        x_c = x.contiguous()
+        w_c = weight.float().contiguous()
+        has_g = gate_logits is not None
+        g_c = (
+            (gate_logits.contiguous() if gate_logits.dtype == dtype else gate_logits.to(dtype=dtype).contiguous())
+            if has_g
+            else torch.empty(0, dtype=dtype, device=dev)
+        )
+        out = torch.empty_like(x_c)
+        if N_rows > 0:
+            mod = _get_head_norm_res_module(dtype, dev)
+            fn = mod["funcs"]["head_anchor_rmsnorm_fwd_kernel"]
+            sc = _get_scratch()
+            u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+            u64[0].value = x_c.data_ptr()
+            u64[1].value = w_c.data_ptr()
+            u64[2].value = g_c.data_ptr() if has_g else 0
+            u64[3].value = out.data_ptr()
+            i32[0].value = N_rows
+            i32[1].value = H
+            i32[2].value = dh
+            f32[0].value = float(eps)
+            f32[1].value = float(init_scale)
+            i32[3].value = 1 if has_g else 0
+            for idx in range(4):
+                pa[idx] = sc.u64_addr[idx]
+            pa[4], pa[5], pa[6] = sc.i32_addr[0], sc.i32_addr[1], sc.i32_addr[2]
+            pa[7], pa[8], pa[9] = sc.f32_addr[0], sc.f32_addr[1], sc.i32_addr[3]
+            stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+            _launch_raw(fn, (N_rows + 3) // 4, H, 1, 128, 1, 1, stream_ptr, pa)
+        ctx.save_for_backward(x_c, w_c, g_c)
+        ctx.meta = (N_rows, H, dh, float(eps), float(init_scale), has_g, weight.dtype, (gate_logits.dtype if has_g else dtype), orig_shape)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x_c, w_c, g_c = ctx.saved_tensors
+        N_rows, H, dh, eps, init_scale, has_g, w_dt, g_dt, orig_shape = ctx.meta
+        D = H * dh
+        dtype = x_c.dtype
+        dev = x_c.device
+        need_dx = ctx.needs_input_grad[0]
+        need_dg = bool(has_g and ctx.needs_input_grad[2])
+        if N_rows == 0:
+            return (
+                torch.zeros_like(x_c) if need_dx else None,
+                torch.zeros((D,), dtype=w_dt, device=dev),
+                torch.zeros_like(g_c, dtype=g_dt) if need_dg else None,
+                None, None,
+            )
+        dy_c = dy.contiguous() if dy.dtype == dtype else dy.to(dtype=dtype).contiguous()
+        dx = torch.empty_like(x_c) if need_dx else torch.empty(0, dtype=dtype, device=dev)
+        dg = torch.empty_like(g_c) if need_dg else torch.empty(0, dtype=dtype, device=dev)
+        n_blocks = min((N_rows + 3) // 4, 64)
+        dw_part = torch.empty((n_blocks, H, dh), dtype=torch.float32, device=dev)
+        dw = torch.empty((D,), dtype=torch.float32, device=dev)
+
+        mod = _get_head_norm_res_module(dtype, dev)
+        fn_bwd = mod["funcs"]["head_anchor_rmsnorm_bwd_kernel"]
+        fn_red = mod["funcs"]["head_anchor_rmsnorm_dw_reduce_kernel"]
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        sc = _get_scratch()
+        u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+        u64[0].value = x_c.data_ptr()
+        u64[1].value = w_c.data_ptr()
+        u64[2].value = g_c.data_ptr() if has_g else 0
+        u64[3].value = dy_c.data_ptr()
+        u64[4].value = dx.data_ptr() if need_dx else 0
+        u64[5].value = dg.data_ptr() if need_dg else 0
+        u64[6].value = dw_part.data_ptr()
+        i32[0].value = N_rows
+        i32[1].value = H
+        i32[2].value = dh
+        f32[0].value = eps
+        f32[1].value = init_scale
+        i32[3].value = 1 if has_g else 0
+        i32[4].value = 1 if need_dx else 0
+        i32[5].value = 1 if need_dg else 0
+        for idx in range(7):
+            pa[idx] = sc.u64_addr[idx]
+        pa[7], pa[8], pa[9] = sc.i32_addr[0], sc.i32_addr[1], sc.i32_addr[2]
+        pa[10], pa[11] = sc.f32_addr[0], sc.f32_addr[1]
+        pa[12], pa[13], pa[14] = sc.i32_addr[3], sc.i32_addr[4], sc.i32_addr[5]
+        _launch_raw(fn_bwd, n_blocks, H, 1, 128, 1, 1, stream_ptr, pa)
+
+        u64[0].value = dw_part.data_ptr()
+        u64[1].value = dw.data_ptr()
+        i32[0].value = n_blocks
+        i32[1].value = D
+        pa[0], pa[1], pa[2], pa[3] = sc.u64_addr[0], sc.u64_addr[1], sc.i32_addr[0], sc.i32_addr[1]
+        _launch_raw(fn_red, (D + 127) // 128, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+        return (
+            dx if need_dx else None,
+            dw if w_dt == torch.float32 else dw.to(dtype=w_dt),
+            (dg if g_dt == dtype else dg.to(dtype=g_dt)) if need_dg else None,
+            None, None,
+        )
+
+
+def fused_head_anchor_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    init_scale: float = 1.0,
+    gate_logits: torch.Tensor | None = None,
+    force_eager: bool = False,
+) -> torch.Tensor:
+    """融合每头 AnchorRMSNorm 与可选 `* sigmoid(gate_logits)`（零中间缓冲）。"""
+    H, dh = x.shape[-2], x.shape[-1]
+    if (
+        (not force_eager)
+        and dh <= 128
+        and x.is_cuda
+        and weight.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float32)
+        and (gate_logits is None or gate_logits.is_cuda)
+    ):
+        return _FusedHeadAnchorRMSNormNVRTC.apply(x, weight, gate_logits, float(eps), float(init_scale))
+    xf = x.float()
+    rinv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    sc = (float(init_scale) + weight.float()).view(*([1] * (x.ndim - 2)), H, dh)
+    y = xf * rinv * sc
+    if gate_logits is not None:
+        y = y * torch.sigmoid(gate_logits.float())
+    return y.to(dtype=x.dtype)
+
+
+class _FusedResidualAnchorRMSNormNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        branch: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        init_scale: float,
+    ) -> torch.Tensor:
+        N = branch.numel() // 512
+        dtype = branch.dtype
+        dev = branch.device
+        res_c = residual.contiguous() if residual.dtype == dtype else residual.to(dtype=dtype).contiguous()
+        br_c = branch.contiguous()
+        w_c = weight.float().contiguous()
+        out = torch.empty_like(br_c)
+        if N > 0:
+            mod = _get_head_norm_res_module(dtype, dev)
+            fn = mod["funcs"]["residual_anchor_rmsnorm_fwd_d512_kernel"]
+            sc = _get_scratch()
+            u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+            u64[0].value = res_c.data_ptr()
+            u64[1].value = br_c.data_ptr()
+            u64[2].value = w_c.data_ptr()
+            u64[3].value = out.data_ptr()
+            i32[0].value = N
+            f32[0].value = float(eps)
+            f32[1].value = float(init_scale)
+            for idx in range(4):
+                pa[idx] = sc.u64_addr[idx]
+            pa[4], pa[5], pa[6] = sc.i32_addr[0], sc.f32_addr[0], sc.f32_addr[1]
+            stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+            _launch_raw(fn, min(N, 256), 1, 1, 256, 1, 1, stream_ptr, pa)
+        ctx.save_for_backward(br_c, w_c)
+        ctx.meta = (N, float(eps), float(init_scale), weight.dtype, residual.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        br_c, w_c = ctx.saved_tensors
+        N, eps, init_scale, w_dt, res_dt = ctx.meta
+        dtype = br_c.dtype
+        dev = br_c.device
+        need_res = ctx.needs_input_grad[0]
+        need_br = ctx.needs_input_grad[1]
+        if N == 0:
+            return (
+                torch.zeros_like(br_c, dtype=res_dt) if need_res else None,
+                torch.zeros_like(br_c) if need_br else None,
+                torch.zeros((512,), dtype=w_dt, device=dev),
+                None, None,
+            )
+        dy_c = dy.contiguous() if dy.dtype == dtype else dy.to(dtype=dtype).contiguous()
+        dres = (dy if dy.dtype == res_dt else dy.to(dtype=res_dt)) if need_res else None
+        dbr = torch.empty_like(br_c)
+        n_blocks = min(N, 128)
+        dw_part = torch.empty((n_blocks, 512), dtype=torch.float32, device=dev)
+        dw = torch.empty((512,), dtype=torch.float32, device=dev)
+        mod = _get_head_norm_res_module(dtype, dev)
+        fn_bwd = mod["funcs"]["residual_anchor_rmsnorm_bwd_d512_kernel"]
+        fn_red = mod["funcs"]["head_anchor_rmsnorm_dw_reduce_kernel"]
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        sc = _get_scratch()
+        u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+        u64[0].value = br_c.data_ptr()
+        u64[1].value = w_c.data_ptr()
+        u64[2].value = dy_c.data_ptr()
+        u64[3].value = dbr.data_ptr()
+        u64[4].value = dw_part.data_ptr()
+        i32[0].value = N
+        f32[0].value = eps
+        f32[1].value = init_scale
+        for idx in range(5):
+            pa[idx] = sc.u64_addr[idx]
+        pa[5], pa[6], pa[7] = sc.i32_addr[0], sc.f32_addr[0], sc.f32_addr[1]
+        _launch_raw(fn_bwd, n_blocks, 1, 1, 256, 1, 1, stream_ptr, pa)
+
+        u64[0].value = dw_part.data_ptr()
+        u64[1].value = dw.data_ptr()
+        i32[0].value = n_blocks
+        i32[1].value = 512
+        pa[0], pa[1], pa[2], pa[3] = sc.u64_addr[0], sc.u64_addr[1], sc.i32_addr[0], sc.i32_addr[1]
+        _launch_raw(fn_red, 4, 1, 1, 128, 1, 1, stream_ptr, pa)
+        return (
+            dres,
+            dbr if need_br else None,
+            dw if w_dt == torch.float32 else dw.to(dtype=w_dt),
+            None, None,
+        )
+
+
+def fused_residual_anchor_rmsnorm(
+    residual: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    init_scale: float = 1.0,
+    force_eager: bool = False,
+) -> torch.Tensor:
+    """融合 `residual + AnchorRMSNorm(branch, weight)`（消除残差 add 启动）。"""
+    if (
+        (not force_eager)
+        and branch.shape[-1] == 512
+        and residual.shape == branch.shape
+        and branch.is_cuda
+        and residual.is_cuda
+        and weight.is_cuda
+        and branch.dtype in (torch.bfloat16, torch.float32)
+    ):
+        return _FusedResidualAnchorRMSNormNVRTC.apply(residual, branch, weight, float(eps), float(init_scale))
+    return residual + fused_anchor_rmsnorm(branch, weight, eps=eps, init_scale=init_scale)
+
+
 __all__ = [
     "fused_cross_entropy_linear",
     "fused_causal_dwconv_k4_silu",
@@ -6082,6 +7669,10 @@ __all__ = [
     "fused_anchor_orth_decay_nvrtc",
     "fused_soft_floor_norm_nvrtc",
     "fused_infiloop_post_core_nvrtc",
+    "fused_kda_qkv_dwconv_l2norm",
+    "fused_kda_gate_prep",
+    "fused_head_anchor_rmsnorm",
+    "fused_residual_anchor_rmsnorm",
     "normuon_mom_pack_nvrtc",
     "normuon_rowvar_renorm_cwd_nvrtc",
     "get_fused_ops_kernel_info",

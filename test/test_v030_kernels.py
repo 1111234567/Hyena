@@ -620,3 +620,199 @@ def test_v030_cudagraph_capture_and_replay_all_kernels():
     torch.cuda.synchronize()
     for rv, dv in zip(replay_vals, direct_vals):
         assert (rv - dv).abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_round2_fused_ops_parity_and_zero_spill(dtype: torch.dtype):
+    _require_cuda()
+    import src.fused_ops_nvrtc as fo
+
+    dev = torch.device("cuda")
+    if dtype == torch.float32:
+        for arch in ((8, 9), (12, 0)):
+            res = fo.compile_all_kernels_offline(*arch, dtypes=(1, 0), include_binaries=True)
+            for tag in ("kda_qkv_norm", "kda_gate_prep", "head_norm_res"):
+                for suf in ("bf16", "fp32"):
+                    ent = res["modules"][f"{tag}_{suf}"]
+                    assert ent["bin_kind"] == "cubin" and ent["bytes"] > 0
+        for fn in (fo._get_kda_qkv_norm_module, fo._get_kda_gate_prep_module, fo._get_head_norm_res_module):
+            mod = fn(dtype, dev)
+            for kn, km in mod["meta"].items():
+                assert km.get("local_size_bytes", km.get("local_spill_bytes", 0)) == 0, f"{kn} spilled"
+
+    g = torch.Generator(device=dev).manual_seed(321)
+    B, T, H, dh = 2, 131, 8, 64
+    D = H * dh
+    is_fp32 = (dtype == torch.float32)
+
+    # 1) fused_kda_qkv_dwconv_l2norm
+    qkv = torch.randn(B, T, 3 * D, generator=g, device=dev, dtype=dtype)
+    qc = torch.randn(D, 1, 4, generator=g, device=dev, dtype=torch.float32) * 0.2
+    kc = torch.randn(D, 1, 4, generator=g, device=dev, dtype=torch.float32) * 0.2
+    vc = torch.randn(D, 1, 4, generator=g, device=dev, dtype=torch.float32) * 0.2
+    rm = (torch.rand(B, T, generator=g, device=dev) < 0.05)
+    rm[:, 0] = True
+    qz = (torch.rand(B, T, generator=g, device=dev) < 0.1)
+    dq = torch.randn(B, T, H, dh, generator=g, device=dev, dtype=dtype)
+    dk = torch.randn(B, T, H, dh, generator=g, device=dev, dtype=dtype)
+    dv = torch.randn(B, T, H, dh, generator=g, device=dev, dtype=dtype)
+    a = [t.clone().requires_grad_(True) for t in (qkv, qc, kc, vc)]
+    b = [t.clone().requires_grad_(True) for t in (qkv, qc, kc, vc)]
+    oa = fo.fused_kda_qkv_dwconv_l2norm(*a, rm, qz, H, dh, force_eager=False)
+    ob = fo.fused_kda_qkv_dwconv_l2norm(*b, rm, qz, H, dh, force_eager=True)
+    ((oa[0] * dq).sum() + (oa[1] * dk).sum() + (oa[2] * dv).sum()).backward()
+    ((ob[0] * dq).sum() + (ob[1] * dk).sum() + (ob[2] * dv).sum()).backward()
+    for i in range(3):
+        assert (oa[i] - ob[i]).abs().max().item() <= (1e-5 if is_fp32 else 2e-2)
+    assert (a[0].grad - b[0].grad).abs().max().item() <= (1e-4 if is_fp32 else 2e-2)
+    for i in range(1, 4):
+        if is_fp32:
+            assert (a[i].grad - b[i].grad).abs().max().item() <= 1e-4
+        else:
+            # FP32 ref avoids intermediate BF16 round between dwconv & normalize; compare relative
+            rel = (a[i].grad - b[i].grad).abs().max().item() / (b[i].grad.abs().max().item() + 1e-5)
+            assert rel <= 2e-2
+
+    # 2) fused_kda_gate_prep (dt_phys, int64 dn_skip, c_t grad)
+    al = torch.randn(B, T, D, generator=g, device=dev, dtype=dtype)
+    bel = torch.randn(B, T, H, generator=g, device=dev, dtype=dtype)
+    bwl = torch.randn(B, T, H, generator=g, device=dev, dtype=dtype)
+    ab = torch.linspace(1.0, 5.0, dh, device=dev).repeat(H)
+    wdt = torch.full((H,), -3.0, device=dev)
+    dsc = torch.zeros((H,), device=dev)
+    wn = torch.full((H,), -3.0, device=dev)
+    dtp = torch.rand(B, T, generator=g, device=dev) * 0.5
+    dns = torch.randint(1, 5, (B, T), generator=g, device=dev, dtype=torch.int64)
+    ct = torch.rand(B, T, generator=g, device=dev)
+    dla = torch.randn(B, T, H, dh, generator=g, device=dev, dtype=torch.float32) * 0.1
+    dbe = torch.randn(B, T, H, generator=g, device=dev, dtype=torch.float32) * 0.1
+    dbw = torch.randn(B, T, H, generator=g, device=dev, dtype=torch.float32) * 0.1
+    a = [t.clone().requires_grad_(True) for t in (al, bel, bwl, ab, wdt, dsc, wn, ct)]
+    b = [t.clone().requires_grad_(True) for t in (al, bel, bwl, ab, wdt, dsc, wn, ct)]
+    oa = fo.fused_kda_gate_prep(*a[:7], dtp, dns, a[7], H, dh, force_eager=False)
+    ob = fo.fused_kda_gate_prep(*b[:7], dtp, dns, b[7], H, dh, force_eager=True)
+    ((oa[0] * dla).sum() + (oa[1] * dbe).sum() + (oa[2] * dbw).sum()).backward()
+    ((ob[0] * dla).sum() + (ob[1] * dbe).sum() + (ob[2] * dbw).sum()).backward()
+    for i in range(3):
+        assert (oa[i] - ob[i]).abs().max().item() <= 1e-4
+    for i in range(8):
+        assert (a[i].grad - b[i].grad).abs().max().item() <= 1e-4
+
+    # 3) fused_head_anchor_rmsnorm (with & without gate_logits)
+    xh = torch.randn(B, T, H, dh, generator=g, device=dev, dtype=dtype)
+    wh = torch.randn(D, generator=g, device=dev, dtype=torch.float32) * 0.2
+    gl = torch.randn(B, T, H, dh, generator=g, device=dev, dtype=dtype)
+    dy = torch.randn(B, T, H, dh, generator=g, device=dev, dtype=dtype)
+    for use_g in (False, True):
+        a = [t.clone().requires_grad_(True) for t in (xh, wh, gl)]
+        b = [t.clone().requires_grad_(True) for t in (xh, wh, gl)]
+        oa = fo.fused_head_anchor_rmsnorm(a[0], a[1], gate_logits=(a[2] if use_g else None), force_eager=False)
+        ob = fo.fused_head_anchor_rmsnorm(b[0], b[1], gate_logits=(b[2] if use_g else None), force_eager=True)
+        (oa * dy).sum().backward()
+        (ob * dy).sum().backward()
+        assert (oa - ob).abs().max().item() <= (1e-5 if is_fp32 else 2e-2)
+        assert (a[0].grad - b[0].grad).abs().max().item() <= (1e-4 if is_fp32 else 2e-2)
+        assert (a[1].grad - b[1].grad).abs().max().item() <= 1e-4
+        if use_g:
+            assert (a[2].grad - b[2].grad).abs().max().item() <= (1e-4 if is_fp32 else 2e-2)
+
+    # 4) fused_residual_anchor_rmsnorm
+    res_t = torch.randn(B, T, D, generator=g, device=dev, dtype=dtype)
+    br_t = torch.randn(B, T, D, generator=g, device=dev, dtype=dtype)
+    w_t = torch.randn(D, generator=g, device=dev, dtype=torch.float32) * 0.2
+    dy_t = torch.randn(B, T, D, generator=g, device=dev, dtype=dtype)
+    a = [t.clone().requires_grad_(True) for t in (res_t, br_t, w_t)]
+    b = [t.clone().requires_grad_(True) for t in (res_t, br_t, w_t)]
+    oa = fo.fused_residual_anchor_rmsnorm(*a, force_eager=False)
+    ob = fo.fused_residual_anchor_rmsnorm(*b, force_eager=True)
+    (oa * dy_t).sum().backward()
+    (ob * dy_t).sum().backward()
+    assert (oa - ob).abs().max().item() <= (1e-5 if is_fp32 else 4e-2)  # 1 BF16 ULP at |val|~4
+    assert (a[0].grad - b[0].grad).abs().max().item() <= 1e-5
+    assert (a[1].grad - b[1].grad).abs().max().item() <= (1e-4 if is_fp32 else 2e-2)
+    assert (a[2].grad - b[2].grad).abs().max().item() <= 1e-4
+
+
+def test_round2_moe_dw_accum_and_shadow_invariance():
+    _require_cuda()
+    import src.moe_nvrtc as moe
+    from src.loop_omni_v3 import LoopOmniV3Config, LoopOmniV3Model
+
+    dev = torch.device("cuda")
+    # 1) dw_accum parity: dense, empty experts, split_k > 1
+    for N, E, d_r, d_m, K, max_e in (
+        (256, 64, 256, 512, 4, 64),
+        (120, 64, 256, 512, 4, 12),
+        (1024, 8, 384, 512, 2, 8),
+    ):
+        g = torch.Generator(device=dev).manual_seed(17)
+        xs = [torch.randn(N, d_m, generator=g, device=dev, dtype=torch.bfloat16, requires_grad=True) for _ in range(4)]
+        dys = [torch.randn(N, d_m, generator=g, device=dev, dtype=torch.bfloat16) for _ in range(4)]
+        idxs = [torch.randint(0, max_e, (N, K), generator=g, device=dev, dtype=torch.int64) for _ in range(4)]
+        ws = [torch.rand(N, K, generator=g, device=dev, dtype=torch.float32, requires_grad=True) for _ in range(4)]
+        wg0 = torch.randn(E, d_r, d_m, generator=g, device=dev, dtype=torch.float32) * 0.02
+        wu0 = torch.randn(E, d_r, d_m, generator=g, device=dev, dtype=torch.float32) * 0.02
+        wd0 = torch.randn(E, d_m, d_r, generator=g, device=dev, dtype=torch.float32) * 0.02
+
+        wg_r, wu_r, wd_r = [t.clone().requires_grad_(True) for t in (wg0, wu0, wd0)]
+        wgb, wub, wdb = [t.detach().to(torch.bfloat16) for t in (wg_r, wu_r, wd_r)]
+        sum((moe.fused_moe_dispatch_swiglu_nvrtc(xs[i], idxs[i], ws[i], wg_r, wu_r, wd_r, E, w_gate_bf16=wgb, w_up_bf16=wub, w_down_bf16=wdb) * dys[i]).sum() for i in range(4)).backward()
+        dx_r = [x.grad.clone() for x in xs]
+        for x in xs:
+            x.grad = None
+        for w in ws:
+            w.grad = None
+
+        wg_a, wu_a, wd_a = [t.clone().requires_grad_(True) for t in (wg0, wu0, wd0)]
+        acc = {"remaining": 4, "g": None, "u": None, "d": None}
+        sum((moe.fused_moe_dispatch_swiglu_nvrtc(xs[i], idxs[i], ws[i], wg_a, wu_a, wd_a, E, w_gate_bf16=wgb, w_up_bf16=wub, w_down_bf16=wdb, dw_accum=acc) * dys[i]).sum() for i in range(4)).backward()
+        assert acc["remaining"] == 0 and acc["g"] is None and acc["u"] is None and acc["d"] is None
+        assert (wg_a.grad - wg_r.grad).abs().max().item() <= 1e-6
+        assert (wu_a.grad - wu_r.grad).abs().max().item() <= 1e-6
+        assert (wd_a.grad - wd_r.grad).abs().max().item() <= 1e-6
+        for i in range(4):
+            assert (xs[i].grad - dx_r[i]).abs().max().item() <= 1e-6
+
+    # 2) LoopOmniV3Model state_dict invariance, shadow invalidation after optimizer.step(), ckpt parity + grad_accum=2
+    cfg = LoopOmniV3Config(
+        sequence_len=256, vocab_size=1024, n_embd=512, n_head=8, head_dim=64,
+        slot_warmup_steps=0, enable_multimodal=False,
+    )
+    model = LoopOmniV3Model(cfg, compute_dtype=torch.bfloat16).to(dev)
+    model.init_weights()
+    sd_keys_before = set(model.state_dict().keys())
+    model.train()
+    tokens = torch.randint(1, 1024, (1, 128), device=dev, dtype=torch.long)
+    targets = torch.randint(1, 1024, (1, 128), device=dev, dtype=torch.long)
+    doc_id = torch.zeros((1, 128), device=dev, dtype=torch.int32)
+
+    # Check ckpt=none vs ckpt=kda+deep3 vs ckpt=all with grad_accum=2
+    losses = {}
+    for mode in ("none", "kda+deep3", "all"):
+        model.set_ckpt_mode(mode)
+        model.zero_grad(set_to_none=True)
+        tot = 0.0
+        for _ in range(2):
+            _, l = model(tokens, targets, loop_steps=4, doc_id=doc_id, grad_scale=0.5)
+            l.backward()
+            tot += float(l.item()) * 0.5
+        losses[mode] = tot
+    assert abs(losses["none"] - losses["all"]) < 1e-2
+    assert abs(losses["none"] - losses["kda+deep3"]) < 1e-2
+    assert set(model.state_dict().keys()) == sd_keys_before
+
+    # Shadow _version invalidation after optimizer.step() (both stacked _stk_in_bf16 and BF16Linear wo._w_bf16_shadow)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    kda0 = model.prelude[0].attn
+    stk_before = kda0._stk_in_bf16.clone()
+    wo_before = kda0.wo._w_bf16_shadow.clone()
+    opt.step()
+    w0 = kda0.wq.weight
+    wo_w = kda0.wo.weight
+    rm = torch.zeros((1, 4), device=dev, dtype=torch.bool)
+    rm[:, 0] = True
+    _ = kda0(torch.randn(1, 4, 512, device=dev, dtype=torch.bfloat16), reset_mask=rm)
+    assert (kda0._stk_in_bf16[:512] - w0.to(torch.bfloat16)).abs().max().item() == 0.0
+    assert (kda0._stk_in_bf16[:512] - stk_before[:512]).abs().max().item() > 0.0
+    assert (kda0.wo._w_bf16_shadow - wo_w.to(torch.bfloat16)).abs().max().item() == 0.0
+    assert (kda0.wo._w_bf16_shadow - wo_before).abs().max().item() > 0.0

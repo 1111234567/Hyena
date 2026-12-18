@@ -1090,7 +1090,8 @@ static __device__ __forceinline__ void store_tile_f32(
     int warp_m,
     int warp_n,
     int g,
-    int t
+    int t,
+    int accum
 ) {
     const bool even_cols = ((total_cols & 1) == 0);
     #pragma unroll
@@ -1102,21 +1103,43 @@ static __device__ __forceinline__ void store_tile_f32(
             const int c0 = col_start + warp_n * 32 + ni * 8 + 2 * t;
             if (even_cols && (c0 + 1 < total_cols)) {
                 if (r0 < row_end) {
-                    *reinterpret_cast<float2*>(out + (long long)r0 * total_cols + c0) =
-                        make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                    float2* p = reinterpret_cast<float2*>(out + (long long)r0 * total_cols + c0);
+                    if (accum) {
+                        float2 prev = *p;
+                        *p = make_float2(prev.x + acc[mi][ni][0], prev.y + acc[mi][ni][1]);
+                    } else {
+                        *p = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                    }
                 }
                 if (r1 < row_end) {
-                    *reinterpret_cast<float2*>(out + (long long)r1 * total_cols + c0) =
-                        make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+                    float2* p = reinterpret_cast<float2*>(out + (long long)r1 * total_cols + c0);
+                    if (accum) {
+                        float2 prev = *p;
+                        *p = make_float2(prev.x + acc[mi][ni][2], prev.y + acc[mi][ni][3]);
+                    } else {
+                        *p = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+                    }
                 }
             } else {
                 if (r0 < row_end) {
-                    if (c0 < total_cols) out[(long long)r0 * total_cols + c0] = acc[mi][ni][0];
-                    if (c0 + 1 < total_cols) out[(long long)r0 * total_cols + c0 + 1] = acc[mi][ni][1];
+                    if (c0 < total_cols) {
+                        if (accum) out[(long long)r0 * total_cols + c0] += acc[mi][ni][0];
+                        else out[(long long)r0 * total_cols + c0] = acc[mi][ni][0];
+                    }
+                    if (c0 + 1 < total_cols) {
+                        if (accum) out[(long long)r0 * total_cols + c0 + 1] += acc[mi][ni][1];
+                        else out[(long long)r0 * total_cols + c0 + 1] = acc[mi][ni][1];
+                    }
                 }
                 if (r1 < row_end) {
-                    if (c0 < total_cols) out[(long long)r1 * total_cols + c0] = acc[mi][ni][2];
-                    if (c0 + 1 < total_cols) out[(long long)r1 * total_cols + c0 + 1] = acc[mi][ni][3];
+                    if (c0 < total_cols) {
+                        if (accum) out[(long long)r1 * total_cols + c0] += acc[mi][ni][2];
+                        else out[(long long)r1 * total_cols + c0] = acc[mi][ni][2];
+                    }
+                    if (c0 + 1 < total_cols) {
+                        if (accum) out[(long long)r1 * total_cols + c0 + 1] += acc[mi][ni][3];
+                        else out[(long long)r1 * total_cols + c0 + 1] = acc[mi][ni][3];
+                    }
                 }
             }
         }
@@ -1133,7 +1156,8 @@ static __device__ __forceinline__ void store_tile_f32_256t(
     int warp_m,
     int warp_n,
     int g,
-    int t
+    int t,
+    int accum
 ) {
     const bool even_cols = ((total_cols & 1) == 0);
     #pragma unroll
@@ -1145,21 +1169,43 @@ static __device__ __forceinline__ void store_tile_f32_256t(
             const int c0 = col_start + warp_n * 16 + ni * 8 + 2 * t;
             if (even_cols && (c0 + 1 < total_cols)) {
                 if (r0 < row_end) {
-                    *reinterpret_cast<float2*>(out + (long long)r0 * total_cols + c0) =
-                        make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                    float2* p = reinterpret_cast<float2*>(out + (long long)r0 * total_cols + c0);
+                    if (accum) {
+                        float2 prev = *p;
+                        *p = make_float2(prev.x + acc[mi][ni][0], prev.y + acc[mi][ni][1]);
+                    } else {
+                        *p = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                    }
                 }
                 if (r1 < row_end) {
-                    *reinterpret_cast<float2*>(out + (long long)r1 * total_cols + c0) =
-                        make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+                    float2* p = reinterpret_cast<float2*>(out + (long long)r1 * total_cols + c0);
+                    if (accum) {
+                        float2 prev = *p;
+                        *p = make_float2(prev.x + acc[mi][ni][2], prev.y + acc[mi][ni][3]);
+                    } else {
+                        *p = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+                    }
                 }
             } else {
                 if (r0 < row_end) {
-                    if (c0 < total_cols) out[(long long)r0 * total_cols + c0] = acc[mi][ni][0];
-                    if (c0 + 1 < total_cols) out[(long long)r0 * total_cols + c0 + 1] = acc[mi][ni][1];
+                    if (c0 < total_cols) {
+                        if (accum) out[(long long)r0 * total_cols + c0] += acc[mi][ni][0];
+                        else out[(long long)r0 * total_cols + c0] = acc[mi][ni][0];
+                    }
+                    if (c0 + 1 < total_cols) {
+                        if (accum) out[(long long)r0 * total_cols + c0 + 1] += acc[mi][ni][1];
+                        else out[(long long)r0 * total_cols + c0 + 1] = acc[mi][ni][1];
+                    }
                 }
                 if (r1 < row_end) {
-                    if (c0 < total_cols) out[(long long)r1 * total_cols + c0] = acc[mi][ni][2];
-                    if (c0 + 1 < total_cols) out[(long long)r1 * total_cols + c0 + 1] = acc[mi][ni][3];
+                    if (c0 < total_cols) {
+                        if (accum) out[(long long)r1 * total_cols + c0] += acc[mi][ni][2];
+                        else out[(long long)r1 * total_cols + c0] = acc[mi][ni][2];
+                    }
+                    if (c0 + 1 < total_cols) {
+                        if (accum) out[(long long)r1 * total_cols + c0 + 1] += acc[mi][ni][3];
+                        else out[(long long)r1 * total_cols + c0 + 1] = acc[mi][ni][3];
+                    }
                 }
             }
         }
@@ -2257,7 +2303,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void grouped_gemm_dw_f32_kernel(
     int E,
     int N,
     int K,
-    int split_k
+    int split_k,
+    int accum
 ) {
     __shared__ unsigned short sh_A[2][BK * BM];
     __shared__ unsigned short sh_B[2][BK * BN];
@@ -2275,6 +2322,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void grouped_gemm_dw_f32_kernel(
     const int tiles_per_e = n_tiles * k_tiles;
     const int total_tiles = E * tiles_per_e * split_k;
     const long long plane_elems = (long long)E * N * K;
+    const int eff_accum = (split_k == 1) ? accum : 0;
 
     for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
         const int sk = tile_id % split_k;
@@ -2300,6 +2348,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void grouped_gemm_dw_f32_kernel(
             if (c_end > m_end) c_end = m_end;
         }
 
+        const int c_len = c_end - c_start;
+        if (eff_accum != 0 && c_len == 0) continue;
+
         float acc[2][4][4];
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
@@ -2310,7 +2361,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void grouped_gemm_dw_f32_kernel(
             }
         }
 
-        const int c_len = c_end - c_start;
         const int n_iters = (c_len > 0) ? ((c_len + BK - 1) / BK) : 0;
         if (n_iters > 0) {
             load_tr_32x64_bf16_128t(sh_A[0], dY, c_start, c_end, n0, N, tid);
@@ -2335,7 +2385,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void grouped_gemm_dw_f32_kernel(
         }
 
         float* dBe = dB_out + (long long)sk * plane_elems + (long long)e * N * K;
-        store_tile_f32(dBe, acc, n0, N, k0, K, warp_m, warp_n, g, t);
+        store_tile_f32(dBe, acc, n0, N, k0, K, warp_m, warp_n, g, t, eff_accum);
     }
 }
 
@@ -2427,7 +2477,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
     int E,
     int N,
     int K,
-    int split_k
+    int split_k,
+    int accum
 ) {
     __shared__ unsigned short sh_dG[2][BK * BM];
     __shared__ unsigned short sh_dU[2][BK * BM];
@@ -2446,6 +2497,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
     const int tiles_per_e = n_tiles * k_tiles;
     const int total_tiles = E * tiles_per_e * split_k;
     const long long plane_elems = (long long)E * N * K;
+    const int eff_accum = (split_k == 1) ? accum : 0;
 
     for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
         const int sk = tile_id % split_k;
@@ -2471,6 +2523,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
             if (c_end > m_end) c_end = m_end;
         }
 
+        const int c_len = c_end - c_start;
+        if (eff_accum != 0 && c_len == 0) continue;
+
         float acc_g[2][2][4];
         float acc_u[2][2][4];
         #pragma unroll
@@ -2484,7 +2539,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
             }
         }
 
-        const int c_len = c_end - c_start;
         const int n_iters = (c_len > 0) ? ((c_len + BK - 1) / BK) : 0;
         if (n_iters > 0) {
             load_tr_32x64_bf16_256t(sh_dG[0], dG, c_start, c_end, n0, N, tid);
@@ -2511,19 +2565,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
         }
 
         const long long dst_off = (long long)sk * plane_elems + (long long)e * N * K;
-        store_tile_f32_256t(dBg_out + dst_off, acc_g, n0, N, k0, K, warp_m, warp_n, g, t);
-        store_tile_f32_256t(dBu_out + dst_off, acc_u, n0, N, k0, K, warp_m, warp_n, g, t);
+        store_tile_f32_256t(dBg_out + dst_off, acc_g, n0, N, k0, K, warp_m, warp_n, g, t, eff_accum);
+        store_tile_f32_256t(dBu_out + dst_off, acc_u, n0, N, k0, K, warp_m, warp_n, g, t, eff_accum);
     }
 }
 
 // ---------------------------------------------------------------------------
-// 3d) 确定性 Split-K 规约核（支持 FP32 与 BF16 输出）
+// 3d) 确定性 Split-K 规约核（支持 FP32 与 BF16 输出及原地累加）
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256) void splitk_reduce_f32_kernel(
     const float* __restrict__ partial,
     float* __restrict__ out,
     long long plane_elems,
-    int split_k
+    int split_k,
+    int accum
 ) {
     const long long stride = (long long)gridDim.x * blockDim.x;
     for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < plane_elems; idx += stride) {
@@ -2531,7 +2586,7 @@ extern "C" __global__ __launch_bounds__(256) void splitk_reduce_f32_kernel(
         for (int sk = 0; sk < split_k; ++sk) {
             acc += partial[(long long)sk * plane_elems + idx];
         }
-        out[idx] = acc;
+        out[idx] = accum ? (out[idx] + acc) : acc;
     }
 }
 
@@ -2539,7 +2594,8 @@ extern "C" __global__ __launch_bounds__(256) void splitk_reduce_bf16_kernel(
     const float* __restrict__ partial,
     unsigned short* __restrict__ out,
     long long plane_elems,
-    int split_k
+    int split_k,
+    int accum
 ) {
     const long long stride = (long long)gridDim.x * blockDim.x;
     for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < plane_elems; idx += stride) {
@@ -2547,7 +2603,7 @@ extern "C" __global__ __launch_bounds__(256) void splitk_reduce_bf16_kernel(
         for (int sk = 0; sk < split_k; ++sk) {
             acc += partial[(long long)sk * plane_elems + idx];
         }
-        out[idx] = f32_to_bf16(acc);
+        out[idx] = accum ? f32_to_bf16(bf16_to_f32(out[idx]) + acc) : f32_to_bf16(acc);
     }
 }
 
@@ -3808,6 +3864,9 @@ def _launch_grouped_dw(
     N: int,
     K: int,
     stream_ptr: int,
+    *,
+    out_buf: torch.Tensor | None = None,
+    accum: bool = False,
 ) -> torch.Tensor:
     M_total = int(A_c.size(0))
     n_tiles = (N + 63) // 64
@@ -3815,9 +3874,16 @@ def _launch_grouped_dw(
     split_k = _choose_dw_split_k(E, N, K, M_total, mod["sm_count"])
     total_w_tiles = max(1, E * n_tiles * k_tiles * split_k)
     grid_w = min(total_w_tiles, mod["sm_count"] * 8)
+    accum_i = 1 if accum else 0
+    reuse_ok = (
+        out_buf is not None
+        and out_buf.shape == (E, N, K)
+        and out_buf.dtype == out_dtype
+        and out_buf.is_contiguous()
+    )
 
     if split_k == 1 and out_dtype == torch.bfloat16:
-        dB = torch.empty((E, N, K), dtype=torch.bfloat16, device=A_c.device)
+        dB = out_buf if (reuse_ok and not accum) else torch.empty((E, N, K), dtype=torch.bfloat16, device=A_c.device)
         _launch_args(
             mod["fns"]["grouped_gemm_dw_bf16_kernel"],
             (grid_w, 1, 1),
@@ -3833,10 +3899,18 @@ def _launch_grouped_dw(
                 ("i32", K),
             ),
         )
+        if reuse_ok and accum:
+            out_buf.add_(dB)
+            return out_buf
         return dB
 
     if split_k == 1:
-        dB = torch.empty((E, N, K), dtype=torch.float32, device=A_c.device)
+        if reuse_ok and out_dtype == torch.float32:
+            dB = out_buf
+            eff_accum = accum_i
+        else:
+            dB = torch.empty((E, N, K), dtype=torch.float32, device=A_c.device)
+            eff_accum = 0
         _launch_args(
             mod["fns"]["grouped_gemm_dw_f32_kernel"],
             (grid_w, 1, 1),
@@ -3851,6 +3925,7 @@ def _launch_grouped_dw(
                 ("i32", N),
                 ("i32", K),
                 ("i32", 1),
+                ("i32", eff_accum),
             ),
         )
         return dB if dB.dtype == out_dtype else dB.to(dtype=out_dtype)
@@ -3870,28 +3945,46 @@ def _launch_grouped_dw(
             ("i32", N),
             ("i32", K),
             ("i32", split_k),
+            ("i32", 0),
         ),
     )
     plane_elems = E * N * K
     grid_r = max(1, min((plane_elems + 255) // 256, mod["sm_count"] * 16))
     if out_dtype == torch.bfloat16:
-        dB = torch.empty((E, N, K), dtype=torch.bfloat16, device=A_c.device)
+        dB = out_buf if reuse_ok else torch.empty((E, N, K), dtype=torch.bfloat16, device=A_c.device)
         _launch_args(
             mod["fns"]["splitk_reduce_bf16_kernel"],
             (grid_r, 1, 1),
             (256, 1, 1),
             stream_ptr,
-            (("u64", partial.data_ptr()), ("u64", dB.data_ptr()), ("i64", plane_elems), ("i32", split_k)),
+            (
+                ("u64", partial.data_ptr()),
+                ("u64", dB.data_ptr()),
+                ("i64", plane_elems),
+                ("i32", split_k),
+                ("i32", accum_i if reuse_ok else 0),
+            ),
         )
         return dB
 
-    dB = torch.empty((E, N, K), dtype=torch.float32, device=A_c.device)
+    if reuse_ok and out_dtype == torch.float32:
+        dB = out_buf
+        eff_accum = accum_i
+    else:
+        dB = torch.empty((E, N, K), dtype=torch.float32, device=A_c.device)
+        eff_accum = 0
     _launch_args(
         mod["fns"]["splitk_reduce_f32_kernel"],
         (grid_r, 1, 1),
         (256, 1, 1),
         stream_ptr,
-        (("u64", partial.data_ptr()), ("u64", dB.data_ptr()), ("i64", plane_elems), ("i32", split_k)),
+        (
+            ("u64", partial.data_ptr()),
+            ("u64", dB.data_ptr()),
+            ("i64", plane_elems),
+            ("i32", split_k),
+            ("i32", eff_accum),
+        ),
     )
     return dB if dB.dtype == out_dtype else dB.to(dtype=out_dtype)
 
@@ -4310,17 +4403,29 @@ def _grouped_swiglu_core_bwd(
     need_duw: bool,
     need_ddw: bool,
     stream_ptr: int,
+    *,
+    out_wg: torch.Tensor | None = None,
+    out_wu: torch.Tensor | None = None,
+    out_wd: torch.Tensor | None = None,
+    accum: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     M_total = int(xe_c.size(0))
     if M_total == 0 or d_r == 0 or d_m == 0 or E == 0:
         d_xe = torch.zeros_like(xe_c) if need_dx else None
-        d_wg = torch.zeros((E, d_r, d_m), dtype=wg_orig_dtype, device=xe_c.device) if need_dgw else None
-        d_wu = torch.zeros((E, d_r, d_m), dtype=wu_orig_dtype, device=xe_c.device) if need_duw else None
-        d_wd = torch.zeros((E, d_m, d_r), dtype=wd_orig_dtype, device=xe_c.device) if need_ddw else None
+        d_wg = (out_wg if (accum and out_wg is not None) else torch.zeros((E, d_r, d_m), dtype=wg_orig_dtype, device=xe_c.device)) if need_dgw else None
+        d_wu = (out_wu if (accum and out_wu is not None) else torch.zeros((E, d_r, d_m), dtype=wu_orig_dtype, device=xe_c.device)) if need_duw else None
+        d_wd = (out_wd if (accum and out_wd is not None) else torch.zeros((E, d_m, d_r), dtype=wd_orig_dtype, device=xe_c.device)) if need_ddw else None
         return d_xe, d_wg, d_wu, d_wd
 
-    # 1) d_w_down (Split-K)
-    d_wd = _launch_grouped_dw(mod, dY_c, H, offs_i32, wd_orig_dtype, E, d_m, d_r, stream_ptr) if need_ddw else None
+    # 1) d_w_down (Split-K, optional in-place accum)
+    d_wd = (
+        _launch_grouped_dw(
+            mod, dY_c, H, offs_i32, wd_orig_dtype, E, d_m, d_r, stream_ptr,
+            out_buf=out_wd, accum=accum,
+        )
+        if need_ddw
+        else None
+    )
 
     need_upper = need_dx or need_dgw or need_duw
     if not need_upper:
@@ -4398,8 +4503,27 @@ def _grouped_swiglu_core_bwd(
         total_w_tiles = max(1, E * n_tiles * k_tiles * split_k)
         grid_w = min(total_w_tiles, mod["sm_count"] * 8)
         if split_k == 1:
-            d_wg_f = torch.empty((E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
-            d_wu_f = torch.empty((E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
+            reuse_g = (
+                out_wg is not None
+                and out_wg.shape == (E, d_r, d_m)
+                and out_wg.dtype == torch.float32
+                and wg_orig_dtype == torch.float32
+                and out_wg.is_contiguous()
+            )
+            reuse_u = (
+                out_wu is not None
+                and out_wu.shape == (E, d_r, d_m)
+                and out_wu.dtype == torch.float32
+                and wu_orig_dtype == torch.float32
+                and out_wu.is_contiguous()
+            )
+            if reuse_g and reuse_u:
+                d_wg_f, d_wu_f = out_wg, out_wu
+                eff_accum = 1 if accum else 0
+            else:
+                d_wg_f = torch.empty((E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
+                d_wu_f = torch.empty((E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
+                eff_accum = 0
             _launch_args(
                 mod["fns"]["grouped_gemm_dual_dw_f32_kernel"],
                 (grid_w, 1, 1),
@@ -4416,10 +4540,17 @@ def _grouped_swiglu_core_bwd(
                     ("i32", d_r),
                     ("i32", d_m),
                     ("i32", 1),
+                    ("i32", eff_accum),
                 ),
             )
-            d_wg = d_wg_f if wg_orig_dtype == torch.float32 else d_wg_f.to(dtype=wg_orig_dtype)
-            d_wu = d_wu_f if wu_orig_dtype == torch.float32 else d_wu_f.to(dtype=wu_orig_dtype)
+            if (not reuse_g) and out_wg is not None and accum and wg_orig_dtype == out_wg.dtype:
+                d_wg = out_wg.add_(d_wg_f if wg_orig_dtype == torch.float32 else d_wg_f.to(dtype=wg_orig_dtype))
+            else:
+                d_wg = d_wg_f if wg_orig_dtype == torch.float32 else d_wg_f.to(dtype=wg_orig_dtype)
+            if (not reuse_u) and out_wu is not None and accum and wu_orig_dtype == out_wu.dtype:
+                d_wu = out_wu.add_(d_wu_f if wu_orig_dtype == torch.float32 else d_wu_f.to(dtype=wu_orig_dtype))
+            else:
+                d_wu = d_wu_f if wu_orig_dtype == torch.float32 else d_wu_f.to(dtype=wu_orig_dtype)
         else:
             p_g = torch.empty((split_k, E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
             p_u = torch.empty((split_k, E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
@@ -4439,28 +4570,49 @@ def _grouped_swiglu_core_bwd(
                     ("i32", d_r),
                     ("i32", d_m),
                     ("i32", split_k),
+                    ("i32", 0),
                 ),
             )
             plane_elems = E * d_r * d_m
             grid_r = max(1, min((plane_elems + 255) // 256, mod["sm_count"] * 16))
-            for part_buf, orig_dt, is_g in ((p_g, wg_orig_dtype, True), (p_u, wu_orig_dtype, False)):
+            accum_i = 1 if accum else 0
+            for part_buf, orig_dt, is_g, o_buf in ((p_g, wg_orig_dtype, True, out_wg), (p_u, wu_orig_dtype, False, out_wu)):
+                reuse_ok = (
+                    o_buf is not None
+                    and o_buf.shape == (E, d_r, d_m)
+                    and o_buf.dtype == orig_dt
+                    and o_buf.is_contiguous()
+                )
                 if orig_dt == torch.bfloat16:
-                    out_b = torch.empty((E, d_r, d_m), dtype=torch.bfloat16, device=xe_c.device)
+                    out_b = o_buf if reuse_ok else torch.empty((E, d_r, d_m), dtype=torch.bfloat16, device=xe_c.device)
                     _launch_args(
                         mod["fns"]["splitk_reduce_bf16_kernel"],
                         (grid_r, 1, 1),
                         (256, 1, 1),
                         stream_ptr,
-                        (("u64", part_buf.data_ptr()), ("u64", out_b.data_ptr()), ("i64", plane_elems), ("i32", split_k)),
+                        (
+                            ("u64", part_buf.data_ptr()),
+                            ("u64", out_b.data_ptr()),
+                            ("i64", plane_elems),
+                            ("i32", split_k),
+                            ("i32", accum_i if reuse_ok else 0),
+                        ),
                     )
                 else:
-                    out_b = torch.empty((E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
+                    use_ob = reuse_ok and orig_dt == torch.float32
+                    out_b = o_buf if use_ob else torch.empty((E, d_r, d_m), dtype=torch.float32, device=xe_c.device)
                     _launch_args(
                         mod["fns"]["splitk_reduce_f32_kernel"],
                         (grid_r, 1, 1),
                         (256, 1, 1),
                         stream_ptr,
-                        (("u64", part_buf.data_ptr()), ("u64", out_b.data_ptr()), ("i64", plane_elems), ("i32", split_k)),
+                        (
+                            ("u64", part_buf.data_ptr()),
+                            ("u64", out_b.data_ptr()),
+                            ("i64", plane_elems),
+                            ("i32", split_k),
+                            ("i32", accum_i if use_ob else 0),
+                        ),
                     )
                     if out_b.dtype != orig_dt:
                         out_b = out_b.to(dtype=orig_dt)
@@ -4470,9 +4622,15 @@ def _grouped_swiglu_core_bwd(
                     d_wu = out_b
     else:
         if need_dgw:
-            d_wg = _launch_grouped_dw(mod, dG, xe_c, offs_i32, wg_orig_dtype, E, d_r, d_m, stream_ptr)
+            d_wg = _launch_grouped_dw(
+                mod, dG, xe_c, offs_i32, wg_orig_dtype, E, d_r, d_m, stream_ptr,
+                out_buf=out_wg, accum=accum,
+            )
         if need_duw:
-            d_wu = _launch_grouped_dw(mod, dU, xe_c, offs_i32, wu_orig_dtype, E, d_r, d_m, stream_ptr)
+            d_wu = _launch_grouped_dw(
+                mod, dU, xe_c, offs_i32, wu_orig_dtype, E, d_r, d_m, stream_ptr,
+                out_buf=out_wu, accum=accum,
+            )
 
     return d_xe, d_wg, d_wu, d_wd
 
@@ -4656,6 +4814,7 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
         window_counts: torch.Tensor | None,
         n_experts: int,
         record_stats: bool,
+        dw_accum: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         N, d_m = x_flat.shape
         topk = int(topk_idx.size(1))
@@ -4793,6 +4952,7 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
             weights.dtype, w_gate.dtype, w_up.dtype, w_down.dtype,
             y_shared is not None,
         )
+        ctx.dw_accum = dw_accum
         return y_out
 
     @staticmethod
@@ -4811,6 +4971,22 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
         need_ddw = ctx.needs_input_grad[5]
         need_dy_shared = has_y_shared and ctx.needs_input_grad[6]
 
+        dw_accum = getattr(ctx, "dw_accum", None)
+        use_accum = (dw_accum is not None and need_dgw and need_duw and need_ddw)
+        if use_accum:
+            is_first = dw_accum.get("g") is None
+            rem = int(dw_accum.get("remaining", 1)) - 1
+            dw_accum["remaining"] = rem
+            out_wg_arg = None if is_first else dw_accum["g"]
+            out_wu_arg = None if is_first else dw_accum["u"]
+            out_wd_arg = None if is_first else dw_accum["d"]
+            accum_flag = not is_first
+        else:
+            is_first = True
+            rem = 0
+            out_wg_arg = out_wu_arg = out_wd_arg = None
+            accum_flag = False
+
         M = N * topk
         dy_c = dy_out.contiguous() if dy_out.dtype == torch.bfloat16 else dy_out.to(dtype=torch.bfloat16).contiguous()
         d_y_shared = dy_out if need_dy_shared else None
@@ -4818,10 +4994,16 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
         if N == 0 or M == 0:
             d_x = torch.zeros((N, d_m), dtype=torch.bfloat16, device=xe.device) if need_dx else None
             d_w = torch.zeros((N, topk), dtype=w_orig_dtype, device=xe.device) if need_dw_tok else None
-            d_wg = torch.zeros((E, d_r, d_m), dtype=wg_dt, device=xe.device) if need_dgw else None
-            d_wu = torch.zeros((E, d_r, d_m), dtype=wu_dt, device=xe.device) if need_duw else None
-            d_wd = torch.zeros((E, d_m, d_r), dtype=wd_dt, device=xe.device) if need_ddw else None
-            return d_x, None, d_w, d_wg, d_wu, d_wd, d_y_shared, None, None, None, None, None, None, None
+            d_wg = (out_wg_arg if (accum_flag and out_wg_arg is not None) else torch.zeros((E, d_r, d_m), dtype=wg_dt, device=xe.device)) if need_dgw else None
+            d_wu = (out_wu_arg if (accum_flag and out_wu_arg is not None) else torch.zeros((E, d_r, d_m), dtype=wu_dt, device=xe.device)) if need_duw else None
+            d_wd = (out_wd_arg if (accum_flag and out_wd_arg is not None) else torch.zeros((E, d_m, d_r), dtype=wd_dt, device=xe.device)) if need_ddw else None
+            if use_accum:
+                if rem > 0:
+                    dw_accum["g"], dw_accum["u"], dw_accum["d"] = d_wg, d_wu, d_wd
+                    d_wg = d_wu = d_wd = None
+                else:
+                    dw_accum["g"] = dw_accum["u"] = dw_accum["d"] = None
+            return d_x, None, d_w, d_wg, d_wu, d_wd, d_y_shared, None, None, None, None, None, None, None, None
 
         mod = _get_module(maj, min_)
         stream_ptr = int(torch.cuda.current_stream(xe.device).cuda_stream)
@@ -4853,7 +5035,7 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
             else None
         )
 
-        # 2) Grouped SwiGLU 融合反向（8 核 -> 4 核）
+        # 2) Grouped SwiGLU 融合反向（8 核 -> 4 核，可选原地累加 dW 消除 R 次 aten::add_）
         d_xe, d_wg, d_wu, d_wd = _grouped_swiglu_core_bwd(
             mod,
             d_out_ord,
@@ -4876,7 +5058,21 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
             need_duw,
             need_ddw,
             stream_ptr,
+            out_wg=out_wg_arg,
+            out_wu=out_wu_arg,
+            out_wd=out_wd_arg,
+            accum=accum_flag,
         )
+        if use_accum:
+            if rem > 0:
+                dw_accum["g"] = d_wg
+                dw_accum["u"] = d_wu
+                dw_accum["d"] = d_wd
+                d_wg = d_wu = d_wd = None
+            else:
+                dw_accum["g"] = None
+                dw_accum["u"] = None
+                dw_accum["d"] = None
 
         # 3) 零原子 gather 反向：dx_flat[i] = sum_s d_xe[inv_order[i, s]]
         d_x = None
@@ -4898,7 +5094,7 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
                 ),
             )
 
-        return d_x, None, d_w, d_wg, d_wu, d_wd, d_y_shared, None, None, None, None, None, None, None
+        return d_x, None, d_w, d_wg, d_wu, d_wd, d_y_shared, None, None, None, None, None, None, None, None
 
 
 def fused_moe_dispatch_swiglu_nvrtc(
@@ -4917,6 +5113,7 @@ def fused_moe_dispatch_swiglu_nvrtc(
     step_counts: torch.Tensor | None = None,
     window_counts: torch.Tensor | None = None,
     record_stats: bool = False,
+    dw_accum: dict[str, Any] | None = None,
     force_eager: bool = False,
 ) -> torch.Tensor:
     """P0-1+P0-2 全链路零原子 MoE（计数排序 + gather + 双分支 Grouped SwiGLU + 零原子反重排/可选 y_shared 融合）。"""
@@ -4963,6 +5160,7 @@ def fused_moe_dispatch_swiglu_nvrtc(
             window_counts,
             E,
             bool(record_stats and torch.is_grad_enabled()),
+            dw_accum,
         )
 
     return _fused_moe_dispatch_swiglu_eager(
@@ -5190,7 +5388,7 @@ class _FusedMoERouterTop2NVRTC(torch.autograd.Function):
                     (grid_r, 1, 1),
                     (256, 1, 1),
                     stream_ptr,
-                    (("u64", partial.data_ptr()), ("u64", dw_f.data_ptr()), ("i64", plane_elems), ("i32", split_n)),
+                    (("u64", partial.data_ptr()), ("u64", dw_f.data_ptr()), ("i64", plane_elems), ("i32", split_n), ("i32", 0)),
                 )
             dw = dw_f if w_orig_dtype == torch.float32 else dw_f.to(dtype=w_orig_dtype)
 

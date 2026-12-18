@@ -46,6 +46,10 @@ from .fused_ops_nvrtc import (
     fused_anchor_rmsnorm,
     fused_causal_dwconv_k4_silu,
     fused_cross_entropy_linear,
+    fused_head_anchor_rmsnorm,
+    fused_kda_gate_prep,
+    fused_kda_qkv_dwconv_l2norm,
+    fused_residual_anchor_rmsnorm,
     fused_soft_floor_norm_nvrtc,
 )
 from .loop_omni import AnchorRMSNorm, DynPKM
@@ -177,14 +181,307 @@ class LoopOmniV3Config:
 # 基础构件与内核桥接
 # ---------------------------------------------------------------------------
 
+def _is_cuda_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except RuntimeError:
+        return False
+
+
+def _sync_bf16_tensor_shadow(
+    owner: nn.Module,
+    buf_name: str,
+    ver_attr: str,
+    src: torch.Tensor,
+    target_dtype: torch.dtype,
+    *,
+    only_if_stale: bool = True,
+) -> torch.Tensor | None:
+    if (not src.is_cuda) or target_dtype not in (torch.bfloat16, torch.float16) or src.dtype == target_dtype:
+        return None
+    buf = getattr(owner, buf_name, None)
+    ready = (
+        isinstance(buf, torch.Tensor)
+        and buf.shape == src.shape
+        and buf.device == src.device
+        and buf.dtype == target_dtype
+    )
+    ver = (src._version, str(src.device), target_dtype)
+    if only_if_stale and ready and getattr(owner, ver_attr, None) == ver:
+        return buf
+    if not ready and _is_cuda_capturing(src.device):
+        return None
+    with torch.no_grad():
+        if not ready:
+            buf = torch.empty(src.shape, dtype=target_dtype, device=src.device)
+            owner.register_buffer(buf_name, buf, persistent=False)
+        buf.copy_(src)
+    setattr(owner, ver_attr, ver)
+    return buf
+
+
+def _sync_stacked_bf16_shadow(
+    owner: nn.Module,
+    buf_name: str,
+    linears: tuple["BF16Linear", ...],
+    target_dtype: torch.dtype,
+    *,
+    only_if_stale: bool = True,
+) -> torch.Tensor | None:
+    if not linears:
+        return None
+    w0 = linears[0].weight
+    if (not w0.is_cuda) or target_dtype not in (torch.bfloat16, torch.float16):
+        return None
+    total_out = sum(int(m.weight.size(0)) for m in linears)
+    in_dim = int(w0.size(1))
+    buf = getattr(owner, buf_name, None)
+    ready = (
+        isinstance(buf, torch.Tensor)
+        and buf.shape == (total_out, in_dim)
+        and buf.device == w0.device
+        and buf.dtype == target_dtype
+    )
+    ver_attr = f"{buf_name}_ver"
+    ver = tuple((m.weight._version, str(m.weight.device), target_dtype) for m in linears)
+    if only_if_stale and ready and getattr(owner, ver_attr, None) == ver:
+        return buf
+    if not ready and _is_cuda_capturing(w0.device):
+        return None
+    with torch.no_grad():
+        if not ready:
+            buf = torch.empty((total_out, in_dim), dtype=target_dtype, device=w0.device)
+            owner.register_buffer(buf_name, buf, persistent=False)
+        off = 0
+        for m in linears:
+            rows = int(m.weight.size(0))
+            buf[off:off + rows].copy_(m.weight)
+            off += rows
+    setattr(owner, ver_attr, ver)
+    return buf
+
+
+class _BF16ShadowLinearFn(torch.autograd.Function):
+    """使用 persistent=False BF16 影子权重的前/反向，免除每次 forward 的 FP32->BF16 拷贝。"""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, w_shadow: torch.Tensor, b_shadow: torch.Tensor | None):
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        y = F.linear(x_2d, w_shadow, b_shadow)
+        ctx.save_for_backward(x_2d, w_shadow)
+        ctx.meta = (orig_shape, weight.dtype, (bias.dtype if bias is not None else None))
+        return y.view(*orig_shape[:-1], w_shadow.size(0))
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, w_shadow = ctx.saved_tensors
+        orig_shape, w_dt, b_dt = ctx.meta
+        dy_2d = grad_out.reshape(-1, w_shadow.size(0))
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = (dy_2d @ w_shadow).view(*orig_shape)
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dw_bf = dy_2d.t() @ x_2d
+            dw = dw_bf if dw_bf.dtype == w_dt else dw_bf.to(dtype=w_dt)
+        db = None
+        if b_dt is not None and ctx.needs_input_grad[2]:
+            db = dy_2d.float().sum(dim=0)
+            if db.dtype != b_dt:
+                db = db.to(dtype=b_dt)
+        return dx, dw, db, None, None
+
+
+class _FusedStackedLinearFn(torch.autograd.Function):
+    """合并多个共享输入的 BF16Linear 为单次大 GEMM，支持 Core R 轮原地 dW 累加。"""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_cat_bf16: torch.Tensor,
+        widths: tuple[int, ...],
+        has_bias: tuple[bool, ...],
+        dw_accum: dict[str, Any] | None,
+        *wb_args: torch.Tensor | None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        k = len(widths)
+        x_2d = x.reshape(-1, orig_shape[-1])
+        y_cat = F.linear(x_2d, w_cat_bf16)
+        if any(has_bias):
+            off = 0
+            for i in range(k):
+                w_sz = widths[i]
+                if has_bias[i]:
+                    b_t = wb_args[k + i]
+                    assert b_t is not None
+                    y_cat[:, off:off + w_sz].add_(b_t.to(dtype=x.dtype))
+                off += w_sz
+        ctx.save_for_backward(x_2d, w_cat_bf16)
+        ctx.widths = widths
+        ctx.has_bias = has_bias
+        ctx.dw_accum = dw_accum
+        ctx.orig_shape = orig_shape
+        ctx.w_dtypes = tuple(wb_args[i].dtype for i in range(k))
+        ctx.b_dtypes = tuple((wb_args[k + i].dtype if has_bias[i] else None) for i in range(k))
+        return y_cat.view(*orig_shape[:-1], w_cat_bf16.size(0))
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, w_cat_bf16 = ctx.saved_tensors
+        widths = ctx.widths
+        has_bias = ctx.has_bias
+        dw_accum = ctx.dw_accum
+        k = len(widths)
+        dy_2d = grad_out.reshape(-1, w_cat_bf16.size(0))
+        dx = (dy_2d @ w_cat_bf16).view(*ctx.orig_shape) if ctx.needs_input_grad[0] else None
+
+        w_needs = ctx.needs_input_grad[5:5 + k]
+        b_needs = ctx.needs_input_grad[5 + k:5 + 2 * k]
+        need_any_w = any(w_needs)
+        need_all_w = all(w_needs)
+        need_any_b = any(has_bias[i] and b_needs[i] for i in range(k))
+
+        use_accum = (dw_accum is not None and need_all_w)
+        if use_accum:
+            rem = int(dw_accum.get("remaining", 1)) - 1
+            dw_accum["remaining"] = rem
+            is_first = dw_accum.get("dw") is None
+            dw_bf = dy_2d.t() @ x_2d
+            if is_first:
+                dw_f32 = dw_bf.float()
+            else:
+                dw_f32 = dw_accum["dw"]
+                dw_f32.add_(dw_bf)
+            dbs = dw_accum.get("dbs")
+            if need_any_b:
+                if dbs is None:
+                    dbs = [None] * k
+                off = 0
+                for i in range(k):
+                    w_sz = widths[i]
+                    if has_bias[i] and b_needs[i]:
+                        bi = dy_2d[:, off:off + w_sz].float().sum(dim=0)
+                        if dbs[i] is None:
+                            dbs[i] = bi
+                        else:
+                            dbs[i].add_(bi)
+                    off += w_sz
+            if rem > 0:
+                dw_accum["dw"] = dw_f32
+                dw_accum["dbs"] = dbs
+                return (dx, None, None, None, None, *([None] * (2 * k)))
+            dw_accum["dw"] = None
+            dw_accum["dbs"] = None
+            dw_list: list[torch.Tensor | None] = []
+            db_list: list[torch.Tensor | None] = []
+            off = 0
+            for i in range(k):
+                w_sz = widths[i]
+                sl = dw_f32[off:off + w_sz]
+                w_dt = ctx.w_dtypes[i]
+                dw_list.append(sl if sl.dtype == w_dt else sl.to(dtype=w_dt))
+                if has_bias[i] and b_needs[i] and dbs is not None and dbs[i] is not None:
+                    b_dt = ctx.b_dtypes[i]
+                    db_list.append(dbs[i] if dbs[i].dtype == b_dt else dbs[i].to(dtype=b_dt))
+                else:
+                    db_list.append(None)
+                off += w_sz
+            return (dx, None, None, None, None, *dw_list, *db_list)
+
+        dw_list = [None] * k
+        db_list = [None] * k
+        if need_any_w:
+            dw_cat = dy_2d.t() @ x_2d
+            off = 0
+            for i in range(k):
+                w_sz = widths[i]
+                if w_needs[i]:
+                    sl = dw_cat[off:off + w_sz]
+                    w_dt = ctx.w_dtypes[i]
+                    dw_list[i] = sl if sl.dtype == w_dt else sl.to(dtype=w_dt)
+                off += w_sz
+        if need_any_b:
+            off = 0
+            for i in range(k):
+                w_sz = widths[i]
+                if has_bias[i] and b_needs[i]:
+                    bi = dy_2d[:, off:off + w_sz].float().sum(dim=0)
+                    b_dt = ctx.b_dtypes[i]
+                    db_list[i] = bi if bi.dtype == b_dt else bi.to(dtype=b_dt)
+                off += w_sz
+        return (dx, None, None, None, None, *dw_list, *db_list)
+
+
+def _run_stacked_linear(
+    owner: nn.Module,
+    buf_name: str,
+    linears: tuple["BF16Linear", ...],
+    x: torch.Tensor,
+    *,
+    dw_accum: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+        w_cat = _sync_stacked_bf16_shadow(owner, buf_name, linears, x.dtype, only_if_stale=True)
+        if w_cat is not None:
+            if not torch.is_grad_enabled():
+                orig_shape = x.shape
+                y_cat = F.linear(x.reshape(-1, orig_shape[-1]), w_cat)
+                off = 0
+                for m in linears:
+                    w_sz = int(m.weight.size(0))
+                    if m.bias is not None:
+                        y_cat[:, off:off + w_sz].add_(m.bias.to(dtype=x.dtype))
+                    off += w_sz
+                return y_cat.view(*orig_shape[:-1], w_cat.size(0))
+            widths = tuple(int(m.weight.size(0)) for m in linears)
+            has_bias = tuple(m.bias is not None for m in linears)
+            wb_args = [m.weight for m in linears] + [m.bias for m in linears]
+            return _FusedStackedLinearFn.apply(x, w_cat, widths, has_bias, dw_accum, *wb_args)
+    return torch.cat([m(x) for m in linears], dim=-1)
+
+
+def refresh_all_bf16_shadows(module: nn.Module, dtype: torch.dtype = torch.bfloat16) -> None:
+    """步末/恢复检查点后原地刷新全部 persistent=False BF16 权重影子（MoE / BF16Linear / Stacked / wte）。"""
+    refresh_moe_bf16_shadows(module)
+    for m in module.modules():
+        if isinstance(m, BF16Linear) and m.weight.is_cuda and m.weight.dtype != dtype:
+            _sync_bf16_tensor_shadow(m, "_w_bf16_shadow", "_w_bf16_ver", m.weight, dtype, only_if_stale=False)
+            if m.bias is not None and m.bias.dtype != dtype:
+                _sync_bf16_tensor_shadow(m, "_b_bf16_shadow", "_b_bf16_ver", m.bias, dtype, only_if_stale=False)
+        specs = getattr(m, "_stacked_linear_specs", None)
+        if specs:
+            for buf_name, linears in specs:
+                _sync_stacked_bf16_shadow(m, buf_name, linears, dtype, only_if_stale=False)
+        if hasattr(m, "wte") and isinstance(m.wte, nn.Embedding) and m.wte.weight.is_cuda and m.wte.weight.dtype != dtype:
+            _sync_bf16_tensor_shadow(m, "_wte_bf16_shadow", "_wte_bf16_ver", m.wte.weight, dtype, only_if_stale=False)
+
+
 class BF16Linear(nn.Linear):
-    """非 FP8 路径线性层：权重保持 FP32 供优化器，前向按输入 dtype 运算（支持推理期临时缓存）。"""
+    """非 FP8 路径线性层：权重保持 FP32 供优化器，前/反向优先使用 persistent=False BF16 影子。"""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = getattr(self, "_eval_w_cache", None)
         if w is not None and w.dtype == x.dtype:
             b = getattr(self, "_eval_b_cache", None)
             return F.linear(x, w, b)
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and self.weight.dtype != x.dtype:
+            ws = _sync_bf16_tensor_shadow(self, "_w_bf16_shadow", "_w_bf16_ver", self.weight, x.dtype, only_if_stale=True)
+            if ws is not None:
+                bs = None
+                if self.bias is not None:
+                    bs = (
+                        self.bias
+                        if self.bias.dtype == x.dtype
+                        else _sync_bf16_tensor_shadow(self, "_b_bf16_shadow", "_b_bf16_ver", self.bias, x.dtype, only_if_stale=True)
+                    )
+                if not torch.is_grad_enabled():
+                    return F.linear(x, ws, bs)
+                return _BF16ShadowLinearFn.apply(x, self.weight, self.bias, ws, bs)
         return F.linear(x, self.weight.to(dtype=x.dtype),
                         None if self.bias is None else self.bias.to(dtype=x.dtype))
 
@@ -225,6 +522,8 @@ class HeadAnchorRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [..., n_head, head_dim]
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and self.head_dim <= 128:
+            return fused_head_anchor_rmsnorm(x, self.weight, eps=self.eps, init_scale=self.init_scale)
         if x.dtype in (torch.bfloat16, torch.float16) and hasattr(F, "rms_norm"):
             scale = (self.init_scale + self.weight).to(dtype=x.dtype).view(
                 *([1] * (x.ndim - 2)), self.n_head, self.head_dim
@@ -592,6 +891,9 @@ class KDAPlusAttention(nn.Module):
         self.register_buffer("_last_beta_e_gt1_frac", torch.zeros((), dtype=torch.float32), persistent=False)
         self.register_buffer("_last_state_norm_max", torch.zeros((), dtype=torch.float32), persistent=False)
 
+        self._stk_in_linears = (self.wq, self.wk, self.wv, self.w_a1, self.w_beta_e, self.w_beta_w, self.wg1)
+        self._stacked_linear_specs = (("_stk_in_bf16", self._stk_in_linears),)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -603,54 +905,31 @@ class KDAPlusAttention(nn.Module):
         q_zero_mask: torch.Tensor | None = None,
         return_final_state: bool = False,
         detach_final_state: bool = False,
+        record_stats: bool = True,
+        stk_dw_accum: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """x: [B, T, d], c_t: [B, T] (缺省全 1), dt_phys: [B, T], dn_skip: [B, T]."""
         B, T, _ = x.shape
-        H, dh = self.n_head, self.head_dim
+        d, H, dh, r_g = self.d_model, self.n_head, self.head_dim, self.kda_rank
 
-        q_proj = self.wq(x)
-        if q_zero_mask is not None:
-            q_proj = q_proj * (~q_zero_mask).unsqueeze(-1).to(dtype=q_proj.dtype)
-        q_raw = fused_causal_dwconv_k4_silu(q_proj, self.q_conv, reset_mask=reset_mask)
-        k_raw = fused_causal_dwconv_k4_silu(self.wk(x), self.k_conv, reset_mask=reset_mask)
-        v_raw = fused_causal_dwconv_k4_silu(self.wv(x), self.v_conv, reset_mask=reset_mask)
+        in_cat = _run_stacked_linear(self, "_stk_in_bf16", self._stk_in_linears, x, dw_accum=stk_dw_accum)
+        qkv_proj = in_cat[..., :3 * d]
+        o1 = 3 * d
+        a1_out = in_cat[..., o1:o1 + r_g]
+        be_logits = in_cat[..., o1 + r_g:o1 + r_g + H]
+        bw_logits = in_cat[..., o1 + r_g + H:o1 + r_g + 2 * H]
+        g1_out = in_cat[..., o1 + r_g + 2 * H:]
 
-        q_4d = q_raw.view(B, T, H, dh)
-        k_4d = k_raw.view(B, T, H, dh)
-        v_4d = v_raw.view(B, T, H, dh)
+        q_normed, k_normed, v_4d = fused_kda_qkv_dwconv_l2norm(
+            qkv_proj, self.q_conv, self.k_conv, self.v_conv, reset_mask, q_zero_mask, H, dh
+        )
 
-        q_normed = F.normalize(q_4d.float(), dim=-1, eps=1e-6).to(dtype=x.dtype)
-        k_normed = F.normalize(k_4d.float(), dim=-1, eps=1e-6).to(dtype=x.dtype)
-
-        a_logits = self.w_a2(F.silu(self.w_a1(x))).float().view(B, T, H, dh)
-        log_alpha_data = F.logsigmoid(a_logits + self.a_bias.view(1, 1, H, dh))
-
-        beta_e_raw = 2.0 * torch.sigmoid(self.w_beta_e(x).float())
-        beta_w_raw = torch.sigmoid(self.w_beta_w(x).float())
-
-        if c_t is not None:
-            c4 = c_t.float().view(B, T, 1, 1)
-            c3 = c_t.float().view(B, T, 1)
-            log_alpha_data = c4 * log_alpha_data
-            beta_e = c3 * beta_e_raw
-            beta_w = c3 * beta_w_raw
-        else:
-            beta_e = beta_e_raw
-            beta_w = beta_w_raw
-
-        dt_decay = (F.softplus(self.w_dt) * torch.exp(self.dt_scale.clamp(-4.0, 4.0))).view(1, 1, H, 1)
-        dn_decay = F.softplus(self.w_n).view(1, 1, H, 1)
-
-        if dt_phys is None:
-            dt_t = torch.zeros((B, T, 1, 1), dtype=torch.float32, device=x.device)
-        else:
-            dt_t = dt_phys.float().clamp_min(0.0).view(B, T, 1, 1)
-        if dn_skip is None:
-            dn_t = torch.ones((B, T, 1, 1), dtype=torch.float32, device=x.device)
-        else:
-            dn_t = dn_skip.float().clamp_min(0.0).view(B, T, 1, 1)
-
-        log_alpha = (log_alpha_data - dt_decay * dt_t - dn_decay * dn_t).clamp_max(0.0)
+        a_logits = self.w_a2(F.silu(a1_out))
+        log_alpha, beta_e, beta_w = fused_kda_gate_prep(
+            a_logits, be_logits, bw_logits,
+            self.a_bias, self.w_dt, self.dt_scale, self.w_n,
+            dt_phys, dn_skip, c_t, H, dh,
+        )
 
         rec_out, eta_tilde, final_state = _run_kda_plus_wy(
             q_normed, k_normed, v_4d,
@@ -660,15 +939,22 @@ class KDAPlusAttention(nn.Module):
             detach_final_state=detach_final_state,
         )
 
-        with torch.no_grad():
-            self._last_beta_e_max.copy_(beta_e.detach().amax() if beta_e.numel() > 0 else self._last_beta_e_max.new_zeros(()))
-            self._last_beta_e_gt1_frac.copy_((beta_e.detach() > 1.0).float().mean() if beta_e.numel() > 0 else self._last_beta_e_gt1_frac.new_zeros(()))
-            if final_state is not None and final_state.numel() > 0:
-                s_norms = final_state.detach().float().norm(dim=(-2, -1))
-                self._last_state_norm_max.copy_(s_norms.amax())
+        if record_stats:
+            with torch.no_grad():
+                self._last_beta_e_max.copy_(beta_e.detach().amax() if beta_e.numel() > 0 else self._last_beta_e_max.new_zeros(()))
+                self._last_beta_e_gt1_frac.copy_((beta_e.detach() > 1.0).float().mean() if beta_e.numel() > 0 else self._last_beta_e_gt1_frac.new_zeros(()))
+                if final_state is not None and final_state.numel() > 0:
+                    s_norms = final_state.detach().float().norm(dim=(-2, -1))
+                    self._last_state_norm_max.copy_(s_norms.amax())
 
-        g_gate = torch.sigmoid(self.wg2(F.silu(self.wg1(x))))
-        y_head = self.head_norm(rec_out) * g_gate.view(B, T, H, dh)
+        g_logits = self.wg2(F.silu(g1_out)).view(B, T, H, dh)
+        y_head = fused_head_anchor_rmsnorm(
+            rec_out,
+            self.head_norm.weight,
+            eps=self.head_norm.eps,
+            init_scale=self.head_norm.init_scale,
+            gate_logits=g_logits,
+        )
         out = self.wo(y_head.reshape(B, T, self.d_model))
         return out, eta_tilde, final_state
 
@@ -720,11 +1006,11 @@ def _apply_interleaved_mrope_3d(
     h_coord: torch.Tensor,
     w_coord: torch.Tensor,
     inv_freq: torch.Tensor,
+    mrope_axis: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """对 [B, H, T, dh] 应用 32 频段交错分配 (t, h, w) 的 3D MRoPE。"""
     n_pairs = inv_freq.numel()
-    pair_idx = torch.arange(n_pairs, device=inv_freq.device)
-    axis = pair_idx % 3  # 0:t, 1:h, 2:w
+    axis = mrope_axis if mrope_axis is not None else (torch.arange(n_pairs, device=inv_freq.device) % 3)
 
     coords = torch.where(
         axis.view(1, 1, n_pairs) == 0,
@@ -853,6 +1139,9 @@ class SlidingWindowMRoPEAttention(nn.Module):
 
         inv_freq = 1.0 / (cfg.rope_base ** (torch.arange(0, dh, 2, dtype=torch.float32) / dh))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("mrope_axis", torch.arange(dh // 2, dtype=torch.long) % 3, persistent=False)
+        self._stk_qkvg_linears = (self.wq, self.wk, self.wv, self.w_gate)
+        self._stacked_linear_specs = (("_stk_qkvg_bf16", self._stk_qkvg_linears),)
 
     def _sdpa_with_sink(
         self,
@@ -912,15 +1201,17 @@ class SlidingWindowMRoPEAttention(nn.Module):
         w_pos: torch.Tensor,
         has_frames: bool = True,
     ) -> torch.Tensor:
-        B, T, _ = x.shape
+        B, T, d = x.shape
         H, dh = self.n_head, self.head_dim
 
-        q = self.q_norm(self.wq(x).view(B, T, H, dh)).transpose(1, 2)
-        k = self.k_norm(self.wk(x).view(B, T, H, dh)).transpose(1, 2)
-        v = self.wv(x).view(B, T, H, dh).transpose(1, 2)
+        qkvg = _run_stacked_linear(self, "_stk_qkvg_bf16", self._stk_qkvg_linears, x)
+        q_raw, k_raw, v_raw, gate_logits = qkvg.split(d, dim=-1)
+        q = self.q_norm(q_raw.view(B, T, H, dh)).transpose(1, 2)
+        k = self.k_norm(k_raw.view(B, T, H, dh)).transpose(1, 2)
+        v = v_raw.view(B, T, H, dh).transpose(1, 2)
 
         tc, hc, wc = _compute_3d_interleaved_mrope_coords(doc_id, modality_id, t_phys, h_pos, w_pos)
-        q, k = _apply_interleaved_mrope_3d(q, k, tc, hc, wc, self.inv_freq)
+        q, k = _apply_interleaved_mrope_3d(q, k, tc, hc, wc, self.inv_freq, self.mrope_axis)
 
         W = self.window_size
         use_fast_lse = q.is_cuda and q.dtype in (torch.bfloat16, torch.float16)
@@ -931,8 +1222,7 @@ class SlidingWindowMRoPEAttention(nn.Module):
             if bool((doc_id[:, 0:1] == doc_id).all().item()):
                 o_head = self._sdpa_with_sink(q, k, v, None, is_causal=True)
                 o_flat = o_head.transpose(1, 2).contiguous().view(B, T, self.d_model)
-                gate = torch.sigmoid(self.w_gate(x))
-                return self.wo(o_flat * gate)
+                return self.wo(o_flat * torch.sigmoid(gate_logits))
 
         pos = torch.arange(T, device=x.device)
         no_tile_limit = (T <= 4096 and B * T * T <= 4 * 4096 * 4096) if use_fast_lse else (T <= 2048)
@@ -972,8 +1262,7 @@ class SlidingWindowMRoPEAttention(nn.Module):
             o_head = torch.cat(outs, dim=2)
 
         o_flat = o_head.transpose(1, 2).contiguous().view(B, T, self.d_model)
-        gate = torch.sigmoid(self.w_gate(x))
-        return self.wo(o_flat * gate)
+        return self.wo(o_flat * torch.sigmoid(gate_logits))
 
 
 # ---------------------------------------------------------------------------
@@ -1049,6 +1338,13 @@ class SlotElasticAttention(nn.Module):
         self.register_buffer("_last_overflow_count", torch.zeros((), dtype=torch.long), persistent=False)
         self.register_buffer("_last_qk_std", torch.zeros((), dtype=torch.float32), persistent=False)
 
+        self._stk_kv_linears = (self.wk, self.wv)
+        self._stk_qgg_linears = (self.wq, self.w_gate, self.g_raw)
+        self._stacked_linear_specs = (
+            ("_stk_kv_bf16", self._stk_kv_linears),
+            ("_stk_qgg_bf16", self._stk_qgg_linears),
+        )
+
     def prepare_kv_cache(
         self,
         x_kv: torch.Tensor,
@@ -1064,8 +1360,10 @@ class SlotElasticAttention(nn.Module):
         B, T, d = x_kv.shape
         H, dh = self.n_head, self.head_dim
 
-        k = self.k_norm(self.wk(x_kv).view(B, T, H, dh))
-        v = self.wv(x_kv).view(B, T, H, dh)
+        kv_cat = _run_stacked_linear(self, "_stk_kv_bf16", self._stk_kv_linears, x_kv)
+        k_raw, v_raw = kv_cat.split(d, dim=-1)
+        k = self.k_norm(k_raw.view(B, T, H, dh))
+        v = v_raw.view(B, T, H, dh)
 
         same_doc = torch.cat(
             [torch.zeros((B, 1), dtype=torch.bool, device=x_kv.device), (doc_id[:, 1:] == doc_id[:, :-1])],
@@ -1152,7 +1450,9 @@ class SlotElasticAttention(nn.Module):
         B, T_q, d = x_q.shape
         H, dh = self.n_head, self.head_dim
 
-        q = self.q_norm(self.wq(x_q).view(B, T_q, H, dh))
+        qgg = _run_stacked_linear(self, "_stk_qgg_bf16", self._stk_qgg_linears, x_q)
+        q_in, w_gate_logits, g_raw_logits = qgg.split(d, dim=-1)
+        q = self.q_norm(q_in.view(B, T_q, H, dh))
         k = _scale_grad(kv_cache["k"], kv_grad_scale)
         v = _scale_grad(kv_cache["v"], kv_grad_scale)
         u_b = _scale_grad(kv_cache["u_b"], kv_grad_scale)
@@ -1191,7 +1491,7 @@ class SlotElasticAttention(nn.Module):
                     self._last_slot_len1_frac.copy_((sl == 1).float().mean())
                     self._last_slot_len_ge2_frac.copy_((sl >= 2).float().mean())
 
-        o_coarse_flat = o_coarse.reshape(B, T_q, d) * torch.sigmoid(self.w_gate(x_q))
+        o_coarse_flat = o_coarse.reshape(B, T_q, d) * torch.sigmoid(w_gate_logits)
 
         if enable_raw_expand and k_raw is not None and v_raw is not None and T_q > 0:
             q_raw = torch.einsum("bqhd,hde->bqhe", q, self.q_raw_proj.to(dtype=q.dtype))
@@ -1225,7 +1525,7 @@ class SlotElasticAttention(nn.Module):
             )
 
             o_raw_normed = self.raw_norm(o_raw.reshape(B, T_q, d).to(dtype=x_q.dtype))
-            g_raw_val = torch.sigmoid(self.g_raw(x_q))
+            g_raw_val = torch.sigmoid(g_raw_logits)
             if self.training and self.raw_drop_prob > 0.0:
                 keep_raw = (torch.rand((B, T_q, 1), device=x_q.device) >= self.raw_drop_prob).to(dtype=o_raw_normed.dtype)
                 o_raw_gated = g_raw_val * o_raw_normed * keep_raw
@@ -1349,6 +1649,7 @@ class V3IsoExpMoE(nn.Module):
         *,
         delta_h_feat: torch.Tensor | None = None,
         record_stats: bool = True,
+        dw_accum: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         B, T, d = x.shape
         N = B * T
@@ -1380,6 +1681,7 @@ class V3IsoExpMoE(nn.Module):
                 step_counts=self._step_counts,
                 window_counts=self._window_counts,
                 record_stats=do_stats,
+                dw_accum=dw_accum,
             )
             return y_out.view(B, T, d)
 
@@ -1788,7 +2090,10 @@ class LoopOmniV3Model(nn.Module):
                 reduce_fn(pkm.q_mean_pre)
                 reduce_fn(pkm.q_mean_core)
 
-        refresh_moe_bf16_shadows(self)
+        refresh_all_bf16_shadows(self, dtype=self.compute_dtype)
+
+    def refresh_bf16_shadows(self) -> None:
+        refresh_all_bf16_shadows(self, dtype=self.compute_dtype)
 
     def _run_infiloop(
         self, z: torch.Tensor, h: torch.Tensor, D_state: torch.Tensor, *, is_first: bool,
@@ -1833,6 +2138,7 @@ class LoopOmniV3Model(nn.Module):
         dn_skip: torch.Tensor | None = None,
         c_t: torch.Tensor | None = None,
         q_zero_mask: torch.Tensor | None = None,
+        stk_dw_accum: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """按 ckpt_mode 对 KDAPlusAttention 执行激活重算（all / kda / kda+deep3）。"""
         assert isinstance(blk.attn, KDAPlusAttention)
@@ -1853,6 +2159,8 @@ class LoopOmniV3Model(nn.Module):
                     q_zero_mask=q_zero_mask,
                     return_final_state=ret_state,
                     detach_final_state=True,
+                    record_stats=ret_state,
+                    stk_dw_accum=stk_dw_accum,
                 )
                 return o_t, eta_t
 
@@ -1866,6 +2174,8 @@ class LoopOmniV3Model(nn.Module):
             q_zero_mask=q_zero_mask,
             return_final_state=True,
             detach_final_state=True,
+            record_stats=True,
+            stk_dw_accum=stk_dw_accum,
         )
         return o_t, eta_t
 
@@ -1914,8 +2224,15 @@ class LoopOmniV3Model(nn.Module):
             return grad_ckpt(_fn_dh, x, delta_h_feat, use_reentrant=False)
         return self.dyn_pkm(x, delta_h_feat=delta_h_feat, stage=stage, record_stats=True)
 
-    def _run_moe(self, blk: LoopOmniV3Block, x: torch.Tensor, *, delta_h_feat: torch.Tensor | None = None,
-                 core_step_idx: int | None = None) -> torch.Tensor:
+    def _run_moe(
+        self,
+        blk: LoopOmniV3Block,
+        x: torch.Tensor,
+        *,
+        delta_h_feat: torch.Tensor | None = None,
+        core_step_idx: int | None = None,
+        dw_accum: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
         mn = blk.pre_mlp_norm(x)
         can_ckpt = self.training and torch.is_grad_enabled()
         mode = self.ckpt_mode if can_ckpt else "none"
@@ -1926,17 +2243,18 @@ class LoopOmniV3Model(nn.Module):
                 def _fn_no_dh(m_in: torch.Tensor) -> torch.Tensor:
                     rec = first_call[0]
                     first_call[0] = False
-                    return blk.moe(m_in, delta_h_feat=None, record_stats=rec)
+                    return blk.moe(m_in, delta_h_feat=None, record_stats=rec, dw_accum=dw_accum)
                 out = grad_ckpt(_fn_no_dh, mn, use_reentrant=False)
             else:
                 def _fn_dh(m_in: torch.Tensor, dh_in: torch.Tensor) -> torch.Tensor:
                     rec = first_call[0]
                     first_call[0] = False
-                    return blk.moe(m_in, delta_h_feat=dh_in, record_stats=rec)
+                    return blk.moe(m_in, delta_h_feat=dh_in, record_stats=rec, dw_accum=dw_accum)
                 out = grad_ckpt(_fn_dh, mn, delta_h_feat, use_reentrant=False)
         else:
-            out = blk.moe(mn, delta_h_feat=delta_h_feat, record_stats=True)
-        return x + blk.post_mlp_norm(out)
+            out = blk.moe(mn, delta_h_feat=delta_h_feat, record_stats=True, dw_accum=dw_accum)
+        pm = blk.post_mlp_norm
+        return fused_residual_anchor_rmsnorm(x, out, pm.weight, eps=pm.eps, init_scale=pm.init_scale)
 
     def _dummy_tie(self, ref: torch.Tensor, *mods_or_params: nn.Module | nn.Parameter) -> torch.Tensor:
         """零值挂图：确保启用了 requires_grad=True 但在当前微批未命中的多模态分支对 DDP 给出 0.0 梯度。"""
@@ -2099,7 +2417,8 @@ class LoopOmniV3Model(nn.Module):
                     xn, doc_id=doc_id, frame_id=frame_id, modality_id=modality_id,
                     t_phys=t_phys, h_pos=h_pos, w_pos=w_pos, has_frames=bool(has_vis_data),
                 )
-            x = x + blk.post_attn_norm(attn_out)
+            pa = blk.post_attn_norm
+            x = fused_residual_anchor_rmsnorm(x, attn_out, pa.weight, eps=pa.eps, init_scale=pa.init_scale)
             x = self._run_moe(blk, x, delta_h_feat=None)
 
         if self.dyn_pkm is not None:
@@ -2238,6 +2557,16 @@ class LoopOmniV3Model(nn.Module):
             l5_kv_cache: dict[str, torch.Tensor] | None = None
             gamma_list: list[torch.Tensor] = []
 
+            use_core_accum = bool(R > 1 and self.training and torch.is_grad_enabled())
+            core_moe_accums = [
+                {"remaining": R, "g": None, "u": None, "d": None} if use_core_accum else None
+                for _ in self.core
+            ]
+            core_kda_accums = [
+                {"remaining": R, "dw": None, "dbs": None} if (use_core_accum and blk.attn_kind == "kda_plus") else None
+                for blk in self.core
+            ]
+
             for r in range(R):
                 if self.cfg.anchor_orth_decay > 0.0:
                     h_in = fused_anchor_orth_decay_nvrtc(e_act, h_act, self.cfg.anchor_orth_decay)
@@ -2253,9 +2582,11 @@ class LoopOmniV3Model(nn.Module):
                         attn_out, eta_t = self._run_kda(
                             blk, xn, reset_mask=reset_act, dt_phys=dt_phys_act,
                             dn_skip=dn_skip_act, c_t=c_act,
+                            stk_dw_accum=core_kda_accums[li],
                         )
-                        z = z + blk.post_attn_norm(attn_out)
-                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r)
+                        pa = blk.post_attn_norm
+                        z = fused_residual_anchor_rmsnorm(z, attn_out, pa.weight, eps=pa.eps, init_scale=pa.init_scale)
+                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r, dw_accum=core_moe_accums[li])
                         if li == len(self.core) - 2:
                             eta_l4 = eta_t
                     else:
@@ -2298,8 +2629,9 @@ class LoopOmniV3Model(nn.Module):
                             record_stats=(r == 0),
                             kv_grad_scale=(1.0 / float(R)),
                         )
-                        z = z + blk.post_attn_norm(attn_out)
-                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r)
+                        pa = blk.post_attn_norm
+                        z = fused_residual_anchor_rmsnorm(z, attn_out, pa.weight, eps=pa.eps, init_scale=pa.init_scale)
+                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r, dw_accum=core_moe_accums[li])
 
                 if self.dyn_pkm is not None:
                     dz_pkm = fused_soft_floor_norm_nvrtc(z, h_in, floor=_DELTA_H_SOFT_FLOOR_SQ).to(dtype=z.dtype)
@@ -2352,16 +2684,17 @@ class LoopOmniV3Model(nn.Module):
                 h_coda = h_coda + extra_blk.post_attn_norm(out_e)
             h_coda = self._run_moe(extra_blk, h_coda, delta_h_feat=None)
 
-        # L7 全序列写 K/V；当有 targets 且纯输入多模态位置 targets==-100 时可仅在文本/目标位置读槽
+        # L7 全序列写 K/V；复用单次 pre_attn_norm(h_coda)
+        xn7 = l7_blk.pre_attn_norm(h_coda)
         l7_kv_cache = l7_blk.attn.prepare_kv_cache(
-            l7_blk.pre_attn_norm(h_coda),
+            xn7,
             eta_tilde=eta_l6,
             doc_id=doc_id, frame_id=frame_id, modality_id=modality_id,
             enable_slot_compression=use_slot_comp,
             record_stats=True,
         )
         out7 = l7_blk.attn(
-            l7_blk.pre_attn_norm(h_coda),
+            xn7,
             kv_cache=l7_kv_cache,
             doc_id=doc_id, frame_id=frame_id,
             k_raw=k_raw, v_raw=v_raw,
@@ -2429,6 +2762,15 @@ class LoopOmniV3Model(nn.Module):
                     grad_scale,
                 )
             else:
+                wte_bf16 = (
+                    wte_cached
+                    if (wte_cached is not None and wte_cached.dtype == out_h.dtype)
+                    else (
+                        _sync_bf16_tensor_shadow(self, "_wte_bf16_shadow", "_wte_bf16_ver", lm_weight, out_h.dtype, only_if_stale=True)
+                        if self.cfg.tie_embeddings
+                        else None
+                    )
+                )
                 loss = fused_cross_entropy_linear(
                     out_h.reshape(-1, d),
                     lm_weight,
@@ -2436,6 +2778,7 @@ class LoopOmniV3Model(nn.Module):
                     chunk_size=self.ce_chunk_size,
                     ignore_index=-100,
                     grad_scale=grad_scale,
+                    weight_bf16=wte_bf16,
                 )
             return None, loss
 

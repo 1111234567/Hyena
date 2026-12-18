@@ -1607,6 +1607,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             raise ValueError(
                 f"检查点已完成 {start_step} 步，达到目标 {total_steps} 步，无需续训")
         raw_model.load_state_dict(payload.pop("model"))
+        if hasattr(raw_model, "refresh_bf16_shadows"):
+            raw_model.refresh_bf16_shadows()
         optimizer.load_state_dict(payload.pop("optimizer"))
         # ---- 数据位置续点 ----
         old_state = extract_rank_data_state(payload.get("data_state"), dist_ctx.rank, dist_ctx.world_size) or {}

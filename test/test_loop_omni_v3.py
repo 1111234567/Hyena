@@ -191,7 +191,7 @@ def test_all_v030_configs_load_and_wsd_schedule():
         assert c.train.lr_schedule == "wsd", n
 
     assert cfgs["loop-omni-200m-v0.3.0-smoke.json"].data.kind == "mm_v3"
-    assert cfgs["loop-omni-200m-v0.3.0-smoke.json"].train.micro_batch_size == 2
+    assert cfgs["loop-omni-200m-v0.3.0-smoke.json"].train.micro_batch_size == 1
     assert cfgs["loop-omni-200m-v0.3.0-smoke.json"].train.batch_tokens == 8192
     assert cfgs["loop-omni-200m-v0.3.0-smoke.json"].train.total_tokens == 2_097_152
 
