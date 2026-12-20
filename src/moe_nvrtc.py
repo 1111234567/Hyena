@@ -904,52 +904,6 @@ static __device__ __forceinline__ void load_row_64x32_bf16_256t_fast(
     }
 }
 
-// 256 线程加载 [32, 128] -> 两个连续 [32, 64] swizzled panel（sh[4096]）
-static __device__ __forceinline__ void load_tr_32x128_bf16_256t(
-    unsigned short* sh,
-    const unsigned short* __restrict__ src,
-    int row_start,
-    int row_end,
-    int col_start,
-    int total_cols,
-    int tid,
-    bool aligned
-) {
-    const int panel = tid >> 7;      // 0..1
-    const int ltid = tid & 127;
-    const int r0 = ltid >> 3;        // 0..15
-    const int c0 = (ltid & 7) * 8;   // 0..56
-    const int c_tot = panel * 64 + c0;
-    unsigned short* sh_p = sh + panel * 2048;
-    if (aligned && (row_start + 32 <= row_end) && (col_start + 128 <= total_cols)) {
-        const unsigned short* base = src + (long long)(row_start + r0) * total_cols + col_start + c_tot;
-        cp_async_cg_16_full(smem_u32(sh_p + swz_tr_off(r0, c0)), (const void*)base);
-        cp_async_cg_16_full(smem_u32(sh_p + swz_tr_off(r0 + 16, c0)), (const void*)(base + (long long)16 * total_cols));
-        return;
-    }
-    const bool vec_ok = aligned && (col_start + c_tot + 7 < total_cols);
-    #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int r_loc = r0 + p * 16;
-        const int r_glb = row_start + r_loc;
-        unsigned short* dst = sh_p + swz_tr_off(r_loc, c0);
-        if (vec_ok) {
-            const void* gptr = (r_glb < row_end)
-                ? (const void*)(src + (long long)r_glb * total_cols + col_start + c_tot)
-                : (const void*)src;
-            cp_async_ca_16(smem_u32(dst), gptr, (r_glb < row_end) ? 16 : 0);
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int c_glb = col_start + c_tot + j;
-                dst[j] = (r_glb < row_end && c_glb < total_cols)
-                    ? src[(long long)r_glb * total_cols + c_glb]
-                    : (unsigned short)0;
-            }
-        }
-    }
-}
-
 static __device__ __forceinline__ void load_tr_32x64_bf16_256t_fast(
     unsigned short* sh,
     const unsigned short* __restrict__ src,
@@ -1210,134 +1164,6 @@ static __device__ __forceinline__ void mma_k32_dual_dw_256t(
                     au0[mi], au1[mi], au2[mi], au3[mi],
                     b0[ni], b1[ni],
                     acc_u[mi][ni][0], acc_u[mi][ni][1], acc_u[mi][ni][2], acc_u[mi][ni][3]
-                );
-            }
-        }
-    }
-}
-
-// 8-warp (256t) 128x128 NT (每 warp 64x32, A 寄存器双缓冲重叠 ldmatrix 与 MMA!)
-static __device__ __forceinline__ void mma_k32_nt_256t_64x32(
-    float acc[4][4][4],
-    const unsigned short* sh_A,
-    const unsigned short* sh_B,
-    int warp_m,
-    int warp_n,
-    int lane
-) {
-    #pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-        const int k_off = ks * 16;
-        unsigned int b0[4], b1[4];
-        unsigned int a0[2], a1[2], a2[2], a3[2];
-        #pragma unroll
-        for (int nb = 0; nb < 2; ++nb) {
-            const int r = warp_n * 32 + nb * 16 + ((lane >> 4) << 3) + (lane & 7);
-            const int c = k_off + (((lane >> 3) & 1) << 3);
-            ldmatrix_x4(b0[nb * 2], b1[nb * 2], b0[nb * 2 + 1], b1[nb * 2 + 1], smem_u32(sh_B + swz_row_off(r, c)));
-        }
-        ldmatrix_x4(a0[0], a1[0], a2[0], a3[0], smem_u32(sh_A + swz_row_off(warp_m * 64 + (lane & 15), k_off + ((lane >> 4) << 3))));
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const int s0 = mi & 1;
-            const int s1 = s0 ^ 1;
-            if (mi + 1 < 4) {
-                ldmatrix_x4(a0[s1], a1[s1], a2[s1], a3[s1], smem_u32(sh_A + swz_row_off(warp_m * 64 + (mi + 1) * 16 + (lane & 15), k_off + ((lane >> 4) << 3))));
-            }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                mma_m16n8k16_bf16(
-                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
-                    a0[s0], a1[s0], a2[s0], a3[s0],
-                    b0[ni], b1[ni],
-                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]
-                );
-            }
-        }
-    }
-}
-
-// 8-warp (256t) 128x128 NN (每 warp 64x32, A 寄存器双缓冲)
-static __device__ __forceinline__ void mma_k32_nn_256t_64x32(
-    float acc[4][4][4],
-    const unsigned short* sh_A,
-    const unsigned short* sh_B,
-    int warp_m,
-    int warp_n,
-    int lane
-) {
-    const unsigned short* sh_B_p = sh_B + (warp_n >> 1) * 2048;
-    const int wn_loc = warp_n & 1;
-    #pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-        const int k_off = ks * 16;
-        unsigned int b0[4], b1[4];
-        unsigned int a0[2], a1[2], a2[2], a3[2];
-        #pragma unroll
-        for (int nb = 0; nb < 2; ++nb) {
-            const int r = k_off + (lane & 15);
-            const int c = wn_loc * 32 + nb * 16 + ((lane >> 4) << 3);
-            ldmatrix_x4_trans(b0[nb * 2], b1[nb * 2], b0[nb * 2 + 1], b1[nb * 2 + 1], smem_u32(sh_B_p + swz_tr_off(r, c)));
-        }
-        ldmatrix_x4(a0[0], a1[0], a2[0], a3[0], smem_u32(sh_A + swz_row_off(warp_m * 64 + (lane & 15), k_off + ((lane >> 4) << 3))));
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const int s0 = mi & 1;
-            const int s1 = s0 ^ 1;
-            if (mi + 1 < 4) {
-                ldmatrix_x4(a0[s1], a1[s1], a2[s1], a3[s1], smem_u32(sh_A + swz_row_off(warp_m * 64 + (mi + 1) * 16 + (lane & 15), k_off + ((lane >> 4) << 3))));
-            }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                mma_m16n8k16_bf16(
-                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
-                    a0[s0], a1[s0], a2[s0], a3[s0],
-                    b0[ni], b1[ni],
-                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]
-                );
-            }
-        }
-    }
-}
-
-// 8-warp (256t) 128x128 DW (每 warp 64x32, A 寄存器双缓冲)
-static __device__ __forceinline__ void mma_k32_dw_256t_64x32(
-    float acc[4][4][4],
-    const unsigned short* sh_A,
-    const unsigned short* sh_B,
-    int warp_m,
-    int warp_n,
-    int lane
-) {
-    const unsigned short* sh_A_p = sh_A + warp_m * 2048;
-    const unsigned short* sh_B_p = sh_B + (warp_n >> 1) * 2048;
-    const int wn_loc = warp_n & 1;
-    #pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-        const int k_off = ks * 16;
-        unsigned int b0[4], b1[4];
-        unsigned int a0[2], a1[2], a2[2], a3[2];
-        #pragma unroll
-        for (int nb = 0; nb < 2; ++nb) {
-            const int r = k_off + (lane & 15);
-            const int c = wn_loc * 32 + nb * 16 + ((lane >> 4) << 3);
-            ldmatrix_x4_trans(b0[nb * 2], b1[nb * 2], b0[nb * 2 + 1], b1[nb * 2 + 1], smem_u32(sh_B_p + swz_tr_off(r, c)));
-        }
-        ldmatrix_x4_trans(a0[0], a1[0], a2[0], a3[0], smem_u32(sh_A_p + swz_tr_off(k_off + ((lane >> 4) << 3) + (lane & 7), (((lane >> 3) & 1) << 3))));
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const int s0 = mi & 1;
-            const int s1 = s0 ^ 1;
-            if (mi + 1 < 4) {
-                ldmatrix_x4_trans(a0[s1], a1[s1], a2[s1], a3[s1], smem_u32(sh_A_p + swz_tr_off(k_off + ((lane >> 4) << 3) + (lane & 7), (mi + 1) * 16 + (((lane >> 3) & 1) << 3))));
-            }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                mma_m16n8k16_bf16(
-                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
-                    a0[s0], a1[s0], a2[s0], a3[s0],
-                    b0[ni], b1[ni],
-                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]
                 );
             }
         }
@@ -1706,115 +1532,6 @@ static __device__ __forceinline__ void store_swiglu_bwd_epilogue_128t(
     }
 }
 
-static __device__ __forceinline__ void store_tile_bf16_256t_64x32(
-    unsigned short* __restrict__ out,
-    const float acc[4][4][4],
-    int row_start,
-    int row_end,
-    int col_start,
-    int total_cols,
-    int warp_m,
-    int warp_n,
-    int g,
-    int t
-) {
-    const bool even_cols = ((total_cols & 1) == 0);
-    #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-        const int r0 = row_start + warp_m * 64 + mi * 16 + g;
-        const int r1 = r0 + 8;
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int c0 = col_start + warp_n * 32 + ni * 8 + 2 * t;
-            if (even_cols && (c0 + 1 < total_cols)) {
-                if (r0 < row_end) {
-                    *reinterpret_cast<unsigned int*>(out + (long long)r0 * total_cols + c0) =
-                        f32x2_to_bf16x2(acc[mi][ni][0], acc[mi][ni][1]);
-                }
-                if (r1 < row_end) {
-                    *reinterpret_cast<unsigned int*>(out + (long long)r1 * total_cols + c0) =
-                        f32x2_to_bf16x2(acc[mi][ni][2], acc[mi][ni][3]);
-                }
-            } else {
-                if (r0 < row_end) {
-                    if (c0 < total_cols) out[(long long)r0 * total_cols + c0] = f32_to_bf16(acc[mi][ni][0]);
-                    if (c0 + 1 < total_cols) out[(long long)r0 * total_cols + c0 + 1] = f32_to_bf16(acc[mi][ni][1]);
-                }
-                if (r1 < row_end) {
-                    if (c0 < total_cols) out[(long long)r1 * total_cols + c0] = f32_to_bf16(acc[mi][ni][2]);
-                    if (c0 + 1 < total_cols) out[(long long)r1 * total_cols + c0 + 1] = f32_to_bf16(acc[mi][ni][3]);
-                }
-            }
-        }
-    }
-}
-
-static __device__ __forceinline__ void store_tile_f32_256t_64x32(
-    float* __restrict__ out,
-    const float acc[4][4][4],
-    int row_start,
-    int row_end,
-    int col_start,
-    int total_cols,
-    int warp_m,
-    int warp_n,
-    int g,
-    int t,
-    int accum
-) {
-    const bool even_cols = ((total_cols & 1) == 0);
-    #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-        const int r0 = row_start + warp_m * 64 + mi * 16 + g;
-        const int r1 = r0 + 8;
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int c0 = col_start + warp_n * 32 + ni * 8 + 2 * t;
-            if (even_cols && (c0 + 1 < total_cols)) {
-                if (r0 < row_end) {
-                    float2* p = reinterpret_cast<float2*>(out + (long long)r0 * total_cols + c0);
-                    if (accum) {
-                        float2 prev = *p;
-                        *p = make_float2(prev.x + acc[mi][ni][0], prev.y + acc[mi][ni][1]);
-                    } else {
-                        *p = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
-                    }
-                }
-                if (r1 < row_end) {
-                    float2* p = reinterpret_cast<float2*>(out + (long long)r1 * total_cols + c0);
-                    if (accum) {
-                        float2 prev = *p;
-                        *p = make_float2(prev.x + acc[mi][ni][2], prev.y + acc[mi][ni][3]);
-                    } else {
-                        *p = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
-                    }
-                }
-            } else {
-                if (r0 < row_end) {
-                    if (c0 < total_cols) {
-                        if (accum) out[(long long)r0 * total_cols + c0] += acc[mi][ni][0];
-                        else out[(long long)r0 * total_cols + c0] = acc[mi][ni][0];
-                    }
-                    if (c0 + 1 < total_cols) {
-                        if (accum) out[(long long)r0 * total_cols + c0 + 1] += acc[mi][ni][1];
-                        else out[(long long)r0 * total_cols + c0 + 1] = acc[mi][ni][1];
-                    }
-                }
-                if (r1 < row_end) {
-                    if (c0 < total_cols) {
-                        if (accum) out[(long long)r1 * total_cols + c0] += acc[mi][ni][2];
-                        else out[(long long)r1 * total_cols + c0] = acc[mi][ni][2];
-                    }
-                    if (c0 + 1 < total_cols) {
-                        if (accum) out[(long long)r1 * total_cols + c0 + 1] += acc[mi][ni][3];
-                        else out[(long long)r1 * total_cols + c0 + 1] = acc[mi][ni][3];
-                    }
-                }
-            }
-        }
-    }
-}
-
 // 预取 __ldg 版 SwiGLU bwd Epilogue（先发整行全部 G/U 加载再算 expf，隐藏 HBM 延迟！）
 static __device__ __forceinline__ void store_swiglu_bwd_epilogue_pf(
     const unsigned short* __restrict__ G_in,
@@ -2122,9 +1839,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_swiglu_fw
     int N,
     int K
 ) {
-    __shared__ unsigned short sh_A[3][BM * BK];
-    __shared__ unsigned short sh_Bg[3][BN * BK];
-    __shared__ unsigned short sh_Bu[3][BN * BK];
+    __shared__ unsigned short sh_A[2][BM * BK];
+    __shared__ unsigned short sh_Bg[2][BN * BK];
+    __shared__ unsigned short sh_Bu[2][BN * BK];
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -2181,33 +1898,22 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_swiglu_fw
                 load_row_64x32_bf16_256t_fast(sh_Bg[0], Bge, n0, N, 0, K, tid, al_Bg);
                 load_row_64x32_bf16_256t_fast(sh_Bu[0], Bue, n0, N, 0, K, tid, al_Bu);
                 cp_async_commit();
-                if (n_iters > 1) {
-                    load_row_64x32_bf16_256t_fast(sh_A[1], A, m0, m_end, BK, K, tid, al_A);
-                    load_row_64x32_bf16_256t_fast(sh_Bg[1], Bge, n0, N, BK, K, tid, al_Bg);
-                    load_row_64x32_bf16_256t_fast(sh_Bu[1], Bue, n0, N, BK, K, tid, al_Bu);
-                    cp_async_commit();
-                    cp_async_wait_1();
-                } else {
-                    cp_async_wait_0();
-                }
-                __syncthreads();
-                int cur = 0, nxt2 = 2;
                 for (int ki = 0; ki < n_iters; ++ki) {
-                    if (ki + 2 < n_iters) {
-                        const int k_ld = (ki + 2) * BK;
-                        load_row_64x32_bf16_256t_fast(sh_A[nxt2], A, m0, m_end, k_ld, K, tid, al_A);
-                        load_row_64x32_bf16_256t_fast(sh_Bg[nxt2], Bge, n0, N, k_ld, K, tid, al_Bg);
-                        load_row_64x32_bf16_256t_fast(sh_Bu[nxt2], Bue, n0, N, k_ld, K, tid, al_Bu);
-                        cp_async_commit();
-                    }
-                    mma_k32_dual_nt_256t(acc_g, acc_u, sh_A[cur], sh_Bg[cur], sh_Bu[cur], warp_m, warp_n, lane);
+                    const int cur = ki & 1;
+                    const int nxt = cur ^ 1;
                     if (ki + 1 < n_iters) {
-                        if (ki + 2 < n_iters) cp_async_wait_1();
-                        else cp_async_wait_0();
+                        const int k_ld = (ki + 1) * BK;
+                        load_row_64x32_bf16_256t_fast(sh_A[nxt], A, m0, m_end, k_ld, K, tid, al_A);
+                        load_row_64x32_bf16_256t_fast(sh_Bg[nxt], Bge, n0, N, k_ld, K, tid, al_Bg);
+                        load_row_64x32_bf16_256t_fast(sh_Bu[nxt], Bue, n0, N, k_ld, K, tid, al_Bu);
+                        cp_async_commit();
+                        cp_async_wait_1();
+                    } else {
+                        cp_async_wait_0();
                     }
                     __syncthreads();
-                    cur = (cur == 2) ? 0 : (cur + 1);
-                    nxt2 = (nxt2 == 2) ? 0 : (nxt2 + 1);
+                    mma_k32_dual_nt_256t(acc_g, acc_u, sh_A[cur], sh_Bg[cur], sh_Bu[cur], warp_m, warp_n, lane);
+                    __syncthreads();
                 }
             }
 
@@ -3032,9 +2738,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
     int split_k,
     int accum
 ) {
-    __shared__ unsigned short sh_dG[3][BK * BM];
-    __shared__ unsigned short sh_dU[3][BK * BM];
-    __shared__ unsigned short sh_B[3][BK * BN];
+    __shared__ unsigned short sh_dG[2][BK * BM];
+    __shared__ unsigned short sh_dU[2][BK * BM];
+    __shared__ unsigned short sh_B[2][BK * BN];
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -3100,33 +2806,22 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
             load_tr_32x64_bf16_256t_fast(sh_dU[0], dU, c_start, c_end, n0, N, tid, al_U);
             load_tr_32x64_bf16_256t_fast(sh_B[0], A, c_start, c_end, k0, K, tid, al_A);
             cp_async_commit();
-            if (n_iters > 1) {
-                load_tr_32x64_bf16_256t_fast(sh_dG[1], dG, c_start + BK, c_end, n0, N, tid, al_G);
-                load_tr_32x64_bf16_256t_fast(sh_dU[1], dU, c_start + BK, c_end, n0, N, tid, al_U);
-                load_tr_32x64_bf16_256t_fast(sh_B[1], A, c_start + BK, c_end, k0, K, tid, al_A);
-                cp_async_commit();
-                cp_async_wait_1();
-            } else {
-                cp_async_wait_0();
-            }
-            __syncthreads();
-            int cur = 0, nxt2 = 2;
             for (int mi_k = 0; mi_k < n_iters; ++mi_k) {
-                if (mi_k + 2 < n_iters) {
-                    const int m_ld = c_start + (mi_k + 2) * BK;
-                    load_tr_32x64_bf16_256t_fast(sh_dG[nxt2], dG, m_ld, c_end, n0, N, tid, al_G);
-                    load_tr_32x64_bf16_256t_fast(sh_dU[nxt2], dU, m_ld, c_end, n0, N, tid, al_U);
-                    load_tr_32x64_bf16_256t_fast(sh_B[nxt2], A, m_ld, c_end, k0, K, tid, al_A);
-                    cp_async_commit();
-                }
-                mma_k32_dual_dw_256t(acc_g, acc_u, sh_dG[cur], sh_dU[cur], sh_B[cur], warp_m, warp_n, lane);
+                const int cur = mi_k & 1;
+                const int nxt = cur ^ 1;
                 if (mi_k + 1 < n_iters) {
-                    if (mi_k + 2 < n_iters) cp_async_wait_1();
-                    else cp_async_wait_0();
+                    const int m_ld = c_start + (mi_k + 1) * BK;
+                    load_tr_32x64_bf16_256t_fast(sh_dG[nxt], dG, m_ld, c_end, n0, N, tid, al_G);
+                    load_tr_32x64_bf16_256t_fast(sh_dU[nxt], dU, m_ld, c_end, n0, N, tid, al_U);
+                    load_tr_32x64_bf16_256t_fast(sh_B[nxt], A, m_ld, c_end, k0, K, tid, al_A);
+                    cp_async_commit();
+                    cp_async_wait_1();
+                } else {
+                    cp_async_wait_0();
                 }
                 __syncthreads();
-                cur = (cur == 2) ? 0 : (cur + 1);
-                nxt2 = (nxt2 == 2) ? 0 : (nxt2 + 1);
+                mma_k32_dual_dw_256t(acc_g, acc_u, sh_dG[cur], sh_dU[cur], sh_B[cur], warp_m, warp_n, lane);
+                __syncthreads();
             }
         }
 
@@ -3137,205 +2832,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_dw_f32_ke
 }
 
 // ---------------------------------------------------------------------------
-// 3e) v3 大 tile (128x64 / 128x128 / 64x128) + 3-stage cp.async (单 barrier/iter!)
-//     专为高 M / sm_120 (RTX 5090) HBM 延迟隐藏与 2× 权重/激活复用优化，全 0B spill
+// 3e) v4 Blackwell-safe 128x64 down dA + SwiGLU bwd (2-stage cp.async = 24 KiB SMEM!)
+//     (已移除 >48 KiB sm_120 1-CTA/SM 悬崖的 4 个 128x128 核)
 // ---------------------------------------------------------------------------
 
-// 128x128 NT (256t, 2x4 warps, 3-stage = 48 KiB SMEM, 2× A & 2× B 复用)
-extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_nt_128x128_bf16_kernel(
-    const unsigned short* __restrict__ A,
-    const unsigned short* __restrict__ B,
-    const int* __restrict__ offs,
-    unsigned short* __restrict__ Y,
-    int E,
-    int N,
-    int K
-) {
-    __shared__ unsigned short sh_A[3][128 * BK];
-    __shared__ unsigned short sh_B[3][128 * BK];
-
-    const int tid = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int warp_m = warp_id >> 2;  // 0..1
-    const int warp_n = warp_id & 3;   // 0..3
-
-    const bool al_A = ((((unsigned long long)A) & 15ULL) == 0ULL) && ((K & 7) == 0);
-    const bool al_B = ((((unsigned long long)B) & 15ULL) == 0ULL) && ((K & 7) == 0) && (((N * K) & 7) == 0);
-    const int n_tiles = (N + 127) >> 7;
-    const int n_iters = (K + BK - 1) / BK;
-    int tile_id = blockIdx.x;
-    int tile_base = 0;
-
-    for (int e = 0; e < E; ++e) {
-        const int m_start = (e == 0) ? 0 : offs[e - 1];
-        const int m_end = offs[e];
-        const int m_len = m_end - m_start;
-        if (m_len <= 0) continue;
-        const int e_m_tiles = (m_len + 127) >> 7;
-        const int e_tiles = e_m_tiles * n_tiles;
-        if (tile_id >= tile_base + e_tiles) {
-            tile_base += e_tiles;
-            continue;
-        }
-        const unsigned short* Be = B + (long long)e * N * K;
-
-        while (tile_id < tile_base + e_tiles) {
-            const int local_t = tile_id - tile_base;
-            const int m_tile = local_t / n_tiles;
-            const int n_tile = local_t - m_tile * n_tiles;
-            const int m0 = m_start + (m_tile << 7);
-            const int n0 = n_tile << 7;
-
-            float acc[4][4][4];
-            #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
-                    acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
-                }
-            }
-
-            if (n_iters > 0) {
-                load_row_128x32_bf16_256t(sh_A[0], A, m0, m_end, 0, K, tid, al_A);
-                load_row_128x32_bf16_256t(sh_B[0], Be, n0, N, 0, K, tid, al_B);
-                cp_async_commit();
-                if (n_iters > 1) {
-                    load_row_128x32_bf16_256t(sh_A[1], A, m0, m_end, BK, K, tid, al_A);
-                    load_row_128x32_bf16_256t(sh_B[1], Be, n0, N, BK, K, tid, al_B);
-                    cp_async_commit();
-                    cp_async_wait_1();
-                } else {
-                    cp_async_wait_0();
-                }
-                __syncthreads();
-                int cur = 0, nxt2 = 2;
-                for (int ki = 0; ki < n_iters; ++ki) {
-                    if (ki + 2 < n_iters) {
-                        const int k_ld = (ki + 2) * BK;
-                        load_row_128x32_bf16_256t(sh_A[nxt2], A, m0, m_end, k_ld, K, tid, al_A);
-                        load_row_128x32_bf16_256t(sh_B[nxt2], Be, n0, N, k_ld, K, tid, al_B);
-                        cp_async_commit();
-                    }
-                    mma_k32_nt_256t_64x32(acc, sh_A[cur], sh_B[cur], warp_m, warp_n, lane);
-                    if (ki + 1 < n_iters) {
-                        if (ki + 2 < n_iters) cp_async_wait_1();
-                        else cp_async_wait_0();
-                    }
-                    __syncthreads();
-                    cur = (cur == 2) ? 0 : (cur + 1);
-                    nxt2 = (nxt2 == 2) ? 0 : (nxt2 + 1);
-                }
-            }
-
-            store_tile_bf16_256t_64x32(Y, acc, m0, m_end, n0, N, warp_m, warp_n, g, t);
-            tile_id += gridDim.x;
-        }
-        tile_base += e_tiles;
-    }
-}
-
-// 128x128 NN (256t, 2x4 warps, 3-stage = 48 KiB SMEM)
-extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_nn_128x128_bf16_kernel(
-    const unsigned short* __restrict__ dY,
-    const unsigned short* __restrict__ B,
-    const int* __restrict__ offs,
-    unsigned short* __restrict__ dA,
-    int E,
-    int N,
-    int K
-) {
-    __shared__ unsigned short sh_A[3][128 * BK];
-    __shared__ unsigned short sh_B[3][BK * 128];
-
-    const int tid = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int warp_m = warp_id >> 2;
-    const int warp_n = warp_id & 3;
-
-    const bool al_A = ((((unsigned long long)dY) & 15ULL) == 0ULL) && ((N & 7) == 0);
-    const bool al_B = ((((unsigned long long)B) & 15ULL) == 0ULL) && ((K & 7) == 0) && (((N * K) & 7) == 0);
-    const int k_tiles = (K + 127) >> 7;
-    const int n_iters = (N + BK - 1) / BK;
-    int tile_id = blockIdx.x;
-    int tile_base = 0;
-
-    for (int e = 0; e < E; ++e) {
-        const int m_start = (e == 0) ? 0 : offs[e - 1];
-        const int m_end = offs[e];
-        const int m_len = m_end - m_start;
-        if (m_len <= 0) continue;
-        const int e_m_tiles = (m_len + 127) >> 7;
-        const int e_tiles = e_m_tiles * k_tiles;
-        if (tile_id >= tile_base + e_tiles) {
-            tile_base += e_tiles;
-            continue;
-        }
-        const unsigned short* Be = B + (long long)e * N * K;
-
-        while (tile_id < tile_base + e_tiles) {
-            const int local_t = tile_id - tile_base;
-            const int m_tile = local_t / k_tiles;
-            const int k_tile = local_t - m_tile * k_tiles;
-            const int m0 = m_start + (m_tile << 7);
-            const int k0 = k_tile << 7;
-
-            float acc[4][4][4];
-            #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
-                    acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
-                }
-            }
-
-            if (n_iters > 0) {
-                load_row_128x32_bf16_256t(sh_A[0], dY, m0, m_end, 0, N, tid, al_A);
-                load_tr_32x128_bf16_256t(sh_B[0], Be, 0, N, k0, K, tid, al_B);
-                cp_async_commit();
-                if (n_iters > 1) {
-                    load_row_128x32_bf16_256t(sh_A[1], dY, m0, m_end, BK, N, tid, al_A);
-                    load_tr_32x128_bf16_256t(sh_B[1], Be, BK, N, k0, K, tid, al_B);
-                    cp_async_commit();
-                    cp_async_wait_1();
-                } else {
-                    cp_async_wait_0();
-                }
-                __syncthreads();
-                int cur = 0, nxt2 = 2;
-                for (int ni_k = 0; ni_k < n_iters; ++ni_k) {
-                    if (ni_k + 2 < n_iters) {
-                        const int n_ld = (ni_k + 2) * BK;
-                        load_row_128x32_bf16_256t(sh_A[nxt2], dY, m0, m_end, n_ld, N, tid, al_A);
-                        load_tr_32x128_bf16_256t(sh_B[nxt2], Be, n_ld, N, k0, K, tid, al_B);
-                        cp_async_commit();
-                    }
-                    mma_k32_nn_256t_64x32(acc, sh_A[cur], sh_B[cur], warp_m, warp_n, lane);
-                    if (ni_k + 1 < n_iters) {
-                        if (ni_k + 2 < n_iters) cp_async_wait_1();
-                        else cp_async_wait_0();
-                    }
-                    __syncthreads();
-                    cur = (cur == 2) ? 0 : (cur + 1);
-                    nxt2 = (nxt2 == 2) ? 0 : (nxt2 + 1);
-                }
-            }
-
-            store_tile_bf16_256t_64x32(dA, acc, m0, m_end, k0, K, warp_m, warp_n, g, t);
-            tile_id += gridDim.x;
-        }
-        tile_base += e_tiles;
-    }
-}
-
-// 128x64 down dA + SwiGLU bwd (256t, 4x2 warps, 3-stage = 36 KiB SMEM + __ldg 预取 + 可选重算 H_out!)
+// 128x64 down dA + SwiGLU bwd (256t, 4x2 warps, 2-stage = 24 KiB SMEM / 25,600 B on sm_120 + 可选重算 H_out!)
 extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_down_da_swiglu_bwd_128x64_bf16_kernel(
     const unsigned short* __restrict__ dY,
     const unsigned short* __restrict__ B_down,
@@ -3349,8 +2850,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_down_da_swiglu
     int D_model,
     int D_routed
 ) {
-    __shared__ unsigned short sh_A[3][128 * BK];
-    __shared__ unsigned short sh_B[3][BK * 64];
+    __shared__ unsigned short sh_A[2][128 * BK];
+    __shared__ unsigned short sh_B[2][BK * 64];
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -3401,31 +2902,21 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_down_da_swiglu
                 load_row_128x32_bf16_256t(sh_A[0], dY, m0, m_end, 0, D_model, tid, al_A);
                 load_tr_32x64_bf16_256t_fast(sh_B[0], Be, 0, D_model, k0, D_routed, tid, al_B);
                 cp_async_commit();
-                if (n_iters > 1) {
-                    load_row_128x32_bf16_256t(sh_A[1], dY, m0, m_end, BK, D_model, tid, al_A);
-                    load_tr_32x64_bf16_256t_fast(sh_B[1], Be, BK, D_model, k0, D_routed, tid, al_B);
-                    cp_async_commit();
-                    cp_async_wait_1();
-                } else {
-                    cp_async_wait_0();
-                }
-                __syncthreads();
-                int cur = 0, nxt2 = 2;
                 for (int ni_k = 0; ni_k < n_iters; ++ni_k) {
-                    if (ni_k + 2 < n_iters) {
-                        const int n_ld = (ni_k + 2) * BK;
-                        load_row_128x32_bf16_256t(sh_A[nxt2], dY, m0, m_end, n_ld, D_model, tid, al_A);
-                        load_tr_32x64_bf16_256t_fast(sh_B[nxt2], Be, n_ld, D_model, k0, D_routed, tid, al_B);
-                        cp_async_commit();
-                    }
-                    mma_k32_nn_128t(acc, sh_A[cur], sh_B[cur], warp_m, warp_n, lane);
+                    const int cur = ni_k & 1;
+                    const int nxt = cur ^ 1;
                     if (ni_k + 1 < n_iters) {
-                        if (ni_k + 2 < n_iters) cp_async_wait_1();
-                        else cp_async_wait_0();
+                        const int n_ld = (ni_k + 1) * BK;
+                        load_row_128x32_bf16_256t(sh_A[nxt], dY, m0, m_end, n_ld, D_model, tid, al_A);
+                        load_tr_32x64_bf16_256t_fast(sh_B[nxt], Be, n_ld, D_model, k0, D_routed, tid, al_B);
+                        cp_async_commit();
+                        cp_async_wait_1();
+                    } else {
+                        cp_async_wait_0();
                     }
                     __syncthreads();
-                    cur = (cur == 2) ? 0 : (cur + 1);
-                    nxt2 = (nxt2 == 2) ? 0 : (nxt2 + 1);
+                    mma_k32_nn_128t(acc, sh_A[cur], sh_B[cur], warp_m, warp_n, lane);
+                    __syncthreads();
                 }
             }
 
@@ -3433,220 +2924,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_down_da_swiglu
             tile_id += gridDim.x;
         }
         tile_base += e_tiles;
-    }
-}
-
-// 128x128 Dual NN (256t, 2x4 warps, 3-stage = 48 KiB SMEM)
-extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dual_nn_128x128_bf16_kernel(
-    const unsigned short* __restrict__ dG,
-    const unsigned short* __restrict__ Bg,
-    const unsigned short* __restrict__ dU,
-    const unsigned short* __restrict__ Bu,
-    const int* __restrict__ offs,
-    unsigned short* __restrict__ dA,
-    int E,
-    int N,
-    int K
-) {
-    __shared__ unsigned short sh_A[3][128 * BK];
-    __shared__ unsigned short sh_B[3][BK * 128];
-
-    const int tid = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int warp_m = warp_id >> 2;
-    const int warp_n = warp_id & 3;
-
-    const bool al_G = ((((unsigned long long)dG) & 15ULL) == 0ULL) && ((N & 7) == 0);
-    const bool al_U = ((((unsigned long long)dU) & 15ULL) == 0ULL) && ((N & 7) == 0);
-    const bool al_Bg = ((((unsigned long long)Bg) & 15ULL) == 0ULL) && ((K & 7) == 0) && (((N * K) & 7) == 0);
-    const bool al_Bu = ((((unsigned long long)Bu) & 15ULL) == 0ULL) && ((K & 7) == 0) && (((N * K) & 7) == 0);
-    const int k_tiles = (K + 127) >> 7;
-    const int n_iters = (N + BK - 1) / BK;
-    const int total_steps = 2 * n_iters;
-    int tile_id = blockIdx.x;
-    int tile_base = 0;
-
-    for (int e = 0; e < E; ++e) {
-        const int m_start = (e == 0) ? 0 : offs[e - 1];
-        const int m_end = offs[e];
-        const int m_len = m_end - m_start;
-        if (m_len <= 0) continue;
-        const int e_m_tiles = (m_len + 127) >> 7;
-        const int e_tiles = e_m_tiles * k_tiles;
-        if (tile_id >= tile_base + e_tiles) {
-            tile_base += e_tiles;
-            continue;
-        }
-        const unsigned short* Bge = Bg + (long long)e * N * K;
-        const unsigned short* Bue = Bu + (long long)e * N * K;
-
-        while (tile_id < tile_base + e_tiles) {
-            const int local_t = tile_id - tile_base;
-            const int m_tile = local_t / k_tiles;
-            const int k_tile = local_t - m_tile * k_tiles;
-            const int m0 = m_start + (m_tile << 7);
-            const int k0 = k_tile << 7;
-
-            float acc[4][4][4];
-            #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
-                    acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
-                }
-            }
-
-            if (total_steps > 0) {
-                load_row_128x32_bf16_256t(sh_A[0], dG, m0, m_end, 0, N, tid, al_G);
-                load_tr_32x128_bf16_256t(sh_B[0], Bge, 0, N, k0, K, tid, al_Bg);
-                cp_async_commit();
-                if (total_steps > 1) {
-                    const bool u1 = (1 >= n_iters);
-                    const int n1 = (u1 ? (1 - n_iters) : 1) * BK;
-                    load_row_128x32_bf16_256t(sh_A[1], u1 ? dU : dG, m0, m_end, n1, N, tid, u1 ? al_U : al_G);
-                    load_tr_32x128_bf16_256t(sh_B[1], u1 ? Bue : Bge, n1, N, k0, K, tid, u1 ? al_Bu : al_Bg);
-                    cp_async_commit();
-                    cp_async_wait_1();
-                } else {
-                    cp_async_wait_0();
-                }
-                __syncthreads();
-                int cur = 0, nxt2 = 2;
-                for (int st = 0; st < total_steps; ++st) {
-                    if (st + 2 < total_steps) {
-                        const int s_ld = st + 2;
-                        const bool is_u = (s_ld >= n_iters);
-                        const int n_ld = (is_u ? (s_ld - n_iters) : s_ld) * BK;
-                        load_row_128x32_bf16_256t(sh_A[nxt2], is_u ? dU : dG, m0, m_end, n_ld, N, tid, is_u ? al_U : al_G);
-                        load_tr_32x128_bf16_256t(sh_B[nxt2], is_u ? Bue : Bge, n_ld, N, k0, K, tid, is_u ? al_Bu : al_Bg);
-                        cp_async_commit();
-                    }
-                    mma_k32_nn_256t_64x32(acc, sh_A[cur], sh_B[cur], warp_m, warp_n, lane);
-                    if (st + 1 < total_steps) {
-                        if (st + 2 < total_steps) cp_async_wait_1();
-                        else cp_async_wait_0();
-                    }
-                    __syncthreads();
-                    cur = (cur == 2) ? 0 : (cur + 1);
-                    nxt2 = (nxt2 == 2) ? 0 : (nxt2 + 1);
-                }
-            }
-
-            store_tile_bf16_256t_64x32(dA, acc, m0, m_end, k0, K, warp_m, warp_n, g, t);
-            tile_id += gridDim.x;
-        }
-        tile_base += e_tiles;
-    }
-}
-
-// 128x128 dW FP32 (256t, 2x4 warps, 3-stage = 48 KiB SMEM)
-extern "C" __global__ __launch_bounds__(256, 2) void grouped_gemm_dw_128x128_f32_kernel(
-    const unsigned short* __restrict__ dY,
-    const unsigned short* __restrict__ A,
-    const int* __restrict__ offs,
-    float* __restrict__ dB_out,
-    int E,
-    int N,
-    int K,
-    int split_k,
-    int accum
-) {
-    __shared__ unsigned short sh_A[3][BK * 128];
-    __shared__ unsigned short sh_B[3][BK * 128];
-
-    const int tid = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int warp_m = warp_id >> 2;
-    const int warp_n = warp_id & 3;
-
-    const bool al_dY = ((((unsigned long long)dY) & 15ULL) == 0ULL) && ((N & 7) == 0);
-    const bool al_A = ((((unsigned long long)A) & 15ULL) == 0ULL) && ((K & 7) == 0);
-    const int n_tiles = (N + 127) >> 7;
-    const int k_tiles = (K + 127) >> 7;
-    const int tiles_per_e = n_tiles * k_tiles;
-    const int total_tiles = E * tiles_per_e * split_k;
-    const long long plane_elems = (long long)E * N * K;
-    const int eff_accum = (split_k == 1) ? accum : 0;
-
-    for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
-        const int sk = tile_id % split_k;
-        const int base_t = tile_id / split_k;
-        const int e = base_t / tiles_per_e;
-        const int rem = base_t - e * tiles_per_e;
-        const int n_tile = rem / k_tiles;
-        const int k_tile = rem - n_tile * k_tiles;
-        const int n0 = n_tile << 7;
-        const int k0 = k_tile << 7;
-
-        const int m_start = (e == 0) ? 0 : offs[e - 1];
-        const int m_end = offs[e];
-        const int m_len = m_end - m_start;
-
-        int c_start = m_start;
-        int c_end = m_end;
-        if (split_k > 1 && m_len > 0) {
-            const int chunk = (((m_len + split_k - 1) / split_k) + BK - 1) & ~(BK - 1);
-            c_start = m_start + sk * chunk;
-            if (c_start > m_end) c_start = m_end;
-            c_end = c_start + chunk;
-            if (c_end > m_end) c_end = m_end;
-        }
-
-        const int c_len = c_end - c_start;
-        if (eff_accum != 0 && c_len == 0) continue;
-
-        float acc[4][4][4];
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
-                acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
-            }
-        }
-
-        const int n_iters = (c_len > 0) ? ((c_len + BK - 1) / BK) : 0;
-        if (n_iters > 0) {
-            load_tr_32x128_bf16_256t(sh_A[0], dY, c_start, c_end, n0, N, tid, al_dY);
-            load_tr_32x128_bf16_256t(sh_B[0], A, c_start, c_end, k0, K, tid, al_A);
-            cp_async_commit();
-            if (n_iters > 1) {
-                load_tr_32x128_bf16_256t(sh_A[1], dY, c_start + BK, c_end, n0, N, tid, al_dY);
-                load_tr_32x128_bf16_256t(sh_B[1], A, c_start + BK, c_end, k0, K, tid, al_A);
-                cp_async_commit();
-                cp_async_wait_1();
-            } else {
-                cp_async_wait_0();
-            }
-            __syncthreads();
-            int cur = 0, nxt2 = 2;
-            for (int mi_k = 0; mi_k < n_iters; ++mi_k) {
-                if (mi_k + 2 < n_iters) {
-                    const int m_ld = c_start + (mi_k + 2) * BK;
-                    load_tr_32x128_bf16_256t(sh_A[nxt2], dY, m_ld, c_end, n0, N, tid, al_dY);
-                    load_tr_32x128_bf16_256t(sh_B[nxt2], A, m_ld, c_end, k0, K, tid, al_A);
-                    cp_async_commit();
-                }
-                mma_k32_dw_256t_64x32(acc, sh_A[cur], sh_B[cur], warp_m, warp_n, lane);
-                if (mi_k + 1 < n_iters) {
-                    if (mi_k + 2 < n_iters) cp_async_wait_1();
-                    else cp_async_wait_0();
-                }
-                __syncthreads();
-                cur = (cur == 2) ? 0 : (cur + 1);
-                nxt2 = (nxt2 == 2) ? 0 : (nxt2 + 1);
-            }
-        }
-
-        float* dBe = dB_out + (long long)sk * plane_elems + (long long)e * N * K;
-        store_tile_f32_256t_64x32(dBe, acc, n0, N, k0, K, warp_m, warp_n, g, t, eff_accum);
     }
 }
 
@@ -3684,6 +2961,88 @@ extern "C" __global__ __launch_bounds__(256) void splitk_reduce_bf16_kernel(
             acc += partial[(long long)sk * plane_elems + idx];
         }
         out[idx] = accum ? f32_to_bf16(bf16_to_f32(out[idx]) + acc) : f32_to_bf16(acc);
+    }
+}
+
+// 单核将 BF16 [2, elems_per_half] 原地写入/累加到 FP32 g_buf / u_buf（兼容 PyTorch 2.8 & 2.14，1 launch!）
+extern "C" __global__ __launch_bounds__(256) void split_accum_bf16_to_f32_kernel(
+    const unsigned short* __restrict__ src_bf16,
+    float* __restrict__ g_buf,
+    float* __restrict__ u_buf,
+    long long elems_per_half,
+    int need_g,
+    int need_u,
+    int g_first,
+    int u_first
+) {
+    const bool vec_ok =
+        ((elems_per_half & 7LL) == 0LL)
+        && ((((unsigned long long)src_bf16) & 15ULL) == 0ULL)
+        && ((!need_g) || ((((unsigned long long)g_buf) & 15ULL) == 0ULL))
+        && ((!need_u) || ((((unsigned long long)u_buf) & 15ULL) == 0ULL));
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    if (vec_ok) {
+        const long long total8 = elems_per_half >> 3;
+        const uint4* sg4 = reinterpret_cast<const uint4*>(src_bf16);
+        const uint4* su4 = sg4 + total8;
+        float4* g4 = reinterpret_cast<float4*>(g_buf);
+        float4* u4 = reinterpret_cast<float4*>(u_buf);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total8; idx += stride) {
+            if (need_g) {
+                const uint4 q = sg4[idx];
+                const long long o = idx << 1;
+                float4 a, b;
+                a.x = bf16_to_f32((unsigned short)(q.x & 0xffffu));
+                a.y = bf16_to_f32((unsigned short)(q.x >> 16));
+                a.z = bf16_to_f32((unsigned short)(q.y & 0xffffu));
+                a.w = bf16_to_f32((unsigned short)(q.y >> 16));
+                b.x = bf16_to_f32((unsigned short)(q.z & 0xffffu));
+                b.y = bf16_to_f32((unsigned short)(q.z >> 16));
+                b.z = bf16_to_f32((unsigned short)(q.w & 0xffffu));
+                b.w = bf16_to_f32((unsigned short)(q.w >> 16));
+                if (!g_first) {
+                    const float4 p0 = g4[o];
+                    const float4 p1 = g4[o + 1];
+                    a.x += p0.x; a.y += p0.y; a.z += p0.z; a.w += p0.w;
+                    b.x += p1.x; b.y += p1.y; b.z += p1.z; b.w += p1.w;
+                }
+                g4[o] = a;
+                g4[o + 1] = b;
+            }
+            if (need_u) {
+                const uint4 q = su4[idx];
+                const long long o = idx << 1;
+                float4 a, b;
+                a.x = bf16_to_f32((unsigned short)(q.x & 0xffffu));
+                a.y = bf16_to_f32((unsigned short)(q.x >> 16));
+                a.z = bf16_to_f32((unsigned short)(q.y & 0xffffu));
+                a.w = bf16_to_f32((unsigned short)(q.y >> 16));
+                b.x = bf16_to_f32((unsigned short)(q.z & 0xffffu));
+                b.y = bf16_to_f32((unsigned short)(q.z >> 16));
+                b.z = bf16_to_f32((unsigned short)(q.w & 0xffffu));
+                b.w = bf16_to_f32((unsigned short)(q.w >> 16));
+                if (!u_first) {
+                    const float4 p0 = u4[o];
+                    const float4 p1 = u4[o + 1];
+                    a.x += p0.x; a.y += p0.y; a.z += p0.z; a.w += p0.w;
+                    b.x += p1.x; b.y += p1.y; b.z += p1.z; b.w += p1.w;
+                }
+                u4[o] = a;
+                u4[o + 1] = b;
+            }
+        }
+        return;
+    }
+    const unsigned short* su = src_bf16 + elems_per_half;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < elems_per_half; idx += stride) {
+        if (need_g) {
+            const float v = bf16_to_f32(src_bf16[idx]);
+            g_buf[idx] = g_first ? v : (g_buf[idx] + v);
+        }
+        if (need_u) {
+            const float v = bf16_to_f32(su[idx]);
+            u_buf[idx] = u_first ? v : (u_buf[idx] + v);
+        }
     }
 }
 
@@ -3746,18 +3105,36 @@ extern "C" __global__ __launch_bounds__(256) void fused_swiglu_fwd_bf16_kernel(
         } else {
             const uint4* u4 = g4 + D8;
             const long long row_stride8 = (long long)(2 * D8);
-            for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total8; idx += stride) {
-                const long long r = idx / D8;
-                const int c = (int)(idx - r * D8);
-                const long long off = r * row_stride8 + c;
-                const uint4 gv = g4[off];
-                const uint4 uv = u4[off];
-                uint4 ov;
-                ov.x = swiglu_bf16x2_fwd(gv.x, uv.x);
-                ov.y = swiglu_bf16x2_fwd(gv.y, uv.y);
-                ov.z = swiglu_bf16x2_fwd(gv.z, uv.z);
-                ov.w = swiglu_bf16x2_fwd(gv.w, uv.w);
-                o4[idx] = ov;
+            if (total8 <= 0x7fffffffLL) {
+                const int tot_i = (int)total8;
+                const int str_i = (int)stride;
+                for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < tot_i; idx += str_i) {
+                    const int r = idx / D8;
+                    const int c = idx - r * D8;
+                    const long long off = (long long)r * row_stride8 + c;
+                    const uint4 gv = g4[off];
+                    const uint4 uv = u4[off];
+                    uint4 ov;
+                    ov.x = swiglu_bf16x2_fwd(gv.x, uv.x);
+                    ov.y = swiglu_bf16x2_fwd(gv.y, uv.y);
+                    ov.z = swiglu_bf16x2_fwd(gv.z, uv.z);
+                    ov.w = swiglu_bf16x2_fwd(gv.w, uv.w);
+                    o4[idx] = ov;
+                }
+            } else {
+                for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total8; idx += stride) {
+                    const long long r = idx / D8;
+                    const int c = (int)(idx - r * D8);
+                    const long long off = r * row_stride8 + c;
+                    const uint4 gv = g4[off];
+                    const uint4 uv = u4[off];
+                    uint4 ov;
+                    ov.x = swiglu_bf16x2_fwd(gv.x, uv.x);
+                    ov.y = swiglu_bf16x2_fwd(gv.y, uv.y);
+                    ov.z = swiglu_bf16x2_fwd(gv.z, uv.z);
+                    ov.w = swiglu_bf16x2_fwd(gv.w, uv.w);
+                    o4[idx] = ov;
+                }
             }
         }
         return;
@@ -3811,20 +3188,40 @@ extern "C" __global__ __launch_bounds__(256) void fused_swiglu_bwd_bf16_kernel(
             const uint4* u4 = g4 + D8;
             uint4* du4 = dg4 + D8;
             const long long row_stride8 = (long long)(2 * D8);
-            for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total8; idx += stride) {
-                const long long r = idx / D8;
-                const int c = (int)(idx - r * D8);
-                const long long off = r * row_stride8 + c;
-                const uint4 gv = g4[off];
-                const uint4 uv = u4[off];
-                const uint4 dyv = dy4[idx];
-                uint4 dgv, duv;
-                swiglu_bf16x2_bwd(gv.x, uv.x, dyv.x, dgv.x, duv.x);
-                swiglu_bf16x2_bwd(gv.y, uv.y, dyv.y, dgv.y, duv.y);
-                swiglu_bf16x2_bwd(gv.z, uv.z, dyv.z, dgv.z, duv.z);
-                swiglu_bf16x2_bwd(gv.w, uv.w, dyv.w, dgv.w, duv.w);
-                dg4[off] = dgv;
-                du4[off] = duv;
+            if (total8 <= 0x7fffffffLL) {
+                const int tot_i = (int)total8;
+                const int str_i = (int)stride;
+                for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < tot_i; idx += str_i) {
+                    const int r = idx / D8;
+                    const int c = idx - r * D8;
+                    const long long off = (long long)r * row_stride8 + c;
+                    const uint4 gv = g4[off];
+                    const uint4 uv = u4[off];
+                    const uint4 dyv = dy4[idx];
+                    uint4 dgv, duv;
+                    swiglu_bf16x2_bwd(gv.x, uv.x, dyv.x, dgv.x, duv.x);
+                    swiglu_bf16x2_bwd(gv.y, uv.y, dyv.y, dgv.y, duv.y);
+                    swiglu_bf16x2_bwd(gv.z, uv.z, dyv.z, dgv.z, duv.z);
+                    swiglu_bf16x2_bwd(gv.w, uv.w, dyv.w, dgv.w, duv.w);
+                    dg4[off] = dgv;
+                    du4[off] = duv;
+                }
+            } else {
+                for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total8; idx += stride) {
+                    const long long r = idx / D8;
+                    const int c = (int)(idx - r * D8);
+                    const long long off = r * row_stride8 + c;
+                    const uint4 gv = g4[off];
+                    const uint4 uv = u4[off];
+                    const uint4 dyv = dy4[idx];
+                    uint4 dgv, duv;
+                    swiglu_bf16x2_bwd(gv.x, uv.x, dyv.x, dgv.x, duv.x);
+                    swiglu_bf16x2_bwd(gv.y, uv.y, dyv.y, dgv.y, duv.y);
+                    swiglu_bf16x2_bwd(gv.z, uv.z, dyv.z, dgv.z, duv.z);
+                    swiglu_bf16x2_bwd(gv.w, uv.w, dyv.w, dgv.w, duv.w);
+                    dg4[off] = dgv;
+                    du4[off] = duv;
+                }
             }
         }
         return;
@@ -5211,6 +4608,470 @@ static __device__ __forceinline__ float sigmoid_exact_f32(float x) {
     return y;
 }
 
+static __device__ __forceinline__ void router_warp_topk_store(
+    float l0,
+    float l1,
+    const float* __restrict__ sh_bias,
+    int* __restrict__ topk_idx,
+    float* __restrict__ weights_out,
+    float* __restrict__ raw_sig_out,
+    int tok,
+    int E,
+    int K,
+    int unnorm_gate,
+    int lane
+) {
+    const float neg_inf = -__int_as_float(0x7f800000u);
+    const int e0 = lane;
+    const int e1 = lane + 32;
+    float r0 = 0.0f, s0 = neg_inf;
+    float r1 = 0.0f, s1 = neg_inf;
+    if (e0 < E) {
+        r0 = sigmoid_exact_f32(l0);
+        s0 = r0 + sh_bias[e0];
+    }
+    if (e1 < E) {
+        r1 = sigmoid_exact_f32(l1);
+        s1 = r1 + sh_bias[e1];
+    }
+    float sum_r = 0.0f;
+    float my_r = 0.0f;
+    int my_i = 0;
+    for (int k = 0; k < K; ++k) {
+        const bool pick1 = (s1 > s0);
+        float bs = pick1 ? s1 : s0;
+        float br = pick1 ? r1 : r0;
+        int bi = pick1 ? e1 : e0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+            const float or_ = __shfl_xor_sync(0xffffffffu, br, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (os > bs || (os == bs && oi < bi)) {
+                bs = os; br = or_; bi = oi;
+            }
+        }
+        if (lane == k) { my_r = br; my_i = bi; }
+        sum_r += br;
+        if (e0 == bi) s0 = neg_inf;
+        if (e1 == bi) s1 = neg_inf;
+    }
+    const float inv = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
+    if (lane < K) {
+        const long long base = (long long)tok * K;
+        topk_idx[base + lane] = my_i;
+        raw_sig_out[base + lane] = my_r;
+        weights_out[base + lane] = my_r * inv;
+    }
+}
+
+static __device__ __forceinline__ void router_tiled_load_stage(
+    unsigned short sh_X[32][32],
+    float4 sh_W4[8][64],
+    const unsigned short* __restrict__ x_flat,
+    const unsigned short* __restrict__ delta_flat,
+    const float* __restrict__ weight,
+    int tok_base,
+    int k_base,
+    int N,
+    int D,
+    int D_in,
+    int E,
+    bool has_delta,
+    bool vec_ok_x,
+    bool vec_ok_w,
+    int tid
+) {
+    const int r_x = tid >> 2;          // 0..31
+    const int c8_x = (tid & 3) << 3;   // 0, 8, 16, 24
+    const int row_ld = tid >> 3;       // 0..15
+    const int k4_ld = tid & 7;         // 0..7
+    const int c4_ld = k4_ld << 2;      // 0, 4, ..., 28
+
+    const bool x_chunk_pure = (k_base + 32 <= D) || (k_base >= D);
+    if (vec_ok_x && x_chunk_pure && (k_base + 32 <= D_in)) {
+        const bool is_d = (k_base >= D);
+        const unsigned short* src_x = is_d ? delta_flat : x_flat;
+        const int col_src = (is_d ? (k_base - D) : k_base) + c8_x;
+        const int tok_ld = tok_base + r_x;
+        const bool valid_x = (tok_ld < N) && ((!is_d) || has_delta);
+        const void* gptr = valid_x
+            ? (const void*)(src_x + (long long)tok_ld * D + col_src)
+            : (const void*)x_flat;
+        if (tok_base + 32 <= N && (!is_d || has_delta)) {
+            cp_async_cg_16_full(smem_u32(&sh_X[r_x][c8_x]), gptr);
+        } else {
+            cp_async_ca_16(smem_u32(&sh_X[r_x][c8_x]), gptr, valid_x ? 16 : 0);
+        }
+    } else {
+        const int tok_ld = tok_base + r_x;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = k_base + c8_x + j;
+            unsigned short v = 0;
+            if (tok_ld < N && col < D_in) {
+                if (col < D) v = x_flat[(long long)tok_ld * D + col];
+                else if (has_delta) v = delta_flat[(long long)tok_ld * D + (col - D)];
+            }
+            sh_X[r_x][c8_x + j] = v;
+        }
+    }
+
+    if (vec_ok_w && (k_base + 32 <= D_in)) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int e_id = row_ld + (p << 4);
+            const bool valid_w = (e_id < E);
+            const void* gptr = valid_w
+                ? (const void*)(weight + (long long)e_id * D_in + k_base + c4_ld)
+                : (const void*)weight;
+            if (E == 64) {
+                cp_async_cg_16_full(smem_u32(&sh_W4[k4_ld][e_id]), gptr);
+            } else {
+                cp_async_ca_16(smem_u32(&sh_W4[k4_ld][e_id]), gptr, valid_w ? 16 : 0);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int e_id = row_ld + (p << 4);
+            float wv[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = k_base + c4_ld + j;
+                wv[j] = (e_id < E && col < D_in) ? weight[(long long)e_id * D_in + col] : 0.0f;
+            }
+            sh_W4[k4_ld][e_id] = make_float4(wv[0], wv[1], wv[2], wv[3]);
+        }
+    }
+}
+
+// v4.2 单遍零溢出 Core Router 前向（E<=64, K<=8, D_in<=1024, 128t, 2-stage cp.async.cg, 20.7 KiB SMEM!）
+extern "C" __global__ __launch_bounds__(128, 4) void fused_router_topkx_fwd_tiled_kernel(
+    const unsigned short* __restrict__ x_flat,
+    const unsigned short* __restrict__ delta_flat,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    int* __restrict__ topk_idx,
+    float* __restrict__ weights_out,
+    float* __restrict__ raw_sig_out,
+    int N,
+    int D,
+    int D_in,
+    int E,
+    int K,
+    int unnorm_gate
+) {
+    __shared__ __align__(16) unsigned short sh_X[2][32][32];
+    __shared__ __align__(16) float4 sh_W4[2][8][64];
+    __shared__ float sh_bias[64];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int m_warp = warp_id << 3;
+    const int e0 = lane;
+    const int e1 = lane + 32;
+    const bool has_delta = (delta_flat != nullptr) && (D_in == 2 * D);
+    const int k_eff = has_delta ? D_in : D;
+    const int n_iters = (k_eff + 31) >> 5;
+    const bool vec_ok_x =
+        ((D & 7) == 0)
+        && ((((unsigned long long)x_flat) & 15ULL) == 0ULL)
+        && ((!has_delta) || ((((unsigned long long)delta_flat) & 15ULL) == 0ULL));
+    const bool vec_ok_w =
+        ((D_in & 3) == 0)
+        && ((((unsigned long long)weight) & 15ULL) == 0ULL);
+
+    if (tid < E) sh_bias[tid] = bias[tid];
+    const int tok_stride = gridDim.x << 5;
+
+    for (int tok_base = blockIdx.x << 5; tok_base < N; tok_base += tok_stride) {
+        float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+        float a0_4 = 0.0f, a0_5 = 0.0f, a0_6 = 0.0f, a0_7 = 0.0f;
+        float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+        float a1_4 = 0.0f, a1_5 = 0.0f, a1_6 = 0.0f, a1_7 = 0.0f;
+
+        if (n_iters > 0) {
+            router_tiled_load_stage(sh_X[0], sh_W4[0], x_flat, delta_flat, weight, tok_base, 0, N, D, D_in, E, has_delta, vec_ok_x, vec_ok_w, tid);
+            cp_async_commit();
+            for (int ki = 0; ki < n_iters; ++ki) {
+                const int cur = ki & 1;
+                const int nxt = cur ^ 1;
+                if (ki + 1 < n_iters) {
+                    router_tiled_load_stage(sh_X[nxt], sh_W4[nxt], x_flat, delta_flat, weight, tok_base, (ki + 1) << 5, N, D, D_in, E, has_delta, vec_ok_x, vec_ok_w, tid);
+                    cp_async_commit();
+                    cp_async_wait_1();
+                } else {
+                    cp_async_wait_0();
+                }
+                __syncthreads();
+
+                const uint2* sh_X2 = reinterpret_cast<const uint2*>(sh_X[cur]);
+                #pragma unroll
+                for (int k4 = 0; k4 < 8; ++k4) {
+                    const float4 w0 = sh_W4[cur][k4][e0];
+                    const float4 w1 = sh_W4[cur][k4][e1];
+                    const uint2 q0 = sh_X2[((m_warp + 0) << 3) + k4];
+                    const uint2 q1 = sh_X2[((m_warp + 1) << 3) + k4];
+                    const uint2 q2 = sh_X2[((m_warp + 2) << 3) + k4];
+                    const uint2 q3 = sh_X2[((m_warp + 3) << 3) + k4];
+                    const uint2 q4 = sh_X2[((m_warp + 4) << 3) + k4];
+                    const uint2 q5 = sh_X2[((m_warp + 5) << 3) + k4];
+                    const uint2 q6 = sh_X2[((m_warp + 6) << 3) + k4];
+                    const uint2 q7 = sh_X2[((m_warp + 7) << 3) + k4];
+
+                    float x0, x1, x2, x3;
+                    x0 = bf16_to_f32((unsigned short)(q0.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q0.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q0.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q0.y >> 16));
+                    a0_0 = fmaf(x0, w0.x, a0_0); a0_0 = fmaf(x1, w0.y, a0_0); a0_0 = fmaf(x2, w0.z, a0_0); a0_0 = fmaf(x3, w0.w, a0_0);
+                    a1_0 = fmaf(x0, w1.x, a1_0); a1_0 = fmaf(x1, w1.y, a1_0); a1_0 = fmaf(x2, w1.z, a1_0); a1_0 = fmaf(x3, w1.w, a1_0);
+
+                    x0 = bf16_to_f32((unsigned short)(q1.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q1.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q1.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q1.y >> 16));
+                    a0_1 = fmaf(x0, w0.x, a0_1); a0_1 = fmaf(x1, w0.y, a0_1); a0_1 = fmaf(x2, w0.z, a0_1); a0_1 = fmaf(x3, w0.w, a0_1);
+                    a1_1 = fmaf(x0, w1.x, a1_1); a1_1 = fmaf(x1, w1.y, a1_1); a1_1 = fmaf(x2, w1.z, a1_1); a1_1 = fmaf(x3, w1.w, a1_1);
+
+                    x0 = bf16_to_f32((unsigned short)(q2.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q2.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q2.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q2.y >> 16));
+                    a0_2 = fmaf(x0, w0.x, a0_2); a0_2 = fmaf(x1, w0.y, a0_2); a0_2 = fmaf(x2, w0.z, a0_2); a0_2 = fmaf(x3, w0.w, a0_2);
+                    a1_2 = fmaf(x0, w1.x, a1_2); a1_2 = fmaf(x1, w1.y, a1_2); a1_2 = fmaf(x2, w1.z, a1_2); a1_2 = fmaf(x3, w1.w, a1_2);
+
+                    x0 = bf16_to_f32((unsigned short)(q3.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q3.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q3.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q3.y >> 16));
+                    a0_3 = fmaf(x0, w0.x, a0_3); a0_3 = fmaf(x1, w0.y, a0_3); a0_3 = fmaf(x2, w0.z, a0_3); a0_3 = fmaf(x3, w0.w, a0_3);
+                    a1_3 = fmaf(x0, w1.x, a1_3); a1_3 = fmaf(x1, w1.y, a1_3); a1_3 = fmaf(x2, w1.z, a1_3); a1_3 = fmaf(x3, w1.w, a1_3);
+
+                    x0 = bf16_to_f32((unsigned short)(q4.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q4.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q4.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q4.y >> 16));
+                    a0_4 = fmaf(x0, w0.x, a0_4); a0_4 = fmaf(x1, w0.y, a0_4); a0_4 = fmaf(x2, w0.z, a0_4); a0_4 = fmaf(x3, w0.w, a0_4);
+                    a1_4 = fmaf(x0, w1.x, a1_4); a1_4 = fmaf(x1, w1.y, a1_4); a1_4 = fmaf(x2, w1.z, a1_4); a1_4 = fmaf(x3, w1.w, a1_4);
+
+                    x0 = bf16_to_f32((unsigned short)(q5.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q5.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q5.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q5.y >> 16));
+                    a0_5 = fmaf(x0, w0.x, a0_5); a0_5 = fmaf(x1, w0.y, a0_5); a0_5 = fmaf(x2, w0.z, a0_5); a0_5 = fmaf(x3, w0.w, a0_5);
+                    a1_5 = fmaf(x0, w1.x, a1_5); a1_5 = fmaf(x1, w1.y, a1_5); a1_5 = fmaf(x2, w1.z, a1_5); a1_5 = fmaf(x3, w1.w, a1_5);
+
+                    x0 = bf16_to_f32((unsigned short)(q6.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q6.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q6.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q6.y >> 16));
+                    a0_6 = fmaf(x0, w0.x, a0_6); a0_6 = fmaf(x1, w0.y, a0_6); a0_6 = fmaf(x2, w0.z, a0_6); a0_6 = fmaf(x3, w0.w, a0_6);
+                    a1_6 = fmaf(x0, w1.x, a1_6); a1_6 = fmaf(x1, w1.y, a1_6); a1_6 = fmaf(x2, w1.z, a1_6); a1_6 = fmaf(x3, w1.w, a1_6);
+
+                    x0 = bf16_to_f32((unsigned short)(q7.x & 0xffffu)); x1 = bf16_to_f32((unsigned short)(q7.x >> 16));
+                    x2 = bf16_to_f32((unsigned short)(q7.y & 0xffffu)); x3 = bf16_to_f32((unsigned short)(q7.y >> 16));
+                    a0_7 = fmaf(x0, w0.x, a0_7); a0_7 = fmaf(x1, w0.y, a0_7); a0_7 = fmaf(x2, w0.z, a0_7); a0_7 = fmaf(x3, w0.w, a0_7);
+                    a1_7 = fmaf(x0, w1.x, a1_7); a1_7 = fmaf(x1, w1.y, a1_7); a1_7 = fmaf(x2, w1.z, a1_7); a1_7 = fmaf(x3, w1.w, a1_7);
+                }
+                __syncthreads();
+            }
+        }
+
+        const int t0 = tok_base + m_warp;
+        if (t0 + 0 < N) router_warp_topk_store(a0_0, a1_0, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 0, E, K, unnorm_gate, lane);
+        if (t0 + 1 < N) router_warp_topk_store(a0_1, a1_1, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 1, E, K, unnorm_gate, lane);
+        if (t0 + 2 < N) router_warp_topk_store(a0_2, a1_2, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 2, E, K, unnorm_gate, lane);
+        if (t0 + 3 < N) router_warp_topk_store(a0_3, a1_3, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 3, E, K, unnorm_gate, lane);
+        if (t0 + 4 < N) router_warp_topk_store(a0_4, a1_4, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 4, E, K, unnorm_gate, lane);
+        if (t0 + 5 < N) router_warp_topk_store(a0_5, a1_5, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 5, E, K, unnorm_gate, lane);
+        if (t0 + 6 < N) router_warp_topk_store(a0_6, a1_6, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 6, E, K, unnorm_gate, lane);
+        if (t0 + 7 < N) router_warp_topk_store(a0_7, a1_7, sh_bias, topk_idx, weights_out, raw_sig_out, t0 + 7, E, K, unnorm_gate, lane);
+    }
+}
+
+// v4.2 零原子确定性 split-N 稀疏 dW（E<=64, K<=8, 256t, 8 warps×8 experts 寄存器累加, 64 cols/CTA, bitmask 8×剪枝!）
+extern "C" __global__ __launch_bounds__(256, 4) void fused_router_topkx_bwd_dw_e64_kernel(
+    const unsigned short* __restrict__ x_flat,
+    const unsigned short* __restrict__ delta_flat,
+    const int* __restrict__ topk_idx,
+    const float* __restrict__ raw_sig,
+    const float* __restrict__ d_weights,
+    const float* __restrict__ d_raw_sig,
+    float* __restrict__ dW_out,
+    int N,
+    int D,
+    int D_in,
+    int E,
+    int K,
+    int unnorm_gate,
+    int split_n
+) {
+    __shared__ float sh_X0[64][33];
+    __shared__ float sh_X1[64][33];
+    __shared__ int sh_idx[64][8];
+    __shared__ float sh_g[64][8];
+    __shared__ unsigned int sh_mlo[8][8];
+    __shared__ unsigned int sh_mhi[8][8];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int e_base = warp_id << 3;
+    const bool warp_active = (e_base < E);
+    const int m_ld = tid >> 4;         // 0..15
+    const int k2_ld = (tid & 15) << 1; // 0, 2, ..., 30
+    const int c4_ld = (tid & 15) << 2; // 0, 4, ..., 60
+
+    const bool has_d_in = (D_in == 2 * D);
+    const bool has_delta = (delta_flat != nullptr) && has_d_in;
+    const int c_blocks_x = (D + 63) >> 6;
+    const int total_c_blocks = has_d_in ? (c_blocks_x << 1) : c_blocks_x;
+    const int total_tiles = total_c_blocks * split_n;
+    const long long plane_elems = (long long)E * D_in;
+    const bool vec_ok =
+        ((D & 3) == 0)
+        && ((((unsigned long long)x_flat) & 7ULL) == 0ULL)
+        && ((!has_delta) || ((((unsigned long long)delta_flat) & 7ULL) == 0ULL));
+
+    for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+        const int sn = tile_id / total_c_blocks;
+        const int cb = tile_id - sn * total_c_blocks;
+        const bool is_delta_blk = has_d_in && (cb >= c_blocks_x);
+        const int c_blk = is_delta_blk ? (cb - c_blocks_x) : cb;
+        const int c_base = c_blk << 6;
+        const int col0 = c_base + (lane << 1);
+        const int col1 = col0 + 1;
+        const int out0 = is_delta_blk ? (D + col0) : col0;
+        const int out1 = is_delta_blk ? (D + col1) : col1;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+
+        if (!(is_delta_blk && !has_delta)) {
+            const unsigned short* src_mat = is_delta_blk ? delta_flat : x_flat;
+            const bool full_c = vec_ok && (c_base + 64 <= D);
+            const int chunk = (N + split_n - 1) / split_n;
+            int n_start = sn * chunk;
+            if (n_start > N) n_start = N;
+            int n_end = n_start + chunk;
+            if (n_end > N) n_end = N;
+
+            for (int tb = n_start; tb < n_end; tb += 64) {
+                int tcnt = n_end - tb;
+                if (tcnt > 64) tcnt = 64;
+                if (tid < 64) {
+                    sh_mlo[tid >> 3][tid & 7] = 0u;
+                    sh_mhi[tid >> 3][tid & 7] = 0u;
+                }
+                __syncthreads();
+                if (tid < tcnt) {
+                    const int tok = tb + tid;
+                    const long long base = (long long)tok * K;
+                    float sum_r = 0.0f, dot_wr = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        const float rk = raw_sig[base + k];
+                        const float dwk = (d_weights != nullptr) ? d_weights[base + k] : 0.0f;
+                        sum_r += rk;
+                        dot_wr += dwk * rk;
+                    }
+                    const float inv_d = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
+                    const unsigned int bit = (tid < 32) ? (1u << tid) : (1u << (tid - 32));
+                    for (int k = 0; k < K; ++k) {
+                        const int ek = topk_idx[base + k];
+                        const float rk = raw_sig[base + k];
+                        const float dwk = (d_weights != nullptr) ? d_weights[base + k] : 0.0f;
+                        const float drk = (d_raw_sig != nullptr) ? d_raw_sig[base + k] : 0.0f;
+                        const float dr = unnorm_gate ? (dwk + drk) : ((dwk - dot_wr * inv_d) * inv_d + drk);
+                        sh_idx[tid][k] = ek;
+                        sh_g[tid][k] = dr * rk * (1.0f - rk);
+                        if (tid < 32) atomicOr(&sh_mlo[ek >> 3][k], bit);
+                        else atomicOr(&sh_mhi[ek >> 3][k], bit);
+                    }
+                }
+                if (full_c) {
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const int m = m_ld + (p << 4);
+                        if (m < tcnt) {
+                            const uint2 q = *reinterpret_cast<const uint2*>(src_mat + (long long)(tb + m) * D + c_base + c4_ld);
+                            sh_X0[m][k2_ld + 0] = bf16_to_f32((unsigned short)(q.x & 0xffffu));
+                            sh_X1[m][k2_ld + 0] = bf16_to_f32((unsigned short)(q.x >> 16));
+                            sh_X0[m][k2_ld + 1] = bf16_to_f32((unsigned short)(q.y & 0xffffu));
+                            sh_X1[m][k2_ld + 1] = bf16_to_f32((unsigned short)(q.y >> 16));
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const int m = m_ld + (p << 4);
+                        if (m < tcnt) {
+                            const int c0 = c_base + c4_ld;
+                            sh_X0[m][k2_ld + 0] = (c0 + 0 < D) ? bf16_to_f32(__ldg(&src_mat[(long long)(tb + m) * D + c0 + 0])) : 0.0f;
+                            sh_X1[m][k2_ld + 0] = (c0 + 1 < D) ? bf16_to_f32(__ldg(&src_mat[(long long)(tb + m) * D + c0 + 1])) : 0.0f;
+                            sh_X0[m][k2_ld + 1] = (c0 + 2 < D) ? bf16_to_f32(__ldg(&src_mat[(long long)(tb + m) * D + c0 + 2])) : 0.0f;
+                            sh_X1[m][k2_ld + 1] = (c0 + 3 < D) ? bf16_to_f32(__ldg(&src_mat[(long long)(tb + m) * D + c0 + 3])) : 0.0f;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (warp_active && col0 < D) {
+                    for (int k = 0; k < K; ++k) {
+                        unsigned int mlo = sh_mlo[warp_id][k];
+                        while (mlo) {
+                            const int ti = __ffs(mlo) - 1;
+                            mlo &= mlo - 1;
+                            const float g = sh_g[ti][k];
+                            const float g0 = g * sh_X0[ti][lane];
+                            const float g1 = g * sh_X1[ti][lane];
+                            const int le = sh_idx[ti][k] - e_base;
+                            if (le == 0) { a0 += g0; b0 += g1; }
+                            else if (le == 1) { a1 += g0; b1 += g1; }
+                            else if (le == 2) { a2 += g0; b2 += g1; }
+                            else if (le == 3) { a3 += g0; b3 += g1; }
+                            else if (le == 4) { a4 += g0; b4 += g1; }
+                            else if (le == 5) { a5 += g0; b5 += g1; }
+                            else if (le == 6) { a6 += g0; b6 += g1; }
+                            else { a7 += g0; b7 += g1; }
+                        }
+                        unsigned int mhi = sh_mhi[warp_id][k];
+                        while (mhi) {
+                            const int ti = __ffs(mhi) + 31;
+                            mhi &= mhi - 1;
+                            const float g = sh_g[ti][k];
+                            const float g0 = g * sh_X0[ti][lane];
+                            const float g1 = g * sh_X1[ti][lane];
+                            const int le = sh_idx[ti][k] - e_base;
+                            if (le == 0) { a0 += g0; b0 += g1; }
+                            else if (le == 1) { a1 += g0; b1 += g1; }
+                            else if (le == 2) { a2 += g0; b2 += g1; }
+                            else if (le == 3) { a3 += g0; b3 += g1; }
+                            else if (le == 4) { a4 += g0; b4 += g1; }
+                            else if (le == 5) { a5 += g0; b5 += g1; }
+                            else if (le == 6) { a6 += g0; b6 += g1; }
+                            else { a7 += g0; b7 += g1; }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (warp_active) {
+            float* out_sn = dW_out + (long long)sn * plane_elems;
+            if (col0 < D) {
+                if (e_base + 0 < E) out_sn[(long long)(e_base + 0) * D_in + out0] = a0;
+                if (e_base + 1 < E) out_sn[(long long)(e_base + 1) * D_in + out0] = a1;
+                if (e_base + 2 < E) out_sn[(long long)(e_base + 2) * D_in + out0] = a2;
+                if (e_base + 3 < E) out_sn[(long long)(e_base + 3) * D_in + out0] = a3;
+                if (e_base + 4 < E) out_sn[(long long)(e_base + 4) * D_in + out0] = a4;
+                if (e_base + 5 < E) out_sn[(long long)(e_base + 5) * D_in + out0] = a5;
+                if (e_base + 6 < E) out_sn[(long long)(e_base + 6) * D_in + out0] = a6;
+                if (e_base + 7 < E) out_sn[(long long)(e_base + 7) * D_in + out0] = a7;
+            }
+            if (col1 < D) {
+                if (e_base + 0 < E) out_sn[(long long)(e_base + 0) * D_in + out1] = b0;
+                if (e_base + 1 < E) out_sn[(long long)(e_base + 1) * D_in + out1] = b1;
+                if (e_base + 2 < E) out_sn[(long long)(e_base + 2) * D_in + out1] = b2;
+                if (e_base + 3 < E) out_sn[(long long)(e_base + 3) * D_in + out1] = b3;
+                if (e_base + 4 < E) out_sn[(long long)(e_base + 4) * D_in + out1] = b4;
+                if (e_base + 5 < E) out_sn[(long long)(e_base + 5) * D_in + out1] = b5;
+                if (e_base + 6 < E) out_sn[(long long)(e_base + 6) * D_in + out1] = b6;
+                if (e_base + 7 < E) out_sn[(long long)(e_base + 7) * D_in + out1] = b7;
+            }
+        }
+    }
+}
+
 // 融合 sigmoid + bias + sorted top-K (E<=64, K<=8, 1 warp/token, 零 tie 漂移，零数组 0B 局部内存)
 extern "C" __global__ __launch_bounds__(256) void fused_router_sigmoid_bias_topk_fwd_kernel(
     const float* __restrict__ logits,
@@ -5328,13 +5189,10 @@ _KERNEL_NAMES = (
     "grouped_gemm_dw_f32_kernel",
     "grouped_gemm_dw_bf16_kernel",
     "grouped_gemm_dual_dw_f32_kernel",
-    "grouped_gemm_nt_128x128_bf16_kernel",
-    "grouped_gemm_nn_128x128_bf16_kernel",
     "grouped_gemm_down_da_swiglu_bwd_128x64_bf16_kernel",
-    "grouped_gemm_dual_nn_128x128_bf16_kernel",
-    "grouped_gemm_dw_128x128_f32_kernel",
     "splitk_reduce_f32_kernel",
     "splitk_reduce_bf16_kernel",
+    "split_accum_bf16_to_f32_kernel",
     "fused_swiglu_fwd_bf16_kernel",
     "fused_swiglu_bwd_bf16_kernel",
     "fused_swiglu_fwd_f32_kernel",
@@ -5350,8 +5208,10 @@ _KERNEL_NAMES = (
     "fused_router_topk2_bwd_dx_kernel",
     "fused_router_topk2_bwd_dw_kernel",
     "fused_router_topkx_fwd_d512_kernel",
+    "fused_router_topkx_fwd_tiled_kernel",
     "fused_router_topkx_bwd_dx_kernel",
     "fused_router_topkx_bwd_dw_e8_kernel",
+    "fused_router_topkx_bwd_dw_e64_kernel",
     "fused_router_sigmoid_bias_topk_fwd_kernel",
     "fused_router_scatter_dlogits_kernel",
 )
@@ -5569,23 +5429,13 @@ def _choose_shared_n_tile(N: int, d_m: int, d_s: int, device: torch.device, *, i
 
 
 def _use_128x128_tile(M_total: int, E: int, N: int, K: int, sm_count: int) -> bool:
-    if E <= 0 or M_total <= 0 or N < 128 or K < 128:
-        return False
-    avg_m = M_total // E
-    if avg_m < 768:
-        return False
-    est_tiles = ((M_total // 128) + E) * ((N + 127) // 128)
-    return est_tiles >= sm_count * 2
+    # sm_120 (RTX 5090) 下 128x128 (50,176 B SMEM) 越过 1-CTA/SM 悬崖，统一禁用并走 64x64 2-stage
+    return False
 
 
 def _use_down_da_128x64_tile(M_total: int, E: int, d_r: int, d_m: int, sm_count: int) -> bool:
-    if E <= 0 or M_total <= 0 or d_r < 64 or d_m < 64:
-        return False
-    avg_m = M_total // E
-    if avg_m < 768:
-        return False
-    est_tiles = ((M_total // 128) + E) * ((d_r + 63) // 64)
-    return est_tiles >= sm_count * 2
+    # sm_120 下 64x64 (17,408 B, 4 CTA/SM) 满足 >=3 CTA/SM 且 4060 Ti 核心/PC 吞吐更均衡
+    return False
 
 
 def _choose_dw_split_k(E: int, N: int, K: int, M_total: int, sm_count: int) -> int:
@@ -5773,56 +5623,29 @@ def _launch_grouped_dw(
         return dB
 
     if split_k == 1:
-        use_128 = (
-            (M_total // max(1, E)) >= 768
-            and N >= 128
-            and K >= 128
-            and (E * ((N + 127) // 128) * ((K + 127) // 128)) >= mod["sm_count"] * 4
-        )
         if reuse_ok and out_dtype == torch.float32:
             dB = out_buf
             eff_accum = accum_i
         else:
             dB = torch.empty((E, N, K), dtype=torch.float32, device=A_c.device)
             eff_accum = 0
-        if use_128:
-            tw128 = max(1, E * ((N + 127) // 128) * ((K + 127) // 128))
-            gw128 = min(tw128, mod["sm_count"] * 8)
-            _launch_args(
-                mod["fns"]["grouped_gemm_dw_128x128_f32_kernel"],
-                (gw128, 1, 1),
-                (256, 1, 1),
-                stream_ptr,
-                (
-                    ("u64", dY_c.data_ptr()),
-                    ("u64", A_c.data_ptr()),
-                    ("u64", offs_i32.data_ptr()),
-                    ("u64", dB.data_ptr()),
-                    ("i32", E),
-                    ("i32", N),
-                    ("i32", K),
-                    ("i32", 1),
-                    ("i32", eff_accum),
-                ),
-            )
-        else:
-            _launch_args(
-                mod["fns"]["grouped_gemm_dw_f32_kernel"],
-                (grid_w, 1, 1),
-                (128, 1, 1),
-                stream_ptr,
-                (
-                    ("u64", dY_c.data_ptr()),
-                    ("u64", A_c.data_ptr()),
-                    ("u64", offs_i32.data_ptr()),
-                    ("u64", dB.data_ptr()),
-                    ("i32", E),
-                    ("i32", N),
-                    ("i32", K),
-                    ("i32", 1),
-                    ("i32", eff_accum),
-                ),
-            )
+        _launch_args(
+            mod["fns"]["grouped_gemm_dw_f32_kernel"],
+            (grid_w, 1, 1),
+            (128, 1, 1),
+            stream_ptr,
+            (
+                ("u64", dY_c.data_ptr()),
+                ("u64", A_c.data_ptr()),
+                ("u64", offs_i32.data_ptr()),
+                ("u64", dB.data_ptr()),
+                ("i32", E),
+                ("i32", N),
+                ("i32", K),
+                ("i32", 1),
+                ("i32", eff_accum),
+            ),
+        )
         return dB if dB.dtype == out_dtype else dB.to(dtype=out_dtype)
 
     partial = torch.empty((split_k, E, N, K), dtype=torch.float32, device=A_c.device)
@@ -5909,24 +5732,11 @@ class _GroupedBF16GemmNVRTC(torch.autograd.Function):
 
         if M_total > 0 and N > 0 and K > 0 and E > 0:
             stream_ptr = int(torch.cuda.current_stream(A.device).cuda_stream)
-            if B_read.dtype == torch.float32:
-                n_tiles = (N + 63) // 64
-                max_m_tiles = (M_total // 64) + E
-                grid_x = min(max(1, max_m_tiles * n_tiles), mod["sm_count"] * 8)
-                fn_name = "grouped_gemm_nt_bf16_w32_kernel"
-                blk = (128, 1, 1)
-            elif _use_128x128_tile(M_total, E, N, K, mod["sm_count"]):
-                n_tiles = (N + 127) // 128
-                max_m_tiles = (M_total // 128) + E
-                grid_x = min(max(1, max_m_tiles * n_tiles), mod["sm_count"] * 8)
-                fn_name = "grouped_gemm_nt_128x128_bf16_kernel"
-                blk = (256, 1, 1)
-            else:
-                n_tiles = (N + 63) // 64
-                max_m_tiles = (M_total // 64) + E
-                grid_x = min(max(1, max_m_tiles * n_tiles), mod["sm_count"] * 8)
-                fn_name = "grouped_gemm_nt_bf16_kernel"
-                blk = (128, 1, 1)
+            n_tiles = (N + 63) // 64
+            max_m_tiles = (M_total // 64) + E
+            grid_x = min(max(1, max_m_tiles * n_tiles), mod["sm_count"] * 8)
+            fn_name = "grouped_gemm_nt_bf16_w32_kernel" if B_read.dtype == torch.float32 else "grouped_gemm_nt_bf16_kernel"
+            blk = (128, 1, 1)
             _launch_args(
                 mod["fns"][fn_name],
                 (grid_x, 1, 1),
@@ -5967,24 +5777,11 @@ class _GroupedBF16GemmNVRTC(torch.autograd.Function):
         dA = None
         if need_da:
             dA = torch.empty((M_total, K), dtype=torch.bfloat16, device=A_c.device)
-            if B_read.dtype == torch.float32:
-                k_tiles = (K + 63) // 64
-                max_m_tiles = (M_total // 64) + E
-                grid_x = min(max(1, max_m_tiles * k_tiles), mod["sm_count"] * 8)
-                fn_da = "grouped_gemm_nn_bf16_w32_kernel"
-                blk = (128, 1, 1)
-            elif _use_128x128_tile(M_total, E, K, N, mod["sm_count"]):
-                k_tiles = (K + 127) // 128
-                max_m_tiles = (M_total // 128) + E
-                grid_x = min(max(1, max_m_tiles * k_tiles), mod["sm_count"] * 8)
-                fn_da = "grouped_gemm_nn_128x128_bf16_kernel"
-                blk = (256, 1, 1)
-            else:
-                k_tiles = (K + 63) // 64
-                max_m_tiles = (M_total // 64) + E
-                grid_x = min(max(1, max_m_tiles * k_tiles), mod["sm_count"] * 8)
-                fn_da = "grouped_gemm_nn_bf16_kernel"
-                blk = (128, 1, 1)
+            k_tiles = (K + 63) // 64
+            max_m_tiles = (M_total // 64) + E
+            grid_x = min(max(1, max_m_tiles * k_tiles), mod["sm_count"] * 8)
+            fn_da = "grouped_gemm_nn_bf16_w32_kernel" if B_read.dtype == torch.float32 else "grouped_gemm_nn_bf16_kernel"
+            blk = (128, 1, 1)
             _launch_args(
                 mod["fns"][fn_da],
                 (grid_x, 1, 1),
@@ -6268,21 +6065,10 @@ def _grouped_swiglu_core_fwd(
             ),
         )
 
-        if wd_read.dtype == torch.float32:
-            n_tiles_m = (d_m + 63) // 64
-            grid_dn = min(max(1, max_m_tiles * n_tiles_m), mod["sm_count"] * 8)
-            fn_dn = mod["fns"]["grouped_gemm_nt_bf16_w32_kernel"]
-            blk_dn = (128, 1, 1)
-        elif _use_128x128_tile(M_total, E, d_m, d_r, mod["sm_count"]):
-            n_tiles_m = (d_m + 127) // 128
-            grid_dn = min(max(1, ((M_total // 128) + E) * n_tiles_m), mod["sm_count"] * 8)
-            fn_dn = mod["fns"]["grouped_gemm_nt_128x128_bf16_kernel"]
-            blk_dn = (256, 1, 1)
-        else:
-            n_tiles_m = (d_m + 63) // 64
-            grid_dn = min(max(1, max_m_tiles * n_tiles_m), mod["sm_count"] * 8)
-            fn_dn = mod["fns"]["grouped_gemm_nt_bf16_kernel"]
-            blk_dn = (128, 1, 1)
+        n_tiles_m = (d_m + 63) // 64
+        grid_dn = min(max(1, max_m_tiles * n_tiles_m), mod["sm_count"] * 8)
+        fn_dn = mod["fns"]["grouped_gemm_nt_bf16_w32_kernel" if wd_read.dtype == torch.float32 else "grouped_gemm_nt_bf16_kernel"]
+        blk_dn = (128, 1, 1)
         _launch_args(
             fn_dn,
             (grid_dn, 1, 1),
@@ -6424,24 +6210,15 @@ def _grouped_swiglu_core_bwd(
     if need_dx:
         d_xe = torch.empty((M_total, d_m), dtype=torch.bfloat16, device=xe_c.device)
         use_bf16_gu = (wg_read.dtype == torch.bfloat16 and wu_read.dtype == torch.bfloat16)
+        k_tiles_m = (d_m + 63) // 64
+        grid_da = min(max(1, max_m_tiles * k_tiles_m), mod["sm_count"] * 8)
+        blk_da = (128, 1, 1)
         if not use_bf16_gu:
-            k_tiles_m = (d_m + 63) // 64
-            grid_da = min(max(1, max_m_tiles * k_tiles_m), mod["sm_count"] * 8)
             fn_dual_da = mod["fns"]["grouped_gemm_dual_nn_bf16_w32_kernel"]
-            blk_da = (128, 1, 1)
             wg_use = wg_read if wg_read.dtype == torch.float32 else wg_read.float().contiguous()
             wu_use = wu_read if wu_read.dtype == torch.float32 else wu_read.float().contiguous()
-        elif _use_128x128_tile(M_total, E, d_m, d_r, mod["sm_count"]):
-            k_tiles_m = (d_m + 127) // 128
-            grid_da = min(max(1, ((M_total // 128) + E) * k_tiles_m), mod["sm_count"] * 8)
-            fn_dual_da = mod["fns"]["grouped_gemm_dual_nn_128x128_bf16_kernel"]
-            blk_da = (256, 1, 1)
-            wg_use, wu_use = wg_read, wu_read
         else:
-            k_tiles_m = (d_m + 63) // 64
-            grid_da = min(max(1, max_m_tiles * k_tiles_m), mod["sm_count"] * 8)
             fn_dual_da = mod["fns"]["grouped_gemm_dual_nn_bf16_kernel"]
-            blk_da = (128, 1, 1)
             wg_use, wu_use = wg_read, wu_read
         _launch_args(
             fn_dual_da,
@@ -6804,7 +6581,7 @@ class _FusedMoEDispatchSwiGLUNVRTC(torch.autograd.Function):
         wu_read = wu_s if wu_s is not None else w_up.contiguous()
         wd_read = wd_s if wd_s is not None else w_down.contiguous()
 
-        offs_i32 = torch.zeros(E, dtype=torch.int32, device=x_flat.device)
+        offs_i32 = torch.empty(E, dtype=torch.int32, device=x_flat.device) if M > 0 else torch.zeros(E, dtype=torch.int32, device=x_flat.device)
         inv_order = torch.empty((N, topk), dtype=torch.int32, device=x_flat.device)
         tok_ord = torch.empty((M,), dtype=torch.int32, device=x_flat.device)
         xe = torch.empty((M, d_m), dtype=torch.bfloat16, device=x_flat.device)
@@ -7391,10 +7168,11 @@ class _FusedMoERouterTopKNVRTC(torch.autograd.Function):
         weights_out = torch.empty((N, topk), dtype=torch.float32, device=x_flat.device)
         raw_sig_out = torch.empty((N, topk), dtype=torch.float32, device=x_flat.device)
 
-        use_d512_fused = (D == 512 and D_in in (512, 1024) and E * D_in <= 8192 and topk <= 8)
+        use_d512_fused = (E <= 8 and D == 512 and D_in in (512, 1024) and E * D_in <= 8192 and topk <= 8)
+        use_tiled_fused = (not use_d512_fused and E <= 64 and D_in <= 1024 and topk <= 8)
         if N > 0:
-            grid_x = max(1, min((N + 7) // 8, mod["sm_count"] * 12))
             if use_d512_fused:
+                grid_x = max(1, min((N + 7) // 8, mod["sm_count"] * 12))
                 _launch_args(
                     mod["fns"]["fused_router_topkx_fwd_d512_kernel"],
                     (grid_x, 1, 1),
@@ -7409,6 +7187,29 @@ class _FusedMoERouterTopKNVRTC(torch.autograd.Function):
                         ("u64", weights_out.data_ptr()),
                         ("u64", raw_sig_out.data_ptr()),
                         ("i32", N),
+                        ("i32", D_in),
+                        ("i32", E),
+                        ("i32", topk),
+                        ("i32", 1 if unnorm_gate else 0),
+                    ),
+                )
+            elif use_tiled_fused:
+                grid_x = max(1, min((N + 31) // 32, mod["sm_count"] * 16))
+                _launch_args(
+                    mod["fns"]["fused_router_topkx_fwd_tiled_kernel"],
+                    (grid_x, 1, 1),
+                    (128, 1, 1),
+                    stream_ptr,
+                    (
+                        ("u64", x_c.data_ptr()),
+                        ("u64", d_c.data_ptr() if d_c is not None else 0),
+                        ("u64", w_f32.data_ptr()),
+                        ("u64", b_f32.data_ptr()),
+                        ("u64", topk_idx.data_ptr()),
+                        ("u64", weights_out.data_ptr()),
+                        ("u64", raw_sig_out.data_ptr()),
+                        ("i32", N),
+                        ("i32", D),
                         ("i32", D_in),
                         ("i32", E),
                         ("i32", topk),
@@ -7583,6 +7384,71 @@ class _FusedMoERouterTopKNVRTC(torch.autograd.Function):
                         stream_ptr,
                         (("u64", partial.data_ptr()), ("u64", dw_f.data_ptr()), ("i64", plane_elems), ("i32", split_n), ("i32", 0)),
                     )
+            elif E <= 64 and D_in <= 1024 and topk <= 8:
+                # 零原子确定性 split-N 稀疏 dW（零 dl_buf、零 xf_buf、256t 寄存器累加、2 launches!）
+                has_d_in = (D_in == 2 * D)
+                c_blocks_x = (D + 63) // 64
+                total_c_blocks = (c_blocks_x * 2) if has_d_in else c_blocks_x
+                split_n = min(32, max(1, (N + 511) // 512)) if N >= 512 else 1
+                grid_dw = min(max(1, total_c_blocks * split_n), mod["sm_count"] * 16)
+                if split_n == 1:
+                    dw_f = torch.empty((E, D_in), dtype=torch.float32, device=x_c.device)
+                    _launch_args(
+                        mod["fns"]["fused_router_topkx_bwd_dw_e64_kernel"],
+                        (grid_dw, 1, 1),
+                        (256, 1, 1),
+                        stream_ptr,
+                        (
+                            ("u64", x_c.data_ptr()),
+                            ("u64", d_c.data_ptr() if d_c is not None else 0),
+                            ("u64", topk_idx.data_ptr()),
+                            ("u64", raw_sig.data_ptr()),
+                            ("u64", dw_t.data_ptr() if dw_t is not None else 0),
+                            ("u64", dr_t.data_ptr() if dr_t is not None else 0),
+                            ("u64", dw_f.data_ptr()),
+                            ("i32", N),
+                            ("i32", D),
+                            ("i32", D_in),
+                            ("i32", E),
+                            ("i32", topk),
+                            ("i32", 1 if unnorm_gate else 0),
+                            ("i32", 1),
+                        ),
+                    )
+                else:
+                    partial = torch.empty((split_n, E, D_in), dtype=torch.float32, device=x_c.device)
+                    _launch_args(
+                        mod["fns"]["fused_router_topkx_bwd_dw_e64_kernel"],
+                        (grid_dw, 1, 1),
+                        (256, 1, 1),
+                        stream_ptr,
+                        (
+                            ("u64", x_c.data_ptr()),
+                            ("u64", d_c.data_ptr() if d_c is not None else 0),
+                            ("u64", topk_idx.data_ptr()),
+                            ("u64", raw_sig.data_ptr()),
+                            ("u64", dw_t.data_ptr() if dw_t is not None else 0),
+                            ("u64", dr_t.data_ptr() if dr_t is not None else 0),
+                            ("u64", partial.data_ptr()),
+                            ("i32", N),
+                            ("i32", D),
+                            ("i32", D_in),
+                            ("i32", E),
+                            ("i32", topk),
+                            ("i32", 1 if unnorm_gate else 0),
+                            ("i32", split_n),
+                        ),
+                    )
+                    dw_f = torch.empty((E, D_in), dtype=torch.float32, device=x_c.device)
+                    plane_elems = E * D_in
+                    grid_r = max(1, min((plane_elems + 255) // 256, mod["sm_count"] * 16))
+                    _launch_args(
+                        mod["fns"]["splitk_reduce_f32_kernel"],
+                        (grid_r, 1, 1),
+                        (256, 1, 1),
+                        stream_ptr,
+                        (("u64", partial.data_ptr()), ("u64", dw_f.data_ptr()), ("i64", plane_elems), ("i32", split_n), ("i32", 0)),
+                    )
             else:
                 # L2 分块稀疏 d_logits 散射 + cuBLAS FP32 dW（零 cat、零 atomicAdd、100% 确定性！）
                 nt = min(N, 4096)
@@ -7665,11 +7531,13 @@ def fused_moe_router_topk_nvrtc(
         and x_flat.dtype == torch.bfloat16
         and _device_cap(x_flat.device) >= (8, 0)
     ):
-        # PC (E=8, K=2, D=512) 与 Core (E=64, K=4, D=512, D_in=1024) 统一走 v3 融合路径
-        if topk <= 8 and E <= 64 and ((d == 512 and d_in in (512, 1024)) or (E > 8 and (d & 7) == 0)):
+        # PC (E=8, K=2, D=512) 与 Core (E<=64, K<=8, D_in<=1024) 统一走 v4 单遍零溢出融合路径
+        if topk <= 8 and E <= 64 and d_in <= 1024 and ((E <= 8 and d == 512 and d_in in (512, 1024)) or E > 8):
             return _FusedMoERouterTopKNVRTC.apply(x_flat, delta_flat, weight, bias, int(topk), bool(unnorm_gate))
         if topk == 2 and E <= 32 and E * d_in <= 8192:
             return _FusedMoERouterTop2NVRTC.apply(x_flat, delta_flat, weight, bias, bool(unnorm_gate))
+        if topk <= 8 and E <= 64 and d_in <= 1024:
+            return _FusedMoERouterTopKNVRTC.apply(x_flat, delta_flat, weight, bias, int(topk), bool(unnorm_gate))
 
     return _fused_moe_router_topk_eager(
         x_flat, delta_flat, weight, bias, topk=topk, unnorm_gate=unnorm_gate
@@ -7721,7 +7589,7 @@ class _FusedSharedSwiGLUNVRTC(torch.autograd.Function):
         maj, min_ = _device_cap(x_c.device)
         use_l2_fused = (
             x_c.dtype == torch.bfloat16
-            and N >= 1024
+            and N > 32768
             and d_s >= 512
             and (d_s & 63) == 0
             and (d_m & 63) == 0
@@ -7984,7 +7852,36 @@ class _FusedSharedSwiGLUNVRTC(torch.autograd.Function):
         d_wg = None
         d_wu = None
         if need_dgw and need_duw:
-            if use_accum:
+            if x_c.dtype == torch.bfloat16 and (use_accum or wg_dt == torch.float32 or wu_dt == torch.float32):
+                mod = _get_module(maj, min_)
+                stream_ptr = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+                dw_gu = torch.mm(dgu.t(), x_c)
+                do_g = use_accum or (wg_dt == torch.float32)
+                do_u = use_accum or (wu_dt == torch.float32)
+                g_buf, g_first = _get_accum_buf("g", (d_s, d_m)) if do_g else (None, True)
+                u_buf, u_first = _get_accum_buf("u", (d_s, d_m)) if do_u else (None, True)
+                elems_half = d_s * d_m
+                work = (elems_half >> 3) if ((elems_half & 7) == 0) else elems_half
+                grid_sa = max(1, min((work + 255) // 256, mod["sm_count"] * 16))
+                _launch_args(
+                    mod["fns"]["split_accum_bf16_to_f32_kernel"],
+                    (grid_sa, 1, 1),
+                    (256, 1, 1),
+                    stream_ptr,
+                    (
+                        ("u64", dw_gu.data_ptr()),
+                        ("u64", g_buf.data_ptr() if g_buf is not None else 0),
+                        ("u64", u_buf.data_ptr() if u_buf is not None else 0),
+                        ("i64", elems_half),
+                        ("i32", 1 if do_g else 0),
+                        ("i32", 1 if do_u else 0),
+                        ("i32", 1 if g_first else 0),
+                        ("i32", 1 if u_first else 0),
+                    ),
+                )
+                d_wg = _finish_accum_grad("g", g_buf, wg_dt) if do_g else dw_gu[:d_s].to(dtype=wg_dt)
+                d_wu = _finish_accum_grad("u", u_buf, wu_dt) if do_u else dw_gu[d_s:].to(dtype=wu_dt)
+            elif use_accum:
                 g_buf, g_first = _get_accum_buf("g", (d_s, d_m))
                 u_buf, u_first = _get_accum_buf("u", (d_s, d_m))
                 dw_gu = torch.mm(dgu.t(), x_c)
