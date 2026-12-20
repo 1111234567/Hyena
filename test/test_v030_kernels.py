@@ -1139,3 +1139,344 @@ def test_round3_pkm_b2_hot_slot_skew_parity():
     # Zipf-like skew
     idx_z = (torch.rand(4096, 8, device=dev).pow(4.0) * M).long().clamp(0, M - 1)
     _check(idx_z, torch.bfloat16, 0.05, rel_tol=2e-2, abs_tol=2e-2)
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 4: _FusedStackedLinearSplitFn, V3DynPKM, SlotMHA bmm, L1 bthd
+# ---------------------------------------------------------------------------
+
+def _collect_grad_fn_names(root: torch.Tensor) -> set[str]:
+    names: set[str] = set()
+    stack = [root.grad_fn]
+    seen: set[int] = set()
+    while stack:
+        fn = stack.pop()
+        if fn is None or id(fn) in seen:
+            continue
+        seen.add(id(fn))
+        names.add(type(fn).__name__)
+        for nxt, _ in fn.next_functions:
+            if nxt is not None:
+                stack.append(nxt)
+    return names
+
+
+def test_round4_fused_stacked_linear_split_parity_and_zero_slice_bwd():
+    _require_cuda()
+    from src.loop_omni_v3 import (
+        BF16Linear,
+        KDAPlusAttention,
+        LoopOmniV3Config,
+        _run_stacked_linear,
+        _run_stacked_linear_split,
+    )
+
+    dev = torch.device("cuda")
+    torch.manual_seed(4101)
+    d, r_g, H = 512, 128, 8
+    widths = (d, d, d, r_g, H, H, r_g)
+    biases = (False, False, False, False, True, True, False)
+    splits = (3 * d, r_g, H, H, r_g)
+
+    class _Box(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lins = torch.nn.ModuleList([BF16Linear(d, w, bias=b) for w, b in zip(widths, biases)])
+
+    box_ref = _Box().to(dev)
+    box_new = _Box().to(dev)
+    box_new.load_state_dict(box_ref.state_dict())
+
+    # 1) R=1 parity + partial None grad + N=0 edge
+    for B, T, drop_idx in ((2, 64, None), (2, 32, 1), (0, 16, None)):
+        box_ref.zero_grad(set_to_none=True)
+        box_new.zero_grad(set_to_none=True)
+        x0 = torch.randn(B, T, d, device=dev, dtype=torch.bfloat16)
+        xr = x0.clone().requires_grad_(True)
+        xn = x0.clone().requires_grad_(True)
+
+        outs_r = _run_stacked_linear(box_ref, "_stk", tuple(box_ref.lins), xr).split(splits, dim=-1)
+        outs_n = _run_stacked_linear_split(box_new, "_stk", tuple(box_new.lins), xn, splits)
+        assert len(outs_n) == len(splits)
+        if B > 0:
+            for a, b in zip(outs_n, outs_r):
+                assert (a.float() - b.float()).abs().max().item() == 0.0
+            for o in outs_n:
+                assert "SliceBackward0" not in _collect_grad_fn_names(o)
+
+        gs = [torch.randn_like(o) * 0.1 for o in outs_r]
+        loss_r = sum((o * g).sum() for i, (o, g) in enumerate(zip(outs_r, gs)) if i != drop_idx)
+        loss_n = sum((o * g).sum() for i, (o, g) in enumerate(zip(outs_n, gs)) if i != drop_idx)
+        if B > 0 or drop_idx is None:
+            loss_r.backward()
+            loss_n.backward()
+            assert xr.grad.shape == xn.grad.shape
+            if B > 0:
+                assert (xr.grad.float() - xn.grad.float()).abs().max().item() == 0.0
+            for lr, ln in zip(box_ref.lins, box_new.lins):
+                assert (lr.weight.grad - ln.weight.grad).abs().max().item() <= 1e-6
+                if lr.bias is not None:
+                    assert (lr.bias.grad - ln.bias.grad).abs().max().item() <= 1e-6
+
+    # 2) R=4 dw_accum parity (emits only at remaining == 0)
+    box_ref.zero_grad(set_to_none=True)
+    box_new.zero_grad(set_to_none=True)
+    xs = [torch.randn(1, 48, d, device=dev, dtype=torch.bfloat16) for _ in range(4)]
+    gs_all = [[torch.randn(1, 48, w, device=dev, dtype=torch.bfloat16) * 0.1 for w in splits] for _ in range(4)]
+    x_rs = [t.clone().requires_grad_(True) for t in xs]
+    x_ns = [t.clone().requires_grad_(True) for t in xs]
+    acc = {"remaining": 4, "dw": None, "dbs": None}
+
+    loss_r = sum(
+        (o * g).sum()
+        for xr, gs in zip(x_rs, gs_all)
+        for o, g in zip(_run_stacked_linear(box_ref, "_stk", tuple(box_ref.lins), xr).split(splits, dim=-1), gs)
+    )
+    loss_n = sum(
+        (o * g).sum()
+        for xn, gs in zip(x_ns, gs_all)
+        for o, g in zip(_run_stacked_linear_split(box_new, "_stk", tuple(box_new.lins), xn, splits, dw_accum=acc), gs)
+    )
+    loss_r.backward()
+    loss_n.backward()
+    assert acc["remaining"] == 0 and acc["dw"] is None and acc["dbs"] is None
+    for xr, xn in zip(x_rs, x_ns):
+        assert (xr.grad.float() - xn.grad.float()).abs().max().item() == 0.0
+    for lr, ln in zip(box_ref.lins, box_new.lins):
+        assert (lr.weight.grad - ln.weight.grad).abs().max().item() <= 1e-5
+        if lr.bias is not None:
+            assert (lr.bias.grad - ln.bias.grad).abs().max().item() <= 1e-5
+
+    # 3) KDAPlusAttention graph has ZERO SliceBackward0 nodes + lin_dw_accums parity
+    cfg = LoopOmniV3Config(sequence_len=256, vocab_size=1024, n_embd=512, n_head=8, head_dim=64)
+    kda = KDAPlusAttention(cfg).to(dev)
+    x = torch.randn(2, 128, d, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    rm = torch.zeros(2, 128, device=dev, dtype=torch.bool)
+    rm[:, 0] = True
+    out, _, _ = kda(x, reset_mask=rm)
+    assert "SliceBackward0" not in _collect_grad_fn_names(out)
+    out.sum().backward()
+
+    kda_acc = KDAPlusAttention(cfg).to(dev)
+    kda_acc.load_state_dict(kda.state_dict())
+    kda.zero_grad(set_to_none=True)
+    kda_acc.zero_grad(set_to_none=True)
+    xs_k = [torch.randn(1, 64, d, device=dev, dtype=torch.bfloat16) for _ in range(4)]
+    dys_k = [torch.randn(1, 64, d, device=dev, dtype=torch.bfloat16) * 0.1 for _ in range(4)]
+    rm_k = torch.zeros(1, 64, device=dev, dtype=torch.bool)
+    rm_k[:, 0] = True
+    lin_acc = {
+        "stk": {"remaining": 4, "dw": None, "dbs": None},
+        "w_a2": {"remaining": 4, "dw": None, "db": None},
+        "wg2": {"remaining": 4, "dw": None, "db": None},
+        "wo": {"remaining": 4, "dw": None, "db": None},
+    }
+    sum((kda(t.clone().requires_grad_(True), reset_mask=rm_k)[0] * g).sum() for t, g in zip(xs_k, dys_k)).backward()
+    sum(
+        (kda_acc(t.clone().requires_grad_(True), reset_mask=rm_k, stk_dw_accum=lin_acc["stk"], lin_dw_accums=lin_acc)[0] * g).sum()
+        for t, g in zip(xs_k, dys_k)
+    ).backward()
+    for kname, st in lin_acc.items():
+        assert st["remaining"] == 0 and st["dw"] is None, f"{kname} not drained: {st}"
+    for (n1, p1), (n2, p2) in zip(kda.named_parameters(), kda_acc.named_parameters()):
+        assert n1 == n2
+        assert (p1.grad - p2.grad).abs().max().item() <= 1e-4, f"{n1} grad mismatch"
+
+
+def test_round4_v3_dynpkm_parity_and_state_dict():
+    _require_cuda()
+    from src.loop_omni import DynPKM
+    from src.loop_omni_v3 import V3DynPKM, refresh_all_bf16_shadows
+
+    dev = torch.device("cuda")
+    torch.manual_seed(4202)
+    ref = DynPKM(512, k_grid=192, key_dim=64, val_dim=512, topk=8, n_heads=2).to(dev)
+    v3 = V3DynPKM(512, k_grid=192, key_dim=64, val_dim=512, topk=8, n_heads=2).to(dev)
+    assert isinstance(v3, DynPKM)
+    assert list(v3.state_dict().keys()) == list(ref.state_dict().keys())
+    with torch.no_grad():
+        for p in ref.parameters():
+            p.normal_(0.0, 0.02)
+        ref.log_scale.fill_(math.log(4.0))
+    v3.load_state_dict(ref.state_dict())
+    refresh_all_bf16_shadows(v3, dtype=torch.bfloat16)
+    assert list(v3.state_dict().keys()) == list(ref.state_dict().keys())
+
+    # Prelude + Core parity (single call)
+    for stage in ("prelude", "core"):
+        ref.zero_grad(set_to_none=True)
+        v3.zero_grad(set_to_none=True)
+        h0 = torch.randn(2, 64, 512, device=dev, dtype=torch.bfloat16)
+        dh0 = torch.randn(2, 64, 512, device=dev, dtype=torch.bfloat16) if stage == "core" else None
+        dy = torch.randn(2, 64, 512, device=dev, dtype=torch.bfloat16) * 0.2
+        hr, hv = h0.clone().requires_grad_(True), h0.clone().requires_grad_(True)
+        dhr = dh0.clone().requires_grad_(True) if dh0 is not None else None
+        dhv = dh0.clone().requires_grad_(True) if dh0 is not None else None
+
+        yr = ref(hr, delta_h_feat=dhr, stage=stage, record_stats=False)
+        yv = v3(hv, delta_h_feat=dhv, stage=stage, record_stats=False)
+        (yr * dy).sum().backward()
+        (yv * dy).sum().backward()
+        assert (yv.float() - yr.float()).abs().max().item() < 5e-2
+        assert (hv.grad.float() - hr.grad.float()).abs().max().item() < 5e-2
+        for (n1, p1), (n2, p2) in zip(ref.named_parameters(), v3.named_parameters()):
+            assert n1 == n2 and p2.grad is not None and torch.isfinite(p2.grad).all()
+            if n1 in ("q_proj.weight", "v_gate.weight", "v_out.weight", "read_gate.weight", "read_gate.bias", "out_norm.weight"):
+                rel = (p2.grad - p1.grad).abs().max().item() / (p1.grad.abs().max().item() + 1e-4)
+                assert rel < 0.05 or (p2.grad - p1.grad).abs().max().item() < 1e-3, f"{stage}/{n1} rel={rel}"
+
+    # Core R=4 dw_accum parity & draining
+    ref.zero_grad(set_to_none=True)
+    v3.zero_grad(set_to_none=True)
+    hs = [torch.randn(1, 32, 512, device=dev, dtype=torch.bfloat16) for _ in range(4)]
+    dhs = [torch.randn(1, 32, 512, device=dev, dtype=torch.bfloat16) for _ in range(4)]
+    dys = [torch.randn(1, 32, 512, device=dev, dtype=torch.bfloat16) * 0.1 for _ in range(4)]
+    acc = {
+        "q_proj": {"remaining": 4, "dw": None, "db": None},
+        "v_gate": {"remaining": 4, "dw": None, "db": None},
+        "v_out": {"remaining": 4, "dw": None, "db": None},
+    }
+    sum((ref(h.clone().requires_grad_(True), delta_h_feat=dh.clone().requires_grad_(True), stage="core", record_stats=False) * g).sum() for h, dh, g in zip(hs, dhs, dys)).backward()
+    sum((v3(h.clone().requires_grad_(True), delta_h_feat=dh.clone().requires_grad_(True), stage="core", record_stats=False, dw_accums=acc) * g).sum() for h, dh, g in zip(hs, dhs, dys)).backward()
+    for kname, st in acc.items():
+        assert st["remaining"] == 0 and st["dw"] is None and st["db"] is None, f"{kname} not drained"
+    for name in ("q_proj.weight", "v_gate.weight", "v_out.weight"):
+        pr = dict(ref.named_parameters())[name].grad
+        pv = dict(v3.named_parameters())[name].grad
+        rel = (pv - pr).abs().max().item() / (pr.abs().max().item() + 1e-4)
+        assert rel < 0.05 or (pv - pr).abs().max().item() < 1e-3, f"accum/{name} rel={rel}"
+
+    # BF16 shadow version invalidation after optimizer.step()
+    opt = torch.optim.SGD(v3.parameters(), lr=0.1)
+    q_before = v3._q_proj_w_bf16.clone()
+    vg_before = v3._v_gate_w_bf16.clone()
+    vo_before = v3._v_out_w_bf16.clone()
+    opt.step()
+    _ = v3(torch.randn(1, 8, 512, device=dev, dtype=torch.bfloat16), stage="prelude", record_stats=False)
+    assert (v3._q_proj_w_bf16 - v3.q_proj.weight.to(torch.bfloat16)).abs().max().item() == 0.0
+    assert (v3._q_proj_w_bf16 - q_before).abs().max().item() > 0.0
+    assert (v3._v_gate_w_bf16 - vg_before).abs().max().item() > 0.0
+    assert (v3._v_out_w_bf16 - vo_before).abs().max().item() > 0.0
+    assert list(v3.state_dict().keys()) == list(ref.state_dict().keys())
+
+
+def test_round4_slot_q_raw_bmm_parity_and_dw_accum():
+    _require_cuda()
+    from src.loop_omni_v3 import LoopOmniV3Config, SlotElasticAttention, refresh_all_bf16_shadows
+
+    dev = torch.device("cuda")
+    torch.manual_seed(4303)
+    cfg = LoopOmniV3Config(sequence_len=256, vocab_size=1024, n_embd=512, n_head=8, head_dim=64)
+    slot = SlotElasticAttention(cfg).to(dev)
+    with torch.no_grad():
+        slot.q_raw_proj.normal_(0.0, 0.05)
+    refresh_all_bf16_shadows(slot, dtype=torch.bfloat16)
+    assert hasattr(slot, "_q_raw_proj_bf16")
+
+    # R=1 parity (including non-contiguous q & grad_out, and T_q=0)
+    for B, T_q in ((2, 137), (1, 0)):
+        slot.zero_grad(set_to_none=True)
+        q0 = torch.randn(B, 8, T_q, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+        go = torch.randn(B, 8, T_q, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2) * 0.2
+        qr = q0.detach().clone().requires_grad_(True)
+        qb = q0.detach().clone().requires_grad_(True)
+        yr = torch.einsum("bqhd,hde->bqhe", qr, slot.q_raw_proj.to(dtype=qr.dtype))
+        (yr * go).sum().backward()
+        dw_ref = slot.q_raw_proj.grad.clone()
+        slot.zero_grad(set_to_none=True)
+        yb = slot._project_q_raw(qb)
+        (yb * go).sum().backward()
+        if T_q > 0:
+            assert (yb.float() - yr.float()).abs().max().item() < 1e-2
+            assert (qb.grad.float() - qr.grad.float()).abs().max().item() < 1e-2
+        assert (slot.q_raw_proj.grad - dw_ref).abs().max().item() < 2e-2
+
+    # R=4 dw_accum parity
+    slot.zero_grad(set_to_none=True)
+    qs = [torch.randn(1, 64, 8, 64, device=dev, dtype=torch.bfloat16) for _ in range(4)]
+    gs = [torch.randn(1, 64, 8, 64, device=dev, dtype=torch.bfloat16) * 0.1 for _ in range(4)]
+    q_rs = [t.clone().requires_grad_(True) for t in qs]
+    q_bs = [t.clone().requires_grad_(True) for t in qs]
+    sum((torch.einsum("bqhd,hde->bqhe", q, slot.q_raw_proj.to(dtype=q.dtype)) * g).sum() for q, g in zip(q_rs, gs)).backward()
+    dw_ref = slot.q_raw_proj.grad.clone()
+    slot.zero_grad(set_to_none=True)
+    acc = {"remaining": 4, "dw": None}
+    sum((slot._project_q_raw(q, dw_accum=acc) * g).sum() for q, g in zip(q_bs, gs)).backward()
+    assert acc["remaining"] == 0 and acc["dw"] is None
+    for qr, qb in zip(q_rs, q_bs):
+        assert (qb.grad.float() - qr.grad.float()).abs().max().item() < 1e-2
+    assert (slot.q_raw_proj.grad - dw_ref).abs().max().item() < 5e-2
+
+    # Verify optimizer.step() refreshes _q_raw_proj_bf16 shadow
+    old_shadow = slot._q_raw_proj_bf16.clone()
+    opt = torch.optim.SGD([slot.q_raw_proj], lr=0.5)
+    opt.step()
+    _ = slot._project_q_raw(torch.randn(1, 4, 8, 64, device=dev, dtype=torch.bfloat16))
+    assert (slot._q_raw_proj_bf16 - slot.q_raw_proj.to(torch.bfloat16)).abs().max().item() == 0.0
+    assert (slot._q_raw_proj_bf16 - old_shadow).abs().max().item() > 0.0
+
+
+def test_round4_l1_bthd_wiring_smoke(monkeypatch):
+    _require_cuda()
+    import src.loop_omni_v3 as v3
+    from src.loop_omni_v3 import LoopOmniV3Config, SlidingWindowMRoPEAttention
+
+    dev = torch.device("cuda")
+    torch.manual_seed(4404)
+    cfg = LoopOmniV3Config(sequence_len=512, vocab_size=1024, n_embd=512, n_head=8, head_dim=64, l1_window=128)
+    l1 = SlidingWindowMRoPEAttention(cfg).to(dev)
+
+    for T, hf in ((512, False), (137, True)):
+        x = torch.randn(2, T, 512, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        doc = torch.zeros(2, T, device=dev, dtype=torch.int32)
+        if T > 100:
+            doc[:, T // 2:] = 1
+        frm = torch.full((2, T), -1, device=dev, dtype=torch.int32)
+        if hf:
+            frm[:, 8:24] = 0
+        mod = torch.zeros(2, T, device=dev, dtype=torch.uint8)
+        mod[frm >= 0] = 1
+        tp = torch.arange(T, device=dev, dtype=torch.float32).unsqueeze(0).expand(2, T).contiguous() * 0.08
+        hp = torch.zeros(2, T, device=dev, dtype=torch.int32)
+        wp = torch.zeros(2, T, device=dev, dtype=torch.int32)
+
+        y = l1(x, doc_id=doc, frame_id=frm, modality_id=mod, t_phys=tp, h_pos=hp, w_pos=wp, has_frames=hf)
+        y.sum().backward()
+        assert torch.isfinite(y).all() and torch.isfinite(x.grad).all()
+        assert "SliceBackward0" not in _collect_grad_fn_names(y)
+        l1.zero_grad(set_to_none=True)
+
+    # Confirm bthd kwarg forwarding even before Stage-1 merge
+    seen: dict[str, tuple[str | None, tuple[int, ...]]] = {}
+    orig_mrope = v3.fused_interleaved_mrope_3d_nvrtc
+    orig_l1 = v3.fused_l1_sliding_attn_nvrtc
+
+    def _mock_mrope(q, k, *args, layout="bhtd", **kwargs):
+        seen["mrope"] = (layout, tuple(q.shape))
+        if layout == "bthd":
+            oq, ok = orig_mrope(q.transpose(1, 2), k.transpose(1, 2), *args, **kwargs)
+            return oq.transpose(1, 2).contiguous(), ok.transpose(1, 2).contiguous()
+        return orig_mrope(q, k, *args, **kwargs)
+
+    def _mock_l1(q, k, v, *args, layout="bhtd", **kwargs):
+        seen["l1"] = (layout, tuple(q.shape))
+        if layout == "bthd":
+            o = orig_l1(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), *args, **kwargs)
+            return o.transpose(1, 2).contiguous()
+        return orig_l1(q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(v3, "fused_interleaved_mrope_3d_nvrtc", _mock_mrope)
+    monkeypatch.setattr(v3, "fused_l1_sliding_attn_nvrtc", _mock_l1)
+    monkeypatch.setattr(v3, "_L1_USE_BTHD", True)
+    x = torch.randn(2, 137, 512, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    doc = torch.zeros(2, 137, device=dev, dtype=torch.int32)
+    frm = torch.full((2, 137), -1, device=dev, dtype=torch.int32)
+    mod = torch.zeros(2, 137, device=dev, dtype=torch.uint8)
+    tp = torch.arange(137, device=dev, dtype=torch.float32).unsqueeze(0).expand(2, 137).contiguous() * 0.08
+    hp = torch.zeros(2, 137, device=dev, dtype=torch.int32)
+    wp = torch.zeros(2, 137, device=dev, dtype=torch.int32)
+    y_bthd = l1(x, doc_id=doc, frame_id=frm, modality_id=mod, t_phys=tp, h_pos=hp, w_pos=wp, has_frames=False)
+    y_bthd.sum().backward()
+    assert seen["mrope"] == ("bthd", (2, 137, 8, 64))
+    assert seen["l1"] == ("bthd", (2, 137, 8, 64))
+    assert torch.isfinite(y_bthd).all() and torch.isfinite(x.grad).all()
