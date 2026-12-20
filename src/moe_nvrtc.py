@@ -336,13 +336,32 @@ def _parse_cubin_elf_metrics(cubin: bytes) -> dict[str, dict[str, int]]:
         end = shstrtab.find(b"\x00", idx)
         return shstrtab[idx:end].decode("ascii", "replace") if end >= 0 else ""
 
+    symtab_idx = -1
+    for i, (_sn, sh_type, _so, _ss, _sl, _si) in enumerate(sections):
+        if sh_type == 2:  # SHT_SYMTAB
+            symtab_idx = i
+            break
+    sym_names: dict[int, str] = {}
+    if symtab_idx >= 0:
+        _sn, _st, sym_off, sym_sz, sym_link, _si = sections[symtab_idx]
+        if 0 <= sym_link < len(sections):
+            st_off, st_sz = sections[sym_link][2], sections[sym_link][3]
+            strtab = cubin[st_off:st_off + st_sz]
+            for s_idx in range(sym_sz // 24):
+                st_name = struct.unpack_from("<I", cubin, sym_off + s_idx * 24)[0]
+                end = strtab.find(b"\x00", st_name)
+                if end >= 0:
+                    sym_names[s_idx] = strtab[st_name:end].decode("ascii", "replace")
+
     metrics: dict[str, dict[str, int]] = {}
     for sh_name, _sh_type, sh_offset, sh_size, _sh_link, sh_info in sections:
         name = _sec_name(sh_name)
         if name.startswith(".text."):
             kname = name[len(".text."):]
             entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
-            entry["regs"] = (sh_info >> 24) & 0xFF
+            regs_hdr = (sh_info >> 24) & 0xFF
+            if regs_hdr > 0:
+                entry["regs"] = max(entry["regs"], regs_hdr)
         elif name.startswith(".nv.shared."):
             kname = name[len(".nv.shared."):]
             entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
@@ -351,6 +370,29 @@ def _parse_cubin_elf_metrics(cubin: bytes) -> dict[str, dict[str, int]]:
             kname = name[len(".nv.local."):]
             entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
             entry["local_spill_bytes"] = max(entry["local_spill_bytes"], int(sh_size))
+        elif name == ".nv.info":
+            data = cubin[sh_offset:sh_offset + sh_size]
+            pos = 0
+            while pos + 4 <= len(data):
+                fmt, attr, val_or_sz = struct.unpack_from("<BBH", data, pos)
+                pos += 4
+                if fmt == 4:  # EIFMT_SVAL
+                    payload = data[pos:pos + val_or_sz]
+                    pos += val_or_sz
+                    if attr in (0x11, 0x12, 0x2f) and len(payload) >= 8:
+                        sym_idx, v = struct.unpack_from("<II", payload, 0)
+                        kname = sym_names.get(sym_idx, "")
+                        if not kname:
+                            continue
+                        entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
+                        if attr in (0x11, 0x12):  # EIATTR_FRAME_SIZE / EIATTR_MIN_STACK_SIZE
+                            entry["local_spill_bytes"] = max(entry["local_spill_bytes"], int(v))
+                        elif attr == 0x2f:  # EIATTR_REGCOUNT
+                            entry["regs"] = max(entry["regs"], int(v))
+                elif fmt in (1, 2, 3):
+                    pass
+                else:
+                    break
         elif name.startswith(".nv.info."):
             kname = name[len(".nv.info."):]
             entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
@@ -370,6 +412,9 @@ def _parse_cubin_elf_metrics(cubin: bytes) -> dict[str, dict[str, int]]:
                     elif attr == 0x12 and len(payload) >= 8:
                         st_sz = struct.unpack_from("<I", payload, 4)[0]
                         entry["local_spill_bytes"] = max(entry["local_spill_bytes"], int(st_sz))
+                    elif attr == 0x2f and len(payload) >= 8:
+                        reg_cnt = struct.unpack_from("<I", payload, 4)[0]
+                        entry["regs"] = max(entry["regs"], int(reg_cnt))
                 elif fmt == 3:  # EIFMT_HVAL (2B inline)
                     pass
                 elif fmt == 2:  # EIFMT_BVAL (1B inline)
@@ -452,7 +497,7 @@ static __device__ __forceinline__ unsigned int smem_u32(const void* ptr) {
 
 static __device__ __forceinline__ void cp_async_ca_16(unsigned int dst_smem, const void* src_glb, int src_bytes) {
     asm volatile(
-        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        "cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
         :: "r"(dst_smem), "l"(src_glb), "r"(src_bytes)
     );
 }
@@ -4723,25 +4768,28 @@ static __device__ __forceinline__ float dot4_bf16x4_f32x4(uint2 xq, float4 wq) {
     return p;
 }
 
-static __device__ __forceinline__ void topk_insert(
-    float* best_s, float* best_r, int* best_i, int K,
+static __device__ __forceinline__ void topk_warp_insert(
+    float &my_s, float &my_r, int &my_i, int lane, int K,
     float sel_e, float raw_e, int e_id
 ) {
-    if (sel_e <= best_s[K - 1]) return;
-    int pos = K - 1;
-    while (pos > 0 && sel_e > best_s[pos - 1]) {
-        best_s[pos] = best_s[pos - 1];
-        best_r[pos] = best_r[pos - 1];
-        best_i[pos] = best_i[pos - 1];
-        --pos;
+    const float tail_s = __shfl_sync(0xffffffffu, my_s, K - 1);
+    if (sel_e <= tail_s) return;
+    const float prev_s = __shfl_up_sync(0xffffffffu, my_s, 1);
+    const float prev_r = __shfl_up_sync(0xffffffffu, my_r, 1);
+    const int   prev_i = __shfl_up_sync(0xffffffffu, my_i, 1);
+    const bool beat_me = (sel_e > my_s);
+    const bool beat_prev = (lane > 0) && (sel_e > prev_s);
+    if (beat_me) {
+        if (beat_prev) {
+            my_s = prev_s; my_r = prev_r; my_i = prev_i;
+        } else {
+            my_s = sel_e; my_r = raw_e; my_i = e_id;
+        }
     }
-    best_s[pos] = sel_e;
-    best_r[pos] = raw_e;
-    best_i[pos] = e_id;
 }
 
 // 通用 FP32 Router 前向：D==512 (4x uint2 + 零 bank 冲突 float4 sh_W)
-// 支持 E*D_in<=8192 全驻留 (PC 零同步循环) 与 E<=64 分块驻留 (Core 8 tok/CTA 复用 W tile)
+// 零数组 warp-lane top-K 状态：0B 局部内存/零栈帧（sm_89/sm_120 均适用）
 extern "C" __global__ __launch_bounds__(256, 2) void fused_router_topkx_fwd_d512_kernel(
     const unsigned short* __restrict__ x_flat,
     const unsigned short* __restrict__ delta_flat,
@@ -4788,10 +4836,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_router_topkx_fwd_d512
                 const uint2* d2 = reinterpret_cast<const uint2*>(delta_flat + (long long)tok * 512);
                 dq0 = d2[lane]; dq1 = d2[lane + 32]; dq2 = d2[lane + 64]; dq3 = d2[lane + 96];
             }
-            float best_s[8], best_r[8];
-            int best_i[8];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) { best_s[k] = -3.4e38f; best_r[k] = 0.0f; best_i[k] = 0; }
+            float my_s = -3.4e38f;
+            float my_r = 0.0f;
+            int my_i = 0;
 
             for (int e = 0; e < E; ++e) {
                 const float4* we4 = reinterpret_cast<const float4*>(sh_W + e * D_in + c0);
@@ -4810,17 +4857,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_router_topkx_fwd_d512
                 for (int off = 16; off > 0; off >>= 1) p += __shfl_xor_sync(0xffffffffu, p, off);
                 const float raw_e = 1.0f / (1.0f + expf(-p));
                 const float sel_e = raw_e + sh_bias[e];
-                topk_insert(best_s, best_r, best_i, K, sel_e, raw_e, e);
+                topk_warp_insert(my_s, my_r, my_i, lane, K, sel_e, raw_e, e);
             }
-            if (lane == 0) {
-                float sum_r = 0.0f;
-                for (int k = 0; k < K; ++k) sum_r += best_r[k];
-                const float inv = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
-                for (int k = 0; k < K; ++k) {
-                    topk_idx[(long long)tok * K + k] = best_i[k];
-                    raw_sig_out[(long long)tok * K + k] = best_r[k];
-                    weights_out[(long long)tok * K + k] = best_r[k] * inv;
-                }
+            float sum_r = (lane < K) ? my_r : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) sum_r += __shfl_xor_sync(0xffffffffu, sum_r, off);
+            const float inv = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
+            if (lane < K) {
+                const long long base = (long long)tok * K;
+                topk_idx[base + lane] = my_i;
+                raw_sig_out[base + lane] = my_r;
+                weights_out[base + lane] = my_r * inv;
             }
         }
         return;
@@ -4845,10 +4892,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_router_topkx_fwd_d512
                 dq0 = d2[lane]; dq1 = d2[lane + 32]; dq2 = d2[lane + 64]; dq3 = d2[lane + 96];
             }
         }
-        float best_s[8], best_r[8];
-        int best_i[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) { best_s[k] = -3.4e38f; best_r[k] = 0.0f; best_i[k] = 0; }
+        float my_s = -3.4e38f;
+        float my_r = 0.0f;
+        int my_i = 0;
 
         for (int e_base = 0; e_base < E; e_base += e_tile) {
             int e_cnt = E - e_base;
@@ -4877,61 +4923,68 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_router_topkx_fwd_d512
                     const int e_id = e_base + el;
                     const float raw_e = 1.0f / (1.0f + expf(-p));
                     const float sel_e = raw_e + sh_bias[e_id];
-                    topk_insert(best_s, best_r, best_i, K, sel_e, raw_e, e_id);
+                    topk_warp_insert(my_s, my_r, my_i, lane, K, sel_e, raw_e, e_id);
                 }
             }
             if (e_base + e_tile < E) __syncthreads();
         }
-        if (active && lane == 0) {
-            float sum_r = 0.0f;
-            for (int k = 0; k < K; ++k) sum_r += best_r[k];
+        if (active) {
+            float sum_r = (lane < K) ? my_r : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) sum_r += __shfl_xor_sync(0xffffffffu, sum_r, off);
             const float inv = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
-            for (int k = 0; k < K; ++k) {
-                topk_idx[(long long)tok * K + k] = best_i[k];
-                raw_sig_out[(long long)tok * K + k] = best_r[k];
-                weights_out[(long long)tok * K + k] = best_r[k] * inv;
+            if (lane < K) {
+                const long long base = (long long)tok * K;
+                topk_idx[base + lane] = my_i;
+                raw_sig_out[base + lane] = my_r;
+                weights_out[base + lane] = my_r * inv;
             }
         }
     }
 }
 
-static __device__ __forceinline__ void router_topkx_logit_grads(
+static __device__ __forceinline__ void router_topkx_lane_grad(
+    const int* __restrict__ topk_idx,
+    const float* __restrict__ raw_sig,
     const float* __restrict__ d_weights,
     const float* __restrict__ d_raw_sig,
-    const float* __restrict__ raw_sig,
     int tok,
     int K,
     int unnorm_gate,
-    float* g_out
+    int lane,
+    int &my_idx,
+    float &my_g
 ) {
-    float r[8], dw[8], dr_in[8];
-    float sum_r = 0.0f;
-    float dot_wr = 0.0f;
     const long long base = (long long)tok * K;
-    for (int k = 0; k < K; ++k) {
-        const float rk = raw_sig[base + k];
-        const float dwk = (d_weights != nullptr) ? d_weights[base + k] : 0.0f;
-        const float drk = (d_raw_sig != nullptr) ? d_raw_sig[base + k] : 0.0f;
-        r[k] = rk;
-        dw[k] = dwk;
-        dr_in[k] = drk;
-        sum_r += rk;
-        dot_wr += dwk * rk;
+    float r = 0.0f, dw = 0.0f, dr_in = 0.0f;
+    my_idx = -1;
+    if (lane < K) {
+        my_idx = topk_idx[base + lane];
+        r = raw_sig[base + lane];
+        dw = (d_weights != nullptr) ? d_weights[base + lane] : 0.0f;
+        dr_in = (d_raw_sig != nullptr) ? d_raw_sig[base + lane] : 0.0f;
     }
-    if (unnorm_gate) {
-        for (int k = 0; k < K; ++k) {
-            g_out[k] = (dw[k] + dr_in[k]) * r[k] * (1.0f - r[k]);
+    float sum_r = r;
+    float dot_wr = dw * r;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        sum_r += __shfl_xor_sync(0xffffffffu, sum_r, off);
+        dot_wr += __shfl_xor_sync(0xffffffffu, dot_wr, off);
+    }
+    if (lane < K) {
+        if (unnorm_gate) {
+            my_g = (dw + dr_in) * r * (1.0f - r);
+        } else {
+            const float inv_d = 1.0f / (sum_r + 1e-6f);
+            const float dr = (dw - dot_wr * inv_d) * inv_d + dr_in;
+            my_g = dr * r * (1.0f - r);
         }
     } else {
-        const float inv_d = 1.0f / (sum_r + 1e-6f);
-        for (int k = 0; k < K; ++k) {
-            const float dr = (dw[k] - dot_wr * inv_d) * inv_d + dr_in[k];
-            g_out[k] = dr * r[k] * (1.0f - r[k]);
-        }
+        my_g = 0.0f;
     }
 }
 
-// 通用 K<=8, E<=64 稀疏 dx/ddelta（PC 全驻留 sh_W；Core 直读 K 行 L2 __ldg float4，16× 少流量!）
+// 通用 K<=8, E<=64 稀疏 dx/ddelta（零数组 warp-lane 广播，0B 局部内存/零栈帧）
 extern "C" __global__ __launch_bounds__(256, 2) void fused_router_topkx_bwd_dx_kernel(
     const int* __restrict__ topk_idx,
     const float* __restrict__ raw_sig,
@@ -4965,74 +5018,84 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_router_topkx_bwd_dx_k
     const bool vec_ok = ((D & 7) == 0) && ((D_in & 3) == 0);
 
     for (int tok = blockIdx.x * 8 + warp_id; tok < N; tok += row_stride) {
-        int idx_k[8];
-        float g_k[8];
-        router_topkx_logit_grads(d_weights, d_raw_sig, raw_sig, tok, K, unnorm_gate, g_k);
-        for (int k = 0; k < K; ++k) idx_k[k] = topk_idx[(long long)tok * K + k];
+        int my_idx;
+        float my_g;
+        router_topkx_lane_grad(topk_idx, raw_sig, d_weights, d_raw_sig, tok, K, unnorm_gate, lane, my_idx, my_g);
 
         if (vec_ok) {
             const int D8 = D >> 3;
             uint4* dx4 = want_dx ? reinterpret_cast<uint4*>(dx_flat + (long long)tok * D) : nullptr;
             uint4* dd4 = want_dd ? reinterpret_cast<uint4*>(ddelta_flat + (long long)tok * D) : nullptr;
-            for (int c8 = lane; c8 < D8; c8 += 32) {
+            for (int c_base = 0; c_base < D8; c_base += 32) {
+                const int c8 = c_base + lane;
+                const bool valid = (c8 < D8);
                 const int c = c8 << 3;
-                if (want_dx) {
-                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-                    for (int k = 0; k < K; ++k) {
-                        const float gk = g_k[k];
-                        const float4* wk4 = reinterpret_cast<const float4*>(W_base + (long long)idx_k[k] * D_in + c);
-                        const float4 v0 = use_smem ? wk4[0] : __ldg(&wk4[0]);
-                        const float4 v1 = use_smem ? wk4[1] : __ldg(&wk4[1]);
-                        a0 += gk * v0.x; a1 += gk * v0.y; a2 += gk * v0.z; a3 += gk * v0.w;
-                        a4 += gk * v1.x; a5 += gk * v1.y; a6 += gk * v1.z; a7 += gk * v1.w;
+                float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+                float x4 = 0.0f, x5 = 0.0f, x6 = 0.0f, x7 = 0.0f;
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const float gk = __shfl_sync(0xffffffffu, my_g, k);
+                    const int ek = __shfl_sync(0xffffffffu, my_idx, k);
+                    if (valid) {
+                        const float* row_w = W_base + (long long)ek * D_in;
+                        if (want_dx) {
+                            const float4* wk4 = reinterpret_cast<const float4*>(row_w + c);
+                            const float4 v0 = use_smem ? wk4[0] : __ldg(&wk4[0]);
+                            const float4 v1 = use_smem ? wk4[1] : __ldg(&wk4[1]);
+                            x0 += gk * v0.x; x1 += gk * v0.y; x2 += gk * v0.z; x3 += gk * v0.w;
+                            x4 += gk * v1.x; x5 += gk * v1.y; x6 += gk * v1.z; x7 += gk * v1.w;
+                        }
+                        if (want_dd) {
+                            const float4* wk4 = reinterpret_cast<const float4*>(row_w + D + c);
+                            const float4 v0 = use_smem ? wk4[0] : __ldg(&wk4[0]);
+                            const float4 v1 = use_smem ? wk4[1] : __ldg(&wk4[1]);
+                            d0 += gk * v0.x; d1 += gk * v0.y; d2 += gk * v0.z; d3 += gk * v0.w;
+                            d4 += gk * v1.x; d5 += gk * v1.y; d6 += gk * v1.z; d7 += gk * v1.w;
+                        }
                     }
+                }
+                if (valid && want_dx) {
                     uint4 vo;
-                    vo.x = f32x2_to_bf16x2(a0, a1);
-                    vo.y = f32x2_to_bf16x2(a2, a3);
-                    vo.z = f32x2_to_bf16x2(a4, a5);
-                    vo.w = f32x2_to_bf16x2(a6, a7);
+                    vo.x = f32x2_to_bf16x2(x0, x1);
+                    vo.y = f32x2_to_bf16x2(x2, x3);
+                    vo.z = f32x2_to_bf16x2(x4, x5);
+                    vo.w = f32x2_to_bf16x2(x6, x7);
                     dx4[c8] = vo;
                 }
-                if (want_dd) {
-                    const int cd = D + c;
-                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-                    for (int k = 0; k < K; ++k) {
-                        const float gk = g_k[k];
-                        const float4* wk4 = reinterpret_cast<const float4*>(W_base + (long long)idx_k[k] * D_in + cd);
-                        const float4 v0 = use_smem ? wk4[0] : __ldg(&wk4[0]);
-                        const float4 v1 = use_smem ? wk4[1] : __ldg(&wk4[1]);
-                        a0 += gk * v0.x; a1 += gk * v0.y; a2 += gk * v0.z; a3 += gk * v0.w;
-                        a4 += gk * v1.x; a5 += gk * v1.y; a6 += gk * v1.z; a7 += gk * v1.w;
-                    }
+                if (valid && want_dd) {
                     uint4 vo;
-                    vo.x = f32x2_to_bf16x2(a0, a1);
-                    vo.y = f32x2_to_bf16x2(a2, a3);
-                    vo.z = f32x2_to_bf16x2(a4, a5);
-                    vo.w = f32x2_to_bf16x2(a6, a7);
+                    vo.x = f32x2_to_bf16x2(d0, d1);
+                    vo.y = f32x2_to_bf16x2(d2, d3);
+                    vo.z = f32x2_to_bf16x2(d4, d5);
+                    vo.w = f32x2_to_bf16x2(d6, d7);
                     dd4[c8] = vo;
                 }
             }
         } else {
             unsigned short* dx_row = want_dx ? (dx_flat + (long long)tok * D) : nullptr;
             unsigned short* dd_row = want_dd ? (ddelta_flat + (long long)tok * D) : nullptr;
-            for (int c = lane; c < D; c += 32) {
+            for (int c_base = 0; c_base < D; c_base += 32) {
+                const int c = c_base + lane;
+                const bool valid = (c < D);
                 float sx = 0.0f, sd = 0.0f;
                 for (int k = 0; k < K; ++k) {
-                    const float gk = g_k[k];
-                    const float* wk = W_base + (long long)idx_k[k] * D_in;
-                    if (want_dx) sx += gk * (use_smem ? wk[c] : __ldg(&wk[c]));
-                    if (want_dd) sd += gk * (use_smem ? wk[D + c] : __ldg(&wk[D + c]));
+                    const float gk = __shfl_sync(0xffffffffu, my_g, k);
+                    const int ek = __shfl_sync(0xffffffffu, my_idx, k);
+                    if (valid) {
+                        const float* wk = W_base + (long long)ek * D_in;
+                        if (want_dx) sx += gk * (use_smem ? wk[c] : __ldg(&wk[c]));
+                        if (want_dd) sd += gk * (use_smem ? wk[D + c] : __ldg(&wk[D + c]));
+                    }
                 }
-                if (want_dx) dx_row[c] = f32_to_bf16(sx);
-                if (want_dd) dd_row[c] = f32_to_bf16(sd);
+                if (valid && want_dx) dx_row[c] = f32_to_bf16(sx);
+                if (valid && want_dd) dd_row[c] = f32_to_bf16(sd);
             }
         }
     }
 }
 
-// 零原子确定性列分块单遍 dW（PC: E<=8 -> 4 KiB sh_dW；Core: E<=64 -> 32 KiB sh_dW）
+// 零原子确定性列分块单遍 dW（PC: E<=8 -> 4 KiB sh_dW；零局部数组，0B 局部内存）
 extern "C" __global__ __launch_bounds__(128) void fused_router_topkx_bwd_dw_e8_kernel(
     const unsigned short* __restrict__ x_flat,
     const unsigned short* __restrict__ delta_flat,
@@ -5081,11 +5144,22 @@ extern "C" __global__ __launch_bounds__(128) void fused_router_topkx_bwd_dw_e8_k
             if (tcnt > 64) tcnt = 64;
             if (tid < tcnt) {
                 const int tok = tb + tid;
-                float g_loc[8];
-                router_topkx_logit_grads(d_weights, d_raw_sig, raw_sig, tok, K, unnorm_gate, g_loc);
+                const long long base = (long long)tok * K;
+                float sum_r = 0.0f, dot_wr = 0.0f;
                 for (int k = 0; k < K; ++k) {
-                    sh_idx[tid][k] = topk_idx[(long long)tok * K + k];
-                    sh_g[tid][k] = g_loc[k];
+                    const float rk = raw_sig[base + k];
+                    const float dwk = (d_weights != nullptr) ? d_weights[base + k] : 0.0f;
+                    sum_r += rk;
+                    dot_wr += dwk * rk;
+                }
+                const float inv_d = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
+                for (int k = 0; k < K; ++k) {
+                    const float rk = raw_sig[base + k];
+                    const float dwk = (d_weights != nullptr) ? d_weights[base + k] : 0.0f;
+                    const float drk = (d_raw_sig != nullptr) ? d_raw_sig[base + k] : 0.0f;
+                    const float dr = unnorm_gate ? (dwk + drk) : ((dwk - dot_wr * inv_d) * inv_d + drk);
+                    sh_idx[tid][k] = topk_idx[base + k];
+                    sh_g[tid][k] = dr * rk * (1.0f - rk);
                 }
             }
             __syncthreads();
@@ -5108,7 +5182,7 @@ extern "C" __global__ __launch_bounds__(128) void fused_router_topkx_bwd_dw_e8_k
 }
 
 static __device__ __forceinline__ float sigmoid_exact_f32(float x) {
-    // 免疫 --use_fast_math：精确 Cody-Waite + __fmaf_rn，与 PyTorch torch.sigmoid < 1 ULP 一致，零 tie 漂移！
+    // 免疫 --use_fast_math 且零 ABI 慢路径：Cody-Waite + 内联 NR 倒数，与 torch.sigmoid < 1 ULP 一致，0B 栈帧！
     const float nx = -x;
     if (nx > 88.0f) return 0.0f;
     if (nx < -88.0f) return 1.0f;
@@ -5129,10 +5203,15 @@ static __device__ __forceinline__ float sigmoid_exact_f32(float x) {
     const float ex = (e <= 0)
         ? __fmul_rn(__fmul_rn(p, __int_as_float(0x00800000u)), __int_as_float((unsigned int)(e + 126) << 23))
         : __fmul_rn(p, __int_as_float((unsigned int)e << 23));
-    return __frcp_rn(__fadd_rn(1.0f, ex));
+    const float d = __fadd_rn(1.0f, ex);
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(d));
+    y = __fmaf_rn(y, __fmaf_rn(-d, y, 1.0f), y);
+    y = __fmaf_rn(y, __fmaf_rn(-d, y, 1.0f), y);
+    return y;
 }
 
-// 融合 sigmoid + bias + sorted top-K (E<=64, K<=8, 1 warp/token, 零 tie 漂移，零中间张量)
+// 融合 sigmoid + bias + sorted top-K (E<=64, K<=8, 1 warp/token, 零 tie 漂移，零数组 0B 局部内存)
 extern "C" __global__ __launch_bounds__(256) void fused_router_sigmoid_bias_topk_fwd_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
@@ -5169,8 +5248,8 @@ extern "C" __global__ __launch_bounds__(256) void fused_router_sigmoid_bias_topk
             s1 = r1 + sh_bias[e1];
         }
         float sum_r = 0.0f;
-        float out_r[8];
-        int out_i[8];
+        float my_r = 0.0f;
+        int my_i = 0;
         for (int k = 0; k < K; ++k) {
             const bool pick1 = (s1 > s0);
             float bs = pick1 ? s1 : s0;
@@ -5185,24 +5264,22 @@ extern "C" __global__ __launch_bounds__(256) void fused_router_sigmoid_bias_topk
                     bs = os; br = or_; bi = oi;
                 }
             }
-            out_r[k] = br;
-            out_i[k] = bi;
+            if (lane == k) { my_r = br; my_i = bi; }
             sum_r += br;
             if (e0 == bi) s0 = neg_inf;
             if (e1 == bi) s1 = neg_inf;
         }
-        if (lane == 0) {
-            const float inv = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
-            for (int k = 0; k < K; ++k) {
-                topk_idx[(long long)tok * K + k] = out_i[k];
-                raw_sig_out[(long long)tok * K + k] = out_r[k];
-                weights_out[(long long)tok * K + k] = out_r[k] * inv;
-            }
+        const float inv = unnorm_gate ? 1.0f : (1.0f / (sum_r + 1e-6f));
+        if (lane < K) {
+            const long long base = (long long)tok * K;
+            topk_idx[base + lane] = my_i;
+            raw_sig_out[base + lane] = my_r;
+            weights_out[base + lane] = my_r * inv;
         }
     }
 }
 
-// 融合稀疏 d_logits 散射（供 Core E=64 Split-GEMM bwd_dw 零 atomics, 100% coalesced 写 [N, E]）
+// 融合稀疏 d_logits 散射（零数组 warp-lane 广播，零 atomics，0B 局部内存，100% coalesced 写 [N, E]）
 extern "C" __global__ __launch_bounds__(256) void fused_router_scatter_dlogits_kernel(
     const int* __restrict__ topk_idx,
     const float* __restrict__ raw_sig,
@@ -5218,17 +5295,20 @@ extern "C" __global__ __launch_bounds__(256) void fused_router_scatter_dlogits_k
     const int lane = threadIdx.x & 31;
     const int row_stride = gridDim.x * 8;
     for (int tok = blockIdx.x * 8 + warp_id; tok < N; tok += row_stride) {
-        int idx_k[8];
-        float g_k[8];
-        router_topkx_logit_grads(d_weights, d_raw_sig, raw_sig, tok, K, unnorm_gate, g_k);
-        for (int k = 0; k < K; ++k) idx_k[k] = topk_idx[(long long)tok * K + k];
+        int my_idx;
+        float my_g;
+        router_topkx_lane_grad(topk_idx, raw_sig, d_weights, d_raw_sig, tok, K, unnorm_gate, lane, my_idx, my_g);
         float* dl_row = d_logits + (long long)tok * E;
-        for (int e = lane; e < E; e += 32) {
+        for (int e_base = 0; e_base < E; e_base += 32) {
+            const int e = e_base + lane;
+            const bool valid = (e < E);
             float v = 0.0f;
             for (int k = 0; k < K; ++k) {
-                if (idx_k[k] == e) v += g_k[k];
+                const int ek = __shfl_sync(0xffffffffu, my_idx, k);
+                const float gk = __shfl_sync(0xffffffffu, my_g, k);
+                if (ek == e) v += gk;
             }
-            dl_row[e] = v;
+            if (valid) dl_row[e] = v;
         }
     }
 }
