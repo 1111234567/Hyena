@@ -4947,9 +4947,10 @@ extern "C" __global__ __launch_bounds__(128) void mrope_3d_coords_kernel(
     }
 }
 
-// Applies (or inverts, is_bwd=1) 3D interleaved MRoPE on q, k [B, H, T, dh].
+// Applies (or inverts, is_bwd=1) 3D interleaved MRoPE on q, k.
 // Supports arbitrary (stride_b, stride_h, stride_t, 1) input layout (zero transpose copy!)
-// and writes contiguous [B, H, T, dh] outputs. Computes sincosf once per (b, t, p) across H heads.
+// and writes contiguous [B, H, T, dh] (out_bthd=0) or [B, T, H, dh] (out_bthd=1) outputs.
+// Computes sincosf once per (b, t, p) across H heads.
 extern "C" __global__ __launch_bounds__(128) void mrope_3d_apply_kernel(
     const scalar_t* __restrict__ q_in,
     const scalar_t* __restrict__ k_in,
@@ -4968,7 +4969,8 @@ extern "C" __global__ __launch_bounds__(128) void mrope_3d_apply_kernel(
     long long k_sb, long long k_sh, long long k_st,
     int do_q,
     int do_k,
-    int is_bwd
+    int is_bwd,
+    int out_bthd
 ) {
     const int t_local = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -4993,8 +4995,10 @@ extern "C" __global__ __launch_bounds__(128) void mrope_3d_apply_kernel(
         if (is_bwd) s = -s;
 
         const int col = p << 1;
-        const long long out_base = ((long long)b * H * T + t) * dh + col;
-        const long long out_h_stride = (long long)T * dh;
+        const long long out_base = out_bthd
+            ? (((long long)b * T + t) * H * dh + col)
+            : (((long long)b * H * T + t) * dh + col);
+        const long long out_h_stride = out_bthd ? (long long)dh : ((long long)T * dh);
 
         if (do_q) {
             const long long q_in_base = (long long)b * q_sb + (long long)t * q_st + col;
@@ -5136,7 +5140,7 @@ static __device__ __forceinline__ int l1_vis_pred(
 static __device__ __forceinline__ void l1_load_tile64x64(
     unsigned short* sh,
     const unsigned short* __restrict__ src_bh,
-    int t0, int T, int tid
+    int t0, int T, int tid, long long t_stride
 ) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -5148,7 +5152,7 @@ static __device__ __forceinline__ void l1_load_tile64x64(
         const int safe_t = valid ? gt : 0;
         l1_cp_async_16(
             l1_smem_u32(sh + l1_swz64(r, c8 << 3)),
-            src_bh + (long long)safe_t * 64 + (c8 << 3),
+            src_bh + (long long)safe_t * t_stride + (c8 << 3),
             valid ? 16 : 0
         );
     }
@@ -5157,7 +5161,7 @@ static __device__ __forceinline__ void l1_load_tile64x64(
 static __device__ __forceinline__ void l1_load_tile32x64(
     unsigned short* sh,
     const unsigned short* __restrict__ src_bh,
-    int t0, int T, int tid
+    int t0, int T, int tid, long long t_stride
 ) {
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -5169,7 +5173,7 @@ static __device__ __forceinline__ void l1_load_tile32x64(
         const int safe_t = valid ? gt : 0;
         l1_cp_async_16(
             l1_smem_u32(sh + l1_swz64(r, c8 << 3)),
-            src_bh + (long long)safe_t * 64 + (c8 << 3),
+            src_bh + (long long)safe_t * t_stride + (c8 << 3),
             valid ? 16 : 0
         );
     }
@@ -5258,7 +5262,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_fwd_d64_kernel
     int n_tiles,
     int window_size,
     float scale_log2,
-    int has_frames
+    int has_frames,
+    int is_bthd
 ) {
     const int qt = blockIdx.x;
     const int h = blockIdx.y;
@@ -5277,10 +5282,11 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_fwd_d64_kernel
     const int qr1 = qr0 + 8;
 
     const long long bh = (long long)b * H + h;
-    const long long bh_stride = (long long)T * 64;
-    const unsigned short* q_bh = Q + bh * bh_stride;
-    const unsigned short* k_bh = K + bh * bh_stride;
-    const unsigned short* v_bh = V + bh * bh_stride;
+    const long long t_stride = is_bthd ? ((long long)H * 64) : 64LL;
+    const long long bh_off = is_bthd ? (((long long)b * T * H + h) * 64) : (bh * (long long)T * 64);
+    const unsigned short* q_bh = Q + bh_off;
+    const unsigned short* k_bh = K + bh_off;
+    const unsigned short* v_bh = V + bh_off;
     const int* doc_b = doc_id + (long long)b * T;
     const int* frm_b = frame_id + (long long)b * T;
     const long long meta_base = (long long)b * n_tiles;
@@ -5291,7 +5297,7 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_fwd_d64_kernel
     __shared__ int sh_frm_k[64];
 
     // Load Q[q0:q0+64, :] via sh_K, keep in regs across KV loop
-    l1_load_tile64x64(sh_K, q_bh, q0, T, tid);
+    l1_load_tile64x64(sh_K, q_bh, q0, T, tid, t_stride);
     l1_cp_async_commit();
     l1_cp_async_wait_0();
     __syncthreads();
@@ -5337,8 +5343,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_fwd_d64_kernel
                           && (k1 - 1 <= q0) && ((q_end - 1) - k0 < window_size)
                           && (k1 == k0 + 64) && (q_end == q0 + 64);
 
-        l1_load_tile64x64(sh_K, k_bh, k0, T, tid);
-        l1_load_tile64x64(sh_V, v_bh, k0, T, tid);
+        l1_load_tile64x64(sh_K, k_bh, k0, T, tid, t_stride);
+        l1_load_tile64x64(sh_V, v_bh, k0, T, tid, t_stride);
         l1_cp_async_commit();
         if (!all_vis && tid < 64) {
             const int gk = k0 + tid;
@@ -5486,9 +5492,9 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_fwd_d64_kernel
 
     const float inv_l0 = 1.0f / l0;
     const float inv_l1 = 1.0f / l1;
-    unsigned short* o_bh = O + bh * bh_stride;
+    unsigned short* o_bh = O + bh_off;
     if (qr0 < T) {
-        unsigned short* o_r0 = o_bh + (long long)qr0 * 64;
+        unsigned short* o_r0 = o_bh + (long long)qr0 * t_stride;
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
             const int c = nd * 8 + tig * 2;
@@ -5499,7 +5505,7 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_fwd_d64_kernel
         }
     }
     if (qr1 < T) {
-        unsigned short* o_r1 = o_bh + (long long)qr1 * 64;
+        unsigned short* o_r1 = o_bh + (long long)qr1 * t_stride;
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
             const int c = nd * 8 + tig * 2;
@@ -5522,7 +5528,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_prep_d64_k
     int B,
     int H,
     int T,
-    int need_dsigma
+    int need_dsigma,
+    int is_bthd
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -5533,7 +5540,7 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_prep_d64_k
     float d_sig_w = 0.0f;
     if (b < B && h < H && t < T) {
         const long long bh_t = ((long long)b * H + h) * T + t;
-        const long long base = bh_t * 64;
+        const long long base = (is_bthd ? (((long long)b * T + t) * H + h) : bh_t) * 64;
         const unsigned int yv = *reinterpret_cast<const unsigned int*>(Y + base + lane * 2);
         const unsigned int dv = *reinterpret_cast<const unsigned int*>(dO + base + lane * 2);
         float s = __uint_as_float(yv << 16) * __uint_as_float(dv << 16)
@@ -5564,7 +5571,7 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_prep_d64_k
     }
 }
 
-// KV-parallel zero-atomic backward for dK, dV (BC=64, 4 warps × 16 KV rows, Q sub-tile=32)
+// KV-parallel zero-atomic backward for dK, dV (BC=64, 4 warps × 16 KV rows, Q sub-tile=16)
 extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_kernel(
     const unsigned short* __restrict__ Q,
     const unsigned short* __restrict__ K,
@@ -5584,7 +5591,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_k
     int window_size,
     float scale,
     float scale_log2,
-    int has_frames
+    int has_frames,
+    int is_bthd
 ) {
     const int kt = blockIdx.x;
     const int h = blockIdx.y;
@@ -5603,11 +5611,12 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_k
     const int kr1 = kr0 + 8;
 
     const long long bh = (long long)b * H + h;
-    const long long bh_stride = (long long)T * 64;
-    const unsigned short* q_bh = Q + bh * bh_stride;
-    const unsigned short* k_bh = K + bh * bh_stride;
-    const unsigned short* v_bh = V + bh * bh_stride;
-    const unsigned short* do_bh = dO + bh * bh_stride;
+    const long long t_stride = is_bthd ? ((long long)H * 64) : 64LL;
+    const long long bh_off = is_bthd ? (((long long)b * T * H + h) * 64) : (bh * (long long)T * 64);
+    const unsigned short* q_bh = Q + bh_off;
+    const unsigned short* k_bh = K + bh_off;
+    const unsigned short* v_bh = V + bh_off;
+    const unsigned short* do_bh = dO + bh_off;
     const float* lse_bh = lse_log2 + bh * T;
     const float* d_bh = D_arr + bh * T;
     const int* doc_b = doc_id + (long long)b * T;
@@ -5623,8 +5632,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_k
     __shared__ int sh_doc_q[16];
     __shared__ int sh_frm_q[16];
 
-    l1_load_tile64x64(sh_K, k_bh, k0, T, tid);
-    l1_load_tile64x64(sh_V, v_bh, k0, T, tid);
+    l1_load_tile64x64(sh_K, k_bh, k0, T, tid, t_stride);
+    l1_load_tile64x64(sh_V, v_bh, k0, T, tid, t_stride);
     l1_cp_async_commit();
 
     const int dk0 = (kr0 < T) ? doc_b[kr0] : -1;
@@ -5668,8 +5677,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_k
                 const int gt = q_sub + r;
                 const int valid = (gt < T);
                 const int safe_t = valid ? gt : 0;
-                l1_cp_async_16(l1_smem_u32(sh_Q + l1_swz64(r, c8 << 3)), q_bh + (long long)safe_t * 64 + (c8 << 3), valid ? 16 : 0);
-                l1_cp_async_16(l1_smem_u32(sh_dO + l1_swz64(r, c8 << 3)), do_bh + (long long)safe_t * 64 + (c8 << 3), valid ? 16 : 0);
+                l1_cp_async_16(l1_smem_u32(sh_Q + l1_swz64(r, c8 << 3)), q_bh + (long long)safe_t * t_stride + (c8 << 3), valid ? 16 : 0);
+                l1_cp_async_16(l1_smem_u32(sh_dO + l1_swz64(r, c8 << 3)), do_bh + (long long)safe_t * t_stride + (c8 << 3), valid ? 16 : 0);
             }
             l1_cp_async_commit();
             if (tid < 16) {
@@ -5789,11 +5798,11 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_k
         }
     }
 
-    unsigned short* dk_bh = dK + bh * bh_stride;
-    unsigned short* dv_bh = dV + bh * bh_stride;
+    unsigned short* dk_bh = dK + bh_off;
+    unsigned short* dv_bh = dV + bh_off;
     if (kr0 < T) {
-        unsigned short* dkr0 = dk_bh + (long long)kr0 * 64;
-        unsigned short* dvr0 = dv_bh + (long long)kr0 * 64;
+        unsigned short* dkr0 = dk_bh + (long long)kr0 * t_stride;
+        unsigned short* dvr0 = dv_bh + (long long)kr0 * t_stride;
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
             const int c = nd * 8 + tig * 2;
@@ -5802,8 +5811,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_k
         }
     }
     if (kr1 < T) {
-        unsigned short* dkr1 = dk_bh + (long long)kr1 * 64;
-        unsigned short* dvr1 = dv_bh + (long long)kr1 * 64;
+        unsigned short* dkr1 = dk_bh + (long long)kr1 * t_stride;
+        unsigned short* dvr1 = dv_bh + (long long)kr1 * t_stride;
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
             const int c = nd * 8 + tig * 2;
@@ -5832,7 +5841,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_ker
     int window_size,
     float scale,
     float scale_log2,
-    int has_frames
+    int has_frames,
+    int is_bthd
 ) {
     const int qt = blockIdx.x;
     const int h = blockIdx.y;
@@ -5851,11 +5861,12 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_ker
     const int qr1 = qr0 + 8;
 
     const long long bh = (long long)b * H + h;
-    const long long bh_stride = (long long)T * 64;
-    const unsigned short* q_bh = Q + bh * bh_stride;
-    const unsigned short* k_bh = K + bh * bh_stride;
-    const unsigned short* v_bh = V + bh * bh_stride;
-    const unsigned short* do_bh = dO + bh * bh_stride;
+    const long long t_stride = is_bthd ? ((long long)H * 64) : 64LL;
+    const long long bh_off = is_bthd ? (((long long)b * T * H + h) * 64) : (bh * (long long)T * 64);
+    const unsigned short* q_bh = Q + bh_off;
+    const unsigned short* k_bh = K + bh_off;
+    const unsigned short* v_bh = V + bh_off;
+    const unsigned short* do_bh = dO + bh_off;
     const float* lse_bh = lse_log2 + bh * T;
     const float* d_bh = D_arr + bh * T;
     const int* doc_b = doc_id + (long long)b * T;
@@ -5870,7 +5881,7 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_ker
     unsigned int q_reg[4][4];
     unsigned int do_reg[4][4];
     // Load Q into regs via sh_K
-    l1_load_tile64x64(sh_K, q_bh, q0, T, tid);
+    l1_load_tile64x64(sh_K, q_bh, q0, T, tid, t_stride);
     l1_cp_async_commit();
     l1_cp_async_wait_0();
     __syncthreads();
@@ -5881,7 +5892,7 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_ker
     }
     __syncthreads();
 
-    l1_load_tile64x64(sh_K, do_bh, q0, T, tid);
+    l1_load_tile64x64(sh_K, do_bh, q0, T, tid, t_stride);
     l1_cp_async_commit();
     l1_cp_async_wait_0();
     __syncthreads();
@@ -5926,8 +5937,8 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_ker
             const int k_sub = k0 + sub * 32;
             if (k_sub >= T) break;
 
-            l1_load_tile32x64(sh_K, k_bh, k_sub, T, tid);
-            l1_load_tile32x64(sh_V, v_bh, k_sub, T, tid);
+            l1_load_tile32x64(sh_K, k_bh, k_sub, T, tid, t_stride);
+            l1_load_tile32x64(sh_V, v_bh, k_sub, T, tid, t_stride);
             l1_cp_async_commit();
             if (!all_vis_64 && tid < 32) {
                 const int gk = k_sub + tid;
@@ -6019,9 +6030,9 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_ker
         }
     }
 
-    unsigned short* dq_bh = dQ + bh * bh_stride;
+    unsigned short* dq_bh = dQ + bh_off;
     if (qr0 < T) {
-        unsigned short* dqr0 = dq_bh + (long long)qr0 * 64;
+        unsigned short* dqr0 = dq_bh + (long long)qr0 * t_stride;
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
             const int c = nd * 8 + tig * 2;
@@ -6029,7 +6040,7 @@ extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_ker
         }
     }
     if (qr1 < T) {
-        unsigned short* dqr1 = dq_bh + (long long)qr1 * 64;
+        unsigned short* dqr1 = dq_bh + (long long)qr1 * t_stride;
         #pragma unroll
         for (int nd = 0; nd < 8; ++nd) {
             const int c = nd * 8 + tig * 2;
@@ -6147,7 +6158,10 @@ def _interleaved_mrope_3d_eager(
     w_pos: torch.Tensor,
     inv_freq: torch.Tensor,
     mrope_axis: torch.Tensor | None = None,
+    layout: str = "bhtd",
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if layout not in ("bhtd", "bthd"):
+        raise ValueError(f"layout 必须为 'bhtd' 或 'bthd'，得到 {layout!r}")
     t_coord, h_coord, w_coord = _compute_3d_interleaved_mrope_coords_eager(doc_id, modality_id, t_phys, h_pos, w_pos)
     n_pairs = inv_freq.numel()
     axis = mrope_axis if mrope_axis is not None else (torch.arange(n_pairs, device=inv_freq.device) % 3)
@@ -6157,8 +6171,9 @@ def _interleaved_mrope_3d_eager(
         torch.where(axis.view(1, 1, n_pairs) == 1, h_coord.unsqueeze(-1), w_coord.unsqueeze(-1)),
     ).float()
     freqs = coords * inv_freq.view(1, 1, n_pairs)
-    cos = freqs.cos().unsqueeze(1).to(dtype=q.dtype)
-    sin = freqs.sin().unsqueeze(1).to(dtype=q.dtype)
+    unsq_dim = 2 if layout == "bthd" else 1
+    cos = freqs.cos().unsqueeze(unsq_dim).to(dtype=q.dtype)
+    sin = freqs.sin().unsqueeze(unsq_dim).to(dtype=q.dtype)
 
     def _rot(x: torch.Tensor) -> torch.Tensor:
         xv = x.view(*x.shape[:-1], n_pairs, 2)
@@ -6168,7 +6183,7 @@ def _interleaved_mrope_3d_eager(
     return _rot(q), _rot(k)
 
 
-def _as_mrope_strided_input(x: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, tuple[int, int, int]]:
+def _as_mrope_strided_input(x: torch.Tensor, dtype: torch.dtype, is_bthd: bool = False) -> tuple[torch.Tensor, tuple[int, int, int]]:
     if x.dtype != dtype or x.stride(-1) != 1 or (x.data_ptr() & 7) != 0:
         x = x.to(dtype=dtype).contiguous()
     else:
@@ -6176,6 +6191,8 @@ def _as_mrope_strided_input(x: torch.Tensor, dtype: torch.dtype) -> tuple[torch.
         # Pair-aligned 4B (BF16) or 8B (FP32) offsets required for uint / float2 loads
         if (s0 & 1) != 0 or (s1 & 1) != 0 or (s2 & 1) != 0:
             x = x.contiguous()
+    if is_bthd:
+        return x, (int(x.stride(0)), int(x.stride(2)), int(x.stride(1)))
     return x, (int(x.stride(0)), int(x.stride(1)), int(x.stride(2)))
 
 
@@ -6192,16 +6209,22 @@ class _FusedInterleavedMRoPE3DNVRTC(torch.autograd.Function):
         w_pos: torch.Tensor,
         inv_freq: torch.Tensor,
         mrope_axis: torch.Tensor,
+        is_bthd: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        B, H, T, dh = q.shape
+        if is_bthd:
+            B, T, H, dh = q.shape
+            out_shape = (B, T, H, dh)
+        else:
+            B, H, T, dh = q.shape
+            out_shape = (B, H, T, dh)
         n_pairs = dh >> 1
         dtype = q.dtype
         dev = q.device
 
-        q_in, q_str = _as_mrope_strided_input(q, dtype)
-        k_in, k_str = _as_mrope_strided_input(k, dtype)
-        q_out = torch.empty((B, H, T, dh), dtype=dtype, device=dev)
-        k_out = torch.empty((B, H, T, dh), dtype=dtype, device=dev)
+        q_in, q_str = _as_mrope_strided_input(q, dtype, is_bthd)
+        k_in, k_str = _as_mrope_strided_input(k, dtype, is_bthd)
+        q_out = torch.empty(out_shape, dtype=dtype, device=dev)
+        k_out = torch.empty(out_shape, dtype=dtype, device=dev)
 
         if B == 0 or H == 0 or T == 0:
             ctx.save_for_backward(
@@ -6210,7 +6233,7 @@ class _FusedInterleavedMRoPE3DNVRTC(torch.autograd.Function):
                 torch.empty((B, 0), dtype=torch.int64, device=dev),
                 inv_freq, mrope_axis,
             )
-            ctx.meta = (B, H, T, n_pairs, dtype, k.dtype)
+            ctx.meta = (B, H, T, n_pairs, dtype, k.dtype, bool(is_bthd))
             return q_out, k_out
 
         doc_c = doc_id if (doc_id.dtype in (torch.int32, torch.int64) and doc_id.is_contiguous()) else doc_id.to(torch.int32).contiguous()
@@ -6254,16 +6277,16 @@ class _FusedInterleavedMRoPE3DNVRTC(torch.autograd.Function):
             pa[8 + idx] = sc.i32_addr[idx]
         _launch_raw(mod["funcs"]["mrope_3d_coords_kernel"], B, 1, 1, 128, 1, 1, stream_ptr, pa)
 
-        # 2) Rotate q & k (zero transpose copy!)
+        # 2) Rotate q & k (zero transpose copy in both bhtd and bthd!)
         c_u64 = (ctypes.c_uint64 * 9)(
             q_in.data_ptr(), k_in.data_ptr(),
             t_coord.data_ptr(), h_coord.data_ptr(), w_coord.data_ptr(),
             invf_c.data_ptr(), axis_c.data_ptr(),
             q_out.data_ptr(), k_out.data_ptr(),
         )
-        c_i32 = (ctypes.c_int32 * 7)(B, H, T, n_pairs, 1, 1, 0)
+        c_i32 = (ctypes.c_int32 * 8)(B, H, T, n_pairs, 1, 1, 0, 1 if is_bthd else 0)
         c_i64 = (ctypes.c_int64 * 6)(q_str[0], q_str[1], q_str[2], k_str[0], k_str[1], k_str[2])
-        pa_a = (ctypes.c_void_p * 22)()
+        pa_a = (ctypes.c_void_p * 23)()
         bu, bi, bl = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_i64)
         for idx in range(9):
             pa_a[idx] = bu + idx * 8
@@ -6274,32 +6297,34 @@ class _FusedInterleavedMRoPE3DNVRTC(torch.autograd.Function):
         pa_a[19] = bi + 4 * 4
         pa_a[20] = bi + 5 * 4
         pa_a[21] = bi + 6 * 4
+        pa_a[22] = bi + 7 * 4
         grid_x = B * ((T + 3) >> 2)
         _launch_raw(mod["funcs"]["mrope_3d_apply_kernel"], grid_x, 1, 1, 128, 1, 1, stream_ptr, pa_a)
 
         ctx.save_for_backward(t_coord, h_coord, w_coord, invf_c, axis_c)
-        ctx.meta = (B, H, T, n_pairs, dtype, k.dtype)
+        ctx.meta = (B, H, T, n_pairs, dtype, k.dtype, bool(is_bthd))
         return q_out, k_out
 
     @staticmethod
     def backward(ctx, dq_out: torch.Tensor, dk_out: torch.Tensor):
         t_coord, h_coord, w_coord, invf_c, axis_c = ctx.saved_tensors
-        B, H, T, n_pairs, q_dt, k_dt = ctx.meta
+        B, H, T, n_pairs, q_dt, k_dt, is_bthd = ctx.meta
         need_dq = ctx.needs_input_grad[0] and (dq_out is not None)
         need_dk = ctx.needs_input_grad[1] and (dk_out is not None)
         if not (need_dq or need_dk):
-            return (None,) * 9
+            return (None,) * 10
         dh = n_pairs << 1
+        out_shape = (B, T, H, dh) if is_bthd else (B, H, T, dh)
         dev = t_coord.device
         if B == 0 or H == 0 or T == 0:
-            gq = torch.zeros((B, H, T, dh), dtype=q_dt, device=dev) if need_dq else None
-            gk = torch.zeros((B, H, T, dh), dtype=k_dt, device=dev) if need_dk else None
-            return gq, gk, None, None, None, None, None, None, None
+            gq = torch.zeros(out_shape, dtype=q_dt, device=dev) if need_dq else None
+            gk = torch.zeros(out_shape, dtype=k_dt, device=dev) if need_dk else None
+            return gq, gk, None, None, None, None, None, None, None, None
 
-        dq_in, dq_str = _as_mrope_strided_input(dq_out, q_dt) if need_dq else (None, (0, 0, 0))
-        dk_in, dk_str = _as_mrope_strided_input(dk_out, q_dt) if need_dk else (None, (0, 0, 0))
-        gq = torch.empty((B, H, T, dh), dtype=q_dt, device=dev) if need_dq else None
-        gk = torch.empty((B, H, T, dh), dtype=q_dt, device=dev) if need_dk else None
+        dq_in, dq_str = _as_mrope_strided_input(dq_out, q_dt, is_bthd) if need_dq else (None, (0, 0, 0))
+        dk_in, dk_str = _as_mrope_strided_input(dk_out, q_dt, is_bthd) if need_dk else (None, (0, 0, 0))
+        gq = torch.empty(out_shape, dtype=q_dt, device=dev) if need_dq else None
+        gk = torch.empty(out_shape, dtype=q_dt, device=dev) if need_dk else None
 
         mod = _get_mrope_3d_module(q_dt, dev)
         stream_ptr = torch.cuda.current_stream(dev).cuda_stream
@@ -6311,9 +6336,9 @@ class _FusedInterleavedMRoPE3DNVRTC(torch.autograd.Function):
             gq.data_ptr() if need_dq else 0,
             gk.data_ptr() if need_dk else 0,
         )
-        c_i32 = (ctypes.c_int32 * 7)(B, H, T, n_pairs, 1 if need_dq else 0, 1 if need_dk else 0, 1)
+        c_i32 = (ctypes.c_int32 * 8)(B, H, T, n_pairs, 1 if need_dq else 0, 1 if need_dk else 0, 1, 1 if is_bthd else 0)
         c_i64 = (ctypes.c_int64 * 6)(dq_str[0], dq_str[1], dq_str[2], dk_str[0], dk_str[1], dk_str[2])
-        pa_a = (ctypes.c_void_p * 22)()
+        pa_a = (ctypes.c_void_p * 23)()
         bu, bi, bl = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_i64)
         for idx in range(9):
             pa_a[idx] = bu + idx * 8
@@ -6324,11 +6349,12 @@ class _FusedInterleavedMRoPE3DNVRTC(torch.autograd.Function):
         pa_a[19] = bi + 4 * 4
         pa_a[20] = bi + 5 * 4
         pa_a[21] = bi + 6 * 4
+        pa_a[22] = bi + 7 * 4
         grid_x = B * ((T + 3) >> 2)
         _launch_raw(mod["funcs"]["mrope_3d_apply_kernel"], grid_x, 1, 1, 128, 1, 1, stream_ptr, pa_a)
 
         gk_ret = (gk if k_dt == q_dt else gk.to(dtype=k_dt)) if need_dk else None
-        return gq, gk_ret, None, None, None, None, None, None, None
+        return gq, gk_ret, None, None, None, None, None, None, None, None
 
 
 def fused_interleaved_mrope_3d_nvrtc(
@@ -6342,9 +6368,13 @@ def fused_interleaved_mrope_3d_nvrtc(
     inv_freq: torch.Tensor,
     mrope_axis: torch.Tensor | None = None,
     *,
+    layout: str = "bhtd",
     force_eager: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """融合 3D 交错 MRoPE 坐标分段扫描 + Q/K 旋转（支持零拷贝 [B,T,H,dh].transpose(1,2) 输入）。"""
+    """融合 3D 交错 MRoPE 坐标分段扫描 + Q/K 旋转（支持零拷贝 `layout='bhtd'` `[B,H,T,dh]` 与 `layout='bthd'` `[B,T,H,dh]`）。"""
+    if layout not in ("bhtd", "bthd"):
+        raise ValueError(f"layout 必须为 'bhtd' 或 'bthd'，得到 {layout!r}")
+    is_bthd = (layout == "bthd")
     dh = int(q.shape[-1])
     n_pairs = int(inv_freq.numel())
     if (
@@ -6367,9 +6397,9 @@ def fused_interleaved_mrope_3d_nvrtc(
     ):
         axis = mrope_axis if mrope_axis is not None else (torch.arange(n_pairs, dtype=torch.int32, device=inv_freq.device) % 3)
         return _FusedInterleavedMRoPE3DNVRTC.apply(
-            q, k, doc_id, modality_id, t_phys, h_pos, w_pos, inv_freq, axis
+            q, k, doc_id, modality_id, t_phys, h_pos, w_pos, inv_freq, axis, is_bthd
         )
-    return _interleaved_mrope_3d_eager(q, k, doc_id, modality_id, t_phys, h_pos, w_pos, inv_freq, mrope_axis)
+    return _interleaved_mrope_3d_eager(q, k, doc_id, modality_id, t_phys, h_pos, w_pos, inv_freq, mrope_axis, layout=layout)
 
 
 def _l1_sliding_attn_eager(
@@ -6382,10 +6412,19 @@ def _l1_sliding_attn_eager(
     window_size: int,
     scale: float,
     has_frames: bool = True,
+    layout: str = "bhtd",
 ) -> torch.Tensor:
+    if layout not in ("bhtd", "bthd"):
+        raise ValueError(f"layout 必须为 'bhtd' 或 'bthd'，得到 {layout!r}")
+    is_bthd = (layout == "bthd")
+    if is_bthd:
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
     B, H, T, dh = q.shape
     if T == 0:
-        return torch.empty_like(q)
+        out = torch.empty_like(q)
+        return out.transpose(1, 2).contiguous() if is_bthd else out
     pos = torch.arange(T, device=q.device)
     qi = pos[:, None]
     kj = pos[None, :]
@@ -6405,7 +6444,8 @@ def _l1_sliding_attn_eager(
     bias[:, :, :, 0] = sink_sigma.to(dtype=q.dtype).view(1, H, 1)
     zero_fill = bias.new_zeros((1, 1, 1, 1)).expand(B, H, T, T)
     bias[:, :, :, 1:] = torch.where(vis.unsqueeze(1).expand(B, H, T, T), zero_fill, bias[:, :, :, 1:])
-    return F.scaled_dot_product_attention(q, k_sink, v_sink, attn_mask=bias, scale=float(scale))
+    out = F.scaled_dot_product_attention(q, k_sink, v_sink, attn_mask=bias, scale=float(scale))
+    return out.transpose(1, 2).contiguous() if is_bthd else out
 
 
 class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
@@ -6421,21 +6461,27 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
         window_size: int,
         scale: float,
         has_frames: bool,
+        is_bthd: bool,
     ) -> torch.Tensor:
-        B, H, T, dh = q.shape
+        if is_bthd:
+            B, T, H, dh = q.shape
+            out_shape = (B, T, H, dh)
+        else:
+            B, H, T, dh = q.shape
+            out_shape = (B, H, T, dh)
         dev = q.device
-        q_c = q.contiguous()
-        k_c = k.contiguous()
-        v_c = v.contiguous()
+        q_c = q if q.is_contiguous() else q.contiguous()
+        k_c = k if k.is_contiguous() else k.contiguous()
+        v_c = v if v.is_contiguous() else v.contiguous()
         doc_c = doc_id if (doc_id.dtype == torch.int32 and doc_id.is_contiguous()) else doc_id.to(torch.int32).contiguous()
         frm_c = frame_id if (frame_id.dtype == torch.int32 and frame_id.is_contiguous()) else frame_id.to(torch.int32).contiguous()
         sig_c = sink_sigma if (sink_sigma.dtype == torch.float32 and sink_sigma.is_contiguous()) else sink_sigma.to(torch.float32).contiguous()
 
-        out = torch.empty((B, H, T, dh), dtype=torch.bfloat16, device=dev)
+        out = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
         if B == 0 or H == 0 or T == 0:
             ctx.save_for_backward(q_c, k_c, v_c, out, torch.empty((B, H, 0), dtype=torch.float32, device=dev),
                                   doc_c, frm_c, torch.empty((B, 0, 4), dtype=torch.int32, device=dev), sig_c)
-            ctx.meta = (B, H, T, 0, int(window_size), float(scale), bool(has_frames), sink_sigma.dtype)
+            ctx.meta = (B, H, T, 0, int(window_size), float(scale), bool(has_frames), sink_sigma.dtype, bool(is_bthd))
             return out
 
         n_tiles = (T + 63) >> 6
@@ -6461,7 +6507,7 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
             pa[3 + idx] = sc.i32_addr[idx]
         _launch_raw(mod["funcs"]["l1_sliding_attn_meta_kernel"], n_tiles, B, 1, 64, 1, 1, stream_ptr, pa)
 
-        # 2) BF16 TC FlashAttention forward
+        # 2) BF16 TC FlashAttention forward (zero-copy bhtd / bthd)
         _LOG2E = 1.4426950408889634
         u64[0].value = q_c.data_ptr()
         u64[1].value = k_c.data_ptr()
@@ -6479,28 +6525,30 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
         i32[4].value = int(window_size)
         f32[0].value = float(scale) * _LOG2E
         i32[5].value = 1 if has_frames else 0
+        i32[6].value = 1 if is_bthd else 0
         for idx in range(9):
             pa[idx] = sc.u64_addr[idx]
         for idx in range(5):
             pa[9 + idx] = sc.i32_addr[idx]
         pa[14] = sc.f32_addr[0]
         pa[15] = sc.i32_addr[5]
+        pa[16] = sc.i32_addr[6]
         _launch_raw(mod["funcs"]["l1_sliding_attn_fwd_d64_kernel"], n_tiles, H, B, 128, 1, 1, stream_ptr, pa)
 
         ctx.save_for_backward(q_c, k_c, v_c, out, lse_log2, doc_c, frm_c, tile_meta, sig_c)
-        ctx.meta = (B, H, T, n_tiles, int(window_size), float(scale), bool(has_frames), sink_sigma.dtype)
+        ctx.meta = (B, H, T, n_tiles, int(window_size), float(scale), bool(has_frames), sink_sigma.dtype, bool(is_bthd))
         return out
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         q_c, k_c, v_c, out, lse_log2, doc_c, frm_c, tile_meta, sig_c = ctx.saved_tensors
-        B, H, T, n_tiles, window_size, scale, has_frames, sig_dt = ctx.meta
+        B, H, T, n_tiles, window_size, scale, has_frames, sig_dt, is_bthd = ctx.meta
         need_dq = ctx.needs_input_grad[0]
         need_dk = ctx.needs_input_grad[1]
         need_dv = ctx.needs_input_grad[2]
         need_ds = ctx.needs_input_grad[5]
         if not (need_dq or need_dk or need_dv or need_ds):
-            return (None,) * 9
+            return (None,) * 10
         dev = q_c.device
         if B == 0 or H == 0 or T == 0:
             return (
@@ -6509,7 +6557,7 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
                 torch.zeros_like(v_c) if need_dv else None,
                 None, None,
                 torch.zeros((H,), dtype=sig_dt, device=dev) if need_ds else None,
-                None, None, None,
+                None, None, None, None,
             )
 
         dy_c = dy if (dy.dtype == torch.bfloat16 and dy.is_contiguous()) else dy.to(torch.bfloat16).contiguous()
@@ -6520,6 +6568,7 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
         stream_ptr = torch.cuda.current_stream(dev).cuda_stream
         sc = _get_scratch()
         u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+        bthd_flag = 1 if is_bthd else 0
 
         # 1) Prep D = <dO, Y> and d_sink_sigma
         u64[0].value = out.data_ptr()
@@ -6532,16 +6581,17 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
         i32[1].value = H
         i32[2].value = T
         i32[3].value = 1 if need_ds else 0
+        i32[4].value = bthd_flag
         for idx in range(6):
             pa[idx] = sc.u64_addr[idx]
-        for idx in range(4):
+        for idx in range(5):
             pa[6 + idx] = sc.i32_addr[idx]
         _launch_raw(mod["funcs"]["l1_sliding_attn_bwd_prep_d64_kernel"], (T + 3) >> 2, H, B, 128, 1, 1, stream_ptr, pa)
 
         _LOG2E = 1.4426950408889634
         scale_log2 = float(scale) * _LOG2E
 
-        # 2) dK, dV (zero atomics!)
+        # 2) dK, dV (zero atomics, zero-copy bhtd / bthd!)
         dk = None
         dv = None
         if need_dk or need_dv:
@@ -6552,9 +6602,9 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
                 lse_log2.data_ptr(), D_arr.data_ptr(), doc_c.data_ptr(), frm_c.data_ptr(),
                 tile_meta.data_ptr(), dk.data_ptr(), dv.data_ptr(),
             )
-            c_i32 = (ctypes.c_int32 * 6)(B, H, T, n_tiles, window_size, 1 if has_frames else 0)
+            c_i32 = (ctypes.c_int32 * 7)(B, H, T, n_tiles, window_size, 1 if has_frames else 0, bthd_flag)
             c_f32 = (ctypes.c_float * 2)(scale, scale_log2)
-            pa_k = (ctypes.c_void_p * 19)()
+            pa_k = (ctypes.c_void_p * 20)()
             bu, bi, bf = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_f32)
             for idx in range(11):
                 pa_k[idx] = bu + idx * 8
@@ -6563,9 +6613,10 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
             pa_k[16] = bf
             pa_k[17] = bf + 4
             pa_k[18] = bi + 5 * 4
+            pa_k[19] = bi + 6 * 4
             _launch_raw(mod["funcs"]["l1_sliding_attn_bwd_dkdv_d64_kernel"], n_tiles, H, B, 128, 1, 1, stream_ptr, pa_k)
 
-        # 3) dQ (zero atomics!)
+        # 3) dQ (zero atomics, zero-copy bhtd / bthd!)
         dq = None
         if need_dq:
             dq = torch.empty_like(q_c)
@@ -6574,9 +6625,9 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
                 lse_log2.data_ptr(), D_arr.data_ptr(), doc_c.data_ptr(), frm_c.data_ptr(),
                 tile_meta.data_ptr(), dq.data_ptr(),
             )
-            c_i32 = (ctypes.c_int32 * 6)(B, H, T, n_tiles, window_size, 1 if has_frames else 0)
+            c_i32 = (ctypes.c_int32 * 7)(B, H, T, n_tiles, window_size, 1 if has_frames else 0, bthd_flag)
             c_f32 = (ctypes.c_float * 2)(scale, scale_log2)
-            pa_q = (ctypes.c_void_p * 18)()
+            pa_q = (ctypes.c_void_p * 19)()
             bu, bi, bf = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_f32)
             for idx in range(10):
                 pa_q[idx] = bu + idx * 8
@@ -6585,10 +6636,11 @@ class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
             pa_q[15] = bf
             pa_q[16] = bf + 4
             pa_q[17] = bi + 5 * 4
+            pa_q[18] = bi + 6 * 4
             _launch_raw(mod["funcs"]["l1_sliding_attn_bwd_dq_d64_kernel"], n_tiles, H, B, 128, 1, 1, stream_ptr, pa_q)
 
         ds_ret = (d_sig if sig_dt == torch.float32 else d_sig.to(dtype=sig_dt)) if need_ds else None
-        return dq, (dk if need_dk else None), (dv if need_dv else None), None, None, ds_ret, None, None, None
+        return dq, (dk if need_dk else None), (dv if need_dv else None), None, None, ds_ret, None, None, None, None
 
 
 def fused_l1_sliding_attn_nvrtc(
@@ -6602,9 +6654,13 @@ def fused_l1_sliding_attn_nvrtc(
     scale: float,
     has_frames: bool = True,
     *,
+    layout: str = "bhtd",
     force_eager: bool = False,
 ) -> torch.Tensor:
-    """零 [B,1,T,T] 掩码显存的 BF16 TC L1 滑窗 + 多文档 + 帧内全双向 + sink_sigma 注意力。"""
+    """零 [B,1,T,T] 掩码显存的 BF16 TC L1 滑窗 + 多文档 + 帧内全双向 + sink_sigma 注意力（支持零拷贝 `layout='bhtd'/'bthd'`）。"""
+    if layout not in ("bhtd", "bthd"):
+        raise ValueError(f"layout 必须为 'bhtd' 或 'bthd'，得到 {layout!r}")
+    is_bthd = (layout == "bthd")
     if (
         (not force_eager)
         and q.is_cuda
@@ -6625,10 +6681,10 @@ def fused_l1_sliding_attn_nvrtc(
         maj, _ = _device_cap(q.device)
         if maj >= 8:
             return _FusedL1SlidingAttnNVRTC.apply(
-                q, k, v, doc_id, frame_id, sink_sigma, int(window_size), float(scale), bool(has_frames)
+                q, k, v, doc_id, frame_id, sink_sigma, int(window_size), float(scale), bool(has_frames), is_bthd
             )
     return _l1_sliding_attn_eager(
-        q, k, v, doc_id, frame_id, sink_sigma, int(window_size), float(scale), bool(has_frames)
+        q, k, v, doc_id, frame_id, sink_sigma, int(window_size), float(scale), bool(has_frames), layout=layout
     )
 
 
