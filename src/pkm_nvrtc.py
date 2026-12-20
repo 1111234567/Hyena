@@ -3113,6 +3113,17 @@ static __device__ __forceinline__ float pkm_fast_sigmoid_f32(float u) {
     return 1.0f / (1.0f + expf(-u));
 }
 
+static __device__ __forceinline__ int pkm_is_nan_f32(float x) {
+    return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+static __device__ __forceinline__ float pkm_safe_score(float r, float scale, float b) {
+    const float sv = pkm_fast_sigmoid_f32(r * scale) + b;
+    // Bit-level NaN check (immune to --use_fast_math) mapped strictly between neg_inf
+    // (-3.402823466e+38f) and any finite score so all-NaN rows still pick valid [0, K) indices.
+    return pkm_is_nan_f32(sv) ? -3.0e38f : sv;
+}
+
 static __device__ __forceinline__ void pkm_merge_top4_from_8(
     float r0, float r1, float r2, float r3,
     float r4, float r5, float r6, float r7,
@@ -3129,14 +3140,14 @@ static __device__ __forceinline__ void pkm_merge_top4_from_8(
 ) {
     const int base_c = tig * 2;
     const float neg_inf = -3.402823466e+38f;
-    float sv0 = (k_base + base_c +  0 < K) ? (pkm_fast_sigmoid_f32(r0 * scale) + sh_bias[base_c +  0]) : neg_inf;
-    float sv1 = (k_base + base_c +  1 < K) ? (pkm_fast_sigmoid_f32(r1 * scale) + sh_bias[base_c +  1]) : neg_inf;
-    float sv2 = (k_base + base_c +  8 < K) ? (pkm_fast_sigmoid_f32(r2 * scale) + sh_bias[base_c +  8]) : neg_inf;
-    float sv3 = (k_base + base_c +  9 < K) ? (pkm_fast_sigmoid_f32(r3 * scale) + sh_bias[base_c +  9]) : neg_inf;
-    float sv4 = (k_base + base_c + 16 < K) ? (pkm_fast_sigmoid_f32(r4 * scale) + sh_bias[base_c + 16]) : neg_inf;
-    float sv5 = (k_base + base_c + 17 < K) ? (pkm_fast_sigmoid_f32(r5 * scale) + sh_bias[base_c + 17]) : neg_inf;
-    float sv6 = (k_base + base_c + 24 < K) ? (pkm_fast_sigmoid_f32(r6 * scale) + sh_bias[base_c + 24]) : neg_inf;
-    float sv7 = (k_base + base_c + 25 < K) ? (pkm_fast_sigmoid_f32(r7 * scale) + sh_bias[base_c + 25]) : neg_inf;
+    float sv0 = (k_base + base_c +  0 < K) ? pkm_safe_score(r0, scale, sh_bias[base_c +  0]) : neg_inf;
+    float sv1 = (k_base + base_c +  1 < K) ? pkm_safe_score(r1, scale, sh_bias[base_c +  1]) : neg_inf;
+    float sv2 = (k_base + base_c +  8 < K) ? pkm_safe_score(r2, scale, sh_bias[base_c +  8]) : neg_inf;
+    float sv3 = (k_base + base_c +  9 < K) ? pkm_safe_score(r3, scale, sh_bias[base_c +  9]) : neg_inf;
+    float sv4 = (k_base + base_c + 16 < K) ? pkm_safe_score(r4, scale, sh_bias[base_c + 16]) : neg_inf;
+    float sv5 = (k_base + base_c + 17 < K) ? pkm_safe_score(r5, scale, sh_bias[base_c + 17]) : neg_inf;
+    float sv6 = (k_base + base_c + 24 < K) ? pkm_safe_score(r6, scale, sh_bias[base_c + 24]) : neg_inf;
+    float sv7 = (k_base + base_c + 25 < K) ? pkm_safe_score(r7, scale, sh_bias[base_c + 25]) : neg_inf;
 
     for (int round = 0; round < 4; ++round) {
         float lv = sv0; int lk = k_base + base_c + 0; int lj = 0; float ls = r0;
@@ -3152,7 +3163,7 @@ static __device__ __forceinline__ void pkm_merge_top4_from_8(
         pkm_grp4_argmax(gv, gk, go);
         float mv = top_sel; int mi = top_idx; int mo = tig;
         pkm_grp4_argmin(mv, mi, mo);
-        const int better = (gv > mv) || (gv == mv && gk < mi);
+        const int better = (gk >= 0 && gk < K) && ((gv > mv) || (gv == mv && gk < mi));
         if (!__any_sync(0xffffffffu, better)) break;
         const float win_s = __shfl_sync(0xffffffffu, ls, (grp << 2) | go);
         if (better && tig == go) {
@@ -3188,25 +3199,29 @@ static __device__ __forceinline__ void pkm_softand_top4(
     float &fin_s1,
     float &fin_s2
 ) {
+    const int safe_i1 = (i1 >= 0 && i1 < K) ? i1 : 0;
+    const int safe_i2 = (i2 >= 0 && i2 < K) ? i2 : 0;
+    const int n_slots = K * K;
     float fin_sel = -3.402823466e+38f;
     fin_cidx = 2147483647;
     fin_u = 0.0f; fin_u1 = 0.0f; fin_u2 = 0.0f; fin_s1 = 0.0f; fin_s2 = 0.0f;
 
     for (int p = 0; p < 4; ++p) {
         const int src = (grp << 2) | p;
-        const int p_i1 = __shfl_sync(0xffffffffu, i1, src);
+        const int p_i1 = __shfl_sync(0xffffffffu, safe_i1, src);
         const float p_u1 = __shfl_sync(0xffffffffu, u1, src);
         const float p_s1 = __shfl_sync(0xffffffffu, s1, src);
-        const int cidx = p_i1 * K + i2;
+        const int cidx = p_i1 * K + safe_i2;
         const float my_u = p_u1 * u2;
         float my_sel = my_u + __ldg(slot_bias + cidx);
+        if (pkm_is_nan_f32(my_sel)) my_sel = -3.0e38f;
 
         for (int round = 0; round < 4; ++round) {
             float gv = my_sel; int gc = cidx; int go = tig;
             pkm_grp4_argmax(gv, gc, go);
             float mv = fin_sel; int mc = fin_cidx; int mo = tig;
             pkm_grp4_argmin(mv, mc, mo);
-            const int better = (gv > mv) || (gv == mv && gc < mc);
+            const int better = (gc >= 0 && gc < n_slots) && ((gv > mv) || (gv == mv && gc < mc));
             const int w_src = (grp << 2) | go;
             const float wu = __shfl_sync(0xffffffffu, my_u, w_src);
             const float wu2 = __shfl_sync(0xffffffffu, u2, w_src);
@@ -3225,6 +3240,7 @@ static __device__ __forceinline__ void pkm_softand_top4(
             }
         }
     }
+    if (fin_cidx < 0 || fin_cidx >= n_slots) fin_cidx = 0;
 }
 
 extern "C" __global__ __launch_bounds__(128) void pkm_score_route_2level_fwd_h2d64_kernel(
