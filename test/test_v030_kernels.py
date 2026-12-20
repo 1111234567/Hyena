@@ -844,7 +844,7 @@ def test_round3_offline_cubin_zero_spill_fused_ops_and_pkm():
             pr = pkm.compile_pkm_cuda_offline(maj, min_, dtype_code=dc, prefer_cubin=True)
             assert pr["kind"] == "cubin"
             pm = _parse_cubin_elf_metrics(pr["binary"])
-            assert len(pm) >= 25
+            assert len(pm) >= 26
             for kname, m in pm.items():
                 if kname.startswith("reserved"):
                     continue
@@ -1079,3 +1079,63 @@ def test_round3_pkm_optimizations_and_record_stats_guards():
     assert abs(slot._last_tanh_sat_frac.item() - 0.123) < 1e-6
     assert abs(slot._last_ambig_frac.item() - 0.456) < 1e-6
     assert abs(slot._last_qk_std.item() - 0.789) < 1e-6
+
+
+def test_round3_pkm_b2_hot_slot_skew_parity():
+    _require_cuda()
+    import src.pkm_nvrtc as pkm
+
+    dev = torch.device("cuda")
+    torch.manual_seed(2026)
+    M, V = 192 * 192, 512
+
+    def _check(idx: torch.Tensor, dtype: torch.dtype, scale: float, rel_tol: float, abs_tol: float):
+        N = idx.shape[0]
+        vw = (torch.randn(M, V, device=dev, dtype=dtype) * 0.5).requires_grad_(True)
+        aw = torch.softmax(torch.randn(N, 8, device=dev, dtype=torch.float32), dim=-1).requires_grad_(True)
+        vg = (torch.randn(N, V, device=dev, dtype=dtype) * 0.5).requires_grad_(True)
+        dmr = torch.randn(N, V, device=dev, dtype=dtype) * scale
+
+        vw_r = vw.detach().clone().requires_grad_(True)
+        aw_r = aw.detach().clone().requires_grad_(True)
+        vg_r = vg.detach().clone().requires_grad_(True)
+
+        y = pkm.pkm_gather_swiglu_nvrtc(vw, idx, aw, vg)
+        y.backward(dmr)
+        yr = pkm.pkm_gather_swiglu_nvrtc(vw_r, idx, aw_r, vg_r, force_eager=True)
+        yr.backward(dmr)
+
+        assert (y.float() - yr.float()).abs().max().item() < abs_tol
+        dvw_ref = vw_r.grad.float()
+        dvw_err = (vw.grad.float() - dvw_ref).abs().max().item()
+        assert dvw_err < abs_tol or dvw_err / max(dvw_ref.abs().max().item(), 1e-6) < rel_tol
+        assert (aw.grad.float() - aw_r.grad.float()).abs().max().item() < abs_tol
+        assert (vg.grad.float() - vg_r.grad.float()).abs().max().item() < abs_tol
+
+    # Exact HOT_CHUNK=32 boundary: cnt = 32 (Pass A), 33/64/65 (Pass B multi-chunk), 1, 0
+    rows = []
+    for slot, cnt in ((0, 32), (1, 33), (2, 64), (3, 65), (4, 1)):
+        rows.extend([slot] * cnt)
+    pad = (8 - (len(rows) % 8)) % 8
+    rows.extend([10 + i for i in range(pad)])
+    idx_b = torch.tensor(rows, device=dev, dtype=torch.int64).view(-1, 8)
+    while idx_b.shape[0] < 256:
+        extra = torch.arange(100, 108, device=dev, dtype=torch.int64).unsqueeze(0)
+        idx_b = torch.cat([idx_b, extra], dim=0)
+    _check(idx_b, torch.float32, 0.1, rel_tol=1e-5, abs_tol=1e-4)
+    _check(idx_b, torch.bfloat16, 0.1, rel_tol=3e-2, abs_tol=3e-2)
+
+    # Fresh-init nnz=4 collapse (up to ~32768 hits/slot at N=16384)
+    idx_4 = torch.randint(0, 4, (4096, 8), device=dev, dtype=torch.int64)
+    _check(idx_4, torch.float32, 0.01, rel_tol=1e-5, abs_tol=1e-4)
+    idx_4_big = torch.randint(0, 4, (16384, 8), device=dev, dtype=torch.int64)
+    _check(idx_4_big, torch.bfloat16, 0.01, rel_tol=2e-2, abs_tol=2e-2)
+
+    # Extreme single-slot collapse (all hits on slot 0)
+    idx_1 = torch.zeros((1024, 8), device=dev, dtype=torch.int64)
+    _check(idx_1, torch.float32, 0.01, rel_tol=1e-5, abs_tol=1e-4)
+    _check(idx_1, torch.bfloat16, 0.01, rel_tol=2e-2, abs_tol=2e-2)
+
+    # Zipf-like skew
+    idx_z = (torch.rand(4096, 8, device=dev).pow(4.0) * M).long().clamp(0, M - 1)
+    _check(idx_z, torch.bfloat16, 0.05, rel_tol=2e-2, abs_tol=2e-2)

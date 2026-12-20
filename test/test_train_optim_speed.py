@@ -1008,7 +1008,7 @@ def test_nvrtc_offline_sm89_compile_zero_spill_and_source_contract():
     report = compile_all_kernels_offline(sm_major=8, sm_minor=9, dtypes=(1, 0), include_binaries=True)
     assert report["sm"] == "sm_89"
     modules = report["modules"]
-    assert len(modules) == 20, f"期望 20 个模块，得到 {len(modules)}"
+    assert len(modules) == 23, f"期望 23 个模块，得到 {len(modules)}"
     for mod_name, item in modules.items():
         assert item["bin_kind"] == "cubin", (mod_name, item)
         assert item["bytes"] > 0, (mod_name, item)

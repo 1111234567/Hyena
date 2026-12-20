@@ -2413,23 +2413,47 @@ extern "C" __global__ __launch_bounds__(256) void pkm_b2_csr_scatter_kernel(
     csr_w[pos] = __ldg(attn_w + i);
 }
 
+// Two-pass zero-straggler CSR slot-grouped B2 (eliminates zero_dvw, 0 atomics for cnt<=32,
+// splits hot slots cnt>32 into 32-hit chunks across all SMs with 32x fewer red_add atomics!).
 extern "C" __global__ __launch_bounds__(128) void pkm_gather_swiglu_bwd_b2_csr_kernel(
     const int* __restrict__ csr_offsets,
     const int* __restrict__ csr_tok,
     const float* __restrict__ csr_w,
     const float* __restrict__ d_mem_raw,
     float* __restrict__ d_values_w,
+    int* __restrict__ hot_chunks,
+    int* __restrict__ num_hot_chunks,
     int M,
     int V
 ) {
-    // Zero SMEM, zero __syncthreads(), zero atomics: uniform __ldg broadcast of (tok, w) across warp!
     const int slot = blockIdx.x;
     if (slot >= M) return;
     const int tid = threadIdx.x;
     const int start = __ldg(csr_offsets + slot);
     const int end = __ldg(csr_offsets + slot + 1);
+    const int cnt = end - start;
     const int V4 = V >> 2;
     float4* out_row = reinterpret_cast<float4*>(d_values_w + (long long)slot * V);
+
+    if (cnt > 32) {
+        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int d4 = tid; d4 < V4; d4 += 128) {
+            out_row[d4] = z;
+        }
+        if (tid == 0) {
+            const int n_ch = (cnt + 31) >> 5;
+            const int base_cid = atomicAdd(num_hot_chunks, n_ch);
+            for (int c = 0; c < n_ch; ++c) {
+                const int p0 = start + (c << 5);
+                const int p1 = (p0 + 32 < end) ? (p0 + 32) : end;
+                const int off3 = (base_cid + c) * 3;
+                hot_chunks[off3 + 0] = slot;
+                hot_chunks[off3 + 1] = p0;
+                hot_chunks[off3 + 2] = p1;
+            }
+        }
+        return;
+    }
 
     for (int d4 = tid; d4 < V4; d4 += 128) {
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2443,6 +2467,45 @@ extern "C" __global__ __launch_bounds__(128) void pkm_gather_swiglu_bwd_b2_csr_k
             acc.w += w * v.w;
         }
         out_row[d4] = acc;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void pkm_gather_swiglu_bwd_b2_hot_kernel(
+    const int* __restrict__ hot_chunks,
+    const int* __restrict__ num_hot_chunks,
+    const int* __restrict__ csr_tok,
+    const float* __restrict__ csr_w,
+    const float* __restrict__ d_mem_raw,
+    float* __restrict__ d_values_w,
+    int V
+) {
+    const int n_chunks = __ldg(num_hot_chunks);
+    if (n_chunks == 0) return;
+    const int tid = threadIdx.x;
+    const int V4 = V >> 2;
+    for (int cid = blockIdx.x; cid < n_chunks; cid += gridDim.x) {
+        const int off3 = cid * 3;
+        const int slot = __ldg(hot_chunks + off3 + 0);
+        const int p0 = __ldg(hot_chunks + off3 + 1);
+        const int p1 = __ldg(hot_chunks + off3 + 2);
+        float* dst_row = d_values_w + (long long)slot * V;
+        for (int d4 = tid; d4 < V4; d4 += 128) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int p = p0; p < p1; ++p) {
+                const float w = __ldg(csr_w + p);
+                const int tk = __ldg(csr_tok + p);
+                const float4 v = __ldg(reinterpret_cast<const float4*>(d_mem_raw + (long long)tk * V) + d4);
+                acc.x += w * v.x;
+                acc.y += w * v.y;
+                acc.z += w * v.z;
+                acc.w += w * v.w;
+            }
+            float* dst = dst_row + (d4 << 2);
+            red_add_f32(dst + 0, acc.x);
+            red_add_f32(dst + 1, acc.y);
+            red_add_f32(dst + 2, acc.z);
+            red_add_f32(dst + 3, acc.w);
+        }
     }
 }
 
@@ -2862,6 +2925,7 @@ _PKM_FUNC_NAMES = [
     "pkm_b2_csr_count_kernel",
     "pkm_b2_csr_scatter_kernel",
     "pkm_gather_swiglu_bwd_b2_csr_kernel",
+    "pkm_gather_swiglu_bwd_b2_hot_kernel",
     "pkm_outnorm_res_fwd_d256_kernel",
     "pkm_outnorm_res_fwd_d512_kernel",
     "pkm_outnorm_res_bwd_d256_kernel",
@@ -3827,18 +3891,37 @@ class _PKMGatherSwiGLUNVRTC(torch.autograd.Function):
                 pa[6] = sc.i32_addr[1]
                 _launch_raw(mod["funcs"]["pkm_b2_csr_scatter_kernel"], (total_hits + 255) >> 8, 1, 1, 256, 1, 1, stream_ptr, pa)
 
+                max_hot_chunks = (total_hits >> 4) + 1
+                hot_chunks = torch.empty((max_hot_chunks * 3,), dtype=torch.int32, device=device)
+                num_hot_chunks = torch.zeros((1,), dtype=torch.int32, device=device)
+
                 u64[0].value = csr_offsets.data_ptr()
                 u64[1].value = csr_tok.data_ptr()
                 u64[2].value = csr_w.data_ptr()
                 u64[3].value = d_mr.data_ptr()
                 u64[4].value = d_vw_f.data_ptr()
+                u64[5].value = hot_chunks.data_ptr()
+                u64[6].value = num_hot_chunks.data_ptr()
                 i32[0].value = M
                 i32[1].value = V
-                for i in range(5):
+                for i in range(7):
                     pa[i] = sc.u64_addr[i]
-                pa[5] = sc.i32_addr[0]
-                pa[6] = sc.i32_addr[1]
+                pa[7] = sc.i32_addr[0]
+                pa[8] = sc.i32_addr[1]
                 _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b2_csr_kernel"], M, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+                hot_grid = max(1, min(max_hot_chunks, _device_sm_count(device) * 16))
+                u64[0].value = hot_chunks.data_ptr()
+                u64[1].value = num_hot_chunks.data_ptr()
+                u64[2].value = csr_tok.data_ptr()
+                u64[3].value = csr_w.data_ptr()
+                u64[4].value = d_mr.data_ptr()
+                u64[5].value = d_vw_f.data_ptr()
+                i32[0].value = V
+                for i in range(6):
+                    pa[i] = sc.u64_addr[i]
+                pa[6] = sc.i32_addr[0]
+                _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b2_hot_kernel"], hot_grid, 1, 1, 128, 1, 1, stream_ptr, pa)
             else:
                 d_vw_f = torch.zeros_like(vw_f)
                 u64[0].value = idx_l.data_ptr()
