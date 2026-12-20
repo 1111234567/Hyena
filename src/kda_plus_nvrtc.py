@@ -2286,7 +2286,7 @@ static __device__ __forceinline__ int pair_idx_4(int bi, int bj) {
 #if HEAD_DIM == 64
 extern "C" __global__ __launch_bounds__(128, 4) void kda_plus_fwd_intra_bf16_kernel(
 #else
-extern "C" __global__ __launch_bounds__(128) void kda_plus_fwd_intra_bf16_kernel(
+extern "C" __global__ __launch_bounds__(128, 2) void kda_plus_fwd_intra_bf16_kernel(
 #endif
     const unsigned short* __restrict__ k_in,
     const unsigned short* __restrict__ v_in,
@@ -2408,9 +2408,16 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_fwd_intra_bf16_kernel
     const int tau0 = tid >> 4;
 
     // 1. 按 16 维分片流式加载 k/v/log_alpha，计算 M_kk（严格下三角），写 K_end / g_last_exp，缓存前 64 列 R_k / R_v
+#if HEAD_DIM == 128
+    #pragma unroll 1
+#endif
     for (int d_base = 0; d_base < HEAD_DIM; d_base += 16) {
         const int d_glb = d_base + d_loc;
+#if HEAD_DIM == 64
         #pragma unroll
+#else
+        #pragma unroll 2
+#endif
         for (int s = 0; s < 8; ++s) {
             const int tau = s * 8 + tau0;
             if (tau < L) {
@@ -2473,7 +2480,11 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_fwd_intra_bf16_kernel
         const int all_mono = sh_all_mono;
 
         const float g_last = (L > 0) ? sh_g[L - 1][d_loc] : 0.0f;
+#if HEAD_DIM == 64
         #pragma unroll
+#else
+        #pragma unroll 2
+#endif
         for (int s = 0; s < 8; ++s) {
             const int tau = s * 8 + tau0;
             const long long out_off = chunk_vec_base + (long long)tau * HEAD_DIM + d_glb;
@@ -2673,15 +2684,19 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_fwd_intra_bf16_kernel
     __syncthreads();
 
     // 4. 片上 Tensor Core 计算 W_wy = T_wy @ R_k 与 U_loc = T_wy @ R_v（每 warp 负责 16 列，k_tile <= m_tile）
+#if HEAD_DIM == 128
+    #pragma unroll 1
+#endif
     for (int col_half = 0; col_half < (HEAD_DIM / 64); ++col_half) {
 #if HEAD_DIM == 128
         if (col_half == 1) {
             // dh=128 第二半 64 列：用 sh_m1 低 64*17? 直接借用 sh_m1 (此时 sh_T 已转存 sh_T_bf16!) 重算 R_k / R_v
             __syncthreads();
+            #pragma unroll 1
             for (int d_base = 64; d_base < 128; d_base += 16) {
                 const int d_loc64 = d_base - 64 + d_loc;
                 const int d_glb = d_base + d_loc;
-                #pragma unroll
+                #pragma unroll 1
                 for (int s = 0; s < 8; ++s) {
                     const int tau = s * 8 + tau0;
                     if (tau < L) {
@@ -2707,7 +2722,7 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_fwd_intra_bf16_kernel
                     }
                 }
                 __syncthreads();
-                #pragma unroll
+                #pragma unroll 1
                 for (int s = 0; s < 8; ++s) {
                     const int tau = s * 8 + tau0;
                     if (tau < L) {
@@ -2723,6 +2738,7 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_fwd_intra_bf16_kernel
         const int col_w = wid * 16;
         const int c0 = col_half * 64 + col_w + tig * 2;
         const int c1 = c0 + 8;
+#if HEAD_DIM == 64
         #pragma unroll
         for (int m_tile = 0; m_tile < 4; ++m_tile) {
             const int r_tile0 = m_tile * 16;
@@ -2774,6 +2790,39 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_fwd_intra_bf16_kernel
                 *reinterpret_cast<unsigned int*>(&U_buf[row_off + c1]) = 0u;
             }
         }
+#else
+        #pragma unroll 1
+        for (int pass = 0; pass < 2; ++pass) {
+            unsigned short* const sh_R = (pass == 0) ? sh_Rk : sh_Rv;
+            unsigned short* const out_buf = (pass == 0) ? W_wy_buf : U_buf;
+            #pragma unroll 1
+            for (int m_tile = 0; m_tile < 4; ++m_tile) {
+                const int r_tile0 = m_tile * 16;
+                float a_0 = 0.0f, a_1 = 0.0f, a_2 = 0.0f, a_3 = 0.0f;
+                float a_4 = 0.0f, a_5 = 0.0f, a_6 = 0.0f, a_7 = 0.0f;
+                #pragma unroll 1
+                for (int k_tile = 0; k_tile <= m_tile; ++k_tile) {
+                    const int k_tile0 = k_tile * 16;
+                    unsigned int a0, a1, a2, a3, b0, b1;
+                    const int rr = r_tile0 + (sub & 1) * 8 + rin;
+                    const int cc = k_tile0 + (sub >> 1) * 8;
+                    ldmatrix_x4(a0, a1, a2, a3, smem_u32(smem_u.gemm.sh_T_bf16 + swz_64_off(rr, cc)));
+                    ldmatrix_x2_trans(b0, b1, smem_u32(sh_R + swz_64_off(k_tile0 + ldm_b_row, col_w)));
+                    mma_m16n8k16_bf16(a_0, a_1, a_2, a_3, a0, a1, a2, a3, b0, b1, a_0, a_1, a_2, a_3);
+                    ldmatrix_x2_trans(b0, b1, smem_u32(sh_R + swz_64_off(k_tile0 + ldm_b_row, col_w + 8)));
+                    mma_m16n8k16_bf16(a_4, a_5, a_6, a_7, a0, a1, a2, a3, b0, b1, a_4, a_5, a_6, a_7);
+                }
+                const int rh = r_tile0 + gid;
+                const int rl = rh + 8;
+                const long long row_off_h = chunk_vec_base + (long long)rh * HEAD_DIM;
+                *reinterpret_cast<unsigned int*>(&out_buf[row_off_h + c0]) = (rh < L) ? f32x2_to_bf16x2(a_0, a_1) : 0u;
+                *reinterpret_cast<unsigned int*>(&out_buf[row_off_h + c1]) = (rh < L) ? f32x2_to_bf16x2(a_4, a_5) : 0u;
+                const long long row_off_l = chunk_vec_base + (long long)rl * HEAD_DIM;
+                *reinterpret_cast<unsigned int*>(&out_buf[row_off_l + c0]) = (rl < L) ? f32x2_to_bf16x2(a_2, a_3) : 0u;
+                *reinterpret_cast<unsigned int*>(&out_buf[row_off_l + c1]) = (rl < L) ? f32x2_to_bf16x2(a_6, a_7) : 0u;
+            }
+        }
+#endif
     }
 }
 
@@ -4556,6 +4605,9 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_bwd_intra_bf16_kernel
     __shared__ unsigned char sh_r[64];
     __shared__ unsigned char sh_mono[16];
     __shared__ unsigned char sh_blk_same[4][4];
+    __shared__ unsigned char sh_blk_rst[4];
+    __shared__ float sh_qsum[4][16];
+    __shared__ unsigned char sh_qrst[4];
     __shared__ int sh_s_last;
     __shared__ int sh_n_blks;
     __shared__ int sh_all_mono;
@@ -4749,6 +4801,11 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_bwd_intra_bf16_kernel
         const int nb = (L + 15) >> 4;
         sh_n_blks = nb;
         for (int bi = 0; bi < 4; ++bi) {
+            unsigned char br = 0;
+            const int r0 = bi * 16;
+            const int r1 = min(L, r0 + 16);
+            for (int tau = r0; tau < r1; ++tau) br |= sh_r[tau];
+            sh_blk_rst[bi] = br;
             for (int bj = 0; bj < 4; ++bj) {
                 if (bi > bj && bi < nb) {
                     const int j0 = bj * 16;
@@ -5074,6 +5131,7 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_bwd_intra_bf16_kernel
         // Step B: 原块内梯度逻辑（升级 BF16 sh_k/sh_q + ldmatrix swizzled sh_dA/sh_dMqk + SMEM 逆序前缀和）
         // -------------------------------------------------------------------
         float my_la[8];
+        if (tid < 16) sh_mono[tid] = 1;
         #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int tau = s * 8 + tau0;
@@ -5091,27 +5149,73 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_bwd_intra_bf16_kernel
         }
         __syncthreads();
 
-        if (tid < 16) {
+        // 4-way 并行分段前缀和 (tid < 64: 4 组 × 16 列，16 步代替 64 步!)
+        if (tid < 64) {
+            const int q_id = tid >> 4;
+            const int col = tid & 15;
+            const int r0 = q_id * 16;
+            const int r1 = min(L, r0 + 16);
             float g_acc = 0.0f;
             int mono = 1;
-            for (int tau = 0; tau < L; ++tau) {
-                if (sh_r[tau] != 0) {
-                    g_acc = 0.0f;
-                } else {
-                    const float la = sh_g[tau][tid];
+            unsigned char q_has_r = 0;
+            if (!has_reset) {
+                for (int tau = r0; tau < r1; ++tau) {
+                    const float la = sh_g[tau][col];
                     if (la > 0.0f) mono = 0;
                     g_acc += la;
+                    sh_g[tau][col] = g_acc;
                 }
-                sh_g[tau][tid] = g_acc;
+            } else {
+                for (int tau = r0; tau < r1; ++tau) {
+                    if (sh_r[tau] != 0) {
+                        g_acc = 0.0f;
+                        q_has_r = 1;
+                    } else {
+                        const float la = sh_g[tau][col];
+                        if (la > 0.0f) mono = 0;
+                        g_acc += la;
+                    }
+                    sh_g[tau][col] = g_acc;
+                }
             }
-            sh_mono[tid] = mono;
-            for (int bi = 1; bi < n_blks; ++bi) {
-                const float g_s = sh_g[bi * 16][tid];
-                for (int bj = 0; bj < bi; ++bj) {
-                    const float g_e = sh_g[bj * 16 + 15][tid];
-                    sh_dec[pair_idx_4(bi, bj)][tid] = (sh_blk_same[bi][bj] && mono)
-                        ? expf(g_s - g_e) : 0.0f;
+            sh_qsum[q_id][col] = g_acc;
+            if (col == 0) sh_qrst[q_id] = q_has_r;
+            if (!mono) sh_mono[col] = 0;
+        }
+        __syncthreads();
+        if (tid < 64) {
+            const int q_id = tid >> 4;
+            const int col = tid & 15;
+            const int r0 = q_id * 16;
+            const int r1 = min(L, r0 + 16);
+            if (!has_reset) {
+                float off_q = 0.0f;
+                for (int pq = 0; pq < q_id; ++pq) off_q += sh_qsum[pq][col];
+                if (q_id > 0) {
+                    for (int tau = r0; tau < r1; ++tau) sh_g[tau][col] += off_q;
                 }
+            } else if (q_id > 0) {
+                float off_q = 0.0f;
+                for (int pq = q_id - 1; pq >= 0; --pq) {
+                    off_q += sh_qsum[pq][col];
+                    if (sh_qrst[pq] != 0) break;
+                }
+                for (int tau = r0; tau < r1; ++tau) {
+                    if (sh_r[tau] != 0) break;
+                    sh_g[tau][col] += off_q;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < 96) {
+            const int p_id = tid >> 4; // 0..5
+            const int col = tid & 15;
+            const int bi = (p_id == 0) ? 1 : ((p_id <= 2) ? 2 : 3);
+            const int bj = (p_id == 0) ? 0 : ((p_id <= 2) ? (p_id - 1) : (p_id - 3));
+            if (bi < n_blks) {
+                const float g_s = sh_g[bi * 16][col];
+                const float g_e = sh_g[bj * 16 + 15][col];
+                sh_dec[p_id][col] = (sh_blk_same[bi][bj] && sh_mono[col]) ? expf(g_s - g_e) : 0.0f;
             }
         }
         __syncthreads();
@@ -5465,26 +5569,51 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_bwd_intra_bf16_kernel
                     }
                 }
 
-                // 对角 16x16 块（精确 FP32 sh_alpha 递推，零内层 expf）
+                // 对角 16x16 块（精确 FP32 sh_alpha 递推，零内层 expf，因子外提 be_tau/k_tau）
                 const int d_j0 = my_blk * 16;
-                {
+                const int d_m1 = min(L, d_j0 + 16);
+                const float mqk_diag = bf16_to_f32(sh_dMqk[swz_64_off(tau, tau)]);
+                if (!has_reset || sh_blk_rst[my_blk] == 0) {
+                    float e_row = sh_alpha[tau][d_loc];
+                    float da_ek_sum = 0.0f;
+                    const int row_base = (tau & 7) << 3;
+                    for (int j = tau - 1; j >= d_j0; --j) {
+                        const float ek = e_row * bf16_to_f32(sh_k[j][d_loc]);
+                        const int off_swz = (((j >> 3) << 3) ^ row_base) | (j & 7);
+                        dq_intra += bf16_to_f32(sh_dMqk[tau * 64 + off_swz]) * ek;
+                        da_ek_sum -= bf16_to_f32(sh_dA[tau * 64 + off_swz]) * ek;
+                        e_row *= sh_alpha[j][d_loc];
+                    }
+                    dk_row_m += be_tau * da_ek_sum;
+                    dbe_m_d += k_tau * da_ek_sum;
+                    dq_intra += mqk_diag * k_tau;
+
+                    float e_col = 1.0f;
+                    const int tau_hi = (tau >> 3) << 3;
+                    const int tau_lo = tau & 7;
+                    for (int m = tau + 1; m < d_m1; ++m) {
+                        e_col *= sh_alpha[m][d_loc];
+                        const int off_swz = (tau_hi ^ ((m & 7) << 3)) | tau_lo;
+                        const float dA_mj = -bf16_to_f32(sh_dA[m * 64 + off_swz]);
+                        dk_col_m += (sh_be[m] * dA_mj) * e_col * bf16_to_f32(sh_k[m][d_loc]);
+                        dk_col_qk += bf16_to_f32(sh_dMqk[m * 64 + off_swz]) * e_col * bf16_to_f32(sh_q[m][d_loc]);
+                    }
+                    dk_col_qk += mqk_diag * q_tau;
+                } else {
                     float e_row = (sh_r[tau] != 0) ? 0.0f : sh_alpha[tau][d_loc];
+                    float da_ek_sum = 0.0f;
                     for (int j = tau - 1; j >= d_j0; --j) {
                         if (e_row == 0.0f) break;
                         const float ek = e_row * bf16_to_f32(sh_k[j][d_loc]);
-                        const float dA_ij = -bf16_to_f32(sh_dA[swz_64_off(tau, j)]);
                         dq_intra += bf16_to_f32(sh_dMqk[swz_64_off(tau, j)]) * ek;
-                        dk_row_m += (be_tau * dA_ij) * ek;
-                        dbe_m_d += dA_ij * k_tau * ek;
+                        da_ek_sum -= bf16_to_f32(sh_dA[swz_64_off(tau, j)]) * ek;
                         if (sh_r[j] != 0) break;
                         e_row *= sh_alpha[j][d_loc];
                     }
-                }
-                const float mqk_diag = bf16_to_f32(sh_dMqk[swz_64_off(tau, tau)]);
-                dq_intra += mqk_diag * k_tau;
+                    dk_row_m += be_tau * da_ek_sum;
+                    dbe_m_d += k_tau * da_ek_sum;
+                    dq_intra += mqk_diag * k_tau;
 
-                const int d_m1 = min(L, d_j0 + 16);
-                {
                     float e_col = 1.0f;
                     for (int m = tau + 1; m < d_m1; ++m) {
                         if (sh_r[m] != 0) break;
@@ -5494,8 +5623,8 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_bwd_intra_bf16_kernel
                         dk_col_m += (sh_be[m] * dA_mj) * e_col * bf16_to_f32(sh_k[m][d_loc]);
                         dk_col_qk += bf16_to_f32(sh_dMqk[swz_64_off(m, tau)]) * e_col * bf16_to_f32(sh_q[m][d_loc]);
                     }
+                    dk_col_qk += mqk_diag * q_tau;
                 }
-                dk_col_qk += mqk_diag * q_tau;
             }
 
             dbe_m_d = half_warp_sum_16(dbe_m_d, half_mask);
@@ -5535,16 +5664,54 @@ extern "C" __global__ __launch_bounds__(128) void kda_plus_bwd_intra_bf16_kernel
         }
         __syncthreads();
 
+        // 4-way 并行逆序分段前缀和 (tid < 64)
         if (tid < 16 && L > 0) {
             sh_dg[L - 1][tid] += sh_dg_extra[tid];
+        }
+        __syncthreads();
+        if (tid < 64 && L > 0) {
+            const int q_id = tid >> 4;
+            const int col = tid & 15;
+            const int r0 = q_id * 16;
+            const int r1 = min(L, r0 + 16);
             float acc = 0.0f;
-            for (int tau = L - 1; tau >= 0; --tau) {
-                acc += sh_dg[tau][tid];
-                if (sh_r[tau] != 0) {
-                    sh_dg[tau][tid] = 0.0f;
-                    acc = 0.0f;
+            if (!has_reset) {
+                for (int tau = r1 - 1; tau >= r0; --tau) {
+                    acc += sh_dg[tau][col];
+                    sh_dg[tau][col] = acc;
+                }
+            } else {
+                for (int tau = r1 - 1; tau >= r0; --tau) {
+                    acc += sh_dg[tau][col];
+                    if (sh_r[tau] != 0) {
+                        sh_dg[tau][col] = 0.0f;
+                        acc = 0.0f;
+                    } else {
+                        sh_dg[tau][col] = acc;
+                    }
+                }
+            }
+            sh_qsum[q_id][col] = acc;
+        }
+        __syncthreads();
+        if (tid < 48 && L > 0) {
+            const int q_id = tid >> 4; // 0..2
+            const int col = tid & 15;
+            const int r0 = q_id * 16;
+            const int r1 = min(L, r0 + 16);
+            if (r0 < r1) {
+                float off_q = 0.0f;
+                for (int nq = q_id + 1; nq < n_blks; ++nq) {
+                    off_q += sh_qsum[nq][col];
+                    if (has_reset && sh_blk_rst[nq] != 0) break;
+                }
+                if (!has_reset) {
+                    for (int tau = r1 - 1; tau >= r0; --tau) sh_dg[tau][col] += off_q;
                 } else {
-                    sh_dg[tau][tid] = acc;
+                    for (int tau = r1 - 1; tau >= r0; --tau) {
+                        if (sh_r[tau] != 0) break;
+                        sh_dg[tau][col] += off_q;
+                    }
                 }
             }
         }
