@@ -530,6 +530,14 @@ static __device__ __forceinline__ float sigmoid_f32(float u) {
     }
 }
 
+static __device__ __forceinline__ void red_add_f32(float* addr, float val) {
+    asm volatile("red.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val));
+}
+
+static __device__ __forceinline__ void red_add_u64(unsigned long long* addr, unsigned long long val) {
+    asm volatile("red.global.add.u64 [%0], %1;" :: "l"(addr), "l"(val));
+}
+
 #if USE_BF16
 typedef unsigned short scalar_t;
 static __device__ __forceinline__ float load_scalar(const scalar_t* p) {
@@ -1126,7 +1134,7 @@ extern "C" __global__ __launch_bounds__(128) void pkm_prep_fwd_d512_kernel(
     }
 }
 
-extern "C" __global__ __launch_bounds__(64) void pkm_prep_bwd_d512_kernel(
+extern "C" __global__ __launch_bounds__(128) void pkm_prep_bwd_d512_kernel(
     const scalar_t* __restrict__ h,
     const scalar_t* __restrict__ dh,
     const float* __restrict__ w_rg,
@@ -1144,137 +1152,96 @@ extern "C" __global__ __launch_bounds__(64) void pkm_prep_bwd_d512_kernel(
     int need_dw,
     int need_db
 ) {
-    // 2 warps/block = 64 threads/row, 8 elems/lane -> 每线程独占 8 列 dw，退出时零 SMEM 归约
+    // 4 warps/block = 128 threads/row, 4 elems/thread -> zero sh_dw, zero bar.sync, zero spill!
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const float4 w0v = reinterpret_cast<const float4*>(w_rg)[tid * 2];
-    const float4 w1v = reinterpret_cast<const float4*>(w_rg)[tid * 2 + 1];
+    const float4 wv = __ldg(reinterpret_cast<const float4*>(w_rg) + tid);
+    const float4 wdv = __ldg(reinterpret_cast<const float4*>(w_rg + 512) + tid);
 
     float dw1_0 = 0.0f, dw1_1 = 0.0f, dw1_2 = 0.0f, dw1_3 = 0.0f;
-    float dw1_4 = 0.0f, dw1_5 = 0.0f, dw1_6 = 0.0f, dw1_7 = 0.0f;
     float dw2_0 = 0.0f, dw2_1 = 0.0f, dw2_2 = 0.0f, dw2_3 = 0.0f;
-    float dw2_4 = 0.0f, dw2_5 = 0.0f, dw2_6 = 0.0f, dw2_7 = 0.0f;
     float db_acc = 0.0f;
 
-    __shared__ float sh_md[2][2];
+    __shared__ float sh_md[2][4];
 
     int iter = 0;
     for (int row = blockIdx.x; row < N; row += gridDim.x, ++iter) {
         const long long h_base = (long long)row * 512;
         const long long r_base = (long long)row * 1024;
-        const float r = rstd[row];
-        const float g = g_out[row];
-        const float ds = d_g[row] * g * (1.0f - g);
+        const float r = __ldg(rstd + row);
+        const float g = __ldg(g_out + row);
+        const float ds = __ldg(d_g + row) * g * (1.0f - g);
         if (tid == 0 && need_db) {
             db_acc += ds;
         }
 
-        float x0, x1, x2, x3, x4, x5, x6, x7;
-        float dr0, dr1, dr2, dr3, dr4, dr5, dr6, dr7;
+        float x0, x1, x2, x3;
+        float dr0, dr1, dr2, dr3;
 #if USE_BF16
-        const uint4 xv = reinterpret_cast<const uint4*>(h + h_base)[tid];
+        const uint2 xv = __ldg(reinterpret_cast<const uint2*>(h + h_base) + tid);
         x0 = __uint_as_float(xv.x << 16); x1 = __uint_as_float(xv.x & 0xFFFF0000u);
         x2 = __uint_as_float(xv.y << 16); x3 = __uint_as_float(xv.y & 0xFFFF0000u);
-        x4 = __uint_as_float(xv.z << 16); x5 = __uint_as_float(xv.z & 0xFFFF0000u);
-        x6 = __uint_as_float(xv.w << 16); x7 = __uint_as_float(xv.w & 0xFFFF0000u);
-
-        const uint4 drv = reinterpret_cast<const uint4*>(d_r_in + r_base)[tid];
+        const uint2 drv = __ldg(reinterpret_cast<const uint2*>(d_r_in + r_base) + tid);
         dr0 = __uint_as_float(drv.x << 16); dr1 = __uint_as_float(drv.x & 0xFFFF0000u);
         dr2 = __uint_as_float(drv.y << 16); dr3 = __uint_as_float(drv.y & 0xFFFF0000u);
-        dr4 = __uint_as_float(drv.z << 16); dr5 = __uint_as_float(drv.z & 0xFFFF0000u);
-        dr6 = __uint_as_float(drv.w << 16); dr7 = __uint_as_float(drv.w & 0xFFFF0000u);
 #else
-        const float4 xv0 = reinterpret_cast<const float4*>(h + h_base)[tid * 2];
-        const float4 xv1 = reinterpret_cast<const float4*>(h + h_base)[tid * 2 + 1];
-        x0 = xv0.x; x1 = xv0.y; x2 = xv0.z; x3 = xv0.w;
-        x4 = xv1.x; x5 = xv1.y; x6 = xv1.z; x7 = xv1.w;
-
-        const float4 dr0v = reinterpret_cast<const float4*>(d_r_in + r_base)[tid * 2];
-        const float4 dr1v = reinterpret_cast<const float4*>(d_r_in + r_base)[tid * 2 + 1];
-        dr0 = dr0v.x; dr1 = dr0v.y; dr2 = dr0v.z; dr3 = dr0v.w;
-        dr4 = dr1v.x; dr5 = dr1v.y; dr6 = dr1v.z; dr7 = dr1v.w;
+        const float4 xv = __ldg(reinterpret_cast<const float4*>(h + h_base) + tid);
+        x0 = xv.x; x1 = xv.y; x2 = xv.z; x3 = xv.w;
+        const float4 drv = __ldg(reinterpret_cast<const float4*>(d_r_in + r_base) + tid);
+        dr0 = drv.x; dr1 = drv.y; dr2 = drv.z; dr3 = drv.w;
 #endif
         const float h0 = x0 * r, h1 = x1 * r, h2 = x2 * r, h3 = x3 * r;
-        const float h4 = x4 * r, h5 = x5 * r, h6 = x6 * r, h7 = x7 * r;
-
         if (need_dw) {
             dw1_0 += ds * h0; dw1_1 += ds * h1; dw1_2 += ds * h2; dw1_3 += ds * h3;
-            dw1_4 += ds * h4; dw1_5 += ds * h5; dw1_6 += ds * h6; dw1_7 += ds * h7;
         }
 
-        const float u0 = dr0 + ds * w0v.x, u1 = dr1 + ds * w0v.y;
-        const float u2 = dr2 + ds * w0v.z, u3 = dr3 + ds * w0v.w;
-        const float u4 = dr4 + ds * w1v.x, u5 = dr5 + ds * w1v.y;
-        const float u6 = dr6 + ds * w1v.z, u7 = dr7 + ds * w1v.w;
-
-        float md_w = u0 * h0 + u1 * h1 + u2 * h2 + u3 * h3
-                   + u4 * h4 + u5 * h5 + u6 * h6 + u7 * h7;
-        md_w = warp_sum_f32(md_w);
+        const float u0 = dr0 + ds * wv.x, u1 = dr1 + ds * wv.y;
+        const float u2 = dr2 + ds * wv.z, u3 = dr3 + ds * wv.w;
+        float md_w = warp_sum_f32(u0 * h0 + u1 * h1 + u2 * h2 + u3 * h3);
         const int par = iter & 1;
         if (lane == 0) sh_md[par][warp] = md_w;
         __syncthreads();
-        const float md = (sh_md[par][0] + sh_md[par][1]) * (1.0f / 512.0f);
+        const float md = (sh_md[par][0] + sh_md[par][1] + sh_md[par][2] + sh_md[par][3]) * (1.0f / 512.0f);
 
         const float gh0 = r * (u0 - h0 * md), gh1 = r * (u1 - h1 * md);
         const float gh2 = r * (u2 - h2 * md), gh3 = r * (u3 - h3 * md);
-        const float gh4 = r * (u4 - h4 * md), gh5 = r * (u5 - h5 * md);
-        const float gh6 = r * (u6 - h6 * md), gh7 = r * (u7 - h7 * md);
-
 #if USE_BF16
-        uint4 ghv;
+        uint2 ghv;
         ghv.x = pack_bf16x2(gh0, gh1);
         ghv.y = pack_bf16x2(gh2, gh3);
-        ghv.z = pack_bf16x2(gh4, gh5);
-        ghv.w = pack_bf16x2(gh6, gh7);
-        reinterpret_cast<uint4*>(grad_h + h_base)[tid] = ghv;
+        reinterpret_cast<uint2*>(grad_h + h_base)[tid] = ghv;
 #else
-        reinterpret_cast<float4*>(grad_h + h_base)[tid * 2] = make_float4(gh0, gh1, gh2, gh3);
-        reinterpret_cast<float4*>(grad_h + h_base)[tid * 2 + 1] = make_float4(gh4, gh5, gh6, gh7);
+        reinterpret_cast<float4*>(grad_h + h_base)[tid] = make_float4(gh0, gh1, gh2, gh3);
 #endif
 
         if (has_dh && (need_dw || need_dh_grad)) {
             if (need_dw) {
 #if USE_BF16
-                const uint4 dv = reinterpret_cast<const uint4*>(dh + h_base)[tid];
+                const uint2 dv = __ldg(reinterpret_cast<const uint2*>(dh + h_base) + tid);
                 dw2_0 += ds * __uint_as_float(dv.x << 16);
                 dw2_1 += ds * __uint_as_float(dv.x & 0xFFFF0000u);
                 dw2_2 += ds * __uint_as_float(dv.y << 16);
                 dw2_3 += ds * __uint_as_float(dv.y & 0xFFFF0000u);
-                dw2_4 += ds * __uint_as_float(dv.z << 16);
-                dw2_5 += ds * __uint_as_float(dv.z & 0xFFFF0000u);
-                dw2_6 += ds * __uint_as_float(dv.w << 16);
-                dw2_7 += ds * __uint_as_float(dv.w & 0xFFFF0000u);
 #else
-                const float4 dv0 = reinterpret_cast<const float4*>(dh + h_base)[tid * 2];
-                const float4 dv1 = reinterpret_cast<const float4*>(dh + h_base)[tid * 2 + 1];
-                dw2_0 += ds * dv0.x; dw2_1 += ds * dv0.y; dw2_2 += ds * dv0.z; dw2_3 += ds * dv0.w;
-                dw2_4 += ds * dv1.x; dw2_5 += ds * dv1.y; dw2_6 += ds * dv1.z; dw2_7 += ds * dv1.w;
+                const float4 dv = __ldg(reinterpret_cast<const float4*>(dh + h_base) + tid);
+                dw2_0 += ds * dv.x; dw2_1 += ds * dv.y; dw2_2 += ds * dv.z; dw2_3 += ds * dv.w;
 #endif
             }
             if (need_dh_grad) {
-                const float4 wd0 = reinterpret_cast<const float4*>(w_rg + 512)[tid * 2];
-                const float4 wd1 = reinterpret_cast<const float4*>(w_rg + 512)[tid * 2 + 1];
 #if USE_BF16
-                const uint4 ddv = reinterpret_cast<const uint4*>(d_r_in + r_base + 512)[tid];
-                uint4 gdv;
-                gdv.x = pack_bf16x2(__uint_as_float(ddv.x << 16) + ds * wd0.x,
-                                    __uint_as_float(ddv.x & 0xFFFF0000u) + ds * wd0.y);
-                gdv.y = pack_bf16x2(__uint_as_float(ddv.y << 16) + ds * wd0.z,
-                                    __uint_as_float(ddv.y & 0xFFFF0000u) + ds * wd0.w);
-                gdv.z = pack_bf16x2(__uint_as_float(ddv.z << 16) + ds * wd1.x,
-                                    __uint_as_float(ddv.z & 0xFFFF0000u) + ds * wd1.y);
-                gdv.w = pack_bf16x2(__uint_as_float(ddv.w << 16) + ds * wd1.z,
-                                    __uint_as_float(ddv.w & 0xFFFF0000u) + ds * wd1.w);
-                reinterpret_cast<uint4*>(grad_dh + h_base)[tid] = gdv;
+                const uint2 ddv = __ldg(reinterpret_cast<const uint2*>(d_r_in + r_base + 512) + tid);
+                uint2 gdv;
+                gdv.x = pack_bf16x2(__uint_as_float(ddv.x << 16) + ds * wdv.x,
+                                    __uint_as_float(ddv.x & 0xFFFF0000u) + ds * wdv.y);
+                gdv.y = pack_bf16x2(__uint_as_float(ddv.y << 16) + ds * wdv.z,
+                                    __uint_as_float(ddv.y & 0xFFFF0000u) + ds * wdv.w);
+                reinterpret_cast<uint2*>(grad_dh + h_base)[tid] = gdv;
 #else
-                const float4 dd0v = reinterpret_cast<const float4*>(d_r_in + r_base + 512)[tid * 2];
-                const float4 dd1v = reinterpret_cast<const float4*>(d_r_in + r_base + 512)[tid * 2 + 1];
-                reinterpret_cast<float4*>(grad_dh + h_base)[tid * 2] = make_float4(
-                    dd0v.x + ds * wd0.x, dd0v.y + ds * wd0.y, dd0v.z + ds * wd0.z, dd0v.w + ds * wd0.w);
-                reinterpret_cast<float4*>(grad_dh + h_base)[tid * 2 + 1] = make_float4(
-                    dd1v.x + ds * wd1.x, dd1v.y + ds * wd1.y, dd1v.z + ds * wd1.z, dd1v.w + ds * wd1.w);
+                const float4 ddv = __ldg(reinterpret_cast<const float4*>(d_r_in + r_base + 512) + tid);
+                reinterpret_cast<float4*>(grad_dh + h_base)[tid] = make_float4(
+                    ddv.x + ds * wdv.x, ddv.y + ds * wdv.y, ddv.z + ds * wdv.z, ddv.w + ds * wdv.w);
 #endif
             }
         }
@@ -1282,10 +1249,8 @@ extern "C" __global__ __launch_bounds__(64) void pkm_prep_bwd_d512_kernel(
 
     if (need_dw) {
         float* dw_out = dw_part + (long long)blockIdx.x * 1024;
-        reinterpret_cast<float4*>(dw_out)[tid * 2] = make_float4(dw1_0, dw1_1, dw1_2, dw1_3);
-        reinterpret_cast<float4*>(dw_out)[tid * 2 + 1] = make_float4(dw1_4, dw1_5, dw1_6, dw1_7);
-        reinterpret_cast<float4*>(dw_out + 512)[tid * 2] = make_float4(dw2_0, dw2_1, dw2_2, dw2_3);
-        reinterpret_cast<float4*>(dw_out + 512)[tid * 2 + 1] = make_float4(dw2_4, dw2_5, dw2_6, dw2_7);
+        reinterpret_cast<float4*>(dw_out)[tid] = make_float4(dw1_0, dw1_1, dw1_2, dw1_3);
+        reinterpret_cast<float4*>(dw_out + 512)[tid] = make_float4(dw2_0, dw2_1, dw2_2, dw2_3);
     }
     if (need_db && tid == 0) {
         db_part[blockIdx.x] = db_acc;
@@ -1616,8 +1581,8 @@ extern "C" __global__ __launch_bounds__(128) void pkm_route_2level_fwd_h2k128_ke
                 const int k2 = out_slot & 127;
                 atomicAdd(&sh_k1[h * 128 + k1], 1u);
                 atomicAdd(&sh_k2[h * 128 + k2], 1u);
-                atomicAdd(step_slot + out_slot, 1.0f);
-                atomicAdd(reinterpret_cast<unsigned long long*>(win_slot + out_slot), 1ULL);
+                red_add_f32(step_slot + out_slot, 1.0f);
+                red_add_u64(reinterpret_cast<unsigned long long*>(win_slot + out_slot), 1ULL);
             }
         }
     }
@@ -1628,10 +1593,10 @@ extern "C" __global__ __launch_bounds__(128) void pkm_route_2level_fwd_h2k128_ke
         const unsigned int c1b = sh_k1[tid + 128];
         const unsigned int c2a = sh_k2[tid];
         const unsigned int c2b = sh_k2[tid + 128];
-        if (c1a) atomicAdd(step_k1 + tid, (float)c1a);
-        if (c1b) atomicAdd(step_k1 + tid + 128, (float)c1b);
-        if (c2a) atomicAdd(step_k2 + tid, (float)c2a);
-        if (c2b) atomicAdd(step_k2 + tid + 128, (float)c2b);
+        if (c1a) red_add_f32(step_k1 + tid, (float)c1a);
+        if (c1b) red_add_f32(step_k1 + tid + 128, (float)c1b);
+        if (c2a) red_add_f32(step_k2 + tid, (float)c2a);
+        if (c2b) red_add_f32(step_k2 + tid + 128, (float)c2b);
     }
 }
 
@@ -1870,8 +1835,8 @@ extern "C" __global__ __launch_bounds__(128) void pkm_route_2level_fwd_h2k192_ke
                 const int k2 = out_slot - k1 * 192;
                 atomicAdd(&sh_k1[h * 192 + k1], 1u);
                 atomicAdd(&sh_k2[h * 192 + k2], 1u);
-                atomicAdd(step_slot + out_slot, 1.0f);
-                atomicAdd(reinterpret_cast<unsigned long long*>(win_slot + out_slot), 1ULL);
+                red_add_f32(step_slot + out_slot, 1.0f);
+                red_add_u64(reinterpret_cast<unsigned long long*>(win_slot + out_slot), 1ULL);
             }
         }
     }
@@ -1883,13 +1848,13 @@ extern "C" __global__ __launch_bounds__(128) void pkm_route_2level_fwd_h2k192_ke
             const int i = tid + off;
             const unsigned int c1 = sh_k1[i];
             const unsigned int c2 = sh_k2[i];
-            if (c1) atomicAdd(step_k1 + i, (float)c1);
-            if (c2) atomicAdd(step_k2 + i, (float)c2);
+            if (c1) red_add_f32(step_k1 + i, (float)c1);
+            if (c2) red_add_f32(step_k2 + i, (float)c2);
         }
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void pkm_route_2level_bwd_h2k128_kernel(
+extern "C" __global__ __launch_bounds__(128) void pkm_route_2level_bwd_h2k128_kernel(
     const long long* __restrict__ top_idx,
     const float* __restrict__ attn_w,
     const float* __restrict__ u1_sel,
@@ -1915,8 +1880,8 @@ extern "C" __global__ __launch_bounds__(256) void pkm_route_2level_bwd_h2k128_ke
     const float ls_mask = (ls_val >= 0.0f && ls_val <= 2.4849066497880004f) ? 1.0f : 0.0f;
 
     float d_ls_acc = 0.0f;
-    const int stride = gridDim.x * 256;
-    for (int row = blockIdx.x * 256 + tid; row < N; row += stride) {
+    const int stride = gridDim.x * 128;
+    for (int row = blockIdx.x * 128 + tid; row < N; row += stride) {
         const long long off8 = (long long)row * 8;
         const float inv_s = 1.0f / (sum_u[row] + eps);
 
@@ -1954,15 +1919,14 @@ extern "C" __global__ __launch_bounds__(256) void pkm_route_2level_bwd_h2k128_ke
     }
 
     if (need_ls) {
-        __shared__ float sh_ls[8];
+        __shared__ float sh_ls[4];
         const int lane = tid & 31;
         const int warp = tid >> 5;
         d_ls_acc = warp_sum_f32(d_ls_acc);
         if (lane == 0) sh_ls[warp] = d_ls_acc;
         __syncthreads();
         if (warp == 0) {
-            float tot = (lane < 8) ? sh_ls[lane] : 0.0f;
-            tot += __shfl_xor_sync(0xffffffffu, tot, 4);
+            float tot = (lane < 4) ? sh_ls[lane] : 0.0f;
             tot += __shfl_xor_sync(0xffffffffu, tot, 2);
             tot += __shfl_xor_sync(0xffffffffu, tot, 1);
             if (lane == 0) d_ls_part[blockIdx.x] = tot;
@@ -1970,7 +1934,7 @@ extern "C" __global__ __launch_bounds__(256) void pkm_route_2level_bwd_h2k128_ke
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void pkm_route_2level_bwd_h2k192_kernel(
+extern "C" __global__ __launch_bounds__(128) void pkm_route_2level_bwd_h2k192_kernel(
     const long long* __restrict__ top_idx,
     const float* __restrict__ attn_w,
     const float* __restrict__ u1_sel,
@@ -1996,8 +1960,8 @@ extern "C" __global__ __launch_bounds__(256) void pkm_route_2level_bwd_h2k192_ke
     const float ls_mask = (ls_val >= 0.0f && ls_val <= 2.4849066497880004f) ? 1.0f : 0.0f;
 
     float d_ls_acc = 0.0f;
-    const int stride = gridDim.x * 256;
-    for (int row = blockIdx.x * 256 + tid; row < N; row += stride) {
+    const int stride = gridDim.x * 128;
+    for (int row = blockIdx.x * 128 + tid; row < N; row += stride) {
         const long long off8 = (long long)row * 8;
         const float inv_s = 1.0f / (sum_u[row] + eps);
 
@@ -2035,15 +1999,14 @@ extern "C" __global__ __launch_bounds__(256) void pkm_route_2level_bwd_h2k192_ke
     }
 
     if (need_ls) {
-        __shared__ float sh_ls[8];
+        __shared__ float sh_ls[4];
         const int lane = tid & 31;
         const int warp = tid >> 5;
         d_ls_acc = warp_sum_f32(d_ls_acc);
         if (lane == 0) sh_ls[warp] = d_ls_acc;
         __syncthreads();
         if (warp == 0) {
-            float tot = (lane < 8) ? sh_ls[lane] : 0.0f;
-            tot += __shfl_xor_sync(0xffffffffu, tot, 4);
+            float tot = (lane < 4) ? sh_ls[lane] : 0.0f;
             tot += __shfl_xor_sync(0xffffffffu, tot, 2);
             tot += __shfl_xor_sync(0xffffffffu, tot, 1);
             if (lane == 0) d_ls_part[blockIdx.x] = tot;
@@ -2120,7 +2083,7 @@ extern "C" __global__ __launch_bounds__(256) void pkm_gather_swiglu_fwd_vec4_ker
 }
 
 // Kernel B1：仅读 values_w (24 MiB L2 常驻)，单遍完成 d_v_gate + d_mem_raw + d_attn_w
-extern "C" __global__ __launch_bounds__(256) void pkm_gather_swiglu_bwd_b1_vec4_kernel(
+extern "C" __global__ __launch_bounds__(256, 4) void pkm_gather_swiglu_bwd_b1_vec4_kernel(
     const float* __restrict__ values_w,
     const long long* __restrict__ top_idx,
     const float* __restrict__ attn_w,
@@ -2244,7 +2207,145 @@ extern "C" __global__ __launch_bounds__(256) void pkm_gather_swiglu_bwd_b1_vec4_
     }
 }
 
-// Kernel B2：仅写 d_values (24 MiB L2 常驻) + 流式读 d_mem_raw (6 MiB)，彻底避免 L2 抖动
+// Specialized 1-token/block (128 threads, __ldg float4, unrolled K_top=8, low reg count for high occupancy)
+extern "C" __global__ __launch_bounds__(128) void pkm_gather_swiglu_fwd_v512_k8_kernel(
+    const float* __restrict__ values_w,
+    const long long* __restrict__ top_idx,
+    const float* __restrict__ attn_w,
+    const scalar_t* __restrict__ v_gate_out,
+    scalar_t* __restrict__ mem_act_out,
+    int N
+) {
+    __shared__ long long sh_idx[8];
+    __shared__ float sh_w[8];
+
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    const int tid = threadIdx.x;
+    if (tid < 8) {
+        sh_idx[tid] = __ldg(top_idx + (long long)n * 8 + tid);
+        sh_w[tid] = __ldg(attn_w + (long long)n * 8 + tid);
+    }
+    __syncthreads();
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float wk = sh_w[k];
+        const float4 v = __ldg(reinterpret_cast<const float4*>(values_w + sh_idx[k] * 512) + tid);
+        a0 += wk * v.x; a1 += wk * v.y; a2 += wk * v.z; a3 += wk * v.w;
+    }
+
+    const long long off = (long long)n * 512;
+#if USE_BF16
+    const uint2 gv = __ldg(reinterpret_cast<const uint2*>(v_gate_out + off) + tid);
+    const float g0 = __uint_as_float(gv.x << 16), g1 = __uint_as_float(gv.x & 0xFFFF0000u);
+    const float g2 = __uint_as_float(gv.y << 16), g3 = __uint_as_float(gv.y & 0xFFFF0000u);
+    uint2 ov;
+    ov.x = pack_bf16x2((g0 * sigmoid_f32(g0)) * a0, (g1 * sigmoid_f32(g1)) * a1);
+    ov.y = pack_bf16x2((g2 * sigmoid_f32(g2)) * a2, (g3 * sigmoid_f32(g3)) * a3);
+    reinterpret_cast<uint2*>(mem_act_out + off)[tid] = ov;
+#else
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(v_gate_out + off) + tid);
+    reinterpret_cast<float4*>(mem_act_out + off)[tid] = make_float4(
+        (gv.x * sigmoid_f32(gv.x)) * a0, (gv.y * sigmoid_f32(gv.y)) * a1,
+        (gv.z * sigmoid_f32(gv.z)) * a2, (gv.w * sigmoid_f32(gv.w)) * a3);
+#endif
+}
+
+// Specialized B1: 1-token/block (128 threads, __ldg float4, unrolled K_top=8, low reg pressure)
+extern "C" __global__ __launch_bounds__(128) void pkm_gather_swiglu_bwd_b1_v512_k8_kernel(
+    const float* __restrict__ values_w,
+    const long long* __restrict__ top_idx,
+    const float* __restrict__ attn_w,
+    const scalar_t* __restrict__ v_gate_out,
+    const scalar_t* __restrict__ d_mem_act,
+    scalar_t* __restrict__ d_v_gate_out,
+    float* __restrict__ d_mem_raw_out,
+    float* __restrict__ d_attn_w_out,
+    int N,
+    int need_dvg,
+    int need_dval,
+    int need_dattn
+) {
+    __shared__ long long sh_idx[8];
+    __shared__ float sh_w[8];
+    __shared__ float sh_dot[4][8];
+
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid < 8) {
+        sh_idx[tid] = __ldg(top_idx + (long long)n * 8 + tid);
+        sh_w[tid] = __ldg(attn_w + (long long)n * 8 + tid);
+    }
+    __syncthreads();
+
+    const long long off = (long long)n * 512;
+    float g0, g1, g2, g3, dy0, dy1, dy2, dy3;
+#if USE_BF16
+    const uint2 gv = __ldg(reinterpret_cast<const uint2*>(v_gate_out + off) + tid);
+    g0 = __uint_as_float(gv.x << 16); g1 = __uint_as_float(gv.x & 0xFFFF0000u);
+    g2 = __uint_as_float(gv.y << 16); g3 = __uint_as_float(gv.y & 0xFFFF0000u);
+    const uint2 dyv = __ldg(reinterpret_cast<const uint2*>(d_mem_act + off) + tid);
+    dy0 = __uint_as_float(dyv.x << 16); dy1 = __uint_as_float(dyv.x & 0xFFFF0000u);
+    dy2 = __uint_as_float(dyv.y << 16); dy3 = __uint_as_float(dyv.y & 0xFFFF0000u);
+#else
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(v_gate_out + off) + tid);
+    g0 = gv.x; g1 = gv.y; g2 = gv.z; g3 = gv.w;
+    const float4 dyv = __ldg(reinterpret_cast<const float4*>(d_mem_act + off) + tid);
+    dy0 = dyv.x; dy1 = dyv.y; dy2 = dyv.z; dy3 = dyv.w;
+#endif
+    const float s0 = sigmoid_f32(g0), s1 = sigmoid_f32(g1);
+    const float s2 = sigmoid_f32(g2), s3 = sigmoid_f32(g3);
+    const float dmr0 = dy0 * (g0 * s0), dmr1 = dy1 * (g1 * s1);
+    const float dmr2 = dy2 * (g2 * s2), dmr3 = dy3 * (g3 * s3);
+
+    if (need_dval) {
+        reinterpret_cast<float4*>(d_mem_raw_out + off)[tid] = make_float4(dmr0, dmr1, dmr2, dmr3);
+    }
+
+    if (need_dvg || need_dattn) {
+        float mr0 = 0.0f, mr1 = 0.0f, mr2 = 0.0f, mr3 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(values_w + sh_idx[k] * 512) + tid);
+            if (need_dvg) {
+                const float wk = sh_w[k];
+                mr0 += wk * v.x; mr1 += wk * v.y; mr2 += wk * v.z; mr3 += wk * v.w;
+            }
+            if (need_dattn) {
+                const float dot = warp_sum_f32(dmr0 * v.x + dmr1 * v.y + dmr2 * v.z + dmr3 * v.w);
+                if (lane == 0) sh_dot[warp][k] = dot;
+            }
+        }
+        if (need_dvg) {
+            const float dv0 = dy0 * mr0 * (s0 * (1.0f + g0 * (1.0f - s0)));
+            const float dv1 = dy1 * mr1 * (s1 * (1.0f + g1 * (1.0f - s1)));
+            const float dv2 = dy2 * mr2 * (s2 * (1.0f + g2 * (1.0f - s2)));
+            const float dv3 = dy3 * mr3 * (s3 * (1.0f + g3 * (1.0f - s3)));
+#if USE_BF16
+            uint2 ov;
+            ov.x = pack_bf16x2(dv0, dv1);
+            ov.y = pack_bf16x2(dv2, dv3);
+            reinterpret_cast<uint2*>(d_v_gate_out + off)[tid] = ov;
+#else
+            reinterpret_cast<float4*>(d_v_gate_out + off)[tid] = make_float4(dv0, dv1, dv2, dv3);
+#endif
+        }
+        if (need_dattn) {
+            __syncthreads();
+            if (tid < 8) {
+                d_attn_w_out[(long long)n * 8 + tid] =
+                    sh_dot[0][tid] + sh_dot[1][tid] + sh_dot[2][tid] + sh_dot[3][tid];
+            }
+        }
+    }
+}
+
+// Kernel B2 (atomic red.global.add fallback for small N): 16B float4 read, fire-and-forget red.global.add
 extern "C" __global__ __launch_bounds__(256) void pkm_gather_swiglu_bwd_b2_vec4_kernel(
     const long long* __restrict__ top_idx,
     const float* __restrict__ attn_w,
@@ -2262,24 +2363,86 @@ extern "C" __global__ __launch_bounds__(256) void pkm_gather_swiglu_bwd_b2_vec4_
     const int tid = threadIdx.x;
 
     if (tid < K_top) {
-        sh_idx[tid] = top_idx[(long long)n * K_top + tid];
-        sh_w[tid] = attn_w[(long long)n * K_top + tid];
+        sh_idx[tid] = __ldg(top_idx + (long long)n * K_top + tid);
+        sh_w[tid] = __ldg(attn_w + (long long)n * K_top + tid);
     }
     __syncthreads();
 
     const int V4 = V >> 2;
     const float4* dmr_row = reinterpret_cast<const float4*>(d_mem_raw + (long long)n * V);
     for (int d4 = tid; d4 < V4; d4 += blockDim.x) {
-        const float4 dmr = dmr_row[d4];
+        const float4 dmr = __ldg(dmr_row + d4);
         const int col = d4 << 2;
         for (int k = 0; k < K_top; ++k) {
             const float wk = sh_w[k];
             float* dst = d_values_w + sh_idx[k] * V + col;
-            atomicAdd(dst + 0, wk * dmr.x);
-            atomicAdd(dst + 1, wk * dmr.y);
-            atomicAdd(dst + 2, wk * dmr.z);
-            atomicAdd(dst + 3, wk * dmr.w);
+            red_add_f32(dst + 0, wk * dmr.x);
+            red_add_f32(dst + 1, wk * dmr.y);
+            red_add_f32(dst + 2, wk * dmr.z);
+            red_add_f32(dst + 3, wk * dmr.w);
         }
+    }
+}
+
+// Zero-atomic CSR slot-grouped B2: count -> cumsum -> scatter -> write-only float4 d_values_w!
+extern "C" __global__ __launch_bounds__(256) void pkm_b2_csr_count_kernel(
+    const long long* __restrict__ top_idx,
+    int* __restrict__ slot_cnt,
+    int total_hits
+) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= total_hits) return;
+    const int slot = (int)__ldg(top_idx + i);
+    atomicAdd(slot_cnt + slot, 1);
+}
+
+extern "C" __global__ __launch_bounds__(256) void pkm_b2_csr_scatter_kernel(
+    const long long* __restrict__ top_idx,
+    const float* __restrict__ attn_w,
+    int* __restrict__ slot_cursor,
+    int* __restrict__ csr_tok,
+    float* __restrict__ csr_w,
+    int total_hits,
+    int K_top
+) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= total_hits) return;
+    const int slot = (int)__ldg(top_idx + i);
+    const int pos = atomicAdd(slot_cursor + slot, 1);
+    csr_tok[pos] = i / K_top;
+    csr_w[pos] = __ldg(attn_w + i);
+}
+
+extern "C" __global__ __launch_bounds__(128) void pkm_gather_swiglu_bwd_b2_csr_kernel(
+    const int* __restrict__ csr_offsets,
+    const int* __restrict__ csr_tok,
+    const float* __restrict__ csr_w,
+    const float* __restrict__ d_mem_raw,
+    float* __restrict__ d_values_w,
+    int M,
+    int V
+) {
+    // Zero SMEM, zero __syncthreads(), zero atomics: uniform __ldg broadcast of (tok, w) across warp!
+    const int slot = blockIdx.x;
+    if (slot >= M) return;
+    const int tid = threadIdx.x;
+    const int start = __ldg(csr_offsets + slot);
+    const int end = __ldg(csr_offsets + slot + 1);
+    const int V4 = V >> 2;
+    float4* out_row = reinterpret_cast<float4*>(d_values_w + (long long)slot * V);
+
+    for (int d4 = tid; d4 < V4; d4 += 128) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int p = start; p < end; ++p) {
+            const float w = __ldg(csr_w + p);
+            const int tk = __ldg(csr_tok + p);
+            const float4 v = __ldg(reinterpret_cast<const float4*>(d_mem_raw + (long long)tk * V) + d4);
+            acc.x += w * v.x;
+            acc.y += w * v.y;
+            acc.z += w * v.z;
+            acc.w += w * v.w;
+        }
+        out_row[d4] = acc;
     }
 }
 
@@ -2593,7 +2756,7 @@ extern "C" __global__ __launch_bounds__(128) void pkm_outnorm_res_fwd_d512_kerne
     }
 }
 
-extern "C" __global__ __launch_bounds__(64) void pkm_outnorm_res_bwd_d512_kernel(
+extern "C" __global__ __launch_bounds__(128) void pkm_outnorm_res_bwd_d512_kernel(
     const scalar_t* __restrict__ y_in,
     const float* __restrict__ w_norm,
     const float* __restrict__ g_in,
@@ -2608,64 +2771,44 @@ extern "C" __global__ __launch_bounds__(64) void pkm_outnorm_res_bwd_d512_kernel
     int need_dw,
     int need_dg
 ) {
-    // 2 warps/block = 64 threads/row, 8 elems/lane -> 每线程独占 8 列 dw，退出时零 SMEM 归约
+    // 4 warps/block = 128 threads/row, 4 elems/thread -> zero sh_dw, zero bar.sync, zero spill!
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const float4 w0 = reinterpret_cast<const float4*>(w_norm)[tid * 2];
-    const float4 w1 = reinterpret_cast<const float4*>(w_norm)[tid * 2 + 1];
-    const float gw0 = init_scale + w0.x, gw1 = init_scale + w0.y;
-    const float gw2 = init_scale + w0.z, gw3 = init_scale + w0.w;
-    const float gw4 = init_scale + w1.x, gw5 = init_scale + w1.y;
-    const float gw6 = init_scale + w1.z, gw7 = init_scale + w1.w;
-
+    const float4 wv = __ldg(reinterpret_cast<const float4*>(w_norm) + tid);
+    const float gw0 = init_scale + wv.x, gw1 = init_scale + wv.y;
+    const float gw2 = init_scale + wv.z, gw3 = init_scale + wv.w;
     float dw0 = 0.0f, dw1 = 0.0f, dw2 = 0.0f, dw3 = 0.0f;
-    float dw4 = 0.0f, dw5 = 0.0f, dw6 = 0.0f, dw7 = 0.0f;
 
-    __shared__ float sh_dg[2][2];
+    __shared__ float sh_dg[2][4];
 
     int iter = 0;
     for (int row = blockIdx.x; row < N; row += gridDim.x, ++iter) {
         const long long base = (long long)row * 512;
-        const float r = rstd[row];
-        const float g = g_in[row];
+        const float r = __ldg(rstd + row);
+        const float g = __ldg(g_in + row);
 
-        float y0, y1, y2, y3, y4, y5, y6, y7;
-        float do0, do1, do2, do3, do4, do5, do6, do7;
+        float y0, y1, y2, y3, do0, do1, do2, do3;
 #if USE_BF16
-        const uint4 yv = reinterpret_cast<const uint4*>(y_in + base)[tid];
+        const uint2 yv = __ldg(reinterpret_cast<const uint2*>(y_in + base) + tid);
         y0 = __uint_as_float(yv.x << 16); y1 = __uint_as_float(yv.x & 0xFFFF0000u);
         y2 = __uint_as_float(yv.y << 16); y3 = __uint_as_float(yv.y & 0xFFFF0000u);
-        y4 = __uint_as_float(yv.z << 16); y5 = __uint_as_float(yv.z & 0xFFFF0000u);
-        y6 = __uint_as_float(yv.w << 16); y7 = __uint_as_float(yv.w & 0xFFFF0000u);
-
-        const uint4 dov = reinterpret_cast<const uint4*>(d_out + base)[tid];
+        const uint2 dov = __ldg(reinterpret_cast<const uint2*>(d_out + base) + tid);
         do0 = __uint_as_float(dov.x << 16); do1 = __uint_as_float(dov.x & 0xFFFF0000u);
         do2 = __uint_as_float(dov.y << 16); do3 = __uint_as_float(dov.y & 0xFFFF0000u);
-        do4 = __uint_as_float(dov.z << 16); do5 = __uint_as_float(dov.z & 0xFFFF0000u);
-        do6 = __uint_as_float(dov.w << 16); do7 = __uint_as_float(dov.w & 0xFFFF0000u);
 #else
-        const float4 yv0 = reinterpret_cast<const float4*>(y_in + base)[tid * 2];
-        const float4 yv1 = reinterpret_cast<const float4*>(y_in + base)[tid * 2 + 1];
-        y0 = yv0.x; y1 = yv0.y; y2 = yv0.z; y3 = yv0.w;
-        y4 = yv1.x; y5 = yv1.y; y6 = yv1.z; y7 = yv1.w;
-
-        const float4 do0v = reinterpret_cast<const float4*>(d_out + base)[tid * 2];
-        const float4 do1v = reinterpret_cast<const float4*>(d_out + base)[tid * 2 + 1];
-        do0 = do0v.x; do1 = do0v.y; do2 = do0v.z; do3 = do0v.w;
-        do4 = do1v.x; do5 = do1v.y; do6 = do1v.z; do7 = do1v.w;
+        const float4 yv = __ldg(reinterpret_cast<const float4*>(y_in + base) + tid);
+        y0 = yv.x; y1 = yv.y; y2 = yv.z; y3 = yv.w;
+        const float4 dov = __ldg(reinterpret_cast<const float4*>(d_out + base) + tid);
+        do0 = dov.x; do1 = dov.y; do2 = dov.z; do3 = dov.w;
 #endif
         const float xh0 = y0 * r, xh1 = y1 * r, xh2 = y2 * r, xh3 = y3 * r;
-        const float xh4 = y4 * r, xh5 = y5 * r, xh6 = y6 * r, xh7 = y7 * r;
-
-        float dg_w = do0 * xh0 * gw0 + do1 * xh1 * gw1 + do2 * xh2 * gw2 + do3 * xh3 * gw3
-                   + do4 * xh4 * gw4 + do5 * xh5 * gw5 + do6 * xh6 * gw6 + do7 * xh7 * gw7;
-        dg_w = warp_sum_f32(dg_w);
+        float dg_w = warp_sum_f32(do0 * xh0 * gw0 + do1 * xh1 * gw1 + do2 * xh2 * gw2 + do3 * xh3 * gw3);
         const int par = iter & 1;
         if (lane == 0) sh_dg[par][warp] = dg_w;
         __syncthreads();
-        const float dg_sum = sh_dg[par][0] + sh_dg[par][1];
+        const float dg_sum = sh_dg[par][0] + sh_dg[par][1] + sh_dg[par][2] + sh_dg[par][3];
 
         if (need_dg && tid == 0) {
             grad_g[row] = dg_sum;
@@ -2673,8 +2816,6 @@ extern "C" __global__ __launch_bounds__(64) void pkm_outnorm_res_bwd_d512_kernel
         if (need_dw) {
             dw0 += (do0 * g) * xh0; dw1 += (do1 * g) * xh1;
             dw2 += (do2 * g) * xh2; dw3 += (do3 * g) * xh3;
-            dw4 += (do4 * g) * xh4; dw5 += (do5 * g) * xh5;
-            dw6 += (do6 * g) * xh6; dw7 += (do7 * g) * xh7;
         }
         if (need_dy) {
             const float md = (g * dg_sum) * (1.0f / 512.0f);
@@ -2682,28 +2823,19 @@ extern "C" __global__ __launch_bounds__(64) void pkm_outnorm_res_bwd_d512_kernel
             const float gy1 = r * (do1 * g * gw1 - xh1 * md);
             const float gy2 = r * (do2 * g * gw2 - xh2 * md);
             const float gy3 = r * (do3 * g * gw3 - xh3 * md);
-            const float gy4 = r * (do4 * g * gw4 - xh4 * md);
-            const float gy5 = r * (do5 * g * gw5 - xh5 * md);
-            const float gy6 = r * (do6 * g * gw6 - xh6 * md);
-            const float gy7 = r * (do7 * g * gw7 - xh7 * md);
 #if USE_BF16
-            uint4 gyv;
+            uint2 gyv;
             gyv.x = pack_bf16x2(gy0, gy1);
             gyv.y = pack_bf16x2(gy2, gy3);
-            gyv.z = pack_bf16x2(gy4, gy5);
-            gyv.w = pack_bf16x2(gy6, gy7);
-            reinterpret_cast<uint4*>(grad_y + base)[tid] = gyv;
+            reinterpret_cast<uint2*>(grad_y + base)[tid] = gyv;
 #else
-            reinterpret_cast<float4*>(grad_y + base)[tid * 2] = make_float4(gy0, gy1, gy2, gy3);
-            reinterpret_cast<float4*>(grad_y + base)[tid * 2 + 1] = make_float4(gy4, gy5, gy6, gy7);
+            reinterpret_cast<float4*>(grad_y + base)[tid] = make_float4(gy0, gy1, gy2, gy3);
 #endif
         }
     }
 
     if (need_dw) {
-        float* dw_out = dw_part + (long long)blockIdx.x * 512;
-        reinterpret_cast<float4*>(dw_out)[tid * 2] = make_float4(dw0, dw1, dw2, dw3);
-        reinterpret_cast<float4*>(dw_out)[tid * 2 + 1] = make_float4(dw4, dw5, dw6, dw7);
+        reinterpret_cast<float4*>(dw_part + (long long)blockIdx.x * 512)[tid] = make_float4(dw0, dw1, dw2, dw3);
     }
 }
 """
@@ -2723,8 +2855,13 @@ _PKM_FUNC_NAMES = [
     "pkm_route_2level_bwd_h2k128_kernel",
     "pkm_route_2level_bwd_h2k192_kernel",
     "pkm_gather_swiglu_fwd_vec4_kernel",
+    "pkm_gather_swiglu_fwd_v512_k8_kernel",
     "pkm_gather_swiglu_bwd_b1_vec4_kernel",
+    "pkm_gather_swiglu_bwd_b1_v512_k8_kernel",
     "pkm_gather_swiglu_bwd_b2_vec4_kernel",
+    "pkm_b2_csr_count_kernel",
+    "pkm_b2_csr_scatter_kernel",
+    "pkm_gather_swiglu_bwd_b2_csr_kernel",
     "pkm_outnorm_res_fwd_d256_kernel",
     "pkm_outnorm_res_fwd_d512_kernel",
     "pkm_outnorm_res_bwd_d256_kernel",
@@ -2992,7 +3129,7 @@ class _PKMPrepInputNVRTC(torch.autograd.Function):
             if use_d256:
                 _launch_raw(mod["funcs"]["pkm_prep_bwd_d256_kernel"], n_blocks, 1, 1, 128, 1, 1, stream_ptr, pa)
             else:
-                _launch_raw(mod["funcs"]["pkm_prep_bwd_d512_kernel"], n_blocks, 1, 1, 64, 1, 1, stream_ptr, pa)
+                _launch_raw(mod["funcs"]["pkm_prep_bwd_d512_kernel"], n_blocks, 1, 1, 128, 1, 1, stream_ptr, pa)
         else:
             i32[0].value = N
             i32[1].value = D
@@ -3366,7 +3503,7 @@ class _PKMRoute2LevelNVRTC(torch.autograd.Function):
             pa[17] = sc.i32_addr[0]
             pa[18] = sc.f32_addr[0]
             pa[19] = sc.i32_addr[1]
-            grid_x = max(1, min((N + 3) >> 2, _device_sm_count(device) * (4 if do_stats else 8)))
+            grid_x = max(1, min((N + 3) >> 2, _device_sm_count(device) * (6 if do_stats else 8)))
             fn_name = "pkm_route_2level_fwd_h2k128_kernel" if K == 128 else "pkm_route_2level_fwd_h2k192_kernel"
             _launch_raw(mod["funcs"][fn_name], grid_x, 1, 1, 128, 1, 1, stream_ptr, pa)
 
@@ -3396,7 +3533,7 @@ class _PKMRoute2LevelNVRTC(torch.autograd.Function):
         daw_f = d_attn_w if (d_attn_w.dtype == torch.float32 and d_attn_w.is_contiguous()) else d_attn_w.to(dtype=torch.float32).contiguous()
         ds1_f = torch.zeros((H, N, K), dtype=torch.float32, device=device) if need_s1 else None
         ds2_f = torch.zeros((H, N, K), dtype=torch.float32, device=device) if need_s2 else None
-        n_blocks = max(1, min((N + 255) >> 8, _device_sm_count(device) * 2))
+        n_blocks = max(1, min((N + 127) >> 7, _device_sm_count(device) * 4))
         dls_part = torch.empty((n_blocks,), dtype=torch.float32, device=device) if need_ls else None
 
         mod = _get_pkm_module(torch.float32, device)
@@ -3428,7 +3565,7 @@ class _PKMRoute2LevelNVRTC(torch.autograd.Function):
         pa[15] = sc.i32_addr[2]
         pa[16] = sc.i32_addr[3]
         fn_name = "pkm_route_2level_bwd_h2k128_kernel" if K == 128 else "pkm_route_2level_bwd_h2k192_kernel"
-        _launch_raw(mod["funcs"][fn_name], n_blocks, 1, 1, 256, 1, 1, stream_ptr, pa)
+        _launch_raw(mod["funcs"][fn_name], n_blocks, 1, 1, 128, 1, 1, stream_ptr, pa)
 
         ds1 = (ds1_f if dt_s1 == torch.float32 else ds1_f.to(dtype=dt_s1)) if need_s1 else None
         ds2 = (ds2_f if dt_s2 == torch.float32 else ds2_f.to(dtype=dt_s2)) if need_s2 else None
@@ -3541,20 +3678,38 @@ class _PKMGatherSwiGLUNVRTC(torch.autograd.Function):
             stream_ptr = torch.cuda.current_stream(device).cuda_stream
             sc = _get_scratch()
             u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
-            u64[0].value = vw_f.data_ptr()
-            u64[1].value = idx_l.data_ptr()
-            u64[2].value = aw_f.data_ptr()
-            u64[3].value = vg_c.data_ptr()
-            u64[4].value = mem_act.data_ptr()
-            i32[0].value = N
-            i32[1].value = V
-            i32[2].value = K_top
-            for i in range(5):
-                pa[i] = sc.u64_addr[i]
-            pa[5] = sc.i32_addr[0]
-            pa[6] = sc.i32_addr[1]
-            pa[7] = sc.i32_addr[2]
-            _launch_raw(mod["funcs"]["pkm_gather_swiglu_fwd_vec4_kernel"], N, 1, 1, block_x, 1, 1, stream_ptr, pa)
+            use_v512_k8 = (
+                V == 512 and K_top == 8
+                and (vw_f.data_ptr() & 15) == 0
+                and (vg_c.data_ptr() & 15) == 0
+                and (mem_act.data_ptr() & 15) == 0
+            )
+            if use_v512_k8:
+                u64[0].value = vw_f.data_ptr()
+                u64[1].value = idx_l.data_ptr()
+                u64[2].value = aw_f.data_ptr()
+                u64[3].value = vg_c.data_ptr()
+                u64[4].value = mem_act.data_ptr()
+                i32[0].value = N
+                for i in range(5):
+                    pa[i] = sc.u64_addr[i]
+                pa[5] = sc.i32_addr[0]
+                _launch_raw(mod["funcs"]["pkm_gather_swiglu_fwd_v512_k8_kernel"], N, 1, 1, 128, 1, 1, stream_ptr, pa)
+            else:
+                u64[0].value = vw_f.data_ptr()
+                u64[1].value = idx_l.data_ptr()
+                u64[2].value = aw_f.data_ptr()
+                u64[3].value = vg_c.data_ptr()
+                u64[4].value = mem_act.data_ptr()
+                i32[0].value = N
+                i32[1].value = V
+                i32[2].value = K_top
+                for i in range(5):
+                    pa[i] = sc.u64_addr[i]
+                pa[5] = sc.i32_addr[0]
+                pa[6] = sc.i32_addr[1]
+                pa[7] = sc.i32_addr[2]
+                _launch_raw(mod["funcs"]["pkm_gather_swiglu_fwd_vec4_kernel"], N, 1, 1, block_x, 1, 1, stream_ptr, pa)
 
         ctx.save_for_backward(vw_f, idx_l, aw_f, vg_c)
         ctx.meta = (N, V, K_top, x_dtype, values_w.dtype, attn_w.dtype, block_x)
@@ -3588,44 +3743,117 @@ class _PKMGatherSwiGLUNVRTC(torch.autograd.Function):
         sc = _get_scratch()
         u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
 
-        # Kernel B1：values_w (24 MiB) 常驻 L2，单遍产出 d_v_gate + d_mem_raw + d_attn_w
-        u64[0].value = vw_f.data_ptr()
-        u64[1].value = idx_l.data_ptr()
-        u64[2].value = aw_f.data_ptr()
-        u64[3].value = vg_c.data_ptr()
-        u64[4].value = dy_c.data_ptr()
-        u64[5].value = d_vg.data_ptr() if need_dvg else 0
-        u64[6].value = d_mr.data_ptr() if need_dval else 0
-        u64[7].value = d_aw.data_ptr() if need_dattn else 0
-        i32[0].value = N
-        i32[1].value = V
-        i32[2].value = K_top
-        i32[3].value = 1 if need_dvg else 0
-        i32[4].value = 1 if need_dval else 0
-        i32[5].value = 1 if need_dattn else 0
-        for i in range(8):
-            pa[i] = sc.u64_addr[i]
-        for j in range(6):
-            pa[8 + j] = sc.i32_addr[j]
-        _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b1_vec4_kernel"], N, 1, 1, block_x, 1, 1, stream_ptr, pa)
-
-        # Kernel B2：d_values (24 MiB) 单独常驻 L2 累加，彻底避免与 values_w 争抢 32 MiB L2
-        g_vw = None
-        if need_dval:
-            d_vw_f = torch.zeros_like(vw_f)
-            u64[0].value = idx_l.data_ptr()
-            u64[1].value = aw_f.data_ptr()
-            u64[2].value = d_mr.data_ptr()
-            u64[3].value = d_vw_f.data_ptr()
+        # Kernel B1：values_w 常驻 L2，单遍产出 d_v_gate + d_mem_raw + d_attn_w
+        use_v512_k8 = (
+            V == 512 and K_top == 8
+            and (vw_f.data_ptr() & 15) == 0
+            and (vg_c.data_ptr() & 15) == 0
+            and (dy_c.data_ptr() & 15) == 0
+            and (not need_dvg or (d_vg.data_ptr() & 15) == 0)
+            and (not need_dval or (d_mr.data_ptr() & 15) == 0)
+        )
+        if use_v512_k8:
+            u64[0].value = vw_f.data_ptr()
+            u64[1].value = idx_l.data_ptr()
+            u64[2].value = aw_f.data_ptr()
+            u64[3].value = vg_c.data_ptr()
+            u64[4].value = dy_c.data_ptr()
+            u64[5].value = d_vg.data_ptr() if need_dvg else 0
+            u64[6].value = d_mr.data_ptr() if need_dval else 0
+            u64[7].value = d_aw.data_ptr() if need_dattn else 0
+            i32[0].value = N
+            i32[1].value = 1 if need_dvg else 0
+            i32[2].value = 1 if need_dval else 0
+            i32[3].value = 1 if need_dattn else 0
+            for i in range(8):
+                pa[i] = sc.u64_addr[i]
+            for j in range(4):
+                pa[8 + j] = sc.i32_addr[j]
+            _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b1_v512_k8_kernel"], N, 1, 1, 128, 1, 1, stream_ptr, pa)
+        else:
+            u64[0].value = vw_f.data_ptr()
+            u64[1].value = idx_l.data_ptr()
+            u64[2].value = aw_f.data_ptr()
+            u64[3].value = vg_c.data_ptr()
+            u64[4].value = dy_c.data_ptr()
+            u64[5].value = d_vg.data_ptr() if need_dvg else 0
+            u64[6].value = d_mr.data_ptr() if need_dval else 0
+            u64[7].value = d_aw.data_ptr() if need_dattn else 0
             i32[0].value = N
             i32[1].value = V
             i32[2].value = K_top
-            for i in range(4):
+            i32[3].value = 1 if need_dvg else 0
+            i32[4].value = 1 if need_dval else 0
+            i32[5].value = 1 if need_dattn else 0
+            for i in range(8):
                 pa[i] = sc.u64_addr[i]
-            pa[4] = sc.i32_addr[0]
-            pa[5] = sc.i32_addr[1]
-            pa[6] = sc.i32_addr[2]
-            _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b2_vec4_kernel"], N, 1, 1, block_x, 1, 1, stream_ptr, pa)
+            for j in range(6):
+                pa[8 + j] = sc.i32_addr[j]
+            _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b1_vec4_kernel"], N, 1, 1, block_x, 1, 1, stream_ptr, pa)
+
+        # Kernel B2：大批量优先走零原子 CSR 按槽归约（免 zero_dvw + 消除原子争用）
+        g_vw = None
+        if need_dval:
+            M = vw_f.shape[0]
+            total_hits = N * K_top
+            if total_hits >= max(1, M // 4) and (V & 3) == 0:
+                d_vw_f = torch.empty_like(vw_f)
+                slot_cnt = torch.zeros((M,), dtype=torch.int32, device=device)
+                u64[0].value = idx_l.data_ptr()
+                u64[1].value = slot_cnt.data_ptr()
+                i32[0].value = total_hits
+                pa[0] = sc.u64_addr[0]
+                pa[1] = sc.u64_addr[1]
+                pa[2] = sc.i32_addr[0]
+                _launch_raw(mod["funcs"]["pkm_b2_csr_count_kernel"], (total_hits + 255) >> 8, 1, 1, 256, 1, 1, stream_ptr, pa)
+
+                csr_offsets = torch.empty((M + 1,), dtype=torch.int32, device=device)
+                csr_offsets[0].zero_()
+                torch.cumsum(slot_cnt, dim=0, out=csr_offsets[1:])
+                slot_cursor = csr_offsets[:-1].clone()
+                csr_tok = torch.empty((total_hits,), dtype=torch.int32, device=device)
+                csr_w = torch.empty((total_hits,), dtype=torch.float32, device=device)
+
+                u64[0].value = idx_l.data_ptr()
+                u64[1].value = aw_f.data_ptr()
+                u64[2].value = slot_cursor.data_ptr()
+                u64[3].value = csr_tok.data_ptr()
+                u64[4].value = csr_w.data_ptr()
+                i32[0].value = total_hits
+                i32[1].value = K_top
+                for i in range(5):
+                    pa[i] = sc.u64_addr[i]
+                pa[5] = sc.i32_addr[0]
+                pa[6] = sc.i32_addr[1]
+                _launch_raw(mod["funcs"]["pkm_b2_csr_scatter_kernel"], (total_hits + 255) >> 8, 1, 1, 256, 1, 1, stream_ptr, pa)
+
+                u64[0].value = csr_offsets.data_ptr()
+                u64[1].value = csr_tok.data_ptr()
+                u64[2].value = csr_w.data_ptr()
+                u64[3].value = d_mr.data_ptr()
+                u64[4].value = d_vw_f.data_ptr()
+                i32[0].value = M
+                i32[1].value = V
+                for i in range(5):
+                    pa[i] = sc.u64_addr[i]
+                pa[5] = sc.i32_addr[0]
+                pa[6] = sc.i32_addr[1]
+                _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b2_csr_kernel"], M, 1, 1, 128, 1, 1, stream_ptr, pa)
+            else:
+                d_vw_f = torch.zeros_like(vw_f)
+                u64[0].value = idx_l.data_ptr()
+                u64[1].value = aw_f.data_ptr()
+                u64[2].value = d_mr.data_ptr()
+                u64[3].value = d_vw_f.data_ptr()
+                i32[0].value = N
+                i32[1].value = V
+                i32[2].value = K_top
+                for i in range(4):
+                    pa[i] = sc.u64_addr[i]
+                pa[4] = sc.i32_addr[0]
+                pa[5] = sc.i32_addr[1]
+                pa[6] = sc.i32_addr[2]
+                _launch_raw(mod["funcs"]["pkm_gather_swiglu_bwd_b2_vec4_kernel"], N, 1, 1, block_x, 1, 1, stream_ptr, pa)
             g_vw = d_vw_f if dt_vw == torch.float32 else d_vw_f.to(dtype=dt_vw)
 
         g_aw = (d_aw if dt_aw == torch.float32 else d_aw.to(dtype=dt_aw)) if need_dattn else None
@@ -3789,7 +4017,7 @@ class _PKMOutNormGateResNVRTC(torch.autograd.Function):
         if D == 256:
             _launch_raw(mod["funcs"]["pkm_outnorm_res_bwd_d256_kernel"], n_blocks, 1, 1, 128, 1, 1, stream_ptr, pa)
         else:
-            _launch_raw(mod["funcs"]["pkm_outnorm_res_bwd_d512_kernel"], n_blocks, 1, 1, 64, 1, 1, stream_ptr, pa)
+            _launch_raw(mod["funcs"]["pkm_outnorm_res_bwd_d512_kernel"], n_blocks, 1, 1, 128, 1, 1, stream_ptr, pa)
 
         gw = None
         if need_dw:

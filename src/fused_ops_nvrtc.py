@@ -63,6 +63,7 @@ _TLS = threading.local()
 
 _DEVICE_CAP_CACHE: dict[int, tuple[int, int]] = {}
 _SM_COUNT_CACHE: dict[int, int] = {}
+_L2_SIZE_CACHE: dict[int, int] = {}
 _MODULE_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
 
 
@@ -256,6 +257,24 @@ def _device_sm_count(device: torch.device) -> int:
         cnt = max(1, int(torch.cuda.get_device_properties(idx).multi_processor_count))
         _SM_COUNT_CACHE[idx] = cnt
     return cnt
+
+
+def _device_l2_bytes(device: torch.device | int | None) -> int:
+    if device is None or not torch.cuda.is_available():
+        return 32 * 1024 * 1024
+    if isinstance(device, int):
+        idx = device
+    elif device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        return 32 * 1024 * 1024
+    l2 = _L2_SIZE_CACHE.get(idx)
+    if l2 is None:
+        l2 = int(getattr(torch.cuda.get_device_properties(idx), "L2_cache_size", 0) or 0)
+        if l2 <= 0:
+            l2 = 32 * 1024 * 1024
+        _L2_SIZE_CACHE[idx] = l2
+    return l2
 
 
 def _cache_dir() -> Path:
@@ -2191,7 +2210,7 @@ extern "C" __global__ __launch_bounds__(128) void rmsnorm_fwd_d32_kernel(
 }
 
 // 向量化反向快路径：D == 256 (4 warps/block, 1 warp/row, uint4, 行循环内 0 __syncthreads())
-extern "C" __global__ __launch_bounds__(128) void rmsnorm_bwd_d256_kernel(
+extern "C" __global__ __launch_bounds__(128, 4) void rmsnorm_bwd_d256_kernel(
     const scalar_t* __restrict__ x,
     const float* __restrict__ w,
     const scalar_t* __restrict__ scale,
@@ -2210,17 +2229,8 @@ extern "C" __global__ __launch_bounds__(128) void rmsnorm_bwd_d256_kernel(
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
 
-    const float4 wv0 = reinterpret_cast<const float4*>(w)[lane * 2];
-    const float4 wv1 = reinterpret_cast<const float4*>(w)[lane * 2 + 1];
-    const float gw0 = init_scale + wv0.x;
-    const float gw1 = init_scale + wv0.y;
-    const float gw2 = init_scale + wv0.z;
-    const float gw3 = init_scale + wv0.w;
-    const float gw4 = init_scale + wv1.x;
-    const float gw5 = init_scale + wv1.y;
-    const float gw6 = init_scale + wv1.z;
-    const float gw7 = init_scale + wv1.w;
-
+    const float4 wv0 = __ldg(reinterpret_cast<const float4*>(w) + lane * 2);
+    const float4 wv1 = __ldg(reinterpret_cast<const float4*>(w) + lane * 2 + 1);
     float dw0 = 0.0f, dw1 = 0.0f, dw2 = 0.0f, dw3 = 0.0f;
     float dw4 = 0.0f, dw5 = 0.0f, dw6 = 0.0f, dw7 = 0.0f;
 
@@ -2287,6 +2297,10 @@ extern "C" __global__ __launch_bounds__(128) void rmsnorm_bwd_d256_kernel(
             s4 = sv1.x; s5 = sv1.y; s6 = sv1.z; s7 = sv1.w;
 #endif
             if (need_dscale) {
+                const float gw0 = init_scale + wv0.x, gw1 = init_scale + wv0.y;
+                const float gw2 = init_scale + wv0.z, gw3 = init_scale + wv0.w;
+                const float gw4 = init_scale + wv1.x, gw5 = init_scale + wv1.y;
+                const float gw6 = init_scale + wv1.z, gw7 = init_scale + wv1.w;
                 const float ds0 = dy0 * xh0 * gw0, ds1 = dy1 * xh1 * gw1;
                 const float ds2 = dy2 * xh2 * gw2, ds3 = dy3 * xh3 * gw3;
                 const float ds4 = dy4 * xh4 * gw4, ds5 = dy5 * xh5 * gw5;
@@ -2313,6 +2327,10 @@ extern "C" __global__ __launch_bounds__(128) void rmsnorm_bwd_d256_kernel(
         }
 
         if (need_dx) {
+            const float gw0 = init_scale + wv0.x, gw1 = init_scale + wv0.y;
+            const float gw2 = init_scale + wv0.z, gw3 = init_scale + wv0.w;
+            const float gw4 = init_scale + wv1.x, gw5 = init_scale + wv1.y;
+            const float gw6 = init_scale + wv1.z, gw7 = init_scale + wv1.w;
             const float v0 = m0 * gw0, v1 = m1 * gw1, v2 = m2 * gw2, v3 = m3 * gw3;
             const float v4 = m4 * gw4, v5 = m5 * gw5, v6 = m6 * gw6, v7 = m7 * gw7;
             const float dsum = warp_sum_f32(
@@ -4800,6 +4818,1820 @@ def _get_normuon_module(dtype: torch.dtype, device: torch.device) -> dict[str, A
     )
 
 
+_MROPE_3D_CUDA_SOURCE = _COMMON_CUDA_HEADER + r"""
+static __device__ __forceinline__ long long mrope_read_doc(const void* p, long long idx, int is_i64) {
+    return is_i64 ? reinterpret_cast<const long long*>(p)[idx] : (long long)reinterpret_cast<const int*>(p)[idx];
+}
+
+static __device__ __forceinline__ int mrope_read_mod(const void* p, long long idx, int mod_kind) {
+    if (mod_kind == 0) return (int)reinterpret_cast<const unsigned char*>(p)[idx];
+    if (mod_kind == 1) return reinterpret_cast<const int*>(p)[idx];
+    return (int)reinterpret_cast<const long long*>(p)[idx];
+}
+
+static __device__ __forceinline__ long long mrope_read_hw(const void* p, long long idx, int is_i64) {
+    return is_i64 ? reinterpret_cast<const long long*>(p)[idx] : (long long)reinterpret_cast<const int*>(p)[idx];
+}
+
+// 1 block/batch (128 threads = 4 warps), O(1) temp memory, arbitrary T.
+// Computes exact resetting segmented scan matching _compute_3d_interleaved_mrope_coords.
+extern "C" __global__ __launch_bounds__(128) void mrope_3d_coords_kernel(
+    const void* __restrict__ doc_id_p,
+    const void* __restrict__ mod_id_p,
+    const float* __restrict__ t_phys,
+    const void* __restrict__ h_pos_p,
+    const void* __restrict__ w_pos_p,
+    long long* __restrict__ t_coord_out,
+    long long* __restrict__ h_coord_out,
+    long long* __restrict__ w_coord_out,
+    int B,
+    int T,
+    int doc_is_i64,
+    int mod_kind,
+    int hw_is_i64
+) {
+    const int b = blockIdx.x;
+    if (b >= B || T <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const long long row_base = (long long)b * T;
+
+    __shared__ int sh_r[4];
+    __shared__ long long sh_s[4];
+    __shared__ long long sh_carry;
+
+    long long carry_s = 0LL;
+
+    for (int base = 0; base < T; base += 128) {
+        const int t = base + tid;
+        int m_cur = 0;
+        int r = 0;
+        long long s = 0LL;
+
+        if (t < T) {
+            const long long off = row_base + t;
+            const long long d_cur = mrope_read_doc(doc_id_p, off, doc_is_i64);
+            m_cur = mrope_read_mod(mod_id_p, off, mod_kind);
+            if (t == 0) {
+                r = 1;
+                s = 0LL;
+            } else {
+                const long long prev_off = off - 1;
+                const long long d_prev = mrope_read_doc(doc_id_p, prev_off, doc_is_i64);
+                if (d_cur != d_prev) {
+                    r = 1;
+                    s = 0LL;
+                } else {
+                    const int m_prev = mrope_read_mod(mod_id_p, prev_off, mod_kind);
+                    r = 0;
+                    if (m_cur != 0 && m_prev != 0) {
+                        // PyTorch t_phys.float() / 0.08 evaluates as t_phys.float() * 12.5f in FP32
+                        const long long t80_cur = (long long)rintf(t_phys[off] * 12.5f);
+                        const long long t80_prev = (long long)rintf(t_phys[prev_off] * 12.5f);
+                        const long long dt = t80_cur - t80_prev;
+                        s = (dt > 0LL) ? dt : 0LL;
+                    } else {
+                        s = 1LL;
+                    }
+                }
+            }
+        }
+
+        // Warp inclusive segmented scan: (r_a, s_a) (+) (r_b, s_b) = (r_a|r_b, r_b ? s_b : s_a+s_b)
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int r_up = __shfl_up_sync(0xffffffffu, r, offset);
+            const long long s_up = __shfl_up_sync(0xffffffffu, s, offset);
+            if (lane >= offset) {
+                if (!r) s += s_up;
+                r |= r_up;
+            }
+        }
+
+        if (lane == 31) {
+            sh_r[warp] = r;
+            sh_s[warp] = s;
+        }
+        __syncthreads();
+
+        if (warp == 0 && lane == 0) {
+            long long c = carry_s;
+            for (int w = 0; w < 4; ++w) {
+                const long long ws = sh_s[w];
+                const int wr = sh_r[w];
+                const long long next_c = wr ? ws : (c + ws);
+                sh_s[w] = c;
+                c = next_c;
+            }
+            sh_carry = c;
+        }
+        __syncthreads();
+
+        const long long tc = r ? s : (s + sh_s[warp]);
+        carry_s = sh_carry;
+        __syncthreads();
+
+        if (t < T) {
+            const long long off = row_base + t;
+            t_coord_out[off] = tc;
+            if (m_cur == 1) {
+                h_coord_out[off] = tc + mrope_read_hw(h_pos_p, off, hw_is_i64);
+                w_coord_out[off] = tc + mrope_read_hw(w_pos_p, off, hw_is_i64);
+            } else {
+                h_coord_out[off] = tc;
+                w_coord_out[off] = tc;
+            }
+        }
+    }
+}
+
+// Applies (or inverts, is_bwd=1) 3D interleaved MRoPE on q, k [B, H, T, dh].
+// Supports arbitrary (stride_b, stride_h, stride_t, 1) input layout (zero transpose copy!)
+// and writes contiguous [B, H, T, dh] outputs. Computes sincosf once per (b, t, p) across H heads.
+extern "C" __global__ __launch_bounds__(128) void mrope_3d_apply_kernel(
+    const scalar_t* __restrict__ q_in,
+    const scalar_t* __restrict__ k_in,
+    const long long* __restrict__ t_coord,
+    const long long* __restrict__ h_coord,
+    const long long* __restrict__ w_coord,
+    const float* __restrict__ inv_freq,
+    const int* __restrict__ mrope_axis,
+    scalar_t* __restrict__ q_out,
+    scalar_t* __restrict__ k_out,
+    int B,
+    int H,
+    int T,
+    int n_pairs,
+    long long q_sb, long long q_sh, long long q_st,
+    long long k_sb, long long k_sh, long long k_st,
+    int do_q,
+    int do_k,
+    int is_bwd
+) {
+    const int t_local = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t_blocks = (T + 3) >> 2;
+    const int b = blockIdx.x / t_blocks;
+    const int tb = blockIdx.x - b * t_blocks;
+    const int t = tb * 4 + t_local;
+    if (b >= B || t >= T) return;
+
+    const long long bt = (long long)b * T + t;
+    const long long tc = t_coord[bt];
+    const long long hc = h_coord[bt];
+    const long long wc = w_coord[bt];
+    const int dh = n_pairs << 1;
+
+    for (int p = lane; p < n_pairs; p += 32) {
+        const int ax = mrope_axis[p];
+        const long long coord = (ax == 0) ? tc : ((ax == 1) ? hc : wc);
+        const float angle = (float)coord * inv_freq[p];
+        float s, c;
+        sincosf(angle, &s, &c);
+        if (is_bwd) s = -s;
+
+        const int col = p << 1;
+        const long long out_base = ((long long)b * H * T + t) * dh + col;
+        const long long out_h_stride = (long long)T * dh;
+
+        if (do_q) {
+            const long long q_in_base = (long long)b * q_sb + (long long)t * q_st + col;
+            for (int h = 0; h < H; ++h) {
+                const long long in_off = q_in_base + (long long)h * q_sh;
+                const long long out_off = out_base + (long long)h * out_h_stride;
+#if USE_BF16
+                const unsigned int u = *reinterpret_cast<const unsigned int*>(q_in + in_off);
+                const float x1 = __uint_as_float(u << 16);
+                const float x2 = __uint_as_float(u & 0xFFFF0000u);
+                const float y1 = x1 * c - x2 * s;
+                const float y2 = x1 * s + x2 * c;
+                *reinterpret_cast<unsigned int*>(q_out + out_off) = pack_bf16x2(y1, y2);
+#else
+                const float2 v = *reinterpret_cast<const float2*>(q_in + in_off);
+                *reinterpret_cast<float2*>(q_out + out_off) = make_float2(v.x * c - v.y * s, v.x * s + v.y * c);
+#endif
+            }
+        }
+        if (do_k) {
+            const long long k_in_base = (long long)b * k_sb + (long long)t * k_st + col;
+            for (int h = 0; h < H; ++h) {
+                const long long in_off = k_in_base + (long long)h * k_sh;
+                const long long out_off = out_base + (long long)h * out_h_stride;
+#if USE_BF16
+                const unsigned int u = *reinterpret_cast<const unsigned int*>(k_in + in_off);
+                const float x1 = __uint_as_float(u << 16);
+                const float x2 = __uint_as_float(u & 0xFFFF0000u);
+                const float y1 = x1 * c - x2 * s;
+                const float y2 = x1 * s + x2 * c;
+                *reinterpret_cast<unsigned int*>(k_out + out_off) = pack_bf16x2(y1, y2);
+#else
+                const float2 v = *reinterpret_cast<const float2*>(k_in + in_off);
+                *reinterpret_cast<float2*>(k_out + out_off) = make_float2(v.x * c - v.y * s, v.x * s + v.y * c);
+#endif
+            }
+        }
+    }
+}
+"""
+
+
+_L1_SLIDING_ATTN_CUDA_SOURCE = _COMMON_CUDA_HEADER + r"""
+// Zero-spill BF16 Tensor Core (mma.m16n8k16) FlashAttention for L1 SlidingWindowMRoPEAttention.
+// Supports arbitrary T, multi-doc, intra-frame bidirectional across window boundaries,
+// fused sink_sigma LSE gating, and O(B * T / 64) tile metadata (ZERO [B, 1, T, T] mask tensor!).
+
+#define L1_LOG2E 1.4426950408889634f
+
+static __device__ __forceinline__ unsigned int l1_smem_u32(const void* ptr) {
+    unsigned int addr;
+    asm volatile(
+        "{ .reg .u64 u64addr; cvta.to.shared.u64 u64addr, %1; cvt.u32.u64 %0, u64addr; }\n"
+        : "=r"(addr) : "l"(ptr)
+    );
+    return addr;
+}
+
+static __device__ __forceinline__ void l1_cp_async_16(unsigned int dst_smem, const void* src_glb, int src_bytes) {
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+        :: "r"(dst_smem), "l"(src_glb), "r"(src_bytes)
+    );
+}
+
+static __device__ __forceinline__ void l1_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+static __device__ __forceinline__ void l1_cp_async_wait_0() {
+    asm volatile("cp.async.wait_group 0;\n" ::);
+}
+
+static __device__ __forceinline__ void l1_ldmatrix_x4(
+    unsigned int &r0, unsigned int &r1, unsigned int &r2, unsigned int &r3,
+    unsigned int smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr)
+    );
+}
+
+static __device__ __forceinline__ void l1_ldmatrix_x2(
+    unsigned int &r0, unsigned int &r1,
+    unsigned int smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(smem_addr)
+    );
+}
+
+static __device__ __forceinline__ void l1_ldmatrix_x2_trans(
+    unsigned int &r0, unsigned int &r1,
+    unsigned int smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(smem_addr)
+    );
+}
+
+static __device__ __forceinline__ void l1_mma_m16n8k16_bf16(
+    float &d0, float &d1, float &d2, float &d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1,
+    float c0, float c1, float c2, float c3
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3)
+    );
+}
+
+static __device__ __forceinline__ int l1_swz64(int r, int c) {
+    return (r * 64) + ((((c >> 3) ^ (r & 7)) << 3) | (c & 7));
+}
+
+static __device__ __forceinline__ int l1_vis_pred(
+    int qi, int kj, int dq, int dk, int fq, int fk, int T, int window_size, int has_frames
+) {
+    if (qi >= T || kj >= T || dq != dk) return 0;
+    const int causal_win = (kj <= qi) && ((qi - kj) < window_size);
+    const int same_frame = has_frames && (fq >= 0) && (fq == fk);
+    return causal_win || same_frame;
+}
+
+static __device__ __forceinline__ void l1_load_tile64x64(
+    unsigned short* sh,
+    const unsigned short* __restrict__ src_bh,
+    int t0, int T, int tid
+) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 128;
+        const int r = idx >> 3;
+        const int c8 = idx & 7;
+        const int gt = t0 + r;
+        const int valid = (gt < T);
+        const int safe_t = valid ? gt : 0;
+        l1_cp_async_16(
+            l1_smem_u32(sh + l1_swz64(r, c8 << 3)),
+            src_bh + (long long)safe_t * 64 + (c8 << 3),
+            valid ? 16 : 0
+        );
+    }
+}
+
+static __device__ __forceinline__ void l1_load_tile32x64(
+    unsigned short* sh,
+    const unsigned short* __restrict__ src_bh,
+    int t0, int T, int tid
+) {
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * 128;
+        const int r = idx >> 3;
+        const int c8 = idx & 7;
+        const int gt = t0 + r;
+        const int valid = (gt < T);
+        const int safe_t = valid ? gt : 0;
+        l1_cp_async_16(
+            l1_smem_u32(sh + l1_swz64(r, c8 << 3)),
+            src_bh + (long long)safe_t * 64 + (c8 << 3),
+            valid ? 16 : 0
+        );
+    }
+}
+
+// Per-64-token tile bounding box: (doc_min, doc_max, frm_min, frm_max).
+// frm_max == -1 means tile contains no frame token (frame_id >= 0).
+extern "C" __global__ __launch_bounds__(64) void l1_sliding_attn_meta_kernel(
+    const int* __restrict__ doc_id,
+    const int* __restrict__ frame_id,
+    int4* __restrict__ tile_meta,
+    int B,
+    int T,
+    int n_tiles,
+    int has_frames
+) {
+    const int tile = blockIdx.x;
+    const int b = blockIdx.y;
+    if (b >= B || tile >= n_tiles) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int t = tile * 64 + tid;
+
+    int dmin = 2147483647;
+    int dmax = -2147483648;
+    int fmin = 2147483647;
+    int fmax = -1;
+
+    if (t < T) {
+        const long long off = (long long)b * T + t;
+        const int d = doc_id[off];
+        dmin = d;
+        dmax = d;
+        if (has_frames) {
+            const int f = frame_id[off];
+            if (f >= 0) {
+                fmin = f;
+                fmax = f;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        dmin = min(dmin, __shfl_xor_sync(0xffffffffu, dmin, mask));
+        dmax = max(dmax, __shfl_xor_sync(0xffffffffu, dmax, mask));
+        fmin = min(fmin, __shfl_xor_sync(0xffffffffu, fmin, mask));
+        fmax = max(fmax, __shfl_xor_sync(0xffffffffu, fmax, mask));
+    }
+
+    __shared__ int sh[2][4];
+    if (lane == 0) {
+        sh[warp][0] = dmin;
+        sh[warp][1] = dmax;
+        sh[warp][2] = fmin;
+        sh[warp][3] = fmax;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        tile_meta[(long long)b * n_tiles + tile] = make_int4(
+            min(sh[0][0], sh[1][0]),
+            max(sh[0][1], sh[1][1]),
+            min(sh[0][2], sh[1][2]),
+            max(sh[0][3], sh[1][3])
+        );
+    }
+}
+
+#if USE_BF16
+extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_fwd_d64_kernel(
+    const unsigned short* __restrict__ Q,
+    const unsigned short* __restrict__ K,
+    const unsigned short* __restrict__ V,
+    const int* __restrict__ doc_id,
+    const int* __restrict__ frame_id,
+    const int4* __restrict__ tile_meta,
+    const float* __restrict__ sink_sigma,
+    unsigned short* __restrict__ O,
+    float* __restrict__ lse_log2_out,
+    int B,
+    int H,
+    int T,
+    int n_tiles,
+    int window_size,
+    float scale_log2,
+    int has_frames
+) {
+    const int qt = blockIdx.x;
+    const int h = blockIdx.y;
+    const int b = blockIdx.z;
+    if (b >= B || h >= H || qt >= n_tiles) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int tig = lane & 3;
+
+    const int q0 = qt * 64;
+    const int q_end = (q0 + 64 < T) ? (q0 + 64) : T;
+    const int qr0 = q0 + warp * 16 + grp;
+    const int qr1 = qr0 + 8;
+
+    const long long bh = (long long)b * H + h;
+    const long long bh_stride = (long long)T * 64;
+    const unsigned short* q_bh = Q + bh * bh_stride;
+    const unsigned short* k_bh = K + bh * bh_stride;
+    const unsigned short* v_bh = V + bh * bh_stride;
+    const int* doc_b = doc_id + (long long)b * T;
+    const int* frm_b = frame_id + (long long)b * T;
+    const long long meta_base = (long long)b * n_tiles;
+
+    __shared__ __align__(16) unsigned short sh_K[64 * 64];
+    __shared__ __align__(16) unsigned short sh_V[64 * 64];
+    __shared__ int sh_doc_k[64];
+    __shared__ int sh_frm_k[64];
+
+    // Load Q[q0:q0+64, :] via sh_K, keep in regs across KV loop
+    l1_load_tile64x64(sh_K, q_bh, q0, T, tid);
+    l1_cp_async_commit();
+    l1_cp_async_wait_0();
+    __syncthreads();
+
+    unsigned int q_reg[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int a_r = warp * 16 + (lane & 15);
+        const int a_c = ks * 16 + ((lane >> 4) << 3);
+        l1_ldmatrix_x4(q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3], l1_smem_u32(sh_K + l1_swz64(a_r, a_c)));
+    }
+    __syncthreads();
+
+    const int dq0 = (qr0 < T) ? doc_b[qr0] : -2;
+    const int dq1 = (qr1 < T) ? doc_b[qr1] : -2;
+    const int fq0 = (has_frames && qr0 < T) ? frm_b[qr0] : -1;
+    const int fq1 = (has_frames && qr1 < T) ? frm_b[qr1] : -1;
+    const int4 qm = tile_meta[meta_base + qt];
+
+    const float sink_log2 = sink_sigma[h] * L1_LOG2E;
+    float m0 = sink_log2;
+    float m1 = sink_log2;
+    float l0 = 1.0f;
+    float l1 = 1.0f;
+
+    float o_acc[8][4];
+    #pragma unroll
+    for (int nd = 0; nd < 8; ++nd) {
+        o_acc[nd][0] = 0.0f; o_acc[nd][1] = 0.0f;
+        o_acc[nd][2] = 0.0f; o_acc[nd][3] = 0.0f;
+    }
+
+    for (int kt = 0; kt < n_tiles; ++kt) {
+        const int k0 = kt * 64;
+        const int k1 = (k0 + 64 < T) ? (k0 + 64) : T;
+        const int4 km = tile_meta[meta_base + kt];
+        if (qm.y < km.x || km.y < qm.x) continue;
+        const int can_causal = (k0 <= q_end - 1) && (q0 - (k1 - 1) < window_size);
+        const int can_frame = has_frames && (qm.w >= 0) && (km.w >= 0) && !(qm.w < km.z || km.w < qm.z);
+        if (!can_causal && !can_frame) continue;
+
+        const int all_vis = (qm.x == qm.y) && (km.x == km.y) && (qm.x == km.x)
+                          && (k1 - 1 <= q0) && ((q_end - 1) - k0 < window_size)
+                          && (k1 == k0 + 64) && (q_end == q0 + 64);
+
+        l1_load_tile64x64(sh_K, k_bh, k0, T, tid);
+        l1_load_tile64x64(sh_V, v_bh, k0, T, tid);
+        l1_cp_async_commit();
+        if (!all_vis && tid < 64) {
+            const int gk = k0 + tid;
+            sh_doc_k[tid] = (gk < T) ? doc_b[gk] : -1;
+            sh_frm_k[tid] = (has_frames && gk < T) ? frm_b[gk] : -1;
+        }
+        l1_cp_async_wait_0();
+        __syncthreads();
+
+        float s[8][4];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                unsigned int b0, b1;
+                const int b_r = nt * 8 + (lane & 7);
+                const int b_c = ks * 16 + (((lane >> 3) & 1) << 3);
+                l1_ldmatrix_x2(b0, b1, l1_smem_u32(sh_K + l1_swz64(b_r, b_c)));
+                l1_mma_m16n8k16_bf16(
+                    c0, c1, c2, c3,
+                    q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                    b0, b1, c0, c1, c2, c3
+                );
+            }
+            s[nt][0] = c0; s[nt][1] = c1; s[nt][2] = c2; s[nt][3] = c3;
+        }
+
+        unsigned int vis_mask = 0xFFFFFFFFu;
+        float rm0 = -3.402823466e+38f;
+        float rm1 = -3.402823466e+38f;
+
+        if (all_vis) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                s[nt][0] *= scale_log2; s[nt][1] *= scale_log2;
+                s[nt][2] *= scale_log2; s[nt][3] *= scale_log2;
+                rm0 = fmaxf(rm0, fmaxf(s[nt][0], s[nt][1]));
+                rm1 = fmaxf(rm1, fmaxf(s[nt][2], s[nt][3]));
+            }
+        } else {
+            vis_mask = 0u;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int lc0 = nt * 8 + tig * 2;
+                const int lc1 = lc0 + 1;
+                const int kc0 = k0 + lc0;
+                const int kc1 = k0 + lc1;
+                const int dk0 = sh_doc_k[lc0];
+                const int dk1 = sh_doc_k[lc1];
+                const int fk0 = has_frames ? sh_frm_k[lc0] : -1;
+                const int fk1 = has_frames ? sh_frm_k[lc1] : -1;
+
+                const int v0 = l1_vis_pred(qr0, kc0, dq0, dk0, fq0, fk0, T, window_size, has_frames);
+                const int v1 = l1_vis_pred(qr0, kc1, dq0, dk1, fq0, fk1, T, window_size, has_frames);
+                const int v2 = l1_vis_pred(qr1, kc0, dq1, dk0, fq1, fk0, T, window_size, has_frames);
+                const int v3 = l1_vis_pred(qr1, kc1, dq1, dk1, fq1, fk1, T, window_size, has_frames);
+
+                const int shift = nt << 2;
+                vis_mask |= ((unsigned int)(v0 | (v1 << 1) | (v2 << 2) | (v3 << 3))) << shift;
+
+                s[nt][0] *= scale_log2; s[nt][1] *= scale_log2;
+                s[nt][2] *= scale_log2; s[nt][3] *= scale_log2;
+                if (v0) rm0 = fmaxf(rm0, s[nt][0]);
+                if (v1) rm0 = fmaxf(rm0, s[nt][1]);
+                if (v2) rm1 = fmaxf(rm1, s[nt][2]);
+                if (v3) rm1 = fmaxf(rm1, s[nt][3]);
+            }
+        }
+
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        const float m0_new = fmaxf(m0, rm0);
+        const float m1_new = fmaxf(m1, rm1);
+        const float alpha0 = exp2f(m0 - m0_new);
+        const float alpha1 = exp2f(m1 - m1_new);
+        m0 = m0_new;
+        m1 = m1_new;
+        l0 *= alpha0;
+        l1 *= alpha1;
+
+        #pragma unroll
+        for (int nd = 0; nd < 8; ++nd) {
+            o_acc[nd][0] *= alpha0; o_acc[nd][1] *= alpha0;
+            o_acc[nd][2] *= alpha1; o_acc[nd][3] *= alpha1;
+        }
+
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        if (all_vis) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                s[nt][0] = exp2f(s[nt][0] - m0);
+                s[nt][1] = exp2f(s[nt][1] - m0);
+                s[nt][2] = exp2f(s[nt][2] - m1);
+                s[nt][3] = exp2f(s[nt][3] - m1);
+                sum0 += s[nt][0] + s[nt][1];
+                sum1 += s[nt][2] + s[nt][3];
+            }
+        } else {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const unsigned int mb = vis_mask >> (nt << 2);
+                const float p0 = (mb & 1u) ? exp2f(s[nt][0] - m0) : 0.0f;
+                const float p1 = (mb & 2u) ? exp2f(s[nt][1] - m0) : 0.0f;
+                const float p2 = (mb & 4u) ? exp2f(s[nt][2] - m1) : 0.0f;
+                const float p3 = (mb & 8u) ? exp2f(s[nt][3] - m1) : 0.0f;
+                s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;
+                sum0 += p0 + p1;
+                sum1 += p2 + p3;
+            }
+        }
+
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+        l0 += sum0;
+        l1 += sum1;
+
+        #pragma unroll
+        for (int kt_v = 0; kt_v < 4; ++kt_v) {
+            const unsigned int a0 = pack_bf16x2(s[2 * kt_v][0], s[2 * kt_v][1]);
+            const unsigned int a1 = pack_bf16x2(s[2 * kt_v][2], s[2 * kt_v][3]);
+            const unsigned int a2 = pack_bf16x2(s[2 * kt_v + 1][0], s[2 * kt_v + 1][1]);
+            const unsigned int a3 = pack_bf16x2(s[2 * kt_v + 1][2], s[2 * kt_v + 1][3]);
+            #pragma unroll
+            for (int nd = 0; nd < 8; ++nd) {
+                unsigned int b0, b1;
+                const int v_r = kt_v * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
+                const int v_c = nd * 8;
+                l1_ldmatrix_x2_trans(b0, b1, l1_smem_u32(sh_V + l1_swz64(v_r, v_c)));
+                l1_mma_m16n8k16_bf16(
+                    o_acc[nd][0], o_acc[nd][1], o_acc[nd][2], o_acc[nd][3],
+                    a0, a1, a2, a3, b0, b1,
+                    o_acc[nd][0], o_acc[nd][1], o_acc[nd][2], o_acc[nd][3]
+                );
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv_l0 = 1.0f / l0;
+    const float inv_l1 = 1.0f / l1;
+    unsigned short* o_bh = O + bh * bh_stride;
+    if (qr0 < T) {
+        unsigned short* o_r0 = o_bh + (long long)qr0 * 64;
+        #pragma unroll
+        for (int nd = 0; nd < 8; ++nd) {
+            const int c = nd * 8 + tig * 2;
+            *reinterpret_cast<unsigned int*>(o_r0 + c) = pack_bf16x2(o_acc[nd][0] * inv_l0, o_acc[nd][1] * inv_l0);
+        }
+        if (tig == 0) {
+            lse_log2_out[bh * T + qr0] = m0 + log2f(l0);
+        }
+    }
+    if (qr1 < T) {
+        unsigned short* o_r1 = o_bh + (long long)qr1 * 64;
+        #pragma unroll
+        for (int nd = 0; nd < 8; ++nd) {
+            const int c = nd * 8 + tig * 2;
+            *reinterpret_cast<unsigned int*>(o_r1 + c) = pack_bf16x2(o_acc[nd][2] * inv_l1, o_acc[nd][3] * inv_l1);
+        }
+        if (tig == 0) {
+            lse_log2_out[bh * T + qr1] = m1 + log2f(l1);
+        }
+    }
+}
+
+// Computes D[b,h,t] = dot(dO, Y) and accumulates d_sink_sigma[h] = -sum exp2(sink_log2 - lse_log2) * D
+extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_prep_d64_kernel(
+    const unsigned short* __restrict__ Y,
+    const unsigned short* __restrict__ dO,
+    const float* __restrict__ lse_log2,
+    const float* __restrict__ sink_sigma,
+    float* __restrict__ D_out,
+    float* __restrict__ d_sigma_out,
+    int B,
+    int H,
+    int T,
+    int need_dsigma
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = blockIdx.x * 4 + warp;
+    const int h = blockIdx.y;
+    const int b = blockIdx.z;
+
+    float d_sig_w = 0.0f;
+    if (b < B && h < H && t < T) {
+        const long long bh_t = ((long long)b * H + h) * T + t;
+        const long long base = bh_t * 64;
+        const unsigned int yv = *reinterpret_cast<const unsigned int*>(Y + base + lane * 2);
+        const unsigned int dv = *reinterpret_cast<const unsigned int*>(dO + base + lane * 2);
+        float s = __uint_as_float(yv << 16) * __uint_as_float(dv << 16)
+                + __uint_as_float(yv & 0xFFFF0000u) * __uint_as_float(dv & 0xFFFF0000u);
+        s += __shfl_xor_sync(0xffffffffu, s, 16);
+        s += __shfl_xor_sync(0xffffffffu, s, 8);
+        s += __shfl_xor_sync(0xffffffffu, s, 4);
+        s += __shfl_xor_sync(0xffffffffu, s, 2);
+        s += __shfl_xor_sync(0xffffffffu, s, 1);
+        if (lane == 0) {
+            D_out[bh_t] = s;
+            if (need_dsigma) {
+                const float sink_log2 = sink_sigma[h] * L1_LOG2E;
+                const float p_sink = exp2f(sink_log2 - lse_log2[bh_t]);
+                d_sig_w = -(p_sink * s);
+            }
+        }
+    }
+
+    if (need_dsigma) {
+        __shared__ float sh_ds[4];
+        if (lane == 0) sh_ds[warp] = d_sig_w;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const float tot = sh_ds[0] + sh_ds[1] + sh_ds[2] + sh_ds[3];
+            atomicAdd(d_sigma_out + h, tot);
+        }
+    }
+}
+
+// KV-parallel zero-atomic backward for dK, dV (BC=64, 4 warps × 16 KV rows, Q sub-tile=32)
+extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dkdv_d64_kernel(
+    const unsigned short* __restrict__ Q,
+    const unsigned short* __restrict__ K,
+    const unsigned short* __restrict__ V,
+    const unsigned short* __restrict__ dO,
+    const float* __restrict__ lse_log2,
+    const float* __restrict__ D_arr,
+    const int* __restrict__ doc_id,
+    const int* __restrict__ frame_id,
+    const int4* __restrict__ tile_meta,
+    unsigned short* __restrict__ dK,
+    unsigned short* __restrict__ dV,
+    int B,
+    int H,
+    int T,
+    int n_tiles,
+    int window_size,
+    float scale,
+    float scale_log2,
+    int has_frames
+) {
+    const int kt = blockIdx.x;
+    const int h = blockIdx.y;
+    const int b = blockIdx.z;
+    if (b >= B || h >= H || kt >= n_tiles) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int tig = lane & 3;
+
+    const int k0 = kt * 64;
+    const int k1 = (k0 + 64 < T) ? (k0 + 64) : T;
+    const int kr0 = k0 + warp * 16 + grp;
+    const int kr1 = kr0 + 8;
+
+    const long long bh = (long long)b * H + h;
+    const long long bh_stride = (long long)T * 64;
+    const unsigned short* q_bh = Q + bh * bh_stride;
+    const unsigned short* k_bh = K + bh * bh_stride;
+    const unsigned short* v_bh = V + bh * bh_stride;
+    const unsigned short* do_bh = dO + bh * bh_stride;
+    const float* lse_bh = lse_log2 + bh * T;
+    const float* d_bh = D_arr + bh * T;
+    const int* doc_b = doc_id + (long long)b * T;
+    const int* frm_b = frame_id + (long long)b * T;
+    const long long meta_base = (long long)b * n_tiles;
+
+    __shared__ __align__(16) unsigned short sh_K[64 * 64];
+    __shared__ __align__(16) unsigned short sh_V[64 * 64];
+    __shared__ __align__(16) unsigned short sh_Q[16 * 64];
+    __shared__ __align__(16) unsigned short sh_dO[16 * 64];
+    __shared__ float sh_lse[16];
+    __shared__ float sh_D[16];
+    __shared__ int sh_doc_q[16];
+    __shared__ int sh_frm_q[16];
+
+    l1_load_tile64x64(sh_K, k_bh, k0, T, tid);
+    l1_load_tile64x64(sh_V, v_bh, k0, T, tid);
+    l1_cp_async_commit();
+
+    const int dk0 = (kr0 < T) ? doc_b[kr0] : -1;
+    const int dk1 = (kr1 < T) ? doc_b[kr1] : -1;
+    const int fk0 = (has_frames && kr0 < T) ? frm_b[kr0] : -1;
+    const int fk1 = (has_frames && kr1 < T) ? frm_b[kr1] : -1;
+    const int4 km = tile_meta[meta_base + kt];
+
+    float dk_acc[8][4];
+    float dv_acc[8][4];
+    #pragma unroll
+    for (int nd = 0; nd < 8; ++nd) {
+        dk_acc[nd][0] = 0.0f; dk_acc[nd][1] = 0.0f; dk_acc[nd][2] = 0.0f; dk_acc[nd][3] = 0.0f;
+        dv_acc[nd][0] = 0.0f; dv_acc[nd][1] = 0.0f; dv_acc[nd][2] = 0.0f; dv_acc[nd][3] = 0.0f;
+    }
+
+    l1_cp_async_wait_0();
+    __syncthreads();
+
+    for (int qt = 0; qt < n_tiles; ++qt) {
+        const int qt0 = qt * 64;
+        const int qt1 = (qt0 + 64 < T) ? (qt0 + 64) : T;
+        const int4 qm = tile_meta[meta_base + qt];
+        if (qm.y < km.x || km.y < qm.x) continue;
+        const int can_causal = (k0 <= qt1 - 1) && (qt0 - (k1 - 1) < window_size);
+        const int can_frame = has_frames && (qm.w >= 0) && (km.w >= 0) && !(qm.w < km.z || km.w < qm.z);
+        if (!can_causal && !can_frame) continue;
+
+        const int all_vis_64 = (qm.x == qm.y) && (km.x == km.y) && (qm.x == km.x)
+                             && (k1 - 1 <= qt0) && ((qt1 - 1) - k0 < window_size)
+                             && (k1 == k0 + 64) && (qt1 == qt0 + 64);
+
+        // Sub-tile 16 Q rows at a time (0 local spill on sm_89 & sm_120, smaller SMEM = 20 KB)
+        for (int sub = 0; sub < 4; ++sub) {
+            const int q_sub = qt0 + sub * 16;
+            if (q_sub >= T) break;
+
+            {
+                const int r = tid >> 3;
+                const int c8 = tid & 7;
+                const int gt = q_sub + r;
+                const int valid = (gt < T);
+                const int safe_t = valid ? gt : 0;
+                l1_cp_async_16(l1_smem_u32(sh_Q + l1_swz64(r, c8 << 3)), q_bh + (long long)safe_t * 64 + (c8 << 3), valid ? 16 : 0);
+                l1_cp_async_16(l1_smem_u32(sh_dO + l1_swz64(r, c8 << 3)), do_bh + (long long)safe_t * 64 + (c8 << 3), valid ? 16 : 0);
+            }
+            l1_cp_async_commit();
+            if (tid < 16) {
+                const int gq = q_sub + tid;
+                if (gq < T) {
+                    sh_lse[tid] = lse_bh[gq];
+                    sh_D[tid] = d_bh[gq];
+                    sh_doc_q[tid] = doc_b[gq];
+                    sh_frm_q[tid] = has_frames ? frm_b[gq] : -1;
+                } else {
+                    sh_lse[tid] = 0.0f;
+                    sh_D[tid] = 0.0f;
+                    sh_doc_q[tid] = -2;
+                    sh_frm_q[tid] = -1;
+                }
+            }
+            l1_cp_async_wait_0();
+            __syncthreads();
+
+            // S^T = K_w[16,64] @ Q[16,64]^T -> P^T[16,16] (2 m16n8 tiles = 8 regs!)
+            float pt_f[2][4];
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    unsigned int a0, a1, a2, a3, b0, b1;
+                    l1_ldmatrix_x4(a0, a1, a2, a3, l1_smem_u32(sh_K + l1_swz64(warp * 16 + (lane & 15), ks * 16 + ((lane >> 4) << 3))));
+                    l1_ldmatrix_x2(b0, b1, l1_smem_u32(sh_Q + l1_swz64(nt * 8 + (lane & 7), ks * 16 + (((lane >> 3) & 1) << 3))));
+                    l1_mma_m16n8k16_bf16(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3);
+                }
+                const int lq0 = nt * 8 + tig * 2;
+                const int lq1 = lq0 + 1;
+                const float lse0 = sh_lse[lq0];
+                const float lse1 = sh_lse[lq1];
+                if (all_vis_64) {
+                    pt_f[nt][0] = exp2f(c0 * scale_log2 - lse0);
+                    pt_f[nt][1] = exp2f(c1 * scale_log2 - lse1);
+                    pt_f[nt][2] = exp2f(c2 * scale_log2 - lse0);
+                    pt_f[nt][3] = exp2f(c3 * scale_log2 - lse1);
+                } else {
+                    const int gq0 = q_sub + lq0;
+                    const int gq1 = q_sub + lq1;
+                    const int dq0 = sh_doc_q[lq0];
+                    const int dq1 = sh_doc_q[lq1];
+                    const int fq0 = has_frames ? sh_frm_q[lq0] : -1;
+                    const int fq1 = has_frames ? sh_frm_q[lq1] : -1;
+                    const int v0 = l1_vis_pred(gq0, kr0, dq0, dk0, fq0, fk0, T, window_size, has_frames);
+                    const int v1 = l1_vis_pred(gq1, kr0, dq1, dk0, fq1, fk0, T, window_size, has_frames);
+                    const int v2 = l1_vis_pred(gq0, kr1, dq0, dk1, fq0, fk1, T, window_size, has_frames);
+                    const int v3 = l1_vis_pred(gq1, kr1, dq1, dk1, fq1, fk1, T, window_size, has_frames);
+                    pt_f[nt][0] = v0 ? exp2f(c0 * scale_log2 - lse0) : 0.0f;
+                    pt_f[nt][1] = v1 ? exp2f(c1 * scale_log2 - lse1) : 0.0f;
+                    pt_f[nt][2] = v2 ? exp2f(c2 * scale_log2 - lse0) : 0.0f;
+                    pt_f[nt][3] = v3 ? exp2f(c3 * scale_log2 - lse1) : 0.0f;
+                }
+            }
+
+            // dV += P^T @ dO
+            {
+                const unsigned int a0 = pack_bf16x2(pt_f[0][0], pt_f[0][1]);
+                const unsigned int a1 = pack_bf16x2(pt_f[0][2], pt_f[0][3]);
+                const unsigned int a2 = pack_bf16x2(pt_f[1][0], pt_f[1][1]);
+                const unsigned int a3 = pack_bf16x2(pt_f[1][2], pt_f[1][3]);
+                const int dr = (lane & 7) + (((lane >> 3) & 1) << 3);
+                #pragma unroll
+                for (int nd = 0; nd < 8; ++nd) {
+                    unsigned int b0, b1;
+                    l1_ldmatrix_x2_trans(b0, b1, l1_smem_u32(sh_dO + l1_swz64(dr, nd * 8)));
+                    l1_mma_m16n8k16_bf16(
+                        dv_acc[nd][0], dv_acc[nd][1], dv_acc[nd][2], dv_acc[nd][3],
+                        a0, a1, a2, a3,
+                        b0, b1, dv_acc[nd][0], dv_acc[nd][1], dv_acc[nd][2], dv_acc[nd][3]
+                    );
+                }
+            }
+
+            // dP^T = V_w[16,64] @ dO[16,64]^T
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    unsigned int a0, a1, a2, a3, b0, b1;
+                    l1_ldmatrix_x4(a0, a1, a2, a3, l1_smem_u32(sh_V + l1_swz64(warp * 16 + (lane & 15), ks * 16 + ((lane >> 4) << 3))));
+                    l1_ldmatrix_x2(b0, b1, l1_smem_u32(sh_dO + l1_swz64(nt * 8 + (lane & 7), ks * 16 + (((lane >> 3) & 1) << 3))));
+                    l1_mma_m16n8k16_bf16(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3);
+                }
+                const int lq0 = nt * 8 + tig * 2;
+                const float D0 = sh_D[lq0];
+                const float D1 = sh_D[lq0 + 1];
+                pt_f[nt][0] = pt_f[nt][0] * (c0 - D0);
+                pt_f[nt][1] = pt_f[nt][1] * (c1 - D1);
+                pt_f[nt][2] = pt_f[nt][2] * (c2 - D0);
+                pt_f[nt][3] = pt_f[nt][3] * (c3 - D1);
+            }
+
+            // dK += dS^T @ Q (scale applied once at epilogue)
+            {
+                const unsigned int a0 = pack_bf16x2(pt_f[0][0], pt_f[0][1]);
+                const unsigned int a1 = pack_bf16x2(pt_f[0][2], pt_f[0][3]);
+                const unsigned int a2 = pack_bf16x2(pt_f[1][0], pt_f[1][1]);
+                const unsigned int a3 = pack_bf16x2(pt_f[1][2], pt_f[1][3]);
+                const int qr = (lane & 7) + (((lane >> 3) & 1) << 3);
+                #pragma unroll
+                for (int nd = 0; nd < 8; ++nd) {
+                    unsigned int b0, b1;
+                    l1_ldmatrix_x2_trans(b0, b1, l1_smem_u32(sh_Q + l1_swz64(qr, nd * 8)));
+                    l1_mma_m16n8k16_bf16(
+                        dk_acc[nd][0], dk_acc[nd][1], dk_acc[nd][2], dk_acc[nd][3],
+                        a0, a1, a2, a3, b0, b1,
+                        dk_acc[nd][0], dk_acc[nd][1], dk_acc[nd][2], dk_acc[nd][3]
+                    );
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    unsigned short* dk_bh = dK + bh * bh_stride;
+    unsigned short* dv_bh = dV + bh * bh_stride;
+    if (kr0 < T) {
+        unsigned short* dkr0 = dk_bh + (long long)kr0 * 64;
+        unsigned short* dvr0 = dv_bh + (long long)kr0 * 64;
+        #pragma unroll
+        for (int nd = 0; nd < 8; ++nd) {
+            const int c = nd * 8 + tig * 2;
+            *reinterpret_cast<unsigned int*>(dkr0 + c) = pack_bf16x2(dk_acc[nd][0] * scale, dk_acc[nd][1] * scale);
+            *reinterpret_cast<unsigned int*>(dvr0 + c) = pack_bf16x2(dv_acc[nd][0], dv_acc[nd][1]);
+        }
+    }
+    if (kr1 < T) {
+        unsigned short* dkr1 = dk_bh + (long long)kr1 * 64;
+        unsigned short* dvr1 = dv_bh + (long long)kr1 * 64;
+        #pragma unroll
+        for (int nd = 0; nd < 8; ++nd) {
+            const int c = nd * 8 + tig * 2;
+            *reinterpret_cast<unsigned int*>(dkr1 + c) = pack_bf16x2(dk_acc[nd][2] * scale, dk_acc[nd][3] * scale);
+            *reinterpret_cast<unsigned int*>(dvr1 + c) = pack_bf16x2(dv_acc[nd][2], dv_acc[nd][3]);
+        }
+    }
+}
+
+// Q-parallel zero-atomic backward for dQ (BR=64, 4 warps × 16 Q rows, KV sub-tile=32)
+extern "C" __global__ __launch_bounds__(128) void l1_sliding_attn_bwd_dq_d64_kernel(
+    const unsigned short* __restrict__ Q,
+    const unsigned short* __restrict__ K,
+    const unsigned short* __restrict__ V,
+    const unsigned short* __restrict__ dO,
+    const float* __restrict__ lse_log2,
+    const float* __restrict__ D_arr,
+    const int* __restrict__ doc_id,
+    const int* __restrict__ frame_id,
+    const int4* __restrict__ tile_meta,
+    unsigned short* __restrict__ dQ,
+    int B,
+    int H,
+    int T,
+    int n_tiles,
+    int window_size,
+    float scale,
+    float scale_log2,
+    int has_frames
+) {
+    const int qt = blockIdx.x;
+    const int h = blockIdx.y;
+    const int b = blockIdx.z;
+    if (b >= B || h >= H || qt >= n_tiles) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int tig = lane & 3;
+
+    const int q0 = qt * 64;
+    const int q_end = (q0 + 64 < T) ? (q0 + 64) : T;
+    const int qr0 = q0 + warp * 16 + grp;
+    const int qr1 = qr0 + 8;
+
+    const long long bh = (long long)b * H + h;
+    const long long bh_stride = (long long)T * 64;
+    const unsigned short* q_bh = Q + bh * bh_stride;
+    const unsigned short* k_bh = K + bh * bh_stride;
+    const unsigned short* v_bh = V + bh * bh_stride;
+    const unsigned short* do_bh = dO + bh * bh_stride;
+    const float* lse_bh = lse_log2 + bh * T;
+    const float* d_bh = D_arr + bh * T;
+    const int* doc_b = doc_id + (long long)b * T;
+    const int* frm_b = frame_id + (long long)b * T;
+    const long long meta_base = (long long)b * n_tiles;
+
+    __shared__ __align__(16) unsigned short sh_K[64 * 64];  // 8 KB (used initially to load Q/dO 32 rows at a time!)
+    __shared__ __align__(16) unsigned short sh_V[32 * 64];  // 4 KB
+    __shared__ int sh_doc_k[32];
+    __shared__ int sh_frm_k[32];
+
+    unsigned int q_reg[4][4];
+    unsigned int do_reg[4][4];
+    // Load Q into regs via sh_K
+    l1_load_tile64x64(sh_K, q_bh, q0, T, tid);
+    l1_cp_async_commit();
+    l1_cp_async_wait_0();
+    __syncthreads();
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        l1_ldmatrix_x4(q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                       l1_smem_u32(sh_K + l1_swz64(warp * 16 + (lane & 15), ks * 16 + ((lane >> 4) << 3))));
+    }
+    __syncthreads();
+
+    l1_load_tile64x64(sh_K, do_bh, q0, T, tid);
+    l1_cp_async_commit();
+    l1_cp_async_wait_0();
+    __syncthreads();
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        l1_ldmatrix_x4(do_reg[ks][0], do_reg[ks][1], do_reg[ks][2], do_reg[ks][3],
+                       l1_smem_u32(sh_K + l1_swz64(warp * 16 + (lane & 15), ks * 16 + ((lane >> 4) << 3))));
+    }
+    __syncthreads();
+
+    const int dq0 = (qr0 < T) ? doc_b[qr0] : -2;
+    const int dq1 = (qr1 < T) ? doc_b[qr1] : -2;
+    const int fq0 = (has_frames && qr0 < T) ? frm_b[qr0] : -1;
+    const int fq1 = (has_frames && qr1 < T) ? frm_b[qr1] : -1;
+    const float lse0 = (qr0 < T) ? lse_bh[qr0] : 0.0f;
+    const float lse1 = (qr1 < T) ? lse_bh[qr1] : 0.0f;
+    const float D0 = (qr0 < T) ? d_bh[qr0] : 0.0f;
+    const float D1 = (qr1 < T) ? d_bh[qr1] : 0.0f;
+    const int4 qm = tile_meta[meta_base + qt];
+
+    float dq_acc[8][4];
+    #pragma unroll
+    for (int nd = 0; nd < 8; ++nd) {
+        dq_acc[nd][0] = 0.0f; dq_acc[nd][1] = 0.0f; dq_acc[nd][2] = 0.0f; dq_acc[nd][3] = 0.0f;
+    }
+
+    for (int kt = 0; kt < n_tiles; ++kt) {
+        const int k0 = kt * 64;
+        const int k1 = (k0 + 64 < T) ? (k0 + 64) : T;
+        const int4 km = tile_meta[meta_base + kt];
+        if (qm.y < km.x || km.y < qm.x) continue;
+        const int can_causal = (k0 <= q_end - 1) && (q0 - (k1 - 1) < window_size);
+        const int can_frame = has_frames && (qm.w >= 0) && (km.w >= 0) && !(qm.w < km.z || km.w < qm.z);
+        if (!can_causal && !can_frame) continue;
+
+        const int all_vis_64 = (qm.x == qm.y) && (km.x == km.y) && (qm.x == km.x)
+                             && (k1 - 1 <= q0) && ((q_end - 1) - k0 < window_size)
+                             && (k1 == k0 + 64) && (q_end == q0 + 64);
+
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int k_sub = k0 + sub * 32;
+            if (k_sub >= T) break;
+
+            l1_load_tile32x64(sh_K, k_bh, k_sub, T, tid);
+            l1_load_tile32x64(sh_V, v_bh, k_sub, T, tid);
+            l1_cp_async_commit();
+            if (!all_vis_64 && tid < 32) {
+                const int gk = k_sub + tid;
+                sh_doc_k[tid] = (gk < T) ? doc_b[gk] : -1;
+                sh_frm_k[tid] = (has_frames && gk < T) ? frm_b[gk] : -1;
+            }
+            l1_cp_async_wait_0();
+            __syncthreads();
+
+            float p_f[4][4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    unsigned int b0, b1;
+                    l1_ldmatrix_x2(b0, b1, l1_smem_u32(sh_K + l1_swz64(nt * 8 + (lane & 7), ks * 16 + (((lane >> 3) & 1) << 3))));
+                    l1_mma_m16n8k16_bf16(
+                        c0, c1, c2, c3,
+                        q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                        b0, b1, c0, c1, c2, c3
+                    );
+                }
+                if (all_vis_64) {
+                    p_f[nt][0] = exp2f(c0 * scale_log2 - lse0);
+                    p_f[nt][1] = exp2f(c1 * scale_log2 - lse0);
+                    p_f[nt][2] = exp2f(c2 * scale_log2 - lse1);
+                    p_f[nt][3] = exp2f(c3 * scale_log2 - lse1);
+                } else {
+                    const int lc0 = nt * 8 + tig * 2;
+                    const int lc1 = lc0 + 1;
+                    const int kc0 = k_sub + lc0;
+                    const int kc1 = k_sub + lc1;
+                    const int dk0 = sh_doc_k[lc0];
+                    const int dk1 = sh_doc_k[lc1];
+                    const int fk0 = has_frames ? sh_frm_k[lc0] : -1;
+                    const int fk1 = has_frames ? sh_frm_k[lc1] : -1;
+                    const int v0 = l1_vis_pred(qr0, kc0, dq0, dk0, fq0, fk0, T, window_size, has_frames);
+                    const int v1 = l1_vis_pred(qr0, kc1, dq0, dk1, fq0, fk1, T, window_size, has_frames);
+                    const int v2 = l1_vis_pred(qr1, kc0, dq1, dk0, fq1, fk0, T, window_size, has_frames);
+                    const int v3 = l1_vis_pred(qr1, kc1, dq1, dk1, fq1, fk1, T, window_size, has_frames);
+                    p_f[nt][0] = v0 ? exp2f(c0 * scale_log2 - lse0) : 0.0f;
+                    p_f[nt][1] = v1 ? exp2f(c1 * scale_log2 - lse0) : 0.0f;
+                    p_f[nt][2] = v2 ? exp2f(c2 * scale_log2 - lse1) : 0.0f;
+                    p_f[nt][3] = v3 ? exp2f(c3 * scale_log2 - lse1) : 0.0f;
+                }
+            }
+
+            // dP = dO @ V^T -> dS = P * (dP - D)
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    unsigned int b0, b1;
+                    l1_ldmatrix_x2(b0, b1, l1_smem_u32(sh_V + l1_swz64(nt * 8 + (lane & 7), ks * 16 + (((lane >> 3) & 1) << 3))));
+                    l1_mma_m16n8k16_bf16(
+                        c0, c1, c2, c3,
+                        do_reg[ks][0], do_reg[ks][1], do_reg[ks][2], do_reg[ks][3],
+                        b0, b1, c0, c1, c2, c3
+                    );
+                }
+                p_f[nt][0] = p_f[nt][0] * (c0 - D0);
+                p_f[nt][1] = p_f[nt][1] * (c1 - D0);
+                p_f[nt][2] = p_f[nt][2] * (c2 - D1);
+                p_f[nt][3] = p_f[nt][3] * (c3 - D1);
+            }
+
+            // dQ += dS @ K
+            #pragma unroll
+            for (int kt_k = 0; kt_k < 2; ++kt_k) {
+                const unsigned int a0 = pack_bf16x2(p_f[2 * kt_k][0], p_f[2 * kt_k][1]);
+                const unsigned int a1 = pack_bf16x2(p_f[2 * kt_k][2], p_f[2 * kt_k][3]);
+                const unsigned int a2 = pack_bf16x2(p_f[2 * kt_k + 1][0], p_f[2 * kt_k + 1][1]);
+                const unsigned int a3 = pack_bf16x2(p_f[2 * kt_k + 1][2], p_f[2 * kt_k + 1][3]);
+                #pragma unroll
+                for (int nd = 0; nd < 8; ++nd) {
+                    unsigned int b0, b1;
+                    const int kr = kt_k * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
+                    l1_ldmatrix_x2_trans(b0, b1, l1_smem_u32(sh_K + l1_swz64(kr, nd * 8)));
+                    l1_mma_m16n8k16_bf16(
+                        dq_acc[nd][0], dq_acc[nd][1], dq_acc[nd][2], dq_acc[nd][3],
+                        a0, a1, a2, a3, b0, b1,
+                        dq_acc[nd][0], dq_acc[nd][1], dq_acc[nd][2], dq_acc[nd][3]
+                    );
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    unsigned short* dq_bh = dQ + bh * bh_stride;
+    if (qr0 < T) {
+        unsigned short* dqr0 = dq_bh + (long long)qr0 * 64;
+        #pragma unroll
+        for (int nd = 0; nd < 8; ++nd) {
+            const int c = nd * 8 + tig * 2;
+            *reinterpret_cast<unsigned int*>(dqr0 + c) = pack_bf16x2(dq_acc[nd][0] * scale, dq_acc[nd][1] * scale);
+        }
+    }
+    if (qr1 < T) {
+        unsigned short* dqr1 = dq_bh + (long long)qr1 * 64;
+        #pragma unroll
+        for (int nd = 0; nd < 8; ++nd) {
+            const int c = nd * 8 + tig * 2;
+            *reinterpret_cast<unsigned int*>(dqr1 + c) = pack_bf16x2(dq_acc[nd][2] * scale, dq_acc[nd][3] * scale);
+        }
+    }
+}
+#endif
+"""
+
+
+def _get_mrope_3d_module(dtype: torch.dtype, device: torch.device) -> dict[str, Any]:
+    maj, min_ = _device_cap(device)
+    key = ("mrope_3d_ieee", _dtype_code(dtype), maj, min_)
+    cached = _MODULE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    _init_cuda_and_nvrtc()
+    raw_bin, bin_kind, cache_hit = _compile_with_cache(
+        "mrope_3d_ieee",
+        _MROPE_3D_CUDA_SOURCE,
+        maj,
+        min_,
+        [f"-DUSE_BF16={_dtype_code(dtype)}"],
+    )
+    cu = _CU_LIB
+    mod = ctypes.c_void_p()
+    bin_buf = (ctypes.c_ubyte * len(raw_bin)).from_buffer_copy(raw_bin)
+    rc = cu.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(bin_buf, ctypes.c_void_p))
+    if rc != 0:
+        raise RuntimeError(f"cuModuleLoadData (mrope_3d_ieee/{bin_kind}) 失败：{rc}")
+    funcs: dict[str, ctypes.c_void_p] = {}
+    meta: dict[str, dict[str, int]] = {}
+    for name in ("mrope_3d_coords_kernel", "mrope_3d_apply_kernel"):
+        fn = ctypes.c_void_p()
+        rc = cu.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode("utf-8"))
+        if rc != 0:
+            cu.cuModuleUnload(mod)
+            raise RuntimeError(f"cuModuleGetFunction (mrope_3d_ieee/{name}) 失败：{rc}")
+        funcs[name] = fn
+        def _attr(a: int) -> int:
+            v = ctypes.c_int()
+            cu.cuFuncGetAttribute(ctypes.byref(v), a, fn)
+            return int(v.value)
+        meta[name] = {
+            "local_spill_bytes": _attr(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+            "regs": _attr(CU_FUNC_ATTRIBUTE_NUM_REGS),
+            "shared_bytes": _attr(CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+        }
+    entry = {"module": mod, "funcs": funcs, "meta": meta, "bin_kind": bin_kind, "cache_hit": cache_hit}
+    _MODULE_CACHE[key] = entry
+    return entry
+
+
+def _get_l1_sliding_attn_module(device: torch.device) -> dict[str, Any]:
+    maj, min_ = _device_cap(device)
+    return _load_module(
+        "l1_sliding_attn",
+        _L1_SLIDING_ATTN_CUDA_SOURCE,
+        [
+            "l1_sliding_attn_meta_kernel",
+            "l1_sliding_attn_fwd_d64_kernel",
+            "l1_sliding_attn_bwd_prep_d64_kernel",
+            "l1_sliding_attn_bwd_dkdv_d64_kernel",
+            "l1_sliding_attn_bwd_dq_d64_kernel",
+        ],
+        1,
+        maj,
+        min_,
+    )
+
+
+def _compute_3d_interleaved_mrope_coords_eager(
+    doc_id: torch.Tensor,
+    modality_id: torch.Tensor,
+    t_phys: torch.Tensor,
+    h_pos: torch.Tensor,
+    w_pos: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T = doc_id.shape
+    if T == 0:
+        z = torch.zeros((B, 0), dtype=torch.int64, device=doc_id.device)
+        return z, z, z
+    if T == 1:
+        t_c = torch.zeros((B, 1), dtype=torch.int64, device=doc_id.device)
+        is_vis = (modality_id == 1)
+        h_c = torch.where(is_vis, h_pos.to(torch.int64), t_c)
+        w_c = torch.where(is_vis, w_pos.to(torch.int64), t_c)
+        return t_c, h_c, w_c
+
+    t_80 = torch.round(t_phys.float() / 0.08).to(torch.int64)
+    same_doc = (doc_id[:, 1:] == doc_id[:, :-1])
+    both_mm = (modality_id[:, 1:] != 0) & (modality_id[:, :-1] != 0)
+    dt_80 = (t_80[:, 1:] - t_80[:, :-1]).clamp_min(0)
+    step_delta = torch.where(same_doc, torch.where(both_mm, dt_80, torch.ones_like(dt_80)), torch.zeros_like(dt_80))
+
+    raw_pos = torch.cat([torch.zeros((B, 1), dtype=torch.int64, device=doc_id.device), step_delta.cumsum(dim=1)], dim=1)
+    is_doc_start = torch.cat([torch.ones((B, 1), dtype=torch.bool, device=doc_id.device), ~same_doc], dim=1)
+    doc_base, _ = torch.cummax(torch.where(is_doc_start, raw_pos, torch.zeros_like(raw_pos)), dim=1)
+    t_coord = raw_pos - doc_base
+
+    is_vis = (modality_id == 1)
+    h_coord = torch.where(is_vis, t_coord + h_pos.to(torch.int64), t_coord)
+    w_coord = torch.where(is_vis, t_coord + w_pos.to(torch.int64), t_coord)
+    return t_coord, h_coord, w_coord
+
+
+def _interleaved_mrope_3d_eager(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    doc_id: torch.Tensor,
+    modality_id: torch.Tensor,
+    t_phys: torch.Tensor,
+    h_pos: torch.Tensor,
+    w_pos: torch.Tensor,
+    inv_freq: torch.Tensor,
+    mrope_axis: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    t_coord, h_coord, w_coord = _compute_3d_interleaved_mrope_coords_eager(doc_id, modality_id, t_phys, h_pos, w_pos)
+    n_pairs = inv_freq.numel()
+    axis = mrope_axis if mrope_axis is not None else (torch.arange(n_pairs, device=inv_freq.device) % 3)
+    coords = torch.where(
+        axis.view(1, 1, n_pairs) == 0,
+        t_coord.unsqueeze(-1),
+        torch.where(axis.view(1, 1, n_pairs) == 1, h_coord.unsqueeze(-1), w_coord.unsqueeze(-1)),
+    ).float()
+    freqs = coords * inv_freq.view(1, 1, n_pairs)
+    cos = freqs.cos().unsqueeze(1).to(dtype=q.dtype)
+    sin = freqs.sin().unsqueeze(1).to(dtype=q.dtype)
+
+    def _rot(x: torch.Tensor) -> torch.Tensor:
+        xv = x.view(*x.shape[:-1], n_pairs, 2)
+        x1, x2 = xv[..., 0], xv[..., 1]
+        return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).flatten(-2)
+
+    return _rot(q), _rot(k)
+
+
+def _as_mrope_strided_input(x: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, tuple[int, int, int]]:
+    if x.dtype != dtype or x.stride(-1) != 1 or (x.data_ptr() & 7) != 0:
+        x = x.to(dtype=dtype).contiguous()
+    else:
+        s0, s1, s2, _ = x.stride()
+        # Pair-aligned 4B (BF16) or 8B (FP32) offsets required for uint / float2 loads
+        if (s0 & 1) != 0 or (s1 & 1) != 0 or (s2 & 1) != 0:
+            x = x.contiguous()
+    return x, (int(x.stride(0)), int(x.stride(1)), int(x.stride(2)))
+
+
+class _FusedInterleavedMRoPE3DNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        doc_id: torch.Tensor,
+        modality_id: torch.Tensor,
+        t_phys: torch.Tensor,
+        h_pos: torch.Tensor,
+        w_pos: torch.Tensor,
+        inv_freq: torch.Tensor,
+        mrope_axis: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, H, T, dh = q.shape
+        n_pairs = dh >> 1
+        dtype = q.dtype
+        dev = q.device
+
+        q_in, q_str = _as_mrope_strided_input(q, dtype)
+        k_in, k_str = _as_mrope_strided_input(k, dtype)
+        q_out = torch.empty((B, H, T, dh), dtype=dtype, device=dev)
+        k_out = torch.empty((B, H, T, dh), dtype=dtype, device=dev)
+
+        if B == 0 or H == 0 or T == 0:
+            ctx.save_for_backward(
+                torch.empty((B, 0), dtype=torch.int64, device=dev),
+                torch.empty((B, 0), dtype=torch.int64, device=dev),
+                torch.empty((B, 0), dtype=torch.int64, device=dev),
+                inv_freq, mrope_axis,
+            )
+            ctx.meta = (B, H, T, n_pairs, dtype, k.dtype)
+            return q_out, k_out
+
+        doc_c = doc_id if (doc_id.dtype in (torch.int32, torch.int64) and doc_id.is_contiguous()) else doc_id.to(torch.int32).contiguous()
+        doc_is_i64 = 1 if doc_c.dtype == torch.int64 else 0
+        mod_c = modality_id if (modality_id.dtype in (torch.uint8, torch.int32, torch.int64) and modality_id.is_contiguous()) else modality_id.to(torch.uint8).contiguous()
+        mod_kind = 0 if mod_c.dtype == torch.uint8 else (1 if mod_c.dtype == torch.int32 else 2)
+        tp_c = t_phys if (t_phys.dtype == torch.float32 and t_phys.is_contiguous()) else t_phys.to(torch.float32).contiguous()
+        hw_dt = torch.int64 if (h_pos.dtype == torch.int64 or w_pos.dtype == torch.int64) else torch.int32
+        hp_c = h_pos if (h_pos.dtype == hw_dt and h_pos.is_contiguous()) else h_pos.to(hw_dt).contiguous()
+        wp_c = w_pos if (w_pos.dtype == hw_dt and w_pos.is_contiguous()) else w_pos.to(hw_dt).contiguous()
+        hw_is_i64 = 1 if hw_dt == torch.int64 else 0
+        invf_c = inv_freq if (inv_freq.dtype == torch.float32 and inv_freq.is_contiguous()) else inv_freq.to(torch.float32).contiguous()
+        axis_c = mrope_axis if (mrope_axis.dtype == torch.int32 and mrope_axis.is_contiguous()) else mrope_axis.to(torch.int32).contiguous()
+
+        t_coord = torch.empty((B, T), dtype=torch.int64, device=dev)
+        h_coord = torch.empty((B, T), dtype=torch.int64, device=dev)
+        w_coord = torch.empty((B, T), dtype=torch.int64, device=dev)
+
+        mod = _get_mrope_3d_module(dtype, dev)
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        sc = _get_scratch()
+        u64, i32, i64, pa = sc.u64, sc.i32, sc.i64, sc.ptrs_arr
+
+        # 1) Segmented scan coords kernel
+        u64[0].value = doc_c.data_ptr()
+        u64[1].value = mod_c.data_ptr()
+        u64[2].value = tp_c.data_ptr()
+        u64[3].value = hp_c.data_ptr()
+        u64[4].value = wp_c.data_ptr()
+        u64[5].value = t_coord.data_ptr()
+        u64[6].value = h_coord.data_ptr()
+        u64[7].value = w_coord.data_ptr()
+        i32[0].value = B
+        i32[1].value = T
+        i32[2].value = doc_is_i64
+        i32[3].value = mod_kind
+        i32[4].value = hw_is_i64
+        for idx in range(8):
+            pa[idx] = sc.u64_addr[idx]
+        for idx in range(5):
+            pa[8 + idx] = sc.i32_addr[idx]
+        _launch_raw(mod["funcs"]["mrope_3d_coords_kernel"], B, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+        # 2) Rotate q & k (zero transpose copy!)
+        c_u64 = (ctypes.c_uint64 * 9)(
+            q_in.data_ptr(), k_in.data_ptr(),
+            t_coord.data_ptr(), h_coord.data_ptr(), w_coord.data_ptr(),
+            invf_c.data_ptr(), axis_c.data_ptr(),
+            q_out.data_ptr(), k_out.data_ptr(),
+        )
+        c_i32 = (ctypes.c_int32 * 7)(B, H, T, n_pairs, 1, 1, 0)
+        c_i64 = (ctypes.c_int64 * 6)(q_str[0], q_str[1], q_str[2], k_str[0], k_str[1], k_str[2])
+        pa_a = (ctypes.c_void_p * 22)()
+        bu, bi, bl = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_i64)
+        for idx in range(9):
+            pa_a[idx] = bu + idx * 8
+        for idx in range(4):
+            pa_a[9 + idx] = bi + idx * 4
+        for idx in range(6):
+            pa_a[13 + idx] = bl + idx * 8
+        pa_a[19] = bi + 4 * 4
+        pa_a[20] = bi + 5 * 4
+        pa_a[21] = bi + 6 * 4
+        grid_x = B * ((T + 3) >> 2)
+        _launch_raw(mod["funcs"]["mrope_3d_apply_kernel"], grid_x, 1, 1, 128, 1, 1, stream_ptr, pa_a)
+
+        ctx.save_for_backward(t_coord, h_coord, w_coord, invf_c, axis_c)
+        ctx.meta = (B, H, T, n_pairs, dtype, k.dtype)
+        return q_out, k_out
+
+    @staticmethod
+    def backward(ctx, dq_out: torch.Tensor, dk_out: torch.Tensor):
+        t_coord, h_coord, w_coord, invf_c, axis_c = ctx.saved_tensors
+        B, H, T, n_pairs, q_dt, k_dt = ctx.meta
+        need_dq = ctx.needs_input_grad[0] and (dq_out is not None)
+        need_dk = ctx.needs_input_grad[1] and (dk_out is not None)
+        if not (need_dq or need_dk):
+            return (None,) * 9
+        dh = n_pairs << 1
+        dev = t_coord.device
+        if B == 0 or H == 0 or T == 0:
+            gq = torch.zeros((B, H, T, dh), dtype=q_dt, device=dev) if need_dq else None
+            gk = torch.zeros((B, H, T, dh), dtype=k_dt, device=dev) if need_dk else None
+            return gq, gk, None, None, None, None, None, None, None
+
+        dq_in, dq_str = _as_mrope_strided_input(dq_out, q_dt) if need_dq else (None, (0, 0, 0))
+        dk_in, dk_str = _as_mrope_strided_input(dk_out, q_dt) if need_dk else (None, (0, 0, 0))
+        gq = torch.empty((B, H, T, dh), dtype=q_dt, device=dev) if need_dq else None
+        gk = torch.empty((B, H, T, dh), dtype=q_dt, device=dev) if need_dk else None
+
+        mod = _get_mrope_3d_module(q_dt, dev)
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        c_u64 = (ctypes.c_uint64 * 9)(
+            dq_in.data_ptr() if need_dq else 0,
+            dk_in.data_ptr() if need_dk else 0,
+            t_coord.data_ptr(), h_coord.data_ptr(), w_coord.data_ptr(),
+            invf_c.data_ptr(), axis_c.data_ptr(),
+            gq.data_ptr() if need_dq else 0,
+            gk.data_ptr() if need_dk else 0,
+        )
+        c_i32 = (ctypes.c_int32 * 7)(B, H, T, n_pairs, 1 if need_dq else 0, 1 if need_dk else 0, 1)
+        c_i64 = (ctypes.c_int64 * 6)(dq_str[0], dq_str[1], dq_str[2], dk_str[0], dk_str[1], dk_str[2])
+        pa_a = (ctypes.c_void_p * 22)()
+        bu, bi, bl = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_i64)
+        for idx in range(9):
+            pa_a[idx] = bu + idx * 8
+        for idx in range(4):
+            pa_a[9 + idx] = bi + idx * 4
+        for idx in range(6):
+            pa_a[13 + idx] = bl + idx * 8
+        pa_a[19] = bi + 4 * 4
+        pa_a[20] = bi + 5 * 4
+        pa_a[21] = bi + 6 * 4
+        grid_x = B * ((T + 3) >> 2)
+        _launch_raw(mod["funcs"]["mrope_3d_apply_kernel"], grid_x, 1, 1, 128, 1, 1, stream_ptr, pa_a)
+
+        gk_ret = (gk if k_dt == q_dt else gk.to(dtype=k_dt)) if need_dk else None
+        return gq, gk_ret, None, None, None, None, None, None, None
+
+
+def fused_interleaved_mrope_3d_nvrtc(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    doc_id: torch.Tensor,
+    modality_id: torch.Tensor,
+    t_phys: torch.Tensor,
+    h_pos: torch.Tensor,
+    w_pos: torch.Tensor,
+    inv_freq: torch.Tensor,
+    mrope_axis: torch.Tensor | None = None,
+    *,
+    force_eager: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """融合 3D 交错 MRoPE 坐标分段扫描 + Q/K 旋转（支持零拷贝 [B,T,H,dh].transpose(1,2) 输入）。"""
+    dh = int(q.shape[-1])
+    n_pairs = int(inv_freq.numel())
+    if (
+        (not force_eager)
+        and q.is_cuda
+        and k.is_cuda
+        and doc_id.is_cuda
+        and modality_id.is_cuda
+        and t_phys.is_cuda
+        and h_pos.is_cuda
+        and w_pos.is_cuda
+        and inv_freq.is_cuda
+        and q.ndim == 4
+        and k.shape == q.shape
+        and q.dtype in (torch.bfloat16, torch.float32)
+        and (dh & 1) == 0
+        and dh == 2 * n_pairs
+        and n_pairs > 0
+        and (mrope_axis is None or mrope_axis.is_cuda)
+    ):
+        axis = mrope_axis if mrope_axis is not None else (torch.arange(n_pairs, dtype=torch.int32, device=inv_freq.device) % 3)
+        return _FusedInterleavedMRoPE3DNVRTC.apply(
+            q, k, doc_id, modality_id, t_phys, h_pos, w_pos, inv_freq, axis
+        )
+    return _interleaved_mrope_3d_eager(q, k, doc_id, modality_id, t_phys, h_pos, w_pos, inv_freq, mrope_axis)
+
+
+def _l1_sliding_attn_eager(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    doc_id: torch.Tensor,
+    frame_id: torch.Tensor,
+    sink_sigma: torch.Tensor,
+    window_size: int,
+    scale: float,
+    has_frames: bool = True,
+) -> torch.Tensor:
+    B, H, T, dh = q.shape
+    if T == 0:
+        return torch.empty_like(q)
+    pos = torch.arange(T, device=q.device)
+    qi = pos[:, None]
+    kj = pos[None, :]
+    causal_win = (kj <= qi) & (qi - kj < int(window_size))
+    same_doc = (doc_id[:, :, None] == doc_id[:, None, :])
+    if has_frames:
+        fq = frame_id[:, :, None]
+        fk = frame_id[:, None, :]
+        same_frame = (fq >= 0) & (fq == fk)
+        vis = (causal_win.unsqueeze(0) | same_frame) & same_doc
+    else:
+        vis = causal_win.unsqueeze(0) & same_doc
+
+    k_sink = torch.cat([k.new_zeros((B, H, 1, dh)), k], dim=2)
+    v_sink = torch.cat([v.new_zeros((B, H, 1, dh)), v], dim=2)
+    bias = q.new_full((B, H, T, T + 1), float("-inf"))
+    bias[:, :, :, 0] = sink_sigma.to(dtype=q.dtype).view(1, H, 1)
+    zero_fill = bias.new_zeros((1, 1, 1, 1)).expand(B, H, T, T)
+    bias[:, :, :, 1:] = torch.where(vis.unsqueeze(1).expand(B, H, T, T), zero_fill, bias[:, :, :, 1:])
+    return F.scaled_dot_product_attention(q, k_sink, v_sink, attn_mask=bias, scale=float(scale))
+
+
+class _FusedL1SlidingAttnNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        doc_id: torch.Tensor,
+        frame_id: torch.Tensor,
+        sink_sigma: torch.Tensor,
+        window_size: int,
+        scale: float,
+        has_frames: bool,
+    ) -> torch.Tensor:
+        B, H, T, dh = q.shape
+        dev = q.device
+        q_c = q.contiguous()
+        k_c = k.contiguous()
+        v_c = v.contiguous()
+        doc_c = doc_id if (doc_id.dtype == torch.int32 and doc_id.is_contiguous()) else doc_id.to(torch.int32).contiguous()
+        frm_c = frame_id if (frame_id.dtype == torch.int32 and frame_id.is_contiguous()) else frame_id.to(torch.int32).contiguous()
+        sig_c = sink_sigma if (sink_sigma.dtype == torch.float32 and sink_sigma.is_contiguous()) else sink_sigma.to(torch.float32).contiguous()
+
+        out = torch.empty((B, H, T, dh), dtype=torch.bfloat16, device=dev)
+        if B == 0 or H == 0 or T == 0:
+            ctx.save_for_backward(q_c, k_c, v_c, out, torch.empty((B, H, 0), dtype=torch.float32, device=dev),
+                                  doc_c, frm_c, torch.empty((B, 0, 4), dtype=torch.int32, device=dev), sig_c)
+            ctx.meta = (B, H, T, 0, int(window_size), float(scale), bool(has_frames), sink_sigma.dtype)
+            return out
+
+        n_tiles = (T + 63) >> 6
+        tile_meta = torch.empty((B, n_tiles, 4), dtype=torch.int32, device=dev)
+        lse_log2 = torch.empty((B, H, T), dtype=torch.float32, device=dev)
+
+        mod = _get_l1_sliding_attn_module(dev)
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        sc = _get_scratch()
+        u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+
+        # 1) Tile bounding box metadata [B, n_tiles, 4]
+        u64[0].value = doc_c.data_ptr()
+        u64[1].value = frm_c.data_ptr()
+        u64[2].value = tile_meta.data_ptr()
+        i32[0].value = B
+        i32[1].value = T
+        i32[2].value = n_tiles
+        i32[3].value = 1 if has_frames else 0
+        for idx in range(3):
+            pa[idx] = sc.u64_addr[idx]
+        for idx in range(4):
+            pa[3 + idx] = sc.i32_addr[idx]
+        _launch_raw(mod["funcs"]["l1_sliding_attn_meta_kernel"], n_tiles, B, 1, 64, 1, 1, stream_ptr, pa)
+
+        # 2) BF16 TC FlashAttention forward
+        _LOG2E = 1.4426950408889634
+        u64[0].value = q_c.data_ptr()
+        u64[1].value = k_c.data_ptr()
+        u64[2].value = v_c.data_ptr()
+        u64[3].value = doc_c.data_ptr()
+        u64[4].value = frm_c.data_ptr()
+        u64[5].value = tile_meta.data_ptr()
+        u64[6].value = sig_c.data_ptr()
+        u64[7].value = out.data_ptr()
+        u64[8].value = lse_log2.data_ptr()
+        i32[0].value = B
+        i32[1].value = H
+        i32[2].value = T
+        i32[3].value = n_tiles
+        i32[4].value = int(window_size)
+        f32[0].value = float(scale) * _LOG2E
+        i32[5].value = 1 if has_frames else 0
+        for idx in range(9):
+            pa[idx] = sc.u64_addr[idx]
+        for idx in range(5):
+            pa[9 + idx] = sc.i32_addr[idx]
+        pa[14] = sc.f32_addr[0]
+        pa[15] = sc.i32_addr[5]
+        _launch_raw(mod["funcs"]["l1_sliding_attn_fwd_d64_kernel"], n_tiles, H, B, 128, 1, 1, stream_ptr, pa)
+
+        ctx.save_for_backward(q_c, k_c, v_c, out, lse_log2, doc_c, frm_c, tile_meta, sig_c)
+        ctx.meta = (B, H, T, n_tiles, int(window_size), float(scale), bool(has_frames), sink_sigma.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        q_c, k_c, v_c, out, lse_log2, doc_c, frm_c, tile_meta, sig_c = ctx.saved_tensors
+        B, H, T, n_tiles, window_size, scale, has_frames, sig_dt = ctx.meta
+        need_dq = ctx.needs_input_grad[0]
+        need_dk = ctx.needs_input_grad[1]
+        need_dv = ctx.needs_input_grad[2]
+        need_ds = ctx.needs_input_grad[5]
+        if not (need_dq or need_dk or need_dv or need_ds):
+            return (None,) * 9
+        dev = q_c.device
+        if B == 0 or H == 0 or T == 0:
+            return (
+                torch.zeros_like(q_c) if need_dq else None,
+                torch.zeros_like(k_c) if need_dk else None,
+                torch.zeros_like(v_c) if need_dv else None,
+                None, None,
+                torch.zeros((H,), dtype=sig_dt, device=dev) if need_ds else None,
+                None, None, None,
+            )
+
+        dy_c = dy if (dy.dtype == torch.bfloat16 and dy.is_contiguous()) else dy.to(torch.bfloat16).contiguous()
+        D_arr = torch.empty((B, H, T), dtype=torch.float32, device=dev)
+        d_sig = torch.zeros((H,), dtype=torch.float32, device=dev) if need_ds else None
+
+        mod = _get_l1_sliding_attn_module(dev)
+        stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+        sc = _get_scratch()
+        u64, i32, f32, pa = sc.u64, sc.i32, sc.f32, sc.ptrs_arr
+
+        # 1) Prep D = <dO, Y> and d_sink_sigma
+        u64[0].value = out.data_ptr()
+        u64[1].value = dy_c.data_ptr()
+        u64[2].value = lse_log2.data_ptr()
+        u64[3].value = sig_c.data_ptr()
+        u64[4].value = D_arr.data_ptr()
+        u64[5].value = d_sig.data_ptr() if need_ds else 0
+        i32[0].value = B
+        i32[1].value = H
+        i32[2].value = T
+        i32[3].value = 1 if need_ds else 0
+        for idx in range(6):
+            pa[idx] = sc.u64_addr[idx]
+        for idx in range(4):
+            pa[6 + idx] = sc.i32_addr[idx]
+        _launch_raw(mod["funcs"]["l1_sliding_attn_bwd_prep_d64_kernel"], (T + 3) >> 2, H, B, 128, 1, 1, stream_ptr, pa)
+
+        _LOG2E = 1.4426950408889634
+        scale_log2 = float(scale) * _LOG2E
+
+        # 2) dK, dV (zero atomics!)
+        dk = None
+        dv = None
+        if need_dk or need_dv:
+            dk = torch.empty_like(k_c)
+            dv = torch.empty_like(v_c)
+            c_u64 = (ctypes.c_uint64 * 11)(
+                q_c.data_ptr(), k_c.data_ptr(), v_c.data_ptr(), dy_c.data_ptr(),
+                lse_log2.data_ptr(), D_arr.data_ptr(), doc_c.data_ptr(), frm_c.data_ptr(),
+                tile_meta.data_ptr(), dk.data_ptr(), dv.data_ptr(),
+            )
+            c_i32 = (ctypes.c_int32 * 6)(B, H, T, n_tiles, window_size, 1 if has_frames else 0)
+            c_f32 = (ctypes.c_float * 2)(scale, scale_log2)
+            pa_k = (ctypes.c_void_p * 19)()
+            bu, bi, bf = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_f32)
+            for idx in range(11):
+                pa_k[idx] = bu + idx * 8
+            for idx in range(5):
+                pa_k[11 + idx] = bi + idx * 4
+            pa_k[16] = bf
+            pa_k[17] = bf + 4
+            pa_k[18] = bi + 5 * 4
+            _launch_raw(mod["funcs"]["l1_sliding_attn_bwd_dkdv_d64_kernel"], n_tiles, H, B, 128, 1, 1, stream_ptr, pa_k)
+
+        # 3) dQ (zero atomics!)
+        dq = None
+        if need_dq:
+            dq = torch.empty_like(q_c)
+            c_u64 = (ctypes.c_uint64 * 10)(
+                q_c.data_ptr(), k_c.data_ptr(), v_c.data_ptr(), dy_c.data_ptr(),
+                lse_log2.data_ptr(), D_arr.data_ptr(), doc_c.data_ptr(), frm_c.data_ptr(),
+                tile_meta.data_ptr(), dq.data_ptr(),
+            )
+            c_i32 = (ctypes.c_int32 * 6)(B, H, T, n_tiles, window_size, 1 if has_frames else 0)
+            c_f32 = (ctypes.c_float * 2)(scale, scale_log2)
+            pa_q = (ctypes.c_void_p * 18)()
+            bu, bi, bf = ctypes.addressof(c_u64), ctypes.addressof(c_i32), ctypes.addressof(c_f32)
+            for idx in range(10):
+                pa_q[idx] = bu + idx * 8
+            for idx in range(5):
+                pa_q[10 + idx] = bi + idx * 4
+            pa_q[15] = bf
+            pa_q[16] = bf + 4
+            pa_q[17] = bi + 5 * 4
+            _launch_raw(mod["funcs"]["l1_sliding_attn_bwd_dq_d64_kernel"], n_tiles, H, B, 128, 1, 1, stream_ptr, pa_q)
+
+        ds_ret = (d_sig if sig_dt == torch.float32 else d_sig.to(dtype=sig_dt)) if need_ds else None
+        return dq, (dk if need_dk else None), (dv if need_dv else None), None, None, ds_ret, None, None, None
+
+
+def fused_l1_sliding_attn_nvrtc(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    doc_id: torch.Tensor,
+    frame_id: torch.Tensor,
+    sink_sigma: torch.Tensor,
+    window_size: int,
+    scale: float,
+    has_frames: bool = True,
+    *,
+    force_eager: bool = False,
+) -> torch.Tensor:
+    """零 [B,1,T,T] 掩码显存的 BF16 TC L1 滑窗 + 多文档 + 帧内全双向 + sink_sigma 注意力。"""
+    if (
+        (not force_eager)
+        and q.is_cuda
+        and k.is_cuda
+        and v.is_cuda
+        and doc_id.is_cuda
+        and frame_id.is_cuda
+        and sink_sigma.is_cuda
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and q.ndim == 4
+        and k.shape == q.shape
+        and v.shape == q.shape
+        and q.shape[-1] == 64
+        and int(window_size) >= 1
+    ):
+        maj, _ = _device_cap(q.device)
+        if maj >= 8:
+            return _FusedL1SlidingAttnNVRTC.apply(
+                q, k, v, doc_id, frame_id, sink_sigma, int(window_size), float(scale), bool(has_frames)
+            )
+    return _l1_sliding_attn_eager(
+        q, k, v, doc_id, frame_id, sink_sigma, int(window_size), float(scale), bool(has_frames)
+    )
+
+
 def compile_all_kernels_offline(
     sm_major: int = 8,
     sm_minor: int = 9,
@@ -4840,6 +6672,33 @@ def compile_all_kernels_offline(
             if include_binaries:
                 entry["binary"] = raw_bin
             results[key] = entry
+    for dc in dtypes:
+        key = f"mrope_3d_{'bf16' if dc else 'fp32'}"
+        raw_bin, bin_kind, cache_hit = _compile_with_cache(
+            "mrope_3d_ieee",
+            _MROPE_3D_CUDA_SOURCE,
+            sm_major,
+            sm_minor,
+            [f"-DUSE_BF16={dc}"],
+            offline=True,
+        )
+        entry = {"bin_kind": bin_kind, "bytes": len(raw_bin), "cache_hit": cache_hit}
+        if include_binaries:
+            entry["binary"] = raw_bin
+        results[key] = entry
+    if 1 in dtypes:
+        raw_bin, bin_kind, cache_hit = _compile_with_cache(
+            "l1_sliding_attn",
+            _L1_SLIDING_ATTN_CUDA_SOURCE,
+            sm_major,
+            sm_minor,
+            ["-DUSE_BF16=1", "--use_fast_math"],
+            offline=True,
+        )
+        entry = {"bin_kind": bin_kind, "bytes": len(raw_bin), "cache_hit": cache_hit}
+        if include_binaries:
+            entry["binary"] = raw_bin
+        results["l1_sliding_attn_bf16"] = entry
     return {
         "sm": f"sm_{sm_major}{sm_minor}",
         "nvrtc_path": _NVRTC_PATH,
@@ -4872,7 +6731,10 @@ def get_fused_ops_kernel_info(
             _get_kda_qkv_norm_module(dtype, dev),
             _get_kda_gate_prep_module(dtype, dev),
             _get_head_norm_res_module(dtype, dev),
+            _get_mrope_3d_module(dtype, dev),
         ])
+        if dtype == torch.bfloat16 and maj >= 8:
+            mods.append(_get_l1_sliding_attn_module(dev))
     kernels: dict[str, dict[str, Any]] = {}
     for mod in mods:
         for kname, km in mod["meta"].items():
@@ -5227,11 +7089,12 @@ class _FusedCrossEntropyLinearVocabTileNVRTC(torch.autograd.Function):
             w_comp = weight.contiguous() if weight.dtype == dtype else weight.to(dtype=dtype).contiguous()
 
         logits_buf = torch.empty((N, vt), dtype=dtype, device=device)
-        row_m = torch.empty((N,), dtype=torch.float32, device=device)
-        row_d = torch.empty((N,), dtype=torch.float32, device=device)
-        row_zt = torch.empty((N,), dtype=torch.float32, device=device)
+        p1_buf = torch.empty((4, N), dtype=torch.float32, device=device)
+        row_m = p1_buf[0]
+        row_d = p1_buf[1]
+        row_zt = p1_buf[2]
+        row_losses = p1_buf[3]
         row_lse = torch.empty((N,), dtype=torch.float32, device=device)
-        row_losses = torch.empty((N,), dtype=torch.float32, device=device)
 
         stream_ptr = torch.cuda.current_stream(device).cuda_stream
         grid_x = (N + 3) >> 2
@@ -5267,7 +7130,7 @@ class _FusedCrossEntropyLinearVocabTileNVRTC(torch.autograd.Function):
             v1 = min(V, v0 + vt)
             vl = v1 - v0
             w_tile = w_comp[v0:v1]
-            logits_c = logits_buf if vl == vt else logits_buf[:, :vl].contiguous()
+            logits_c = logits_buf if vl == vt else logits_buf.view(-1)[:N * vl].view(N, vl)
             torch.mm(x_2d, w_tile.t(), out=logits_c)
 
             u64[0].value = logits_c.data_ptr()
@@ -5278,7 +7141,7 @@ class _FusedCrossEntropyLinearVocabTileNVRTC(torch.autograd.Function):
             _launch_raw(lse_fn, grid_x, 1, 1, 128, 1, 1, stream_ptr, pa)
 
         loss = row_losses.sum() * inv_valid
-        del row_m, row_d, row_zt, row_losses
+        del row_m, row_d, row_zt, row_losses, p1_buf
 
         grad_x = None
         grad_weight = None
@@ -5329,7 +7192,7 @@ class _FusedCrossEntropyLinearVocabTileNVRTC(torch.autograd.Function):
                 v1 = min(V, v0 + vt)
                 vl = v1 - v0
                 w_tile = w_comp[v0:v1]
-                logits_c = logits_buf if vl == vt else logits_buf[:, :vl].contiguous()
+                logits_c = logits_buf if vl == vt else logits_buf.view(-1)[:N * vl].view(N, vl)
                 torch.mm(x_2d, w_tile.t(), out=logits_c)
 
                 u64[0].value = logits_c.data_ptr()
@@ -5390,13 +7253,22 @@ class _FusedCrossEntropyLinearVocabTileNVRTC(torch.autograd.Function):
         return gx, gw, None, None, None, None, None, None, None
 
 
-def _pick_vocab_tile(N: int, V: int, vocab_tile: int | None) -> int:
-    """选择 Vocab-Tiled 切块宽度，使 [N, V_tile] BF16 缓冲稳居 <= 16 MiB (L2 常驻)。"""
+def _pick_vocab_tile(
+    N: int,
+    V: int,
+    vocab_tile: int | None,
+    device: torch.device | int | None = None,
+    *,
+    l2_bytes_override: int | None = None,
+) -> int:
+    """选择 Vocab-Tiled 切块宽度，使 [N, V_tile] BF16 缓冲稳居 GPU L2 预算内 (16..64 MiB)。"""
     if vocab_tile is not None:
         return max(64, min(V, int(vocab_tile)))
-    max_vt = (16 * 1024 * 1024) // max(1, N * 2)
+    l2_bytes = int(l2_bytes_override) if l2_bytes_override is not None else _device_l2_bytes(device)
+    budget = min(64 * 1024 * 1024, max(16 * 1024 * 1024, int(l2_bytes * 0.67)))
+    max_vt = budget // max(1, N * 2)
     aligned = max(256, (max_vt // 64) * 64)
-    return min(V, 2048, aligned)
+    return min(V, 4096, aligned)
 
 
 def fused_cross_entropy_linear(
@@ -5457,7 +7329,7 @@ def fused_cross_entropy_linear(
             or (vocab_tile is None and V >= 8192 and N >= 1024 and x.dtype == torch.bfloat16)
         )
         if use_vocab_tile and N > 0:
-            vt = _pick_vocab_tile(N, V, vocab_tile)
+            vt = _pick_vocab_tile(N, V, vocab_tile, device=x.device)
             return _FusedCrossEntropyLinearVocabTileNVRTC.apply(
                 x, weight, targets, vt, int(ignore_index), need_dx, need_dw, grad_scale, weight_bf16
             )
@@ -7673,6 +9545,8 @@ __all__ = [
     "fused_kda_gate_prep",
     "fused_head_anchor_rmsnorm",
     "fused_residual_anchor_rmsnorm",
+    "fused_interleaved_mrope_3d_nvrtc",
+    "fused_l1_sliding_attn_nvrtc",
     "normuon_mom_pack_nvrtc",
     "normuon_rowvar_renorm_cwd_nvrtc",
     "get_fused_ops_kernel_info",

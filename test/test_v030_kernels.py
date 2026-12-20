@@ -816,3 +816,266 @@ def test_round2_moe_dw_accum_and_shadow_invariance():
     assert (kda0._stk_in_bf16[:512] - stk_before[:512]).abs().max().item() > 0.0
     assert (kda0.wo._w_bf16_shadow - wo_w.to(torch.bfloat16)).abs().max().item() == 0.0
     assert (kda0.wo._w_bf16_shadow - wo_before).abs().max().item() > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 3: FusedCE L2 tile scaling, MRoPE3D, L1 TC Attn, PKM & v3 guards
+# ---------------------------------------------------------------------------
+
+def test_round3_offline_cubin_zero_spill_fused_ops_and_pkm():
+    import src.fused_ops_nvrtc as fo
+    import src.pkm_nvrtc as pkm
+    from src.kda_plus_nvrtc import _parse_cubin_elf_metrics
+
+    for maj, min_ in ((8, 9), (12, 0)):
+        fo_res = fo.compile_all_kernels_offline(maj, min_, dtypes=(1, 0), include_binaries=True)
+        assert len(fo_res["modules"]) == 23
+        for mod_key, ent in fo_res["modules"].items():
+            assert ent["bin_kind"] == "cubin", f"{mod_key} not cubin on sm_{maj}{min_}"
+            km = _parse_cubin_elf_metrics(ent["binary"])
+            assert len(km) > 0
+            for kname, m in km.items():
+                if kname.startswith("reserved"):
+                    continue
+                assert m["local_spill_bytes"] == 0, f"{mod_key}/{kname} spilled on sm_{maj}{min_}: {m}"
+                assert 0 < m["regs"] <= 255, f"{mod_key}/{kname} regs invalid on sm_{maj}{min_}: {m}"
+
+        for dc in (1, 0):
+            pr = pkm.compile_pkm_cuda_offline(maj, min_, dtype_code=dc, prefer_cubin=True)
+            assert pr["kind"] == "cubin"
+            pm = _parse_cubin_elf_metrics(pr["binary"])
+            assert len(pm) >= 25
+            for kname, m in pm.items():
+                if kname.startswith("reserved"):
+                    continue
+                assert m["local_spill_bytes"] == 0, f"pkm(dc={dc})/{kname} spilled on sm_{maj}{min_}: {m}"
+                assert 0 < m["regs"] <= 255, f"pkm(dc={dc})/{kname} regs invalid on sm_{maj}{min_}: {m}"
+
+
+def test_round3_pick_vocab_tile_l2_scaling():
+    import src.fused_ops_nvrtc as fo
+
+    mib = 1024 * 1024
+    # RTX 4060 Ti (32 MiB L2): budget ~= 21.44 MiB
+    assert fo._pick_vocab_tile(4096, 65536, None, l2_bytes_override=32 * mib) == 2688
+    assert fo._pick_vocab_tile(16384, 65536, None, l2_bytes_override=32 * mib) == 640
+    # RTX 5090 (96 MiB L2): budget = 64 MiB -> 4x larger tile at N=16384!
+    assert fo._pick_vocab_tile(16384, 65536, None, l2_bytes_override=96 * mib) == 2048
+    assert fo._pick_vocab_tile(4096, 65536, None, l2_bytes_override=96 * mib) == 4096
+    # Very large L2 clamped to 64 MiB budget and 4096 max tile
+    assert fo._pick_vocab_tile(16384, 65536, None, l2_bytes_override=256 * mib) == 2048
+    assert fo._pick_vocab_tile(2048, 65536, None, l2_bytes_override=256 * mib) == 4096
+    # Small vocab & explicit override
+    assert fo._pick_vocab_tile(4096, 1000, None, l2_bytes_override=96 * mib) == 1000
+    assert fo._pick_vocab_tile(4096, 65536, 512, l2_bytes_override=96 * mib) == 512
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda")
+        # Non-aligned V tail zero-copy slice check
+        x = torch.randn(1024, 128, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        w = torch.randn(1027, 128, device=dev, dtype=torch.float32, requires_grad=True)
+        tgt = torch.randint(0, 1027, (1024,), device=dev, dtype=torch.long)
+        tgt[::17] = -100
+        l_n = fo.fused_cross_entropy_linear(x, w, tgt, vocab_tile=256, weight_bf16=w.detach().to(torch.bfloat16), grad_scale=0.5)
+        l_n.backward()
+        gx_n, gw_n = x.grad.clone(), w.grad.clone()
+        x.grad = w.grad = None
+        l_e = fo.fused_cross_entropy_linear(x, w, tgt, vocab_tile=256, grad_scale=0.5, force_eager=True)
+        l_e.backward()
+        assert (l_n - l_e).abs().item() < 2e-2
+        assert (gx_n - x.grad).abs().max().item() < 2e-2
+        assert (gw_n - w.grad).abs().max().item() < 2e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_round3_fused_interleaved_mrope_3d_parity(dtype: torch.dtype):
+    _require_cuda()
+    import src.fused_ops_nvrtc as fo
+
+    dev = torch.device("cuda")
+    torch.manual_seed(811)
+    for B, H, T, dh in ((2, 8, 1, 64), (2, 8, 137, 64), (1, 8, 513, 64)):
+        # Test zero-copy [B, T, H, dh].transpose(1, 2) strided layout
+        q0 = torch.randn(B, T, H, dh, device=dev, dtype=dtype).transpose(1, 2)
+        k0 = torch.randn(B, T, H, dh, device=dev, dtype=dtype).transpose(1, 2)
+        doc = torch.zeros(B, T, device=dev, dtype=torch.int32)
+        if T > 10:
+            doc[:, T // 3:] = 1
+            doc[:, 2 * T // 3:] = 0  # repeated non-contiguous doc_id
+        mod = torch.zeros(B, T, device=dev, dtype=torch.uint8)
+        if T > 10:
+            mod[:, 5:min(T, 25)] = 1
+            mod[:, min(T - 1, 40):min(T, 65)] = 2
+        tp = torch.arange(T, device=dev, dtype=torch.float32).unsqueeze(0).expand(B, T).contiguous() * 0.04
+        hp = torch.randint(0, 8, (B, T), device=dev, dtype=torch.int32)
+        wp = torch.randint(0, 8, (B, T), device=dev, dtype=torch.int32)
+        invf = 1.0 / (10000.0 ** (torch.arange(0, dh, 2, device=dev, dtype=torch.float32) / dh))
+        axis = torch.arange(dh // 2, device=dev, dtype=torch.long) % 3
+
+        qa = q0.detach().clone().requires_grad_(True)
+        ka = k0.detach().clone().requires_grad_(True)
+        qb = q0.detach().clone().requires_grad_(True)
+        kb = k0.detach().clone().requires_grad_(True)
+        oq_a, ok_a = fo.fused_interleaved_mrope_3d_nvrtc(qa, ka, doc, mod, tp, hp, wp, invf, axis, force_eager=False)
+        oq_b, ok_b = fo.fused_interleaved_mrope_3d_nvrtc(qb, kb, doc, mod, tp, hp, wp, invf, axis, force_eager=True)
+        assert oq_a.is_contiguous() and ok_a.is_contiguous()
+        gq = torch.randn_like(oq_a)
+        gk = torch.randn_like(ok_a)
+        ((oq_a * gq).sum() + (ok_a * gk).sum()).backward()
+        ((oq_b * gq).sum() + (ok_b * gk).sum()).backward()
+        tol = 1e-5 if dtype == torch.float32 else 0.05
+        assert (oq_a - oq_b).abs().max().item() < tol
+        assert (ok_a - ok_b).abs().max().item() < tol
+        assert (qa.grad - qb.grad).abs().max().item() < tol
+        assert (ka.grad - kb.grad).abs().max().item() < tol
+
+
+def test_round3_fused_l1_sliding_attn_parity_and_isolation():
+    _require_cuda()
+    import src.fused_ops_nvrtc as fo
+    from src.loop_omni_v3 import LoopOmniV3Config, SlidingWindowMRoPEAttention
+
+    dev = torch.device("cuda")
+    torch.manual_seed(919)
+    cases = [
+        ("T1", 2, 8, 1, 4096, True, False),
+        ("non_aligned_137", 2, 8, 137, 64, True, False),
+        ("multi_doc_causal_win", 2, 8, 256, 80, False, False),
+        ("intra_frame_cross_win", 1, 4, 220, 32, True, True),
+        ("mm_512", 2, 8, 512, 192, True, False),
+    ]
+    for label, B, H, T, W, hf, cross_win in cases:
+        q0 = torch.randn(B, H, T, 64, device=dev, dtype=torch.bfloat16) * 0.5
+        k0 = torch.randn(B, H, T, 64, device=dev, dtype=torch.bfloat16) * 0.5
+        v0 = torch.randn(B, H, T, 64, device=dev, dtype=torch.bfloat16) * 0.5
+        sig0 = torch.randn(H, device=dev, dtype=torch.float32) * 0.5 - 1.0
+        doc = torch.zeros(B, T, device=dev, dtype=torch.int32)
+        if T >= 100 and not cross_win:
+            doc[:, T // 2:] = 1
+        frm = torch.full((B, T), -1, device=dev, dtype=torch.int32)
+        if cross_win:
+            frm[:, 5:15] = 0
+            frm[:, 120:135] = 0  # distance > W=32 within same doc!
+            frm[:, 60:70] = 1
+            frm[:, 180:190] = 0
+            doc[:, 175:] = 1  # same frame_id in DIFFERENT doc must stay isolated!
+        elif hf and T > 30:
+            frm[:, 10:30] = 0
+            if T > 200:
+                frm[:, T // 2 + 10:T // 2 + 30] = 1
+
+        qa, ka, va, sa = [t.clone().requires_grad_(True) for t in (q0, k0, v0, sig0)]
+        qb, kb, vb, sb = [t.clone().requires_grad_(True) for t in (q0, k0, v0, sig0)]
+        oa = fo.fused_l1_sliding_attn_nvrtc(qa, ka, va, doc, frm, sa, W, 0.125, has_frames=hf, force_eager=False)
+        ob = fo.fused_l1_sliding_attn_nvrtc(qb, kb, vb, doc, frm, sb, W, 0.125, has_frames=hf, force_eager=True)
+        dy = torch.randn_like(oa) * 0.5
+        (oa * dy).sum().backward()
+        (ob * dy).sum().backward()
+        assert (oa.float() - ob.float()).abs().max().item() < 2e-2, f"{label} o"
+        assert (qa.grad.float() - qb.grad.float()).abs().max().item() < 3e-2, f"{label} dq"
+        assert (ka.grad.float() - kb.grad.float()).abs().max().item() < 3e-2, f"{label} dk"
+        assert (va.grad.float() - vb.grad.float()).abs().max().item() < 3e-2, f"{label} dv"
+        assert (sa.grad.float() - sb.grad.float()).abs().max().item() < 3e-2, f"{label} dsig"
+
+        if cross_win:
+            # Bidirectional within same doc across window boundary: perturbing 130 changes 6
+            v_same = v0.clone()
+            v_same[:, :, 130] += 50.0
+            o_same = fo.fused_l1_sliding_attn_nvrtc(q0, k0, v_same, doc, frm, sig0, W, 0.125, has_frames=True)
+            assert (o_same[:, :, 6] - oa.detach()[:, :, 6]).abs().max().item() > 1.0
+            # Cross-doc isolation: perturbing 185 (doc=1, same frame_id=0) MUST NOT affect doc=0 token 6!
+            v_diff = v0.clone()
+            v_diff[:, :, 185] += 50.0
+            o_diff = fo.fused_l1_sliding_attn_nvrtc(q0, k0, v_diff, doc, frm, sig0, W, 0.125, has_frames=True)
+            assert (o_diff[:, :, 6] - oa.detach()[:, :, 6]).abs().max().item() == 0.0
+
+    # End-to-end SlidingWindowMRoPEAttention & SlotElasticAttention record_stats=False guard
+    cfg = LoopOmniV3Config(sequence_len=256, vocab_size=1024, n_embd=512, n_head=8, head_dim=64, l1_window=64)
+    l1 = SlidingWindowMRoPEAttention(cfg).to(dev)
+    x = torch.randn(2, 137, 512, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    doc = torch.zeros(2, 137, device=dev, dtype=torch.int32); doc[:, 70:] = 1
+    frm = torch.full((2, 137), -1, device=dev, dtype=torch.int32); frm[:, 10:25] = 0; frm[:, 80:95] = 1
+    mod = torch.zeros(2, 137, device=dev, dtype=torch.uint8); mod[frm >= 0] = 1
+    tp = torch.arange(137, device=dev, dtype=torch.float32).unsqueeze(0).expand(2, 137).contiguous() * 0.08
+    hp = torch.zeros(2, 137, device=dev, dtype=torch.int32)
+    wp = torch.zeros(2, 137, device=dev, dtype=torch.int32)
+    y = l1(x, doc_id=doc, frame_id=frm, modality_id=mod, t_phys=tp, h_pos=hp, w_pos=wp, has_frames=True)
+    y.sum().backward()
+    assert torch.isfinite(y).all() and torch.isfinite(x.grad).all() and torch.isfinite(l1.sink_sigma.grad).all()
+
+
+def test_round3_pkm_optimizations_and_record_stats_guards():
+    _require_cuda()
+    import src.pkm_nvrtc as pkm
+    from src.loop_omni_v3 import LoopOmniV3Config, SlotElasticAttention
+
+    dev = torch.device("cuda")
+    torch.manual_seed(777)
+    D, M = 512, 192 * 192
+    # Exercise both small-N red_add path (1, 17, 131) and CSR zero-atomic path (4096)
+    for N in (1, 17, 131, 4096):
+        h = torch.randn(N, D, device=dev, dtype=torch.bfloat16)
+        dh = torch.randn(N, D, device=dev, dtype=torch.bfloat16)
+        w_rg = torch.randn(1, 2 * D, device=dev, dtype=torch.float32) * 0.1
+        b_rg = torch.randn(1, device=dev, dtype=torch.float32) * 0.1
+        dr = torch.randn(N, 2 * D, device=dev, dtype=torch.bfloat16) * 0.2
+        dg = torch.randn(N, 1, device=dev, dtype=torch.float32) * 0.2
+        a = [t.clone().requires_grad_(True) for t in (h, dh, w_rg, b_rg)]
+        b = [t.clone().requires_grad_(True) for t in (h, dh, w_rg, b_rg)]
+        ra, ga = pkm.pkm_prep_input_nvrtc(*a, force_eager=False)
+        rb, gb = pkm.pkm_prep_input_nvrtc(*b, force_eager=True)
+        ((ra * dr).sum() + (ga * dg).sum()).backward()
+        ((rb * dr).sum() + (gb * dg).sum()).backward()
+        assert (ra - rb).abs().max().item() < 2e-2
+        assert (ga - gb).abs().max().item() < 1e-4
+        assert (a[0].grad - b[0].grad).abs().max().item() < 2e-2
+        assert (a[1].grad - b[1].grad).abs().max().item() < 2e-2
+        assert (a[2].grad - b[2].grad).abs().max().item() / (b[2].grad.abs().max().item() + 1e-4) < 1e-2
+
+        vw = torch.randn(M, D, device=dev, dtype=torch.float32) * 0.2
+        tid = torch.randint(0, M, (N, 8), device=dev, dtype=torch.int64)
+        aw = torch.rand(N, 8, device=dev, dtype=torch.float32)
+        aw = aw / aw.sum(dim=-1, keepdim=True)
+        vg = torch.randn(N, D, device=dev, dtype=torch.bfloat16)
+        dy = torch.randn(N, D, device=dev, dtype=torch.bfloat16) * 0.3
+        va, aa, ga2 = vw.clone().requires_grad_(True), aw.clone().requires_grad_(True), vg.clone().requires_grad_(True)
+        vb, ab, gb2 = vw.clone().requires_grad_(True), aw.clone().requires_grad_(True), vg.clone().requires_grad_(True)
+        ya = pkm.pkm_gather_swiglu_nvrtc(va, tid, aa, ga2, force_eager=False)
+        yb = pkm.pkm_gather_swiglu_nvrtc(vb, tid, ab, gb2, force_eager=True)
+        (ya * dy).sum().backward()
+        (yb * dy).sum().backward()
+        assert (ya - yb).abs().max().item() < 2e-2
+        assert (va.grad - vb.grad).abs().max().item() < 1e-4
+        assert (aa.grad - ab.grad).abs().max().item() < 1e-4
+        assert (ga2.grad - gb2.grad).abs().max().item() < 2e-2
+
+        wn = torch.randn(D, device=dev, dtype=torch.float32) * 0.1
+        gf = torch.rand(N, 1, device=dev, dtype=torch.float32)
+        xa = [t.clone().requires_grad_(True) for t in (ya.detach(), wn, h, gf)]
+        xb = [t.clone().requires_grad_(True) for t in (ya.detach(), wn, h, gf)]
+        oa = pkm.pkm_outnorm_gate_res_nvrtc(*xa, force_eager=False)
+        ob = pkm.pkm_outnorm_gate_res_nvrtc(*xb, force_eager=True)
+        do = torch.randn_like(oa) * 0.2
+        (oa * do).sum().backward()
+        (ob * do).sum().backward()
+        assert (oa - ob).abs().max().item() < 3e-2
+        assert (xa[1].grad - xb[1].grad).abs().max().item() / (xb[1].grad.abs().max().item() + 1e-4) < 1e-2
+        assert (xa[3].grad - xb[3].grad).abs().max().item() < 1e-4
+
+    # SlotElasticAttention record_stats=False must leave probe buffers untouched
+    cfg = LoopOmniV3Config(sequence_len=64, vocab_size=1024, n_embd=512, n_head=8, head_dim=64)
+    slot = SlotElasticAttention(cfg).to(dev)
+    with torch.no_grad():
+        slot._last_tanh_sat_frac.fill_(0.123)
+        slot._last_ambig_frac.fill_(0.456)
+        slot._last_qk_std.fill_(0.789)
+    x = torch.randn(1, 32, 512, device=dev, dtype=torch.bfloat16)
+    eta = torch.rand(1, 32, 8, device=dev, dtype=torch.float32)
+    doc = torch.zeros(1, 32, device=dev, dtype=torch.int32)
+    frm = torch.full((1, 32), -1, device=dev, dtype=torch.int32)
+    mod = torch.zeros(1, 32, device=dev, dtype=torch.uint8)
+    kv = slot.prepare_kv_cache(x, eta_tilde=eta, doc_id=doc, frame_id=frm, modality_id=mod, record_stats=False)
+    _ = slot(x, kv_cache=kv, doc_id=doc, frame_id=frm, record_stats=False)
+    assert abs(slot._last_tanh_sat_frac.item() - 0.123) < 1e-6
+    assert abs(slot._last_ambig_frac.item() - 0.456) < 1e-6
+    assert abs(slot._last_qk_std.item() - 0.789) < 1e-6

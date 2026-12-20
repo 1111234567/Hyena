@@ -47,8 +47,10 @@ from .fused_ops_nvrtc import (
     fused_causal_dwconv_k4_silu,
     fused_cross_entropy_linear,
     fused_head_anchor_rmsnorm,
+    fused_interleaved_mrope_3d_nvrtc,
     fused_kda_gate_prep,
     fused_kda_qkv_dwconv_l2norm,
+    fused_l1_sliding_attn_nvrtc,
     fused_residual_anchor_rmsnorm,
     fused_soft_floor_norm_nvrtc,
 )
@@ -62,6 +64,13 @@ from .moe_nvrtc import (
     fused_shared_swiglu_nvrtc,
     refresh_moe_bf16_shadows,
 )
+
+# Cross-worker Stage 1 shims (cleanly live once r3-moe & r3-slot-mha merge)
+_SHARED_HAS_DW_ACCUM = "dw_accum" in inspect.signature(fused_shared_swiglu_nvrtc).parameters
+try:
+    from .slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc
+except ImportError:
+    fused_slot_prepare_kv_gate_nvrtc = None  # type: ignore[assignment]
 
 LOOP_OMNI_V3_VERSION = "0.3.0"
 _DELTA_H_SOFT_FLOOR_SQ = 0.05 ** 2
@@ -1210,19 +1219,28 @@ class SlidingWindowMRoPEAttention(nn.Module):
         k = self.k_norm(k_raw.view(B, T, H, dh)).transpose(1, 2)
         v = v_raw.view(B, T, H, dh).transpose(1, 2)
 
-        tc, hc, wc = _compute_3d_interleaved_mrope_coords(doc_id, modality_id, t_phys, h_pos, w_pos)
-        q, k = _apply_interleaved_mrope_3d(q, k, tc, hc, wc, self.inv_freq, self.mrope_axis)
+        q, k = fused_interleaved_mrope_3d_nvrtc(
+            q, k, doc_id, modality_id, t_phys, h_pos, w_pos, self.inv_freq, self.mrope_axis
+        )
 
         W = self.window_size
         use_fast_lse = q.is_cuda and q.dtype in (torch.bfloat16, torch.float16)
         is_capturing = q.is_cuda and torch.cuda.is_current_stream_capturing()
 
-        # Single-doc pure causal fast path (0 bytes mask, native Flash/Efficient causal)
-        if use_fast_lse and (not has_frames) and T <= W and T >= 512 and (not is_capturing):
+        # Single-doc pure causal FlashAttention fast path (0 bytes mask, only when native Flash is built)
+        if use_fast_lse and _flash_sdpa_available() and (not has_frames) and T <= W and T >= 512 and (not is_capturing):
             if bool((doc_id[:, 0:1] == doc_id).all().item()):
                 o_head = self._sdpa_with_sink(q, k, v, None, is_causal=True)
                 o_flat = o_head.transpose(1, 2).contiguous().view(B, T, self.d_model)
                 return self.wo(o_flat * torch.sigmoid(gate_logits))
+
+        # Zero-spill BF16 TC L1 sliding attention (ZERO [B, 1, T, T] mask tensor, arbitrary T & cross-window frames)
+        if q.is_cuda and q.dtype == torch.bfloat16 and dh == 64 and W >= 1:
+            o_head = fused_l1_sliding_attn_nvrtc(
+                q, k, v, doc_id, frame_id, self.sink_sigma, W, self.attn_scale, has_frames=bool(has_frames)
+            )
+            o_flat = o_head.transpose(1, 2).contiguous().view(B, T, self.d_model)
+            return self.wo(o_flat * torch.sigmoid(gate_logits))
 
         pos = torch.arange(T, device=x.device)
         no_tile_limit = (T <= 4096 and B * T * T <= 4 * 4096 * 4096) if use_fast_lse else (T <= 2048)
@@ -1365,61 +1383,77 @@ class SlotElasticAttention(nn.Module):
         k = self.k_norm(k_raw.view(B, T, H, dh))
         v = v_raw.view(B, T, H, dh)
 
-        same_doc = torch.cat(
-            [torch.zeros((B, 1), dtype=torch.bool, device=x_kv.device), (doc_id[:, 1:] == doc_id[:, :-1])],
-            dim=1,
-        )
-        same_frame = torch.cat(
-            [torch.zeros((B, 1), dtype=torch.bool, device=x_kv.device), (frame_id[:, 1:] == frame_id[:, :-1])],
-            dim=1,
-        )
-        same_mod = torch.cat(
-            [torch.zeros((B, 1), dtype=torch.bool, device=x_kv.device), (modality_id[:, 1:] == modality_id[:, :-1])],
-            dim=1,
-        )
-        # 强制开槽边界：seq 起点 / 文档切换 / 帧切换 / 模态切换
-        boundary = (~same_doc) | (~same_frame) | (~same_mod)
-        if not enable_slot_compression:
-            forced_open = torch.ones((B, T, H), dtype=torch.bool, device=x_kv.device)
+        do_nf_stats = bool(record_stats and self.training and torch.is_grad_enabled() and enable_slot_compression)
+        if fused_slot_prepare_kv_gate_nvrtc is not None and x_kv.is_cuda and x_kv.dtype in (torch.bfloat16, torch.float32):
+            u_b, w_raw, forced_open = fused_slot_prepare_kv_gate_nvrtc(
+                x_kv, k, eta_tilde, doc_id, frame_id, modality_id,
+                self.w_b.weight, self.w_eta0.weight, self.w_eta1.weight,
+                self.w_s, self.w_w.weight, self.w_w.bias,
+                self.bias_layer, self.delta_b,
+                enable_slot_compression=enable_slot_compression,
+                record_stats=record_stats,
+                step_nonforced_cnt=(self._step_nonforced_cnt if do_nf_stats else None),
+                step_nonforced_hard=(self._step_nonforced_hard if do_nf_stats else None),
+                last_tanh_sat_frac=(self._last_tanh_sat_frac if record_stats else None),
+                last_ambig_frac=(self._last_ambig_frac if record_stats else None),
+            )
         else:
-            forced_open = boundary.unsqueeze(-1).expand(B, T, H)
+            same_doc = torch.cat(
+                [torch.zeros((B, 1), dtype=torch.bool, device=x_kv.device), (doc_id[:, 1:] == doc_id[:, :-1])],
+                dim=1,
+            )
+            same_frame = torch.cat(
+                [torch.zeros((B, 1), dtype=torch.bool, device=x_kv.device), (frame_id[:, 1:] == frame_id[:, :-1])],
+                dim=1,
+            )
+            same_mod = torch.cat(
+                [torch.zeros((B, 1), dtype=torch.bool, device=x_kv.device), (modality_id[:, 1:] == modality_id[:, :-1])],
+                dim=1,
+            )
+            # 强制开槽边界：seq 起点 / 文档切换 / 帧切换 / 模态切换
+            boundary = (~same_doc) | (~same_frame) | (~same_mod)
+            if not enable_slot_compression:
+                forced_open = torch.ones((B, T, H), dtype=torch.bool, device=x_kv.device)
+            else:
+                forced_open = boundary.unsqueeze(-1).expand(B, T, H)
 
-        x_norm = F.rms_norm(x_kv.float(), (d,), eps=1e-6)
-        eta_f = eta_tilde.float()
-        same_seg = (same_doc & same_frame & same_mod).unsqueeze(-1)
-        eta_prev = torch.where(
-            same_seg,
-            torch.cat([torch.zeros((B, 1, H), dtype=torch.float32, device=x_kv.device), eta_f[:, :-1]], dim=1),
-            torch.zeros_like(eta_f),
-        )
-        k_unit = F.normalize(k.float(), dim=-1, eps=1e-6)
-        k_prev = torch.cat([torch.zeros((B, 1, H, dh), dtype=torch.float32, device=x_kv.device), k_unit[:, :-1]], dim=1)
-        cos_diff = torch.where(same_seg, 1.0 - (k_unit * k_prev).sum(dim=-1), torch.zeros_like(eta_f))
+            x_norm = F.rms_norm(x_kv.float(), (d,), eps=1e-6)
+            eta_f = eta_tilde.float()
+            same_seg = (same_doc & same_frame & same_mod).unsqueeze(-1)
+            eta_prev = torch.where(
+                same_seg,
+                torch.cat([torch.zeros((B, 1, H), dtype=torch.float32, device=x_kv.device), eta_f[:, :-1]], dim=1),
+                torch.zeros_like(eta_f),
+            )
+            k_unit = F.normalize(k.float(), dim=-1, eps=1e-6)
+            k_prev = torch.cat([torch.zeros((B, 1, H, dh), dtype=torch.float32, device=x_kv.device), k_unit[:, :-1]], dim=1)
+            cos_diff = torch.where(same_seg, 1.0 - (k_unit * k_prev).sum(dim=-1), torch.zeros_like(eta_f))
 
-        w_b_out = F.linear(x_norm, self.w_b.weight.float())
-        w_eta0_out = F.linear(eta_f, self.w_eta0.weight.float())
-        w_eta1_out = F.linear(eta_prev, self.w_eta1.weight.float())
-        s_raw = w_b_out + w_eta0_out + w_eta1_out + self.w_s.view(1, 1, H) * cos_diff
+            w_b_out = F.linear(x_norm, self.w_b.weight.float())
+            w_eta0_out = F.linear(eta_f, self.w_eta0.weight.float())
+            w_eta1_out = F.linear(eta_prev, self.w_eta1.weight.float())
+            s_raw = w_b_out + w_eta0_out + w_eta1_out + self.w_s.view(1, 1, H) * cos_diff
 
-        C = 4.0
-        u_b = C * torch.tanh(s_raw / C) + self.bias_layer + self.delta_b.view(1, 1, H)
-        w_raw = F.linear(x_norm, self.w_w.weight.float(), self.w_w.bias.float())
+            C = 4.0
+            u_b = C * torch.tanh(s_raw / C) + self.bias_layer + self.delta_b.view(1, 1, H)
+            w_raw = F.linear(x_norm, self.w_w.weight.float(), self.w_w.bias.float())
+
+            if record_stats:
+                with torch.no_grad():
+                    if do_nf_stats:
+                        nonforced = ~forced_open
+                        nf_cnt = nonforced.sum().float()
+                        hard_nf = ((u_b.detach() >= 0.0) & nonforced).sum(dim=(0, 1)).float()
+                        self._step_nonforced_cnt.add_(nf_cnt)
+                        self._step_nonforced_hard.add_(hard_nf)
+                    self._last_tanh_sat_frac.copy_(((s_raw.detach().abs() / C) > 2.0).float().mean())
+                    p_b = torch.sigmoid(u_b.detach())
+                    self._last_ambig_frac.copy_(((p_b >= 0.4) & (p_b <= 0.6)).float().mean())
 
         if self.training and enable_slot_compression and self.slot_rand_open_prob > 0.0:
             rand_open = (torch.rand((B, T, H), device=x_kv.device) < self.slot_rand_open_prob) & (~forced_open)
         else:
             rand_open = torch.zeros((B, T, H), dtype=torch.bool, device=x_kv.device)
-
-        with torch.no_grad():
-            nonforced = ~forced_open
-            nf_cnt = nonforced.sum().float()
-            hard_nf = ((u_b.detach() >= 0.0) & nonforced).sum(dim=(0, 1)).float()
-            if record_stats and self.training and torch.is_grad_enabled() and enable_slot_compression:
-                self._step_nonforced_cnt.add_(nf_cnt)
-                self._step_nonforced_hard.add_(hard_nf)
-            self._last_tanh_sat_frac.copy_(((s_raw.detach().abs() / C) > 2.0).float().mean())
-            p_b = torch.sigmoid(u_b.detach())
-            self._last_ambig_frac.copy_(((p_b >= 0.4) & (p_b <= 0.6)).float().mean())
 
         return {
             "k": k,
@@ -1462,11 +1496,12 @@ class SlotElasticAttention(nn.Module):
 
         s_cap_ratio = self.slot_s_cap_ratio if enable_slot_compression else max(4.0, self.slot_s_cap_ratio)
 
-        with torch.no_grad():
-            if T_q > 0 and k.size(1) > 0:
-                k_samp = k[:, :min(T_q, k.size(1)), :, :]
-                qk = (q[:, :k_samp.size(1)].float() * k_samp.float()).sum(dim=-1) / math.sqrt(dh)
-                self._last_qk_std.copy_(qk.std(unbiased=False))
+        if record_stats:
+            with torch.no_grad():
+                if T_q > 0 and k.size(1) > 0:
+                    k_samp = k[:, :min(T_q, k.size(1)), :, :]
+                    qk = (q[:, :k_samp.size(1)].float() * k_samp.float()).sum(dim=-1) / math.sqrt(dh)
+                    self._last_qk_std.copy_(qk.std(unbiased=False))
 
         o_coarse, aux = _run_slot_compress_and_attn(
             q, k, v, u_b, w_raw, forced_open, rand_open,
@@ -1650,12 +1685,18 @@ class V3IsoExpMoE(nn.Module):
         delta_h_feat: torch.Tensor | None = None,
         record_stats: bool = True,
         dw_accum: dict[str, Any] | None = None,
+        shared_dw_accum: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         B, T, d = x.shape
         N = B * T
         x_flat = x.reshape(N, d)
         delta_flat = delta_h_feat.reshape(N, d) if (self.is_core and delta_h_feat is not None) else None
         do_stats = bool(record_stats and self.training and torch.is_grad_enabled())
+        shared_kwargs: dict[str, Any] = (
+            {"dw_accum": shared_dw_accum}
+            if (_SHARED_HAS_DW_ACCUM and shared_dw_accum is not None)
+            else {}
+        )
 
         if not self.use_fp8:
             if x_flat.is_cuda and x_flat.dtype == torch.bfloat16:
@@ -1670,6 +1711,7 @@ class V3IsoExpMoE(nn.Module):
                     x_flat, self.w_s_gate.weight, self.w_s_up.weight, self.w_s_down.weight,
                     w_gu_bf16=getattr(self, "_w_s_gu_bf16", None),
                     w_down_bf16=getattr(self, "_w_s_down_bf16", None),
+                    **shared_kwargs,
                 )
             y_out = fused_moe_dispatch_swiglu_nvrtc(
                 x_flat, topk_idx, weights,
@@ -1733,6 +1775,7 @@ class V3IsoExpMoE(nn.Module):
                 x_flat, self.w_s_gate.weight, self.w_s_up.weight, self.w_s_down.weight,
                 w_gu_bf16=getattr(self, "_w_s_gu_bf16", None),
                 w_down_bf16=getattr(self, "_w_s_down_bf16", None),
+                **shared_kwargs,
             )
             return (y_shared + y_routed).view(B, T, d)
         return y_routed.view(B, T, d)
@@ -2232,6 +2275,7 @@ class LoopOmniV3Model(nn.Module):
         delta_h_feat: torch.Tensor | None = None,
         core_step_idx: int | None = None,
         dw_accum: dict[str, Any] | None = None,
+        shared_dw_accum: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         mn = blk.pre_mlp_norm(x)
         can_ckpt = self.training and torch.is_grad_enabled()
@@ -2243,16 +2287,16 @@ class LoopOmniV3Model(nn.Module):
                 def _fn_no_dh(m_in: torch.Tensor) -> torch.Tensor:
                     rec = first_call[0]
                     first_call[0] = False
-                    return blk.moe(m_in, delta_h_feat=None, record_stats=rec, dw_accum=dw_accum)
+                    return blk.moe(m_in, delta_h_feat=None, record_stats=rec, dw_accum=dw_accum, shared_dw_accum=shared_dw_accum)
                 out = grad_ckpt(_fn_no_dh, mn, use_reentrant=False)
             else:
                 def _fn_dh(m_in: torch.Tensor, dh_in: torch.Tensor) -> torch.Tensor:
                     rec = first_call[0]
                     first_call[0] = False
-                    return blk.moe(m_in, delta_h_feat=dh_in, record_stats=rec, dw_accum=dw_accum)
+                    return blk.moe(m_in, delta_h_feat=dh_in, record_stats=rec, dw_accum=dw_accum, shared_dw_accum=shared_dw_accum)
                 out = grad_ckpt(_fn_dh, mn, delta_h_feat, use_reentrant=False)
         else:
-            out = blk.moe(mn, delta_h_feat=delta_h_feat, record_stats=True, dw_accum=dw_accum)
+            out = blk.moe(mn, delta_h_feat=delta_h_feat, record_stats=True, dw_accum=dw_accum, shared_dw_accum=shared_dw_accum)
         pm = blk.post_mlp_norm
         return fused_residual_anchor_rmsnorm(x, out, pm.weight, eps=pm.eps, init_scale=pm.init_scale)
 
@@ -2562,6 +2606,10 @@ class LoopOmniV3Model(nn.Module):
                 {"remaining": R, "g": None, "u": None, "d": None} if use_core_accum else None
                 for _ in self.core
             ]
+            core_shared_accums = [
+                {"remaining": R, "g": None, "u": None, "d": None} if (use_core_accum and blk.moe.d_shared > 0) else None
+                for blk in self.core
+            ]
             core_kda_accums = [
                 {"remaining": R, "dw": None, "dbs": None} if (use_core_accum and blk.attn_kind == "kda_plus") else None
                 for blk in self.core
@@ -2586,7 +2634,7 @@ class LoopOmniV3Model(nn.Module):
                         )
                         pa = blk.post_attn_norm
                         z = fused_residual_anchor_rmsnorm(z, attn_out, pa.weight, eps=pa.eps, init_scale=pa.init_scale)
-                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r, dw_accum=core_moe_accums[li])
+                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r, dw_accum=core_moe_accums[li], shared_dw_accum=core_shared_accums[li])
                         if li == len(self.core) - 2:
                             eta_l4 = eta_t
                     else:
@@ -2631,7 +2679,7 @@ class LoopOmniV3Model(nn.Module):
                         )
                         pa = blk.post_attn_norm
                         z = fused_residual_anchor_rmsnorm(z, attn_out, pa.weight, eps=pa.eps, init_scale=pa.init_scale)
-                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r, dw_accum=core_moe_accums[li])
+                        z = self._run_moe(blk, z, delta_h_feat=dh_feat, core_step_idx=r, dw_accum=core_moe_accums[li], shared_dw_accum=core_shared_accums[li])
 
                 if self.dyn_pkm is not None:
                     dz_pkm = fused_soft_floor_norm_nvrtc(z, h_in, floor=_DELTA_H_SOFT_FLOOR_SQ).to(dtype=z.dtype)
