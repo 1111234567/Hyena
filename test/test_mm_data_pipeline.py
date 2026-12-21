@@ -1185,3 +1185,60 @@ def test_v2_independent_pools_50b_preset_epoch_shuffle_and_8rank_ddp(tmp_path):
         b_res = pf2.next_batch()
         for k in b_next:
             assert torch.equal(b_next[k], b_res[k]), f"跨 epoch 恢复字段 {k} 不一致"
+
+
+def test_mm_load_state_from_ranks_1_to_8_switching(built_toy_mm_dir):
+    """验证 MMShardedDataset 与 MMBatchPrefetcher 支持 1->4->6->8->3->1 自由切换与精确同拓扑恢复。"""
+    derived_dir, _ = built_toy_mm_dir
+    # 1 -> 4 -> 6 -> 8 -> 3 -> 1
+    with MMShardedDataset(derived_dir, sequence_len=128, split="train", rank=0, world_size=1, seed=7, device="cpu") as ds1:
+        for _ in range(12):
+            _assert_contract_batch(ds1.next_batch(2), 2, 128)
+        st_1 = ds1.state()
+        seen_1 = list(st_1["group_tokens_seen"])
+        tot_1 = max(1, sum(seen_1))
+        ratio_1 = [v / tot_1 for v in seen_1]
+
+        # 同拓扑精确 fast-path
+        b_ref = ds1.next_batch(2)
+        info_exact = ds1.load_state_from_ranks([st_1])
+        assert info_exact["mode"] == "exact"
+        b_exact = ds1.next_batch(2)
+        for k in b_ref:
+            assert torch.equal(b_ref[k], b_exact[k])
+
+    cur_states = [st_1]
+    for prev_ws, next_ws in ((1, 4), (4, 6), (6, 8), (8, 3), (3, 1)):
+        next_states = []
+        for rk in range(next_ws):
+            with MMBatchPrefetcher(
+                derived_dir,
+                batch_size=1,
+                sequence_len=128,
+                split="train",
+                rank=rk,
+                world_size=next_ws,
+                seed=7,
+                device="cpu",
+            ) as pf:
+                info = pf.load_state_from_ranks(cur_states)
+                assert info["mode"] == "repartitioned"
+                assert info["old_world_size"] == prev_ws
+                assert info["new_world_size"] == next_ws
+                b = pf.next_batch()
+                _assert_contract_batch(b, 1, 128)
+                st_rk = pf.state()
+                seen_rk = st_rk["group_tokens_seen"]
+                tot_rk = max(1, sum(seen_rk))
+                if prev_ws == 1 and rk == 0:
+                    for a, b_r in zip(ratio_1, [v / tot_rk for v in seen_rk]):
+                        assert abs(a - b_r) < 0.08
+                next_states.append(st_rk)
+        cur_states = next_states
+
+    # corpus_hash 变更仍必须严格报错
+    bad_st = dict(st_1)
+    bad_st["corpus_hash"] = "deadbeef00000000"
+    with MMShardedDataset(derived_dir, sequence_len=128, split="train", rank=0, world_size=2, seed=7, device="cpu") as ds2:
+        with pytest.raises(ValueError, match="指纹"):
+            ds2.load_state_from_ranks([bad_st])

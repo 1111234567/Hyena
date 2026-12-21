@@ -577,7 +577,7 @@ def gather_data_states(local_state: dict | None, dist_ctx: DistContext) -> dict:
 
 
 def extract_rank_data_state(saved_state: dict | None, rank: int, world_size: int) -> dict | None:
-    """从检查点中提取当前 rank 对应的数据游标状态（兼容单卡与多卡拓扑变更）。"""
+    """从检查点中提取当前 rank 对应的数据游标状态（拓扑变更时返回 None 交由重分片路径处理）。"""
     if not isinstance(saved_state, dict):
         return None
     if saved_state.get("kind") == "ddp-sharded-state":
@@ -586,4 +586,41 @@ def extract_rank_data_state(saved_state: dict | None, rank: int, world_size: int
             if 0 <= rank < len(ranks) and isinstance(ranks[rank], dict):
                 return ranks[rank]
         return None
-    return saved_state
+    old_ws = int(saved_state.get("world_size", 1))
+    old_rk = int(saved_state.get("rank", 0))
+    if old_ws == world_size and old_rk == rank:
+        return saved_state
+    return None
+
+
+def extract_all_rank_data_states(saved_state: dict | None) -> list[dict]:
+    """提取检查点中保存的全部 rank 数据游标字典列表（兼容单卡与 DDP 分片断点）。"""
+    if not isinstance(saved_state, dict) or not saved_state:
+        return []
+    if saved_state.get("kind") == "ddp-sharded-state":
+        ranks = saved_state.get("ranks")
+        if isinstance(ranks, list):
+            return [r for r in ranks if isinstance(r, dict)]
+        return []
+    return [saved_state]
+
+
+def align_batch_tokens_for_world_size(
+    batch_tokens: int,
+    micro_batch_size: int,
+    sequence_len: int,
+    world_size: int,
+) -> tuple[int, bool]:
+    """将 batch_tokens 对齐到 world_size * micro_batch_size * sequence_len 的最近正整数倍。"""
+    unit = int(world_size) * int(micro_batch_size) * int(sequence_len)
+    if unit <= 0:
+        raise ValueError(
+            f"无效批对齐单元: world_size={world_size}, micro_batch_size={micro_batch_size}, sequence_len={sequence_len}"
+        )
+    target = int(batch_tokens)
+    if target <= 0:
+        raise ValueError(f"batch_tokens 必须为正整数，收到 {batch_tokens}")
+    if target % unit == 0:
+        return target, False
+    local_accum = max(1, int(round(target / unit)))
+    return local_accum * unit, True

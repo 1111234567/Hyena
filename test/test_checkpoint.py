@@ -404,3 +404,47 @@ def test_assert_matches_loop_omni_added_defaults_and_rejects_mismatch():
         cfg_base.model.vocab_size = tok_64k.vocab_size
         with pytest.raises(ValueError, match="不一致"):
             assert_matches(real_payload, cfg=cfg_base, tokenizer=tok_64k)
+
+
+def test_assert_matches_allow_batch_change_for_gpu_topology_switch():
+    """allow_batch_change=True 仅在 sequence_len 一致时放行批对齐字段，仍严拒模型/LR/分词器差异。"""
+    tok = load_tokenizer("byte")
+    cfg_saved = _make_loop_omni_cfg(
+        batch_tokens=256, micro_batch_size=2, sequence_len=32, grad_checkpoint=False, total_tokens=8192,
+    )
+    cfg_saved.model.vocab_size = tok.vocab_size
+    payload = {
+        "config": config_to_dict(cfg_saved),
+        "tokenizer": {"kind": "byte", "vocab_size": tok.vocab_size, "fingerprint": str(tok.fingerprint)},
+    }
+
+    cfg_new_bt = _make_loop_omni_cfg(
+        batch_tokens=192, micro_batch_size=2, sequence_len=32, grad_checkpoint=True, total_tokens=8064,
+    )
+    cfg_new_bt.model.vocab_size = tok.vocab_size
+    # 默认严格拒绝
+    with pytest.raises(ValueError, match="batch_tokens"):
+        assert_matches(payload, cfg=cfg_new_bt, tokenizer=tok)
+
+    # 显式开启 allow_batch_change：批对齐字段进 plan，grad_checkpoint 直接忽略
+    plan = assert_matches(payload, cfg=cfg_new_bt, tokenizer=tok, allow_batch_change=True)
+    assert any("batch_tokens" in d for d in plan)
+    assert any("rows_per_batch" in d for d in plan)
+    assert not any("grad_checkpoint" in d for d in plan)
+
+    # sequence_len 改变依然严格拒绝
+    cfg_bad_seq = _make_loop_omni_cfg(
+        batch_tokens=256, micro_batch_size=2, sequence_len=64, grad_checkpoint=True, total_tokens=8192,
+    )
+    cfg_bad_seq.model.vocab_size = tok.vocab_size
+    with pytest.raises(ValueError, match="sequence_len"):
+        assert_matches(payload, cfg=cfg_bad_seq, tokenizer=tok, allow_batch_change=True)
+
+    # lr 改变依然严格拒绝
+    cfg_bad_lr = _make_loop_omni_cfg(
+        batch_tokens=192, micro_batch_size=2, sequence_len=32, grad_checkpoint=True, total_tokens=8064,
+    )
+    cfg_bad_lr.model.vocab_size = tok.vocab_size
+    cfg_bad_lr.train.lr = 0.02
+    with pytest.raises(ValueError, match="lr"):
+        assert_matches(payload, cfg=cfg_bad_lr, tokenizer=tok, allow_batch_change=True)

@@ -222,6 +222,16 @@ _EXEC_EQUIV_LOCK_FIELDS = (
     "train.rows_per_batch",
     "model.sequence_len",
 )
+# 「跨卡数批对齐字段」：仅在显式 allow_batch_change=True（如 1–8 卡自由切换续训）且
+# model.sequence_len 一致时作为 plan 差异放行；模型/优化器/LR/分词器仍严格拒绝。
+_TOPOLOGY_BATCH_FIELDS = {
+    "train.batch_tokens",
+    "train.rows_per_batch",
+    "train.micro_batch_size",
+    "train.grad_accum_steps",
+    "train.num_steps",
+    "train.total_tokens",
+}
 _MISSING = object()
 
 
@@ -254,10 +264,19 @@ def _diff_field(line: str) -> str:
     return line.split(":", 1)[0].strip()
 
 
-def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> list[str]:
+def assert_matches(
+    payload: dict,
+    *,
+    cfg: Config,
+    tokenizer,
+    allow_batch_change: bool = False,
+) -> list[str]:
     """校验检查点与当前配置 / 分词器一致；返回「计划字段差异」列表（可能为空）。
 
     结构性差异（非计划字段）仍抛 ValueError 并列出差异字段。
+    allow_batch_change=True（用于 1–8 卡拓扑切换续训）时，只要 model.sequence_len 一致，
+    允许 batch_tokens / rows_per_batch / micro_batch_size / grad_accum_steps / num_steps / total_tokens
+    作为 plan 差异放行，其余模型/优化器/LR/分词器差异仍严格拒绝。
     """
     if cfg.model.vocab_size is None:
         raise ValueError("校验前必须先把 tokenizer.vocab_size 注入 cfg.model.vocab_size")
@@ -274,11 +293,20 @@ def assert_matches(payload: dict, *, cfg: Config, tokenizer) -> list[str]:
     # 监控字段（评估 / 采样参数）差异不影响续训正确性：直接忽略
     ignored = set(_MONITOR_FIELDS)
     # 仅当 batch_tokens / rows_per_batch / sequence_len 三者完全一致时，放行执行等价白名单
+    seq_same = (
+        _nested_get(saved_cfg, "model.sequence_len") != _MISSING
+        and _nested_get(saved_cfg, "model.sequence_len") == _nested_get(current_cfg, "model.sequence_len")
+    )
     if _exec_equiv_locked(saved_cfg, current_cfg):
         ignored.update(_EXEC_EQUIV_FIELDS)
+    elif allow_batch_change and seq_same:
+        ignored.update(_EXEC_EQUIV_FIELDS - _TOPOLOGY_BATCH_FIELDS)
     diffs = [d for d in diffs if _diff_field(d) not in ignored]
-    plan = [d for d in diffs if _diff_field(d) in _PLAN_FIELDS]
-    hard = [d for d in diffs if _diff_field(d) not in _PLAN_FIELDS]
+    allowed_plan = set(_PLAN_FIELDS)
+    if allow_batch_change and seq_same:
+        allowed_plan.update(_TOPOLOGY_BATCH_FIELDS)
+    plan = [d for d in diffs if _diff_field(d) in allowed_plan]
+    hard = [d for d in diffs if _diff_field(d) not in allowed_plan]
     if hard:
         raise ValueError("检查点与当前配置不一致（不允许续训/检视）：\n  - "
                          + "\n  - ".join(hard))

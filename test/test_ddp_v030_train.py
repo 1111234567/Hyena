@@ -1002,6 +1002,45 @@ def test_autodl_launch_batch_tokens_alignment_all_nproc(tmp_path):
         assert "--resume --run-dir" in dr_res.stdout
         assert "--batch-tokens" not in dr_res.stdout
 
+        # 1–8 卡全覆盖 --resume 切换：从 4 卡 intent.json 切至任意 N∈{1..8} 均合法对齐且非整除/改动时传 --allow-batch-change
+        res_4gpu_dir = tmp_path / "res_4gpu_switch"
+        res_4gpu_dir.mkdir(parents=True, exist_ok=True)
+        (res_4gpu_dir / "intent.json").write_text(cfg_50b_path.read_text(encoding="utf-8"), encoding="utf-8")
+        for nproc, exp_bt, expect_allow in (
+            (1, 524288, False),
+            (2, 524288, False),
+            (3, 491520, True),
+            (4, 524288, False),
+            (5, 491520, True),
+            (6, 589824, True),
+            (7, 458752, True),
+            (8, 524288, False),
+        ):
+            dr_sw = subprocess.run(
+                [
+                    bash_bin,
+                    str(launch_path),
+                    "--dry-run",
+                    "--skip-data-gate",
+                    "--nproc",
+                    str(nproc),
+                    "--resume",
+                    "--run-dir",
+                    str(res_4gpu_dir),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            assert f"--nproc_per_node={nproc}" in dr_sw.stdout
+            if expect_allow:
+                assert f"--batch-tokens {exp_bt}" in dr_sw.stdout
+                assert "--allow-batch-change" in dr_sw.stdout
+            else:
+                assert "--batch-tokens" not in dr_sw.stdout
+                assert "--allow-batch-change" not in dr_sw.stdout
+
 
 # ---------------------------------------------------------------------------
 # 5. 端到端真实模型/多模态数据与本地 4060 Ti 冒烟验收（待模型/数据落地后自动启用）
@@ -1111,3 +1150,116 @@ def test_real_v030_smoke_4060ti_and_resume(tmp_path):
         f"raw_drop_ppl_diff={evals2[-1].get('raw_drop_eval_ppl_diff')} "
         f"vis_reach={evals2[-1].get('vis_reachability_abs_diff')}"
     )
+
+
+def _worker_gloo_resume_from_1gpu(rank: int, world_size: int, port: int, run_dir_str: str, corpus_str: str, intent_str: str) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+
+    ctx = init_distributed(backend="gloo", prefer_device="cpu")
+    try:
+        cfg = load_config(intent_str)
+        run_dir = Path(run_dir_str)
+        logger = RunLogger(run_dir) if ctx.is_main else train_mod._NoopRunLogger(run_dir)
+        try:
+            res = run_training(
+                cfg,
+                logger,
+                device=ctx.device,
+                max_steps=4,
+                resume=True,
+                project_root=Path(corpus_str).parent,
+                dist_ctx=ctx,
+                allow_batch_change=True,
+            )
+            assert res["steps"] == 4
+        finally:
+            logger.close()
+    finally:
+        cleanup_distributed()
+
+
+def test_end_to_end_1gpu_to_2gpu_to_1gpu_and_auto_align_3gpu(tmp_path):
+    """验证真实训练断点在 1 卡 -> 2 卡 Gloo DDP -> 1 卡 与 --auto-align-batch (batch 变更) 之间无缝续训。"""
+    from src.ddp_utils import align_batch_tokens_for_world_size, extract_all_rank_data_states
+
+    # 1. 对齐函数单测
+    assert align_batch_tokens_for_world_size(524288, 8, 4096, 1) == (524288, False)
+    assert align_batch_tokens_for_world_size(524288, 8, 4096, 3) == (491520, True)
+    assert align_batch_tokens_for_world_size(524288, 8, 4096, 4) == (524288, False)
+    assert align_batch_tokens_for_world_size(524288, 8, 4096, 6) == (589824, True)
+    assert align_batch_tokens_for_world_size(524288, 8, 4096, 7) == (458752, True)
+    assert align_batch_tokens_for_world_size(524288, 8, 4096, 8) == (524288, False)
+
+    # 2. extract_rank_data_state 不得把 world_size=1 的断点误发给多卡 rank>0
+    s1 = {"kind": "mm-sharded-position", "world_size": 1, "rank": 0}
+    assert extract_rank_data_state(s1, 0, 1) == s1
+    assert extract_rank_data_state(s1, 0, 2) is None
+    assert extract_rank_data_state(s1, 1, 2) is None
+    assert extract_all_rank_data_states(s1) == [s1]
+
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("free gpu switching test sequence " * 600, encoding="utf-8", newline="\n")
+    intent = {
+        "name": "switch-1-2-1",
+        "model": {"depth": 2, "sequence_len": 32, "aspect_ratio": 64, "head_dim": 64, "n_kv_heads": None},
+        "data": {"kind": "byte", "corpus": str(corpus), "val_fraction": 0.2},
+        "train": {
+            "total_tokens": 1536,
+            "batch_tokens": 256,
+            "micro_batch_size": 2,
+            "lr": 0.003,
+            "warmup_steps": 1,
+            "warmdown_ratio": 0.5,
+            "final_lr_frac": 0.5,
+            "grad_clip": 1.0,
+            "weight_decay": 0.0,
+            "log_every": 1,
+            "seed": 0,
+            "compute": "bf16",
+        },
+        "eval": {"eval_every": 100000, "eval_batches": 1, "sample_every": -1, "sample_prompts": ["hi"]},
+        "checkpoint": {"save_every": 2},
+    }
+    intent_path = tmp_path / "intent.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+    # 1 卡跑 2 步
+    run_dir = tmp_path / "runs" / "switch-run"
+    train_mod.main([
+        "--config", str(intent_path),
+        "--run-dir", str(run_dir),
+        "--device", "cpu",
+        "--max-steps", "2",
+    ])
+    assert (run_dir / "checkpoints" / "step_000002.pt").is_file()
+
+    # 2 卡 Gloo DDP 从 step 2 续训到 step 4（生成 ddp-sharded-state）
+    port = _find_free_port()
+    mp.spawn(
+        _worker_gloo_resume_from_1gpu,
+        args=(2, port, str(run_dir), str(corpus), str(run_dir / "intent.json")),
+        nprocs=2,
+        join=True,
+    )
+    ck4 = load_checkpoint(run_dir / "checkpoints" / "step_000004.pt")
+    assert ck4["step"] == 4
+    assert ck4["data_state"]["kind"] == "ddp-sharded-state"
+    assert ck4["data_state"]["world_size"] == 2
+
+    # 切回 1 卡从 step 4 续训到 step 6，同时显式变 batch_tokens (256 -> 192) 验证 --allow-batch-change
+    train_mod.main([
+        "--run-dir", str(run_dir),
+        "--device", "cpu",
+        "--resume",
+        "--batch-tokens", "192",
+        "--allow-batch-change",
+        "--max-steps", "6",
+    ])
+    ck6 = load_checkpoint(run_dir / "checkpoints" / "step_000006.pt")
+    assert ck6["step"] == 6
+    assert ck6["config"]["train"]["batch_tokens"] == 192
+    assert json.loads((run_dir / "intent.json").read_text(encoding="utf-8"))["train"]["batch_tokens"] == 192

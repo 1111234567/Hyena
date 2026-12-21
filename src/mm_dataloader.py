@@ -22,6 +22,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -1267,6 +1268,72 @@ class MMShardedDataset:
     def load_state_dict(self, s: dict[str, Any]) -> None:
         self.load_state(s)
 
+    def load_state_from_ranks(self, rank_states: list[dict[str, Any]]) -> dict[str, Any]:
+        """支持 1–8 卡任意拓扑切换的数据游标恢复（同拓扑精确恢复，跨拓扑按比例重分片）。"""
+        if not rank_states:
+            raise ValueError("无法恢复：rank_states 为空")
+
+        if (
+            len(rank_states) == self.world_size
+            and 0 <= self.rank < len(rank_states)
+            and int(rank_states[self.rank].get("world_size", -1)) == self.world_size
+            and int(rank_states[self.rank].get("rank", -1)) == self.rank
+        ):
+            self.load_state(rank_states[self.rank])
+            return {
+                "mode": "exact",
+                "old_world_size": self.world_size,
+                "new_world_size": self.world_size,
+            }
+
+        for st in rank_states:
+            if not isinstance(st, dict) or st.get("kind") != "mm-sharded-position":
+                raise ValueError("无法恢复：状态格式不是 mm-sharded-position")
+            if st.get("corpus_hash") != self._corpus_hash:
+                raise ValueError("无法恢复：多模态语料指纹已发生变化")
+            if str(st.get("split")) != self.split:
+                raise ValueError(f"无法恢复：split 不匹配 ({st.get('split')} != {self.split})")
+
+        old_ws = int(rank_states[0].get("world_size", len(rank_states)))
+        progress_map: dict[str, float] = {}
+        for g, cur in self._cursors.items():
+            progs: list[float] = []
+            for st in rank_states:
+                cs = (st.get("cursors") or {}).get(str(g))
+                if not isinstance(cs, dict):
+                    continue
+                old_len = int(cs.get("len", 0))
+                if old_len <= 0:
+                    continue
+                old_ep = max(0, int(cs.get("epoch", 0)))
+                old_pos = max(0, min(old_len, int(cs.get("pos", 0))))
+                progs.append(float(old_ep) + float(old_pos) / float(old_len))
+            avg_prog = (sum(progs) / float(len(progs))) if progs else 0.0
+            progress_map[str(g)] = round(avg_prog, 6)
+            if len(cur.entries) > 0:
+                new_epoch = max(0, int(math.floor(avg_prog)))
+                frac = max(0.0, avg_prog - float(new_epoch))
+                new_pos = min(len(cur.entries) - 1, int(round(frac * float(len(cur.entries)))))
+                cur.epoch = new_epoch
+                cur.pos = new_pos
+                cur.sub_off = 0
+                cur._rebuild_order()
+
+        agg_seen = [0, 0, 0]
+        for st in rank_states:
+            seen = st.get("group_tokens_seen") or [0, 0, 0]
+            for idx in range(min(3, len(seen))):
+                agg_seen[idx] += int(seen[idx])
+        denom = max(1, int(self.world_size))
+        self._group_tokens_seen = [v // denom for v in agg_seen]
+        self._batches_served = sum(int(st.get("batches_served", 0)) for st in rank_states) // denom
+        return {
+            "mode": "repartitioned",
+            "old_world_size": old_ws,
+            "new_world_size": self.world_size,
+            "progress": progress_map,
+        }
+
     def reset(self) -> None:
         for cur in self._cursors.values():
             cur.reset()
@@ -1592,6 +1659,18 @@ class MMBatchPrefetcher:
 
     def load_state_dict(self, s: dict[str, Any]) -> None:
         self.load_state(s)
+
+    def load_state_from_ranks(self, rank_states: list[dict[str, Any]]) -> dict[str, Any]:
+        was_closed = self._closed
+        if not was_closed:
+            self._stop_worker()
+        try:
+            info = self._dataset.load_state_from_ranks(rank_states)
+            self._last_state = copy.deepcopy(self._dataset.state())
+            return info
+        finally:
+            if not was_closed:
+                self._start_worker()
 
     def reset(self) -> None:
         was_closed = self._closed

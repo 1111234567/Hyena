@@ -4,7 +4,7 @@
 #
 # 硬件锁定与最佳实践：
 #   - 目标硬件: AutoDL 8× RTX 5090 (sm_120, 8×32GB=256GB, PCIe 无 NVLink)
-#   - 自适应 4×5090 / N×5090（自动探测 nvidia-smi GPU 数，亦可通过 --nproc 覆盖）
+#   - 自适应 1–8×5090 / N×5090 自由切换续训（自动探测 nvidia-smi GPU 数，亦可通过 --nproc 覆盖）
 #   - 强制单机 PCIe DDP（NCCL_IB_DISABLE=1, gradient_as_bucket_view=True, bucket_cap_mb=64）
 #   - 启动 torchrun 前由【单进程】预编译 sm_120 .cubin / PTX 缓存，严防 8 卡并发写崩缓存
 #   - 开训前强制校验证据链 mix_manifest.json -> gate_passed: true
@@ -295,6 +295,9 @@ if [[ -n "${MICRO_BATCH_SIZE}" ]]; then
 fi
 if [[ "${PASS_BATCH_TOKENS}" == "1" ]]; then
   TRAIN_ARGS+=(--batch-tokens "${ALIGNED_BATCH_TOKENS}")
+  if [[ "${RESUME}" == "1" ]]; then
+    TRAIN_ARGS+=(--allow-batch-change)
+  fi
 fi
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   TRAIN_ARGS+=("${EXTRA_ARGS[@]}")

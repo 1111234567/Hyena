@@ -34,6 +34,7 @@ from .dataloader import AsyncCudaPrefetcher, TokenStream, take_eval_batches
 from .dataset import prepare_corpus
 from .ddp_utils import (
     DistContext,
+    align_batch_tokens_for_world_size,
     barrier as ddp_barrier,
     broadcast_int,
     broadcast_object,
@@ -41,6 +42,7 @@ from .ddp_utils import (
     build_sharded_token_stream,
     cleanup_distributed,
     compute_lr_multiplier,
+    extract_all_rank_data_states,
     extract_rank_data_state,
     gather_data_states,
     init_distributed,
@@ -1451,7 +1453,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                  use_cuda_graph: bool = True,
                  kda_ckpt_step: int | None = None,
                  ckpt_mode: str | None = None,
-                 dist_ctx: DistContext | None = None) -> dict:
+                 dist_ctx: DistContext | None = None,
+                 allow_batch_change: bool = False) -> dict:
     """跑一次完整训练。max_steps 非空时截断步数（冒烟 / 测试用）。
 
     resume=True 时从 run 目录的最新检查点恢复全部状态（模型 / 优化器 / 数据流
@@ -1650,7 +1653,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             raise FileNotFoundError(
                 f"续训需要检查点，但 {run.run_dir / 'checkpoints'} 下没有 step_*.pt")
         payload = load_checkpoint(ckpt_path, device="cpu")
-        plan_diffs = assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
+        plan_diffs = assert_matches(
+            payload, cfg=cfg, tokenizer=tokenizer, allow_batch_change=allow_batch_change
+        )
         start_step = int(payload["step"])
         if start_step >= total_steps:
             raise ValueError(
@@ -1667,15 +1672,35 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     train_stream.load_state_dict(old_state)
                 elif hasattr(train_stream, "load_state"):
                     train_stream.load_state(old_state)
+            else:
+                all_states = extract_all_rank_data_states(payload.get("data_state"))
+                if all_states and hasattr(train_stream, "load_state_from_ranks"):
+                    info = train_stream.load_state_from_ranks(all_states)
+                    run.log_line(
+                        f"[mm_v3] 跨卡数续训重分片：{info.get('old_world_size')} 卡 -> "
+                        f"{info.get('new_world_size')} 卡 | mode={info.get('mode')} | progress={info.get('progress')}"
+                    )
         elif old_state.get("kind") == "stream-position":
-            train_stream.load_state(old_state)          # 同代：精确恢复（含语料前缀校验）
+            train_stream.load_state(old_state)          # 同代同拓扑：精确恢复（含语料前缀校验）
         else:
-            # 旧代位置记录（文档水位线）已废弃：按「已训 token 数」恒等式续点——
-            # 每步推进 = 行数 × 行长（行 = sequence_len + 1 个连续 token）。
-            pos = start_step * cfg.train.rows_per_batch * (cfg.model.sequence_len + 1)
+            # 跨卡数拓扑切换或旧代位置记录：按「已训 token 数」映射到当前 rank 分片区间内安全续点
+            saved_rows = int(
+                (payload.get("config") or {}).get("train", {}).get("rows_per_batch", cfg.train.rows_per_batch)
+            )
+            total_consumed = start_step * saved_rows * (cfg.model.sequence_len + 1)
+            base_ts = getattr(train_stream, "_stream", train_stream)
+            base_ts = getattr(base_ts, "_stream", base_ts)
+            if hasattr(base_ts, "_start") and hasattr(base_ts, "_stop"):
+                r_start = int(base_ts._start)
+                r_stop = int(base_ts._stop)
+                span = max(1, r_stop - r_start)
+                per_rank_consumed = total_consumed // max(1, dist_ctx.world_size)
+                pos = r_start + (per_rank_consumed % span)
+            else:
+                pos = total_consumed
             if hasattr(train_stream, "seek"):
                 train_stream.seek(pos)
-            run.log_line(f"旧代数据位置记录已废弃：按已训 {start_step} 步续点（流位置 {pos:,}）")
+            run.log_line(f"跨拓扑/旧代数据位置已重映射：按已训 {start_step} 步续点（本卡流位置 {pos:,}）")
         if dist_ctx.is_main:
             restore_rng(payload["rng"])
         else:
@@ -2731,6 +2756,10 @@ def main(argv=None) -> None:
                         help="覆盖配置微批大小并自动重算 grad_accum_steps（需整除 batch_tokens / sequence_len；支持 --resume 一键切换微批）")
     parser.add_argument("--batch-tokens", type=int, default=None,
                         help="覆盖全局批 token 数并自动重算 rows_per_batch / grad_accum_steps / num_steps（需整除 sequence_len * micro_batch_size）")
+    parser.add_argument("--allow-batch-change", action="store_true", default=False,
+                        help="允许 --resume 在 1–8 卡切换时变更 batch_tokens/rows_per_batch/micro_batch_size/grad_accum_steps/num_steps（仍锁死 sequence_len 与模型超参）")
+    parser.add_argument("--auto-align-batch", action="store_true", default=False,
+                        help="自动将 batch_tokens 对齐到 world_size * micro_batch_size * sequence_len 的最近整数倍（续训时若发生改动则自动放开 allow_batch_change）")
     parser.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=None,
                         help="覆盖 model.loop_omni.grad_checkpoint（--grad-checkpoint 开启 / --no-grad-checkpoint 关闭；支持 --resume 切换）")
     parser.add_argument("--ckpt-mode", default=None, choices=list(VALID_CKPT_MODES),
@@ -2797,6 +2826,22 @@ def main(argv=None) -> None:
                 cfg = _apply_micro_batch_override(cfg, args.micro_batch_size)
             except ValueError as exc:
                 parser.error(str(exc))
+        auto_aligned_changed = False
+        if args.auto_align_batch and args.batch_tokens is None:
+            aligned_bt, was_changed = align_batch_tokens_for_world_size(
+                cfg.train.batch_tokens,
+                cfg.train.micro_batch_size,
+                cfg.model.sequence_len,
+                dist_ctx.world_size,
+            )
+            if was_changed:
+                try:
+                    cfg = _apply_batch_tokens_override(cfg, aligned_bt)
+                    auto_aligned_changed = True
+                except ValueError as exc:
+                    parser.error(str(exc))
+
+        effective_allow_batch_change = bool(args.allow_batch_change or auto_aligned_changed)
         effective_ckpt_mode: str | None = None
         if args.grad_checkpoint is not None or args.ckpt_mode is not None:
             try:
@@ -2819,7 +2864,10 @@ def main(argv=None) -> None:
                         intent = json.loads(json.dumps(intent))
                     if args.micro_batch_size is not None and isinstance(intent.get("train"), dict):
                         intent["train"]["micro_batch_size"] = cfg.train.micro_batch_size
-                    if args.batch_tokens is not None and isinstance(intent.get("train"), dict):
+                    if (
+                        (args.batch_tokens is not None or auto_aligned_changed)
+                        and isinstance(intent.get("train"), dict)
+                    ):
                         intent["train"]["batch_tokens"] = cfg.train.batch_tokens
                         intent["train"]["total_tokens"] = cfg.train.total_tokens
                     if (
@@ -2832,7 +2880,7 @@ def main(argv=None) -> None:
                             cfg.model.loop_omni["grad_checkpoint"]
                         )
                     run.write_intent(intent)
-                    if args.batch_tokens is not None:
+                    if args.batch_tokens is not None or auto_aligned_changed:
                         (run_dir / "intent.json").write_text(
                             json.dumps(intent, ensure_ascii=False, indent=2) + "\n",
                             encoding="utf-8",
@@ -2854,8 +2902,9 @@ def main(argv=None) -> None:
             )
         result = run_training(cfg, run, device=device, max_steps=args.max_steps,
                               resume=args.resume, use_cuda_graph=(not args.no_cuda_graph),
-                              ckpt_mode=effective_ckpt_mode, dist_ctx=dist_ctx)
-        if args.resume and dist_ctx.is_main and args.batch_tokens is not None:
+                              ckpt_mode=effective_ckpt_mode, dist_ctx=dist_ctx,
+                              allow_batch_change=effective_allow_batch_change)
+        if args.resume and dist_ctx.is_main and (args.batch_tokens is not None or auto_aligned_changed):
             intent_path = run_dir / "intent.json"
             intent = _read_intent(intent_path)
             if intent is not None and isinstance(intent.get("train"), dict):
