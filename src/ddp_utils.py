@@ -106,6 +106,18 @@ def _resolve_dist_device(prefer_device: str, local_rank: int, distributed: bool)
     return torch.device("cuda", local_rank)
 
 
+def _resolve_dist_timeout(timeout_minutes: int) -> timedelta:
+    raw = os.environ.get("TORCH_NCCL_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            sec = int(raw)
+        except ValueError:
+            sec = 0
+        if sec > 0:
+            return timedelta(seconds=sec)
+    return timedelta(minutes=int(timeout_minutes))
+
+
 def init_distributed(
     backend: str | None = None,
     *,
@@ -146,7 +158,7 @@ def init_distributed(
 
     init_kwargs: dict[str, Any] = {
         "backend": chosen_backend,
-        "timeout": timedelta(minutes=int(timeout_minutes)),
+        "timeout": _resolve_dist_timeout(timeout_minutes),
     }
     if chosen_backend == "nccl" and dev.type == "cuda":
         try:

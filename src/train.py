@@ -868,6 +868,33 @@ _CORE_ACTIVE_RATE_MOD_KEYS = (
 )
 
 
+@contextlib.contextmanager
+def _preserve_v3_probes(raw_model: torch.nn.Module):
+    """在 eval / sample 期间保存并还原训练期 v3 探针，防止单卡评估覆盖形状导致 DDP 死锁。"""
+    has_lp = hasattr(raw_model, "last_probes")
+    prev_lp = getattr(raw_model, "last_probes", None)
+    if isinstance(prev_lp, dict):
+        snap_lp: Any = {
+            k: (v.detach().clone() if torch.is_tensor(v) else v)
+            for k, v in prev_lp.items()
+        }
+    else:
+        snap_lp = prev_lp
+    c_num = getattr(raw_model, "_last_core_active_num", None)
+    c_den = getattr(raw_model, "_last_core_active_den", None)
+    snap_num = c_num.detach().clone() if torch.is_tensor(c_num) else None
+    snap_den = c_den.detach().clone() if torch.is_tensor(c_den) else None
+    try:
+        yield
+    finally:
+        if has_lp:
+            raw_model.last_probes = snap_lp
+        if snap_num is not None and torch.is_tensor(c_num):
+            c_num.copy_(snap_num)
+        if snap_den is not None and torch.is_tensor(c_den):
+            c_den.copy_(snap_den)
+
+
 def _all_reduce_sum_tensor(t: torch.Tensor, dist_ctx: DistContext) -> torch.Tensor:
     if torch.distributed.get_backend() == "nccl" and not t.is_cuda and torch.cuda.is_available():
         t_dev = t.to(dist_ctx.device)
@@ -875,6 +902,14 @@ def _all_reduce_sum_tensor(t: torch.Tensor, dist_ctx: DistContext) -> torch.Tens
         return t_dev.to(t.device)
     torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM)
     return t
+
+
+def _all_reduce_min_int64(val: int, dist_ctx: DistContext) -> int:
+    backend = torch.distributed.get_backend()
+    dev = dist_ctx.device if (backend == "nccl" and torch.cuda.is_available()) else torch.device("cpu")
+    t = torch.tensor([int(val)], dtype=torch.int64, device=dev)
+    torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
+    return int(t.item())
 
 
 @torch.no_grad()
@@ -885,8 +920,13 @@ def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dic
     优先使用模型记录的 `(num, den)` 做精确全局 token 加权归约；若缺失缓冲则回退有效卡掩码归约。
     """
     raw = getattr(raw_model, "last_probes", None)
-    if not isinstance(raw, dict) or not raw:
+    has_raw = isinstance(raw, dict) and bool(raw)
+    if dist_ctx.distributed:
+        if _all_reduce_min_int64(1 if has_raw else 0, dist_ctx) == 0:
+            return {}
+    elif not has_raw:
         return {}
+    assert isinstance(raw, dict)
 
     global_mod_rates: dict[str, float] = {}
     if dist_ctx.distributed:
@@ -905,8 +945,9 @@ def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dic
                     global_mod_rates[m_key] = -1.0
 
     out: dict[str, Any] = {}
-    for k, v in raw.items():
-        key = str(k)
+    for raw_key in sorted(raw.keys(), key=str):
+        v = raw[raw_key]
+        key = str(raw_key)
         if key in global_mod_rates:
             out[key] = global_mod_rates[key]
             continue
@@ -923,22 +964,30 @@ def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dic
                         packed[0] / packed[1].clamp_min(1.0),
                         t.new_full((), -1.0),
                     )
-                elif "max" in key and "min" not in key:
-                    if torch.distributed.get_backend() == "nccl" and not t.is_cuda and torch.cuda.is_available():
-                        t_dev = t.to(dist_ctx.device)
-                        torch.distributed.all_reduce(t_dev, op=torch.distributed.ReduceOp.MAX)
-                        t = t_dev.to(t.device)
-                    else:
-                        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX)
-                elif "min" in key and "max" not in key:
-                    if torch.distributed.get_backend() == "nccl" and not t.is_cuda and torch.cuda.is_available():
-                        t_dev = t.to(dist_ctx.device)
-                        torch.distributed.all_reduce(t_dev, op=torch.distributed.ReduceOp.MIN)
-                        t = t_dev.to(t.device)
-                    else:
-                        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
                 else:
-                    reduce_mean_tensor(t)
+                    if t.numel() > 1:
+                        t = t.reshape(-1)
+                        min_len = _all_reduce_min_int64(int(t.numel()), dist_ctx)
+                        if min_len <= 0:
+                            out[key] = []
+                            continue
+                        t = t[:min_len].contiguous()
+                    if "max" in key and "min" not in key:
+                        if torch.distributed.get_backend() == "nccl" and not t.is_cuda and torch.cuda.is_available():
+                            t_dev = t.to(dist_ctx.device)
+                            torch.distributed.all_reduce(t_dev, op=torch.distributed.ReduceOp.MAX)
+                            t = t_dev.to(t.device)
+                        else:
+                            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX)
+                    elif "min" in key and "max" not in key:
+                        if torch.distributed.get_backend() == "nccl" and not t.is_cuda and torch.cuda.is_available():
+                            t_dev = t.to(dist_ctx.device)
+                            torch.distributed.all_reduce(t_dev, op=torch.distributed.ReduceOp.MIN)
+                            t = t_dev.to(t.device)
+                        else:
+                            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
+                    else:
+                        reduce_mean_tensor(t)
             out[key] = _to_python_probe_value(t)
         else:
             out[key] = _to_python_probe_value(v)
@@ -1777,41 +1826,44 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         bpb_val = float("nan")
         if is_mm_v3:
             if dist_ctx.is_main:
-                if hasattr(val_stream, "reset"):
-                    val_stream.reset()
-                eval_batches_list = []
-                for _ in range(cfg.eval.eval_batches):
-                    b_raw = (
-                        val_stream.next_batch(EVAL_BATCH_ROWS)
-                        if hasattr(val_stream, "next_batch")
-                        else next(val_stream)
+                with _preserve_v3_probes(raw_model):
+                    if hasattr(val_stream, "reset"):
+                        val_stream.reset()
+                    eval_batches_list = []
+                    for _ in range(cfg.eval.eval_batches):
+                        b_raw = (
+                            val_stream.next_batch(EVAL_BATCH_ROWS)
+                            if hasattr(val_stream, "next_batch")
+                            else next(val_stream)
+                        )
+                        eval_batches_list.append(_move_batch_to_device(b_raw, device))
+                    bpb_val = _evaluate_mm_v3_bpb(raw_model, eval_batches_list, token_bytes)
+                    last_v3_eval_checks = _run_v3_eval_checks(
+                        raw_model,
+                        eval_batches_list[0] if eval_batches_list else None,
+                        v3_or_v2_cfg,
                     )
-                    eval_batches_list.append(_move_batch_to_device(b_raw, device))
-                bpb_val = _evaluate_mm_v3_bpb(raw_model, eval_batches_list, token_bytes)
-                last_v3_eval_checks = _run_v3_eval_checks(
-                    raw_model,
-                    eval_batches_list[0] if eval_batches_list else None,
-                    v3_or_v2_cfg,
-                )
             if dist_ctx.distributed:
                 bpb_val = float(broadcast_object(bpb_val, src=0))
                 last_v3_eval_checks = broadcast_object(last_v3_eval_checks, src=0) or {}
                 ddp_barrier()
         elif dist_ctx.distributed:
             if dist_ctx.is_main:
-                batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
-                bpb_val = evaluate_bpb(raw_model, batches, token_bytes)
-                if is_v3_arch and batches:
-                    last_v3_eval_checks = _run_v3_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
+                with _preserve_v3_probes(raw_model):
+                    batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
+                    bpb_val = evaluate_bpb(raw_model, batches, token_bytes)
+                    if is_v3_arch and batches:
+                        last_v3_eval_checks = _run_v3_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
             bpb_val = float(broadcast_object(bpb_val, src=0))
             last_v3_eval_checks = broadcast_object(last_v3_eval_checks, src=0) or {}
             ddp_barrier()
         else:
             # 评估集大小 = eval_batches × EVAL_BATCH_ROWS（固定行数，与 micro 无关）
-            batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
-            bpb_val = evaluate_bpb(raw_model, batches, token_bytes)
-            if is_v3_arch and batches:
-                last_v3_eval_checks = _run_v3_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
+            with _preserve_v3_probes(raw_model):
+                batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
+                bpb_val = evaluate_bpb(raw_model, batches, token_bytes)
+                if is_v3_arch and batches:
+                    last_v3_eval_checks = _run_v3_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
 
         ev_rec: dict[str, Any] = {"event": "eval", "step": step, "val_bpb": bpb_val}
         if last_v3_eval_checks:
@@ -1835,37 +1887,38 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     def do_sample(step: int) -> None:
         if dist_ctx.is_main:
-            t_samp0 = time.perf_counter()
-            prompts = cfg.eval.sample_prompts
-            samples_dir = run.run_dir / "samples"
-            if len(prompts) > 1 and hasattr(raw_model, "generate_batch"):
-                raw_model.eval()
-                try:
-                    prompt_ids = [tokenizer.encode(p) or [tokenizer.bos_id] for p in prompts]
-                    out_seqs = raw_model.generate_batch(
-                        prompt_ids,
-                        max_new_tokens=SAMPLE_MAX_NEW_TOKENS,
-                        temperature=SAMPLE_TEMPERATURE,
-                        top_k=SAMPLE_TOP_K,
-                        repetition_penalty=SAMPLE_REPETITION_PENALTY,
-                        no_repeat_ngram_size=SAMPLE_NO_REPEAT_NGRAM_SIZE,
-                        device=device,
-                    )
-                    lines = [
-                        f"### prompt {i}: {prompt!r}\n{tokenizer.decode(seq)}\n"
-                        for i, (prompt, seq) in enumerate(zip(prompts, out_seqs))
-                    ]
-                    samples_dir.mkdir(parents=True, exist_ok=True)
-                    path = samples_dir / f"step_{step:06d}.txt"
-                    path.write_text("\n".join(lines), encoding="utf-8")
-                finally:
-                    raw_model.train()
-            else:
-                path = sample_and_save(raw_model, tokenizer, prompts,
-                                       device, samples_dir, step)
-            samp_sec = time.perf_counter() - t_samp0
-            run.log_line(f"[sample] step {step} -> {path.name} ({samp_sec:.2f}s)")
-            run.log_metrics({"event": "sample", "step": step, "file": path.name, "elapsed_sec": round(samp_sec, 3)})
+            with _preserve_v3_probes(raw_model):
+                t_samp0 = time.perf_counter()
+                prompts = cfg.eval.sample_prompts
+                samples_dir = run.run_dir / "samples"
+                if len(prompts) > 1 and hasattr(raw_model, "generate_batch"):
+                    raw_model.eval()
+                    try:
+                        prompt_ids = [tokenizer.encode(p) or [tokenizer.bos_id] for p in prompts]
+                        out_seqs = raw_model.generate_batch(
+                            prompt_ids,
+                            max_new_tokens=SAMPLE_MAX_NEW_TOKENS,
+                            temperature=SAMPLE_TEMPERATURE,
+                            top_k=SAMPLE_TOP_K,
+                            repetition_penalty=SAMPLE_REPETITION_PENALTY,
+                            no_repeat_ngram_size=SAMPLE_NO_REPEAT_NGRAM_SIZE,
+                            device=device,
+                        )
+                        lines = [
+                            f"### prompt {i}: {prompt!r}\n{tokenizer.decode(seq)}\n"
+                            for i, (prompt, seq) in enumerate(zip(prompts, out_seqs))
+                        ]
+                        samples_dir.mkdir(parents=True, exist_ok=True)
+                        path = samples_dir / f"step_{step:06d}.txt"
+                        path.write_text("\n".join(lines), encoding="utf-8")
+                    finally:
+                        raw_model.train()
+                else:
+                    path = sample_and_save(raw_model, tokenizer, prompts,
+                                           device, samples_dir, step)
+                samp_sec = time.perf_counter() - t_samp0
+                run.log_line(f"[sample] step {step} -> {path.name} ({samp_sec:.2f}s)")
+                run.log_metrics({"event": "sample", "step": step, "file": path.name, "elapsed_sec": round(samp_sec, 3)})
         if dist_ctx.distributed:
             ddp_barrier()
         _empty_cuda_cache()

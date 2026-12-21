@@ -388,6 +388,161 @@ def test_gloo_ddp_core_active_rate_no_sentinel_pollution(tmp_path):
         assert fb["core_active_rate_aud"] == pytest.approx(0.30, abs=1e-6)
 
 
+def _worker_gloo_r1_and_mismatched_probes(rank: int, world_size: int, port: int, out_dir: str) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+
+    ctx = init_distributed(backend="gloo", prefer_device="cpu")
+    try:
+        from src.config import ModelConfig
+        from src.loop_omni_v3 import build_loop_omni_v3_model
+
+        torch.manual_seed(99)
+        mc = ModelConfig(
+            depth=6,
+            sequence_len=16,
+            aspect_ratio=64,
+            head_dim=64,
+            n_kv_heads=None,
+            vocab_size=64,
+            n_embd=256,
+            n_head=4,
+            n_head_kv=4,
+            arch="loop_omni_v3",
+            loop_omni_v3={
+                "prelude_layers": 2,
+                "core_layers": 2,
+                "coda_layers": 2,
+                "loop_steps": 2,
+                "loop_train_min": 0,
+                "loop_train_max": 0,
+                "loop_train_peak": 0,
+                "loop_train_decay": 0.0,
+                "anchor_orth_decay": 0.55,
+                "infi_unit_d1": True,
+                "infi_beta": 0.88,
+                "kda_rank": 64,
+                "l1_window": 16,
+                "d_raw": 128,
+                "m_max": 16,
+                "raw_top_slots": 2,
+                "max_raw_tokens": 16,
+                "raw_group_size": 4,
+                "raw_lambda_route": 0.1,
+                "moe_shared": 1,
+                "moe_shared_dim": 128,
+                "moe_routed_pc": 4,
+                "moe_routed_dim": 128,
+                "moe_pc_topk": 2,
+                "moe_core_shared_dim": 256,
+                "moe_routed_core": 8,
+                "moe_core_routed_dim": 64,
+                "moe_core_topk": 2,
+                "moe_core_unnorm_gate": True,
+                "pkm_grid": 16,
+                "pkm_key_dim": 32,
+                "pkm_val_dim": 128,
+                "pkm_topk": 4,
+                "pkm_bias_lr": 0.005,
+                "tie_embeddings": True,
+                "grad_checkpoint": False,
+                "enable_slot_compression": True,
+                "enable_core_skip": True,
+                "enable_raw_expand": True,
+                "enable_multimodal": False,
+                "slot_rand_open_prob": 0.0,
+                "core_explore_prob": 0.0,
+                "raw_drop_prob": 0.0,
+            },
+        )
+        raw_model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+        ddp_model = wrap_ddp_model(
+            raw_model,
+            ctx,
+            bucket_cap_mb=64.0,
+            gradient_as_bucket_view=True,
+            find_unused_parameters=False,
+        )
+        opt = torch.optim.AdamW(ddp_model.parameters(), lr=1e-3)
+
+        # 1) 验证 DDP(find_unused_parameters=False) 下 no_sync + synced 微批命中 R=1 与 R=2 均不报漏梯度
+        torch.manual_seed(500 + rank)
+        for mb_r_seq in ((2, 1), (1, 1), (1, 2)):
+            opt.zero_grad()
+            for mb_idx, r_val in enumerate(mb_r_seq):
+                x = torch.randint(0, 64, (1, 16))
+                y = torch.randint(0, 64, (1, 16))
+                sync_ctx = ddp_model.no_sync() if mb_idx == 0 else __import__("contextlib").nullcontext()
+                with sync_ctx:
+                    _, loss = ddp_model(x, y, loop_steps=r_val)
+                    (loss / 2.0).backward()
+            opt.step()
+
+        # 2) 验证 _preserve_v3_probes 保护 rank 0 评估期间的 loop_gamma_mean 与 _last_core_active_num/den
+        prev_gamma = raw_model.last_probes["loop_gamma_mean"].detach().clone()
+        prev_num = raw_model._last_core_active_num.detach().clone()
+        prev_den = raw_model._last_core_active_den.detach().clone()
+        if rank == 0:
+            with train_mod._preserve_v3_probes(raw_model), torch.no_grad():
+                x_ev = torch.randint(0, 64, (1, 16))
+                raw_model(x_ev, loop_steps=4)
+                assert raw_model.last_probes["loop_gamma_mean"].numel() == 4
+        assert torch.equal(raw_model.last_probes["loop_gamma_mean"], prev_gamma)
+        assert torch.equal(raw_model._last_core_active_num, prev_num)
+        assert torch.equal(raw_model._last_core_active_den, prev_den)
+
+        # 3) 验证 _extract_v3_probes 即使跨卡遇到 [4] vs [2] 不等长 loop_gamma_mean 也不死锁
+        m_mis = SimpleNamespace(
+            last_probes={
+                "loop_gamma_mean": (
+                    torch.tensor([1.0, 0.5, 0.3, 0.2], dtype=torch.float32)
+                    if rank == 0
+                    else torch.tensor([1.0, 0.7], dtype=torch.float32)
+                ),
+                "loop_attn_qk_std": torch.tensor(1.0 if rank == 0 else 2.0, dtype=torch.float32),
+            }
+        )
+        mis_out = train_mod._extract_v3_probes(m_mis, ctx)
+
+        # 4) 验证单卡 last_probes 为空时全卡安全返回 {} 不死锁
+        m_empty = SimpleNamespace(last_probes=({} if rank == 0 else {"x": torch.tensor(1.0)}))
+        empty_out = train_mod._extract_v3_probes(m_empty, ctx)
+
+        Path(out_dir, f"r1_mis_rank_{rank}.json").write_text(
+            json.dumps({"mis": mis_out, "empty": empty_out}), encoding="utf-8"
+        )
+    finally:
+        cleanup_distributed()
+
+
+def test_gloo_2rank_ddp_r1_and_mismatched_probe_no_deadlock(tmp_path):
+    """回归：717 机实测两处 DDP 故障（R=1 infi_scorer 漏梯度 + eval 覆盖探针致不等长死锁）。"""
+    port = _find_free_port()
+    mp.spawn(_worker_gloo_r1_and_mismatched_probes, args=(2, port, str(tmp_path)), nprocs=2, join=True)
+
+    for rk in (0, 1):
+        res = json.loads((tmp_path / f"r1_mis_rank_{rk}.json").read_text(encoding="utf-8"))
+        mis = res["mis"]
+        assert mis["loop_gamma_mean"] == pytest.approx([1.0, 0.6], abs=1e-6)
+        assert mis["loop_attn_qk_std"] == pytest.approx(1.5, abs=1e-6)
+        assert res["empty"] == {}
+
+
+def test_resolve_dist_timeout_env(monkeypatch):
+    from datetime import timedelta
+    from src.ddp_utils import _resolve_dist_timeout
+
+    monkeypatch.delenv("TORCH_NCCL_TIMEOUT_SEC", raising=False)
+    assert _resolve_dist_timeout(30) == timedelta(minutes=30)
+    monkeypatch.setenv("TORCH_NCCL_TIMEOUT_SEC", "300")
+    assert _resolve_dist_timeout(30) == timedelta(seconds=300)
+    monkeypatch.setenv("TORCH_NCCL_TIMEOUT_SEC", "bad")
+    assert _resolve_dist_timeout(15) == timedelta(minutes=15)
+
+
 # ---------------------------------------------------------------------------
 # 3. 端到端 train.py：v0.3.0 9 项探针、WSD 平台母盘保存、G=16/G=1 泄漏拦截与续训
 # ---------------------------------------------------------------------------

@@ -697,3 +697,27 @@ def test_ckpt_kda_deep3_and_generate_batch_parity():
     assert out_b[1] == p1 + [exp1]
     assert not hasattr(m_none, "_eval_wte_cache")
     assert all(not hasattr(mod, "_eval_w_cache") for mod in m_none.modules())
+
+
+def test_core_skip_softcap_prevents_bias_hijack_and_r1_infi_grad():
+    """回归：1) Core-Skip C=4.0 软限幅确保 bias_core=-6 能压制 100x 原始 logit；2) R=1 时 infi_scorer 仍有 0 梯度。"""
+    torch.manual_seed(17)
+    mc = _small_v3_model_cfg(
+        seq_len=16, vocab_size=128, core_explore_prob=0.0, slot_rand_open_prob=0.0,
+        raw_drop_prob=0.0, enable_multimodal=False,
+    )
+    model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+    with torch.no_grad():
+        model.w_core.weight.fill_(100.0)
+        model.bias_core.fill_(-6.0)
+
+    x = torch.randint(0, 128, (2, 16))
+    y = torch.randint(0, 128, (2, 16))
+    _, loss = model(x, y, loop_steps=1)
+    assert float(model.last_probes["core_active_rate"].item()) < 0.05
+
+    loss.backward()
+    assert model.infi_scorer.weight.grad is not None
+    assert model.infi_scorer.bias.grad is not None
+    assert torch.all(model.infi_scorer.weight.grad == 0.0)
+    assert torch.all(model.infi_scorer.bias.grad == 0.0)

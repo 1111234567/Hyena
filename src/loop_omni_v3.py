@@ -2885,7 +2885,7 @@ class LoopOmniV3Model(nn.Module):
             ])
             has_c = self._step_core_cnt > 0.5
             rates = self._step_core_sum / self._step_core_cnt.clamp_min(1.0)
-            upd = (self.bias_core + self.cfg.core_bias_lr * torch.tanh((targets - rates) / 0.1)).clamp(-4.0, 4.0)
+            upd = (self.bias_core + self.cfg.core_bias_lr * torch.tanh((targets - rates) / 0.1)).clamp(-6.0, 6.0)
             self.bias_core.copy_(torch.where(has_c, upd, self.bias_core))
             if reduce_fn is not None:
                 reduce_fn(self.bias_core)
@@ -3281,7 +3281,8 @@ class LoopOmniV3Model(nn.Module):
 
         # 4. Core-Skip 真连续 STE 跳核门控
         if use_core_skip:
-            gate_logits = self.w_core(self.skip_norm(e_anchor)).squeeze(-1).float()  # [B, T]
+            raw_core_logits = self.w_core(self.skip_norm(e_anchor)).squeeze(-1).float()  # [B, T]
+            gate_logits = 4.0 * torch.tanh(raw_core_logits / 4.0)
             mod_bias = self.bias_core[modality_id.long()]
             p_core = torch.sigmoid(gate_logits + mod_bias)
 
@@ -3530,6 +3531,9 @@ class LoopOmniV3Model(nn.Module):
                     loop_rel_diff = (hff - h1f).norm() / (h1f.norm() + 1e-6)
                 else:
                     loop_rel_diff = e_anchor.new_zeros((), dtype=torch.float32)
+
+            if R == 1:
+                ddp_zero = ddp_zero + self._dummy_tie(e_anchor, self.infi_scorer)
 
             if active_idx is not None:
                 diff_out = c_act.unsqueeze(-1).to(dtype=e_anchor.dtype) * (h_act - e_act)
