@@ -1263,3 +1263,69 @@ def test_end_to_end_1gpu_to_2gpu_to_1gpu_and_auto_align_3gpu(tmp_path):
     assert ck6["step"] == 6
     assert ck6["config"]["train"]["batch_tokens"] == 192
     assert json.loads((run_dir / "intent.json").read_text(encoding="utf-8"))["train"]["batch_tokens"] == 192
+
+
+def test_run_v3_eval_checks_detects_bf16_layer_and_rejects_future_leak(monkeypatch):
+    """回归：参数 #0 为 FP32 但 slot_mods[0] 输出 BF16（或含 BF16 参数）时应启用 BF16 容差，同时严守 future_diff <= 1e-4。"""
+    import types
+    import src.slot_mha_nvrtc as slot_nvrtc
+
+    class _DummySlot(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta_raw = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32))
+            self.q_raw_proj = torch.zeros((2, 4, 4), dtype=torch.bfloat16)
+            self.max_top_slots = 1
+            self.raw_lambda_route = 0.1
+            self.max_raw_tokens = 8
+
+        def forward(self, g_val: int) -> torch.Tensor:
+            delta = 0.0019531 if g_val == 16 else 0.0
+            return torch.full((1, 4, 8), delta, dtype=torch.bfloat16)
+
+    class _DummyV3(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fp32_first = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32))
+            self.bf16_other = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+            self._slot_modules = torch.nn.ModuleList([_DummySlot()])
+
+        def forward(self, tokens, doc_id, modality_id=None, raw_group_size=16, **_kw):
+            _ = self._slot_modules[0](raw_group_size)
+            loss = torch.tensor(1.0 + (8.33e-5 if raw_group_size == 16 else 0.0), dtype=torch.float32)
+            return None, loss
+
+    batch = {
+        "tokens": torch.zeros((1, 4), dtype=torch.long),
+        "doc_id": torch.zeros((1, 4), dtype=torch.int32),
+        "modality_id": torch.zeros((1, 4), dtype=torch.int8),
+    }
+
+    # 情况 1：纯 1-ULP BF16 差异 + future_diff == 0 -> 通过
+    monkeypatch.setattr(
+        slot_nvrtc,
+        "raw_mqa_micro_attn",
+        lambda q, k, v, *a, **kw: (torch.zeros((1, q.size(1), q.size(2), q.size(3))), None),
+    )
+    m = _DummyV3()
+    res_ok = train_mod._run_v3_eval_checks(m, batch, {"enable_raw_expand": True})
+    assert res_ok["raw_leak_check_passed"] is True
+    assert res_ok["raw_leak_check_future_diff"] == 0.0
+
+    # 情况 2：即使 param #0 为 FP32 且仅通过输出 dtype=bf16 判断（全部参数均为 fp32）也应通过
+    m_fp32_params = _DummyV3()
+    m_fp32_params.bf16_other = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32))
+    res_out_dt = train_mod._run_v3_eval_checks(m_fp32_params, batch, {"enable_raw_expand": True})
+    assert res_out_dt["raw_leak_check_passed"] is True
+
+    # 情况 3：真实未来词泄漏 (future_diff > 1e-4) -> 必须拦截失败
+    def _leaking_raw_mqa(q, k, v, *a, **kw):
+        # 当对抗扰动加到最后一个 token (+50.0) 时，在 t < T-1 泄漏 5e-4
+        leak = 5e-4 if float(k[:, -1:].abs().max().item()) > 20.0 else 0.0
+        return (torch.full((1, q.size(1), q.size(2), q.size(3)), leak), None)
+
+    monkeypatch.setattr(slot_nvrtc, "raw_mqa_micro_attn", _leaking_raw_mqa)
+    res_leak = train_mod._run_v3_eval_checks(m, batch, {"enable_raw_expand": True})
+    assert res_leak["raw_leak_check_passed"] is False
+    assert res_leak["raw_leak_check_future_diff"] > 1e-4
+    _ = types

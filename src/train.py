@@ -1209,6 +1209,32 @@ def _evaluate_mm_v3_bpb(
     return float(total_loss.item() / (math.log(2.0) * denom))
 
 
+def _detect_is_lowp(
+    model: torch.nn.Module,
+    extra_dtypes: list[torch.dtype] | None = None,
+) -> bool:
+    if any(p.dtype in (torch.bfloat16, torch.float16) for p in model.parameters()):
+        return True
+    if extra_dtypes and any(dt in (torch.bfloat16, torch.float16) for dt in extra_dtypes):
+        return True
+    try:
+        if (
+            torch.cuda.is_available()
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
+        ):
+            return True
+        if (
+            torch.is_autocast_enabled("cpu")
+            and torch.get_autocast_dtype("cpu") in (torch.bfloat16, torch.float16)
+        ):
+            return True
+    except TypeError:
+        if torch.is_autocast_enabled():
+            return True
+    return False
+
+
 @torch.no_grad()
 def _run_v3_eval_checks(
     raw_model: torch.nn.Module,
@@ -1280,14 +1306,14 @@ def _run_v3_eval_checks(
 
                 slot_mods = getattr(raw_model, "_slot_modules", None)
                 has_real_slot = bool(slot_mods) and len(slot_mods) > 0 and isinstance(sub, dict) and ("doc_id" in sub)
-                param_dtype = next(raw_model.parameters()).dtype
-                is_lowp = param_dtype in (torch.bfloat16, torch.float16)
 
                 if has_real_slot:
                     l5_r0_cap: list[torch.Tensor] = []
+                    l5_out_dtypes: list[torch.dtype] = []
 
                     def _capture_first_l5(_mod, _inp, mod_out):
                         if not l5_r0_cap and torch.is_tensor(mod_out):
+                            l5_out_dtypes.append(mod_out.dtype)
                             l5_r0_cap.append(mod_out.detach().float())
 
                     hook_h = slot_mods[0].register_forward_hook(_capture_first_l5)
@@ -1300,6 +1326,7 @@ def _run_v3_eval_checks(
                     finally:
                         hook_h.remove()
 
+                    is_lowp = _detect_is_lowp(raw_model, l5_out_dtypes)
                     loss_diff = (
                         abs(float(loss16.item()) - float(loss1.item()))
                         if (loss16 is not None and loss1 is not None)
@@ -1390,6 +1417,10 @@ def _run_v3_eval_checks(
                 else:
                     logits16, loss16 = _run_with_g(16, sub)
                     logits1, loss1 = _run_with_g(1, sub)
+                    is_lowp = _detect_is_lowp(
+                        raw_model,
+                        [logits16.dtype] if torch.is_tensor(logits16) else None,
+                    )
                     loss_diff = abs(float(loss16.item()) - float(loss1.item())) if (loss16 is not None and loss1 is not None) else 0.0
                     if logits16 is not None and logits1 is not None:
                         logit_diff = float((logits16.float() - logits1.float()).abs().max().item())
