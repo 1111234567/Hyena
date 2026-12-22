@@ -383,8 +383,11 @@ def build_model(model_cfg, compute_dtype: torch.dtype | None = None) -> nn.Modul
     if arch == "loop_omni":
         from .loop_omni import build_loop_omni_model
         return build_loop_omni_model(model_cfg, compute_dtype=compute_dtype)
+    if arch == "loop_omni_v3":
+        from .loop_omni_v3 import build_loop_omni_v3_model
+        return build_loop_omni_v3_model(model_cfg, compute_dtype=compute_dtype)
     if arch != "gpt":
-        raise ValueError(f"不支持的模型架构 arch={arch!r}（仅支持 'gpt' 或 'loop_omni'）")
+        raise ValueError(f"不支持的模型架构 arch={arch!r}（仅支持 'gpt'、'loop_omni' 或 'loop_omni_v3'）")
     cfg = GPTConfig(
         sequence_len=model_cfg.sequence_len,
         vocab_size=model_cfg.vocab_size,

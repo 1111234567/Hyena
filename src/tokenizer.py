@@ -45,8 +45,8 @@ def load_tokenizer(kind: str, tokenizer_dir: str | Path | None = None):
     """按种类构建分词器。kind="bpe" 时从 tokenizer_dir 加载词表目录。"""
     if kind == "byte":
         return ByteTokenizer()
-    if kind == "bpe":
+    if kind in ("bpe", "mm_v3"):
         if tokenizer_dir is None:
-            raise ValueError("kind=bpe 时必须提供 tokenizer_dir")
+            raise ValueError("kind=bpe/mm_v3 时必须提供 tokenizer_dir")
         return BPETokenizer.load(tokenizer_dir)
     raise ValueError(f"未知分词器种类: {kind}")

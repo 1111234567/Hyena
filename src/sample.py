@@ -80,7 +80,7 @@ def main(argv=None) -> None:
     cfg.model.vocab_size = tokenizer.vocab_size       # 装配期注入（与训练入口一致）
 
     payload = load_checkpoint(ckpt_path, device="cpu")
-    assert_matches(payload, cfg=cfg, tokenizer=tokenizer)
+    assert_matches(payload, cfg=cfg, tokenizer=tokenizer, allow_batch_change=True)
 
     model = build_model(cfg.model, compute_dtype=compute_dtype).to(device)
     if hasattr(model, "set_bos_id"):
