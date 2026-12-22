@@ -1496,3 +1496,48 @@ def test_round4_l1_bthd_wiring_smoke(monkeypatch):
     assert seen["mrope"] == ("bthd", (2, 137, 8, 64))
     assert seen["l1"] == ("bthd", (2, 137, 8, 64))
     assert torch.isfinite(y_bthd).all() and torch.isfinite(x.grad).all()
+
+
+def test_slot_prepare_kv_gate_nonforced_cnt_exact_no_8x():
+    """回归：全非强制 u_b > 0 时 fused_slot_prepare_kv_gate 的 step_nonforced_cnt == B*(T-boundary_cnt)（非 8x）。"""
+    from src.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc
+
+    B, T, H, dh, d = 2, 16, 8, 64, 512
+    boundary_cnt = 2  # t=0 与 t=8 文档切换
+    expected_cnt = float(B * (T - boundary_cnt))
+
+    cases = [("cpu", True)]
+    if torch.cuda.is_available():
+        cases.extend([("cuda", True), ("cuda", False)])
+
+    for dev, force_eager in cases:
+        torch.manual_seed(909)
+        x_kv = torch.randn(B, T, d, device=dev, dtype=torch.float32)
+        k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=torch.float32), dim=-1)
+        eta = torch.zeros(B, T, H, device=dev, dtype=torch.float32)
+        doc_id = torch.zeros(B, T, device=dev, dtype=torch.int32)
+        doc_id[:, 8:] = 1
+        frame_id = torch.full((B, T), -1, device=dev, dtype=torch.int32)
+        mod_id = torch.zeros(B, T, device=dev, dtype=torch.int32)
+        w_b = torch.zeros(H, d, device=dev, dtype=torch.float32)
+        w_e0 = torch.zeros(H, H, device=dev, dtype=torch.float32)
+        w_e1 = torch.zeros(H, H, device=dev, dtype=torch.float32)
+        w_s = torch.zeros(H, device=dev, dtype=torch.float32)
+        w_w = torch.zeros(H, d, device=dev, dtype=torch.float32)
+        b_w = torch.zeros(H, device=dev, dtype=torch.float32)
+        bias_l = torch.tensor(3.0, device=dev, dtype=torch.float32)
+        delta_b = torch.zeros(H, device=dev, dtype=torch.float32)
+        cnt = torch.zeros((), device=dev, dtype=torch.float32)
+        hard = torch.zeros(H, device=dev, dtype=torch.float32)
+
+        u_b, _, forced = fused_slot_prepare_kv_gate_nvrtc(
+            x_kv, k, eta, doc_id, frame_id, mod_id,
+            w_b, w_e0, w_e1, w_s, w_w, b_w, bias_l, delta_b,
+            enable_slot_compression=True, record_stats=True,
+            step_nonforced_cnt=cnt, step_nonforced_hard=hard,
+            force_eager=force_eager,
+        )
+        assert bool((u_b > 0.0).all().item())
+        assert int(forced[:, :, 0].sum().item()) == B * boundary_cnt
+        assert cnt.item() == pytest.approx(expected_cnt), f"{dev}/eager={force_eager}: got {cnt.item()}"
+        assert torch.allclose(hard, torch.full((H,), expected_cnt, device=dev), atol=1e-6)

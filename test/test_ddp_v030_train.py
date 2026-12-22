@@ -62,7 +62,9 @@ def _dummy_v3_model_build_helper(vocab_size: int = 257, d_model: int = 32):
             self.proj = nn.Linear(d_model, d_model, bias=False)
             self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
             self.lm_head.weight = self.wte.weight
-            self.register_buffer("bias_core", torch.zeros(3, dtype=torch.float32))
+            self.register_buffer("bias_loop", torch.zeros((), dtype=torch.float32))
+            self.register_buffer("delta_b_mod", torch.zeros(3, dtype=torch.float32))
+            self.register_buffer("bias_slot", torch.zeros((), dtype=torch.float32))
             self.register_buffer("bias_layer", torch.zeros(2, dtype=torch.float32))
             self.register_buffer("delta_b", torch.zeros(4, dtype=torch.float32))
             self.register_buffer("expert_bias", torch.zeros(8, dtype=torch.float32))
@@ -85,7 +87,10 @@ def _dummy_v3_model_build_helper(vocab_size: int = 257, d_model: int = 32):
             *,
             loop_steps: int | None = None,
             raw_group_size: int | None = None,
+            loop_bias_offset: float = 0.0,
+            slot_bias_offset: float = 0.0,
         ):
+            _ = (loop_bias_offset, slot_bias_offset)
             r_eff = int(loop_steps) if loop_steps is not None else 2
             h = self.wte(idx)
             for _ in range(r_eff):
@@ -108,9 +113,20 @@ def _dummy_v3_model_build_helper(vocab_size: int = 257, d_model: int = 32):
                 "slot_max_head_rate": torch.tensor(0.38, device=idx.device),
                 "slot_gate_tanh_saturation_frac": torch.tensor(0.04, device=idx.device),
                 "slot_gate_ambiguous_frac": torch.tensor(0.18, device=idx.device),
+                "slot_overflow_count": torch.tensor(0.0, device=idx.device),
                 "core_active_rate_text": torch.tensor(0.66, device=idx.device),
                 "core_active_rate_vis": torch.tensor(0.21, device=idx.device),
                 "core_active_rate_aud": torch.tensor(0.19, device=idx.device),
+                "loop_depth_mean": torch.tensor(2.5, device=idx.device),
+                "loop_depth_mean_text": torch.tensor(2.8, device=idx.device),
+                "loop_depth_mean_vis": torch.tensor(1.5, device=idx.device),
+                "loop_depth_mean_aud": torch.tensor(1.2, device=idx.device),
+                "loop_depth_hist": torch.tensor([0.1, 0.2, 0.3, 0.2, 0.1, 0.05, 0.03, 0.01, 0.01], device=idx.device),
+                "loop_gate_tanh_saturation_frac": torch.tensor(0.05, device=idx.device),
+                "loop_gate_ambiguous_frac": torch.tensor(0.16, device=idx.device),
+                "bias_loop": self.bias_loop.detach().clone(),
+                "bias_slot": self.bias_slot.detach().clone(),
+                "delta_b_mod_max": self.delta_b_mod.detach().amax(),
                 "raw_expand_ratio": torch.tensor(0.35, device=idx.device),
                 "g_raw_mean": torch.tensor(0.42, device=idx.device),
                 "kda_wy_cond_max": torch.tensor(3.1, device=idx.device),
@@ -125,13 +141,17 @@ def _dummy_v3_model_build_helper(vocab_size: int = 257, d_model: int = 32):
         @torch.no_grad()
         def post_step(self, reduce_fn=None) -> None:
             rank_val = float(dist.get_rank() + 1) if dist.is_initialized() else 1.0
-            self.bias_core.add_(0.01 * rank_val)
+            self.bias_loop.add_(0.01 * rank_val)
+            self.delta_b_mod.add_(0.004 * rank_val)
+            self.bias_slot.add_(0.015 * rank_val)
             self.bias_layer.add_(0.02 * rank_val)
             self.delta_b.add_(0.005 * rank_val)
             self.expert_bias.add_(0.003 * rank_val)
             self.pkm_counts.add_(int(rank_val * 2))
             if reduce_fn is not None:
-                reduce_fn(self.bias_core)
+                reduce_fn(self.bias_loop)
+                reduce_fn(self.delta_b_mod)
+                reduce_fn(self.bias_slot)
                 reduce_fn(self.bias_layer)
                 reduce_fn(self.delta_b)
                 reduce_fn(self.expert_bias)
@@ -197,7 +217,9 @@ def _worker_gloo_2rank_ddp(rank: int, world_size: int, port: int, out_dir: str) 
             "drawn_r": drawn_r,
             "wte_sum": float(raw_model.wte.weight.sum().item()),
             "proj_sum": float(raw_model.proj.weight.sum().item()),
-            "bias_core": raw_model.bias_core.tolist(),
+            "bias_loop": float(raw_model.bias_loop.item()),
+            "delta_b_mod": raw_model.delta_b_mod.tolist(),
+            "bias_slot": float(raw_model.bias_slot.item()),
             "bias_layer": raw_model.bias_layer.tolist(),
             "delta_b": raw_model.delta_b.tolist(),
             "expert_bias": raw_model.expert_bias.tolist(),
@@ -218,25 +240,33 @@ def _worker_gloo_core_active_rate_ddp(rank: int, world_size: int, port: int, out
 
     ctx = init_distributed(backend="gloo", prefer_device="cpu")
     try:
-        # 1) 精确 (num, den) 路径：rank 0 有 100 个视觉 token (活跃率 0.066)，rank 1 无视觉 token (-1.0 哨兵)
+        # 1) 精确 (num, den) 路径：rank 0 有 100 个视觉 token (活跃率 0.066, 均深 1.5)，rank 1 无视觉 token (-1.0 哨兵)
         m_exact = SimpleNamespace(
             _last_core_active_num=torch.tensor([0.0, 6.6 if rank == 0 else 0.0, 6.0 if rank == 0 else 4.0], dtype=torch.float32),
             _last_core_active_den=torch.tensor([0.0, 100.0 if rank == 0 else 0.0, 30.0 if rank == 0 else 10.0], dtype=torch.float32),
+            _last_loop_depth_num=torch.tensor([0.0, 150.0 if rank == 0 else 0.0, 60.0 if rank == 0 else 40.0], dtype=torch.float32),
+            _last_loop_depth_den=torch.tensor([0.0, 100.0 if rank == 0 else 0.0, 30.0 if rank == 0 else 10.0], dtype=torch.float32),
             last_probes={
                 "core_active_rate_text": torch.tensor(-1.0),
                 "core_active_rate_vis": torch.tensor(0.066 if rank == 0 else -1.0),
                 "core_active_rate_aud": torch.tensor(0.20 if rank == 0 else 0.40),
+                "loop_depth_mean_text": torch.tensor(-1.0),
+                "loop_depth_mean_vis": torch.tensor(1.5 if rank == 0 else -1.0),
+                "loop_depth_mean_aud": torch.tensor(2.0 if rank == 0 else 4.0),
                 "kda_state_norm_max": torch.tensor(1.5 if rank == 0 else 2.5),
             },
         )
         exact_out = train_mod._extract_v3_probes(m_exact, ctx)
 
-        # 2) 回退路径（无 _last_core_active_num/den 缓冲，仅含 -1.0 哨兵）：绝不能把 -1.0 混入均值
+        # 2) 回退路径（无 _last_core_active_num/den 与 _last_loop_depth_num/den 缓冲，仅含 -1.0 哨兵）：绝不能把 -1.0 混入均值
         m_fb = SimpleNamespace(
             last_probes={
                 "core_active_rate_text": torch.tensor(-1.0),
                 "core_active_rate_vis": torch.tensor(0.066 if rank == 0 else -1.0),
                 "core_active_rate_aud": torch.tensor(0.20 if rank == 0 else 0.40),
+                "loop_depth_mean_text": torch.tensor(-1.0),
+                "loop_depth_mean_vis": torch.tensor(1.5 if rank == 0 else -1.0),
+                "loop_depth_mean_aud": torch.tensor(2.0 if rank == 0 else 4.0),
             },
         )
         fb_out = train_mod._extract_v3_probes(m_fb, ctx)
@@ -357,8 +387,12 @@ def test_gloo_2rank_ddp_sync_r_and_controller_mean(tmp_path):
     assert r0["proj_sum"] == pytest.approx(r1["proj_sum"], abs=1e-6)
 
     # reduce_mean_tensor 同步全部控制器缓冲（rank0=+1*step, rank1=+2*step -> mean=+1.5*step）
-    assert r0["bias_core"] == pytest.approx(r1["bias_core"], abs=1e-6)
-    assert r0["bias_core"][0] == pytest.approx(3 * 0.015, abs=1e-6)
+    assert r0["bias_loop"] == pytest.approx(r1["bias_loop"], abs=1e-6)
+    assert r0["bias_loop"] == pytest.approx(3 * 0.015, abs=1e-6)
+    assert r0["delta_b_mod"] == pytest.approx(r1["delta_b_mod"], abs=1e-6)
+    assert r0["delta_b_mod"][0] == pytest.approx(3 * 0.006, abs=1e-6)
+    assert r0["bias_slot"] == pytest.approx(r1["bias_slot"], abs=1e-6)
+    assert r0["bias_slot"] == pytest.approx(3 * 0.0225, abs=1e-6)
     assert r0["bias_layer"][0] == pytest.approx(3 * 0.030, abs=1e-6)
     assert r0["delta_b"][0] == pytest.approx(3 * 0.0075, abs=1e-6)
     assert r0["expert_bias"][0] == pytest.approx(3 * 0.0045, abs=1e-6)
@@ -380,12 +414,18 @@ def test_gloo_ddp_core_active_rate_no_sentinel_pollution(tmp_path):
         assert ex["core_active_rate_text"] == -1.0
         assert ex["core_active_rate_vis"] == pytest.approx(0.066, abs=1e-6)
         assert ex["core_active_rate_aud"] == pytest.approx((6.0 + 4.0) / (30.0 + 10.0), abs=1e-6)
+        assert ex["loop_depth_mean_text"] == -1.0
+        assert ex["loop_depth_mean_vis"] == pytest.approx(1.5, abs=1e-6)
+        assert ex["loop_depth_mean_aud"] == pytest.approx((60.0 + 40.0) / (30.0 + 10.0), abs=1e-6)
         assert ex["kda_state_norm_max"] == pytest.approx(2.5, abs=1e-6)
 
         fb = res["fallback"]
         assert fb["core_active_rate_text"] == -1.0
         assert fb["core_active_rate_vis"] == pytest.approx(0.066, abs=1e-6)
         assert fb["core_active_rate_aud"] == pytest.approx(0.30, abs=1e-6)
+        assert fb["loop_depth_mean_text"] == -1.0
+        assert fb["loop_depth_mean_vis"] == pytest.approx(1.5, abs=1e-6)
+        assert fb["loop_depth_mean_aud"] == pytest.approx(3.0, abs=1e-6)
 
 
 def _worker_gloo_r1_and_mismatched_probes(rank: int, world_size: int, port: int, out_dir: str) -> None:
@@ -454,7 +494,7 @@ def _worker_gloo_r1_and_mismatched_probes(rank: int, world_size: int, port: int,
                 "enable_raw_expand": True,
                 "enable_multimodal": False,
                 "slot_rand_open_prob": 0.0,
-                "core_explore_prob": 0.0,
+                "loop_explore_prob": 0.0,
                 "raw_drop_prob": 0.0,
             },
         )
@@ -481,18 +521,22 @@ def _worker_gloo_r1_and_mismatched_probes(rank: int, world_size: int, port: int,
                     (loss / 2.0).backward()
             opt.step()
 
-        # 2) 验证 _preserve_v3_probes 保护 rank 0 评估期间的 loop_gamma_mean 与 _last_core_active_num/den
+        # 2) 验证 _preserve_v3_probes 保护 rank 0 评估期间的 loop_gamma_mean 与 _last_core_active/_last_loop_depth 缓冲
         prev_gamma = raw_model.last_probes["loop_gamma_mean"].detach().clone()
         prev_num = raw_model._last_core_active_num.detach().clone()
         prev_den = raw_model._last_core_active_den.detach().clone()
+        prev_l_num = raw_model._last_loop_depth_num.detach().clone()
+        prev_l_den = raw_model._last_loop_depth_den.detach().clone()
         if rank == 0:
             with train_mod._preserve_v3_probes(raw_model), torch.no_grad():
                 x_ev = torch.randint(0, 64, (1, 16))
                 raw_model(x_ev, loop_steps=4)
-                assert raw_model.last_probes["loop_gamma_mean"].numel() == 4
+                assert raw_model.last_probes["loop_gamma_mean"].numel() >= 4
         assert torch.equal(raw_model.last_probes["loop_gamma_mean"], prev_gamma)
         assert torch.equal(raw_model._last_core_active_num, prev_num)
         assert torch.equal(raw_model._last_core_active_den, prev_den)
+        assert torch.equal(raw_model._last_loop_depth_num, prev_l_num)
+        assert torch.equal(raw_model._last_loop_depth_den, prev_l_den)
 
         # 3) 验证 _extract_v3_probes 即使跨卡遇到 [4] vs [2] 不等长 loop_gamma_mean 也不死锁
         m_mis = SimpleNamespace(
@@ -516,6 +560,130 @@ def _worker_gloo_r1_and_mismatched_probes(rank: int, world_size: int, port: int,
         )
     finally:
         cleanup_distributed()
+
+
+def _worker_gloo_real_v3_mismatched_steps_run(rank: int, world_size: int, port: int, out_dir: str) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+
+    ctx = init_distributed(backend="gloo", prefer_device="cpu")
+    try:
+        from src.config import ModelConfig
+        from src.loop_omni_v3 import build_loop_omni_v3_model
+
+        torch.manual_seed(123)
+        mc = ModelConfig(
+            depth=6,
+            sequence_len=16,
+            aspect_ratio=64,
+            head_dim=64,
+            n_kv_heads=None,
+            vocab_size=64,
+            n_embd=256,
+            n_head=4,
+            n_head_kv=4,
+            arch="loop_omni_v3",
+            loop_omni_v3={
+                "prelude_layers": 2,
+                "core_layers": 2,
+                "coda_layers": 2,
+                "loop_steps": 2,
+                "loop_train_min": 0,
+                "loop_train_max": 0,
+                "loop_train_peak": 0,
+                "loop_train_decay": 0.0,
+                "loop_max_steps": 3,
+                "loop_target_depth": 1.5,
+                "loop_warmup_depth": 1.5,
+                "loop_warmup_steps": 10,
+                "loop_min_mod_depth": 0.15,
+                "loop_explore_prob": 0.0,
+                "loop_bias_lr": 0.05,
+                "anchor_orth_decay": 0.55,
+                "infi_unit_d1": True,
+                "infi_beta": 0.88,
+                "kda_rank": 64,
+                "l1_window": 16,
+                "d_raw": 128,
+                "m_max": 16,
+                "raw_top_slots": 2,
+                "max_raw_tokens": 16,
+                "raw_group_size": 4,
+                "raw_lambda_route": 0.1,
+                "moe_shared": 1,
+                "moe_shared_dim": 128,
+                "moe_routed_pc": 4,
+                "moe_routed_dim": 128,
+                "moe_pc_topk": 2,
+                "moe_core_shared_dim": 256,
+                "moe_routed_core": 8,
+                "moe_core_routed_dim": 64,
+                "moe_core_topk": 2,
+                "moe_core_unnorm_gate": True,
+                "pkm_grid": 16,
+                "pkm_key_dim": 32,
+                "pkm_val_dim": 128,
+                "pkm_topk": 4,
+                "pkm_bias_lr": 0.005,
+                "tie_embeddings": True,
+                "grad_checkpoint": False,
+                "enable_slot_compression": True,
+                "enable_core_skip": True,
+                "enable_raw_expand": True,
+                "enable_multimodal": False,
+                "slot_rand_open_prob": 0.0,
+                "slot_warmup_rate": 0.35,
+                "raw_drop_prob": 0.0,
+            },
+        )
+        raw_model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+        ddp_model = wrap_ddp_model(
+            raw_model, ctx, bucket_cap_mb=64.0, gradient_as_bucket_view=True, find_unused_parameters=False,
+        )
+        opt = torch.optim.AdamW(ddp_model.parameters(), lr=1e-3)
+
+        # 刻意使 rank 0 走满 steps_run=3，rank 1 走 steps_run=0，验证无挂死且控制器同步一致
+        torch.manual_seed(700 + rank)
+        opt.zero_grad()
+        x = torch.randint(0, 64, (1, 16))
+        y = torch.randint(0, 64, (1, 16))
+        bias_off = 6.0 if rank == 0 else -6.0
+        _, loss = ddp_model(x, y, loop_steps=None, loop_bias_offset=bias_off)
+        loss.backward()
+        opt.step()
+        raw_model.post_step(reduce_fn=reduce_mean_tensor)
+        probes = train_mod._extract_v3_probes(raw_model, ctx)
+        Path(out_dir, f"real_v3_rank_{rank}.json").write_text(
+            json.dumps({
+                "bias_loop": float(raw_model.bias_loop.item()),
+                "bias_slot": float(raw_model.bias_slot.item()),
+                "delta_b_mod": raw_model.delta_b_mod.tolist(),
+                "loop_depth_mean_local": float(raw_model.last_probes["loop_depth_mean"].item()),
+                "probes": probes,
+            }),
+            encoding="utf-8",
+        )
+    finally:
+        cleanup_distributed()
+
+
+def test_gloo_2rank_real_v3_mismatched_steps_run_and_bias_sync(tmp_path):
+    """回归：真实 LoopOmniV3Model 2-rank Gloo DDP 下两卡 steps_run 不等（3 vs 0）无挂死且 bias_loop/bias_slot 同步一致。"""
+    port = _find_free_port()
+    mp.spawn(_worker_gloo_real_v3_mismatched_steps_run, args=(2, port, str(tmp_path)), nprocs=2, join=True)
+
+    r0 = json.loads((tmp_path / "real_v3_rank_0.json").read_text(encoding="utf-8"))
+    r1 = json.loads((tmp_path / "real_v3_rank_1.json").read_text(encoding="utf-8"))
+    assert r0["loop_depth_mean_local"] == pytest.approx(3.0)
+    assert r1["loop_depth_mean_local"] == pytest.approx(0.0)
+    assert r0["bias_loop"] == pytest.approx(r1["bias_loop"], abs=1e-6)
+    assert r0["bias_slot"] == pytest.approx(r1["bias_slot"], abs=1e-6)
+    assert r0["delta_b_mod"] == pytest.approx(r1["delta_b_mod"], abs=1e-6)
+    assert r0["probes"]["loop_depth_mean"] == pytest.approx(1.5, abs=1e-5)
+    assert r0["probes"]["loop_depth_mean"] == pytest.approx(r1["probes"]["loop_depth_mean"], abs=1e-6)
 
 
 def test_gloo_2rank_ddp_r1_and_mismatched_probe_no_deadlock(tmp_path):
@@ -582,7 +750,9 @@ def test_train_v030_wsd_plateau_probes_resume_and_leak_abort(tmp_path, monkeypat
         "loop_steps": 2, "loop_train_min": 1, "loop_train_max": 4,
         "loop_train_peak": 2, "loop_train_decay": 0.72,
         "enable_raw_expand": True, "enable_core_skip": True,
-        "core_min_vis_rate": 0.15, "core_min_aud_rate": 0.15,
+        "loop_max_steps": 8, "loop_target_depth": 2.5, "loop_warmup_depth": 4.0,
+        "loop_warmup_steps": 1000, "loop_min_mod_depth": 0.15,
+        "loop_explore_prob": 0.05, "loop_bias_lr": 0.01,
     }
     cfg.train.lr_schedule = "wsd"
 
@@ -612,10 +782,13 @@ def test_train_v030_wsd_plateau_probes_resume_and_leak_abort(tmp_path, monkeypat
     assert step_evs[0]["lr_phase"] == "warmup"
     assert step_evs[3]["lr_phase"] == "stable"
     assert step_evs[8]["lr_phase"] == "decay"
-    # 校验 9 项探针全部写入 metrics.jsonl
+    # 校验探针（含新增 loop_* 与 bias_* 键）全部写入 metrics.jsonl
     for probe_key in (
-        "slot_hard_rate_L5", "slot_gate_tanh_saturation_frac",
+        "slot_hard_rate_L5", "slot_gate_tanh_saturation_frac", "slot_overflow_count",
         "core_active_rate_text", "core_active_rate_vis", "core_active_rate_aud",
+        "loop_depth_mean", "loop_depth_mean_text", "loop_depth_mean_vis", "loop_depth_mean_aud",
+        "loop_depth_hist", "loop_gate_tanh_saturation_frac", "loop_gate_ambiguous_frac",
+        "bias_loop", "bias_slot", "delta_b_mod_max",
         "raw_expand_ratio", "g_raw_mean", "kda_wy_cond_max", "loop_attn_entropy",
         "slot_single_token_frac",
     ):
@@ -638,7 +811,9 @@ def test_train_v030_wsd_plateau_probes_resume_and_leak_abort(tmp_path, monkeypat
     ck_a = load_checkpoint(run_ref.run_dir / "checkpoints" / "step_000010.pt")
     ck_b = load_checkpoint(run_res.run_dir / "checkpoints" / "step_000010.pt")
     assert ck_a["data_state"] == ck_b["data_state"]
-    assert torch.equal(ck_a["model"]["bias_core"], ck_b["model"]["bias_core"])
+    assert torch.equal(ck_a["model"]["bias_loop"], ck_b["model"]["bias_loop"])
+    assert torch.equal(ck_a["model"]["delta_b_mod"], ck_b["model"]["delta_b_mod"])
+    assert torch.equal(ck_a["model"]["bias_slot"], ck_b["model"]["bias_slot"])
 
     # C. 注入 G=16 vs G=1 原文泄漏，验证必须立即触发 HealthAbortError
     def _leaking_v3(model_cfg, compute_dtype=None):
@@ -1100,6 +1275,16 @@ def test_real_v030_smoke_4060ti_and_resume(tmp_path):
         "core_active_rate_text",
         "core_active_rate_vis",
         "core_active_rate_aud",
+        "loop_depth_mean",
+        "loop_depth_mean_text",
+        "loop_depth_mean_vis",
+        "loop_depth_mean_aud",
+        "loop_depth_hist",
+        "loop_gate_tanh_saturation_frac",
+        "loop_gate_ambiguous_frac",
+        "bias_loop",
+        "bias_slot",
+        "delta_b_mod_max",
         "raw_expand_ratio",
         "g_raw_mean",
         "kda_beta_e_max",

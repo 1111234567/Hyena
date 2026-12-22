@@ -10039,7 +10039,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void slot_prepare_kv_gate_fwd_ke
 
                 if (do_stats) {
                     if (sseg && enable_comp) {
-                        atomicAdd(&sh_stats[H], 1);
+                        if (h == 0) atomicAdd(&sh_stats[H], 1);
                         if (u_v >= 0.0f) atomicAdd(&sh_stats[h], 1);
                     }
                     if (fabsf(s_r) > 8.0f) atomicAdd(&sh_stats[H + 1], 1);
@@ -12754,7 +12754,7 @@ def _slot_prepare_kv_gate_eager(
             if upd_step_eager:
                 nonforced = ~forced_open
                 if step_nonforced_cnt is not None:
-                    step_nonforced_cnt.add_(nonforced.sum().float().to(dtype=step_nonforced_cnt.dtype))
+                    step_nonforced_cnt.add_(nonforced[:, :, 0].sum().float().to(dtype=step_nonforced_cnt.dtype))
                 if step_nonforced_hard is not None:
                     step_nonforced_hard.add_(((u_b.detach() >= 0.0) & nonforced).sum(dim=(0, 1)).float().to(dtype=step_nonforced_hard.dtype))
             if last_tanh_sat_frac is not None:

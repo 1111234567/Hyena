@@ -94,18 +94,20 @@ DEFAULT_LOOP_OMNI_V3_PARAMS: dict[str, Any] = {
     "enable_core_skip": True,
     "enable_raw_expand": True,
     "enable_multimodal": True,
-    "core_target_rates": [0.65, 0.25, 0.25],
-    "core_min_vis_rate": 0.15,
-    "core_min_aud_rate": 0.15,
-    "core_explore_prob": 0.05,
-    "core_bias_lr": 0.01,
+    "loop_max_steps": 8,
+    "loop_target_depth": 2.5,
+    "loop_warmup_depth": 4.0,
+    "loop_warmup_steps": 1000,
+    "loop_min_mod_depth": 0.15,
+    "loop_explore_prob": 0.05,
+    "loop_bias_lr": 0.01,
     "slot_target_rate": 0.125,
-    "slot_warmup_rate": 0.40,
+    "slot_warmup_rate": 0.35,
     "slot_warmup_steps": 1000,
     "slot_rand_open_prob": 0.02,
     "slot_min_head_rate": 0.02,
     "slot_bias_lr": 0.01,
-    "slot_s_cap_ratio": 2.0,
+    "slot_s_cap_ratio": 3.0,
     "raw_drop_prob": 0.15,
     "fp8_core_moe_and_head": False,
 }
@@ -454,11 +456,12 @@ def _derive_loop_omni_v3(raw: object, depth: int, n_embd: int, head_dim: int) ->
         _check(merged["pkm_grid"] >= 8 and merged["pkm_topk"] <= 2 * merged["pkm_grid"] * merged["pkm_grid"], "pkm_grid 与 pkm_topk 不合法", "model.loop_omni_v3")
     _check(merged["pkm_bias_lr"] >= 0.0 and merged["router_bias_lr"] >= 0.0, "bias_lr 必须 >= 0", "model.loop_omni_v3")
     _check(0.0 < merged["core_lr_scale"] <= 2.0, "core_lr_scale 必须在 (0, 2] 范围内", "model.loop_omni_v3")
-    r_txt, r_vis, r_aud = merged["core_target_rates"]
-    _check(0.0 < r_txt <= 1.0 and 0.0 < r_vis <= 1.0 and 0.0 < r_aud <= 1.0, "core_target_rates 各模态目标率必须在 (0, 1] 范围内", "model.loop_omni_v3")
-    _check(0.0 <= merged["core_min_vis_rate"] <= r_vis, "core_min_vis_rate 必须在 [0, core_target_rates[1]] 范围内", "model.loop_omni_v3")
-    _check(0.0 <= merged["core_min_aud_rate"] <= r_aud, "core_min_aud_rate 必须在 [0, core_target_rates[2]] 范围内", "model.loop_omni_v3")
-    _check(0.0 <= merged["core_explore_prob"] <= 1.0 and merged["core_bias_lr"] >= 0.0, "core_explore_prob / core_bias_lr 非法", "model.loop_omni_v3")
+    _check(merged["loop_max_steps"] >= 1, "loop_max_steps 必须 >= 1", "model.loop_omni_v3")
+    _check(0.0 < merged["loop_target_depth"] <= merged["loop_max_steps"], "loop_target_depth 必须在 (0, loop_max_steps] 范围内", "model.loop_omni_v3")
+    _check(0.0 < merged["loop_warmup_depth"] <= merged["loop_max_steps"], "loop_warmup_depth 必须在 (0, loop_max_steps] 范围内", "model.loop_omni_v3")
+    _check(merged["loop_warmup_steps"] >= 0, "loop_warmup_steps 必须 >= 0", "model.loop_omni_v3")
+    _check(0.0 <= merged["loop_min_mod_depth"] <= merged["loop_target_depth"], "loop_min_mod_depth 必须在 [0, loop_target_depth] 范围内", "model.loop_omni_v3")
+    _check(0.0 <= merged["loop_explore_prob"] <= 1.0 and merged["loop_bias_lr"] >= 0.0, "loop_explore_prob / loop_bias_lr 非法", "model.loop_omni_v3")
     _check(0.0 < merged["slot_target_rate"] <= 1.0 and 0.0 < merged["slot_warmup_rate"] <= 1.0, "slot_target_rate / slot_warmup_rate 必须在 (0, 1] 范围内", "model.loop_omni_v3")
     _check(merged["slot_warmup_steps"] >= 0 and merged["slot_bias_lr"] >= 0.0, "slot_warmup_steps / slot_bias_lr 非法", "model.loop_omni_v3")
     _check(0.0 <= merged["slot_rand_open_prob"] <= 1.0 and 0.0 <= merged["slot_min_head_rate"] <= 1.0, "slot_rand_open_prob / slot_min_head_rate 非法", "model.loop_omni_v3")

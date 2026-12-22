@@ -65,7 +65,7 @@ def _small_v3_model_cfg(seq_len: int = 64, vocab_size: int = 257, **overrides) -
         "enable_raw_expand": True,
         "enable_multimodal": True,
         "slot_rand_open_prob": 0.02,
-        "core_explore_prob": 0.05,
+        "loop_explore_prob": 0.05,
         "raw_drop_prob": 0.15,
     }
     params.update(overrides)
@@ -108,13 +108,13 @@ def _train_cfg(optimizer: str = "normuon", lr: float = 0.008) -> TrainConfig:
 
 
 def test_200m_exact_param_ledger_and_optim_groups():
-    """硬断言 200M v0.3.0 模型精确唯一参数 == 198,976,355（非嵌入 165,421,923 + 嵌入 33,554,432）及优化器分组全覆盖。"""
+    """硬断言 200M v0.3.0 模型精确唯一参数 == 198,976,869（非嵌入 165,422,437 + 嵌入 33,554,432）及优化器分组全覆盖。"""
     cfg = load_config(ROOT / "configs" / "loop-omni-200m-v0.3.0-50b.json")
     cfg.model.vocab_size = 65536
     model = build_loop_omni_v3_model(cfg.model, compute_dtype=torch.float32)
 
-    assert model.num_params() == 198_976_355
-    assert model.num_scaling_params() == 165_421_923
+    assert model.num_params() == 198_976_869
+    assert model.num_scaling_params() == 165_422_437
     assert sum(p.numel() for p in model.vision_stem.parameters()) == 1_070_048
     assert sum(p.numel() for p in model.audio_stem.parameters()) == 980_224
 
@@ -152,24 +152,28 @@ def test_200m_exact_param_ledger_and_optim_groups():
         for mod in (
             model.text_norm, model.vis_norm, model.aud_norm,
             model.prelude_norm, model.norm_f,
-            model.skip_norm, model.w_core, model.infi_scorer,
+            model.skip_norm, model.w_loop, model.infi_scorer,
         )
-    )
-    assert ctrl_norms_params == 4_609
+    ) + model.w_loop_meta.numel()
+    assert ctrl_norms_params == 5_123
 
-    # 校验 NorMuon 六组分组无遗漏且不破坏白名单
+    # 校验 NorMuon 六组分组无遗漏且不破坏白名单，w_loop.weight 在 adamw_ctrl，w_loop_meta 在 adamw_nodcy (wd=0)
     opt = build_optimizer(model, cfg.train)
     rows = optimizer_group_ledger(opt)
     by_name = {r["name"]: r for r in rows}
     assert set(by_name) == {"muon_pc", "muon_core", "adamw_embed", "adamw_ctrl", "adamw_nodcy", "adamw_mem_table"}
-    assert sum(r["params"] for r in rows) == 198_976_355
+    assert sum(r["params"] for r in rows) == 198_976_869
     assert by_name["adamw_embed"]["params"] == 33_554_432
     assert by_name["adamw_mem_table"]["params"] == 18_874_368
+    ctrl_groups = [g for g in opt.param_groups if g.get("name") == "adamw_ctrl"]
+    assert ctrl_groups and any(p is model.w_loop.weight for g in ctrl_groups for p in g["params"])
+    nodcy_groups = [g for g in opt.param_groups if g.get("name") == "adamw_nodcy"]
+    assert nodcy_groups and any(p is model.w_loop_meta and g["weight_decay"] == 0.0 for g in nodcy_groups for p in g["params"])
     assert "w_raw_mqa.weight" in V3_MUON_ALLOWED_LEAVES
 
     # AdamW 优化器路径同样覆盖全部参数
     opt_adamw = build_optimizer(model, _train_cfg(optimizer="adamw"))
-    assert sum(r["params"] for r in optimizer_group_ledger(opt_adamw)) == 198_976_355
+    assert sum(r["params"] for r in optimizer_group_ledger(opt_adamw)) == 198_976_869
 
 
 def test_all_v030_configs_load_and_wsd_schedule():
@@ -184,11 +188,24 @@ def test_all_v030_configs_load_and_wsd_schedule():
     ]
     cfgs = {n: load_config(ROOT / "configs" / n) for n in names}
 
+    new_loop_keys = {
+        "loop_max_steps", "loop_target_depth", "loop_warmup_depth",
+        "loop_warmup_steps", "loop_min_mod_depth", "loop_explore_prob", "loop_bias_lr",
+    }
+    old_core_keys = {
+        "core_target_rates", "core_min_vis_rate", "core_min_aud_rate",
+        "core_explore_prob", "core_bias_lr",
+    }
     for n, c in cfgs.items():
         assert c.model.arch == "loop_omni_v3", n
         assert c.model.n_embd == 512, n
         assert c.model.n_head == 8, n
         assert c.train.lr_schedule == "wsd", n
+        v3_d = c.model.loop_omni_v3
+        assert new_loop_keys <= set(v3_d), n
+        assert not (old_core_keys & set(v3_d)), n
+        assert v3_d["slot_warmup_rate"] == pytest.approx(0.35), n
+        assert v3_d["slot_s_cap_ratio"] == pytest.approx(3.0), n
 
     assert cfgs["loop-omni-200m-v0.3.0-smoke.json"].data.kind == "mm_v3"
     assert cfgs["loop-omni-200m-v0.3.0-smoke.json"].train.micro_batch_size == 1
@@ -219,7 +236,7 @@ def test_all_v030_configs_load_and_wsd_schedule():
     assert lr_multiplier(5, tc) == pytest.approx(1.0)
     assert lr_multiplier(7, tc) == pytest.approx(tc.final_lr_frac)
 
-    # 校验非法 v3 配置被拒
+    # 校验非法 v3 配置（含旧 core_* 字段与非法 loop_* 边界值）被拒
     bad_cfg_path = ROOT / "configs" / "loop-omni-200m-v0.3.0-p1a.json"
     import json
     raw = json.loads(bad_cfg_path.read_text(encoding="utf-8"))
@@ -227,6 +244,35 @@ def test_all_v030_configs_load_and_wsd_schedule():
     bad["model"]["loop_omni_v3"]["unknown_key"] = 1
     with pytest.raises(ConfigError, match="未知字段"):
         derive(bad)
+
+    for old_k, old_v in (
+        ("core_target_rates", [0.65, 0.25, 0.25]),
+        ("core_min_vis_rate", 0.15),
+        ("core_min_aud_rate", 0.15),
+        ("core_explore_prob", 0.05),
+        ("core_bias_lr", 0.01),
+    ):
+        bad_old = copy.deepcopy(raw)
+        bad_old["model"]["loop_omni_v3"][old_k] = old_v
+        with pytest.raises(ConfigError, match="未知字段"):
+            derive(bad_old)
+
+    for override in (
+        {"loop_max_steps": 0},
+        {"loop_target_depth": 0.0},
+        {"loop_target_depth": 9.0},
+        {"loop_warmup_depth": 0.0},
+        {"loop_warmup_depth": 9.0},
+        {"loop_warmup_steps": -1},
+        {"loop_min_mod_depth": -0.1},
+        {"loop_min_mod_depth": 3.0},
+        {"loop_explore_prob": 1.5},
+        {"loop_bias_lr": -0.01},
+    ):
+        bad_new = copy.deepcopy(raw)
+        bad_new["model"]["loop_omni_v3"].update(override)
+        with pytest.raises(ConfigError):
+            derive(bad_new)
 
     # 50b-fp8 选择性 FP8 检查：仅 Core MoE + lm_head 开启 FP8
     fp8_cfg = cfgs["loop-omni-200m-v0.3.0-50b-fp8.json"]
@@ -242,38 +288,104 @@ def test_all_v030_configs_load_and_wsd_schedule():
 
 
 def test_core_skip_continuity_and_positive_exploration_ste():
-    """验证 R=0<->R>=1 边界连续性、探索位 c_fwd=0 且 dc/dp=2 恒正 STE 梯度。"""
+    """回归 3：逐词自适应深度 + 无污染探索（含 skip_mm）+ 梯度连通 + 边界连续性 + 异质深度分布。"""
     torch.manual_seed(7)
     mc = _small_v3_model_cfg(
-        seq_len=16, core_explore_prob=1.0, slot_rand_open_prob=0.0,
-        raw_drop_prob=0.0, enable_multimodal=False,
+        seq_len=16, loop_explore_prob=1.0, slot_rand_open_prob=0.0,
+        raw_drop_prob=0.0, enable_multimodal=True,
     )
     model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
 
-    # 让全部 token 处于 p_core < 0.5（例如 ~0.27）并触发 100% 探索
+    # 让全部 token 处于 p_r < 0.5（例如 ~0.27）并触发 100% 探索
     with torch.no_grad():
-        model.bias_core.fill_(-1.0)
-        model.w_core.weight.zero_()
+        model.bias_loop.fill_(-1.0)
+        model.delta_b_mod.zero_()
+        model.w_loop.weight.zero_()
 
-    idx = torch.randint(0, mc.vocab_size, (2, 16))
-    targets = torch.randint(0, mc.vocab_size, (2, 16))
+    B, T = 2, 16
+    idx = torch.randint(0, mc.vocab_size, (B, T))
+    targets = torch.randint(0, mc.vocab_size, (B, T))
+    mod_id = torch.zeros((B, T), dtype=torch.uint8)
+    mod_id[:, 2:6] = 1
+    targets[:, 2:6] = -100
+    frame_id = torch.full((B, T), -1, dtype=torch.int32)
+    frame_id[:, 2:6] = 0
+    vp = torch.randint(0, 256, (8, 3, 16, 16), dtype=torch.uint8)
 
-    # 1. 探索位 (p < 0.5, a_t=1) 前向 c_fwd=0，输出应与 core_explore_prob=0.0 (a_t=0) 严格相等
-    model.cfg.core_explore_prob = 1.0
-    _, loss_exp = model(idx, targets, loop_steps=2)
-    model.cfg.core_explore_prob = 0.0
-    _, loss_noexp = model(idx, targets, loop_steps=2)
+    # 1. 探索位 (p < 0.5, 含多模态 skip_mm) 前向 c_fwd=0，输出应与 loop_explore_prob=0.0 严格相等，且 w_loop.weight.grad 非零
+    model.cfg.loop_explore_prob = 1.0
+    model.zero_grad()
+    _, loss_exp = model(idx, targets, modality_id=mod_id, frame_id=frame_id, vision_patches=vp, loop_steps=2)
+    mm_skip_exp = int(model.last_probes["mm_skip_count"].item())
+    loss_exp.backward()
+    assert model.w_loop.weight.grad is not None and model.w_loop.weight.grad.abs().sum().item() > 0.0
+
+    model.cfg.loop_explore_prob = 0.0
+    model.zero_grad()
+    _, loss_noexp = model(idx, targets, modality_id=mod_id, frame_id=frame_id, vision_patches=vp, loop_steps=2)
+    mm_skip_noexp = int(model.last_probes["mm_skip_count"].item())
+    assert mm_skip_exp == mm_skip_noexp == 8
     assert torch.allclose(loss_exp, loss_noexp, atol=1e-5)
 
     # 1b. R=0 (p=0.499) <-> R>=1 (p=0.501) 边界连续性：loss 差值有界且平滑过渡
     with torch.no_grad():
-        model.w_core.weight.zero_()
-        model.bias_core[0] = math.log(0.499 / 0.501)
-    _, loss_below = model(idx, targets, loop_steps=2)
+        model.w_loop.weight.zero_()
+        model.bias_loop.fill_(math.log(0.499 / 0.501))
+    _, loss_below = model(idx, targets, modality_id=mod_id, frame_id=frame_id, vision_patches=vp, loop_steps=2)
     with torch.no_grad():
-        model.bias_core[0] = math.log(0.501 / 0.499)
-    _, loss_above = model(idx, targets, loop_steps=2)
+        model.bias_loop.fill_(math.log(0.501 / 0.499))
+    _, loss_above = model(idx, targets, modality_id=mod_id, frame_id=frame_id, vision_patches=vp, loop_steps=2)
     assert abs(float((loss_above - loss_below).detach())) < 1e-2
+
+    # 1c. 批内不同 token 跑出不同深度（同时包含 0、中间值、R_max）且 loop_depth_hist.sum() == 1.0
+    r_max = model.cfg.loop_max_steps
+    d = mc.n_embd
+    model.eval()
+    mod_het = torch.zeros((B, T), dtype=torch.uint8)
+    mod_het[:, 4:8] = 1
+    mod_het[:, 8:12] = 2
+    frame_het = torch.full((B, T), -1, dtype=torch.int32)
+    frame_het[:, 4:8] = 0
+    aud_mels = torch.randn(8, 80, 8, dtype=torch.float16)
+    aud_seg = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32)
+    with torch.no_grad():
+        model.bias_loop.fill_(0.0)
+        # mod=0 -> depth 0; mod=1 -> 进入 r=0 后由负 Δh 权重在 r=1 停下 (depth=1); mod=2 -> 全程保持至 R_max
+        model.delta_b_mod.copy_(torch.tensor([-6.0, 0.5, 6.0]))
+        model.w_loop.weight.zero_()
+    captured_dh: list[torch.Tensor] = []
+
+    def _cap_dh(_mod, inp, _out):
+        if len(captured_dh) < 2:
+            captured_dh.append(inp[0][..., d:].detach().clone())
+
+    h_hook = model.w_loop.register_forward_hook(_cap_dh)
+    try:
+        with torch.no_grad():
+            model(
+                idx, modality_id=mod_het, frame_id=frame_het,
+                vision_patches=vp, audio_mels=aud_mels, audio_seg_id=aud_seg,
+                loop_steps=None,
+            )
+    finally:
+        h_hook.remove()
+    assert len(captured_dh) == 2
+    # mod=1 在 r=0 未压实时位于索引 4:8；r=1 时仅 mod=1(前4个) 与 mod=2(后4个) 存活
+    dh_r1_mod1 = captured_dh[1][:, :4].reshape(-1, d).mean(dim=0)
+    assert dh_r1_mod1.norm().item() > 1e-6
+    with torch.no_grad():
+        model.w_loop.weight[0, d:].copy_(-10.0 * F.normalize(dh_r1_mod1, dim=0))
+        model(
+            idx, modality_id=mod_het, frame_id=frame_het,
+            vision_patches=vp, audio_mels=aud_mels, audio_seg_id=aud_seg,
+            loop_steps=None,
+        )
+    hist = model.last_probes["loop_depth_hist"]
+    assert hist.shape == (9,)
+    assert torch.allclose(hist.sum(), torch.tensor(1.0), atol=1e-5)
+    assert hist[0].item() > 0.0
+    assert hist[1:r_max].sum().item() > 0.0
+    assert hist[min(r_max, 8)].item() > 0.0
 
     # 2. 直接构造验证 STE 方程 c_fwd=0 + dc/dp = +2 恒正（不出现 2p-1 < 0 反号）
     p = torch.tensor([0.2, 0.499, 0.501, 0.8], dtype=torch.float32, requires_grad=True)
@@ -287,15 +399,14 @@ def test_core_skip_continuity_and_positive_exploration_ste():
 
 
 def test_a0_multimodal_still_backprops_to_vision_stem():
-    """关键红线：a_t=0 被跳核的纯视觉块仍通过 W_raw_mqa / L5(r=1) KV / L6 KDA+ / L7 KV 向 VisionConvStem 回传梯度。"""
+    """回归 4：1) a_t=0 多模态仍向 VisionConvStem 回传梯度且 mm_skip_count==16；2) 修改末位 token 因果隔离。"""
     torch.manual_seed(11)
-    mc = _small_v3_model_cfg(seq_len=24, core_explore_prob=0.0, enable_multimodal=True)
+    mc = _small_v3_model_cfg(seq_len=24, loop_explore_prob=0.0, enable_multimodal=True)
     model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
     with torch.no_grad():
-        # 强制所有视觉与音频 token a_t = 0（文本保持进核）
-        model.bias_core[0] = 5.0
-        model.bias_core[1] = -20.0
-        model.bias_core[2] = -20.0
+        # 强制所有视觉与音频 token R_t = 0（文本保持进核）
+        model.bias_loop.fill_(0.0)
+        model.delta_b_mod.copy_(torch.tensor([6.0, -20.0, -20.0]))
 
     B, T = 2, 24
     tokens = torch.randint(0, mc.vocab_size, (B, T))
@@ -329,6 +440,8 @@ def test_a0_multimodal_still_backprops_to_vision_stem():
     assert int(model.last_probes["mm_skip_count"].item()) == 16
     assert int(model.last_probes["mm_active_count"].item()) == 0
     assert model.last_probes["core_active_rate_aud"].item() == -1.0
+    assert model.last_probes["loop_depth_mean_aud"].item() == -1.0
+    assert model.last_probes["loop_depth_mean_vis"].item() == 0.0
     assert model.last_probes["kda_state_norm_max"].item() > 0.0
     loss.backward()
 
@@ -336,6 +449,63 @@ def test_a0_multimodal_still_backprops_to_vision_stem():
     assert len(vis_grad_norms) == sum(1 for _ in model.vision_stem.parameters())
     assert sum(vis_grad_norms) > 0.0
     assert model.vis_norm.weight.grad is not None and model.vis_norm.weight.grad.abs().sum().item() > 0.0
+
+    # 因果隔离：自适应深度下修改末位 token，前面所有位置的 hidden / depth / logits 变化严格为 0
+    mc_iso = _small_v3_model_cfg(
+        seq_len=16, loop_explore_prob=0.0, slot_rand_open_prob=0.0,
+        raw_drop_prob=0.0, enable_multimodal=False,
+    )
+    m_iso = build_loop_omni_v3_model(mc_iso, compute_dtype=torch.float32).eval()
+    with torch.no_grad():
+        m_iso.bias_loop.fill_(0.2)
+        m_iso.delta_b_mod.zero_()
+        m_iso.w_loop.weight.mul_(20.0)
+        m_iso.w_loop_meta.zero_()
+
+    def _run_trace(tok_in: torch.Tensor):
+        h_cap: list[torch.Tensor] = []
+        prefix_depth = torch.zeros((tok_in.size(0), tok_in.size(1) - 1), dtype=torch.int64)
+        n_pref = [tok_in.size(1) - 1] * tok_in.size(0)
+        alive_orig = [list(range(tok_in.size(1) - 1)) for _ in range(tok_in.size(0))]
+
+        def _hook_norm(_m, _inp, out):
+            h_cap.append(out.detach().clone())
+
+        def _hook_gate(_m, _inp, out):
+            s_raw = out.squeeze(-1).detach().float()
+            u_r = 4.0 * torch.tanh(s_raw / 4.0) + m_iso.bias_loop.detach() + m_iso.delta_b_mod[0].detach()
+            keep = (torch.sigmoid(u_r) >= 0.5)
+            for b in range(tok_in.size(0)):
+                k_b = n_pref[b]
+                if k_b == 0:
+                    continue
+                new_orig = []
+                for j in range(k_b):
+                    if bool(keep[b, j].item()):
+                        pos_j = alive_orig[b][j]
+                        prefix_depth[b, pos_j] += 1
+                        new_orig.append(pos_j)
+                alive_orig[b] = new_orig
+                n_pref[b] = len(new_orig)
+
+        hk1 = m_iso.norm_f.register_forward_hook(_hook_norm)
+        hk2 = m_iso.w_loop.register_forward_hook(_hook_gate)
+        try:
+            with torch.no_grad():
+                logits, _ = m_iso(tok_in, loop_steps=None)
+        finally:
+            hk1.remove()
+            hk2.remove()
+        return h_cap[0][:, :-1], prefix_depth, logits[:, :-1]
+
+    tk1 = torch.randint(0, mc_iso.vocab_size, (2, 16))
+    tk2 = tk1.clone()
+    tk2[:, -1] = (tk2[:, -1] + 1) % mc_iso.vocab_size
+    h1, d1, lo1 = _run_trace(tk1)
+    h2, d2, lo2 = _run_trace(tk2)
+    assert torch.allclose(h1, h2, atol=1e-5)
+    assert torch.equal(d1, d2)
+    assert torch.allclose(lo1, lo2, atol=1e-5)
 
 
 @pytest.mark.parametrize("stage_flags", [
@@ -379,7 +549,7 @@ def test_four_stage_switches_fwd_bwd_probes_and_post_step(stage_flags):
         }
 
     opt.zero_grad()
-    _, loss = model(tokens, targets, loop_steps=2, **kwargs)
+    _, loss = model(tokens, targets, loop_steps=(None if c_skip else 2), **kwargs)
     assert torch.isfinite(loss)
     loss.backward()
     opt.step()
@@ -398,6 +568,9 @@ def test_four_stage_switches_fwd_bwd_probes_and_post_step(stage_flags):
         "slot_min_head_rate", "slot_max_head_rate",
         "slot_gate_tanh_saturation_frac", "slot_gate_ambiguous_frac",
         "core_active_rate", "core_active_rate_text", "core_active_rate_vis", "core_active_rate_aud",
+        "loop_depth_mean", "loop_depth_mean_text", "loop_depth_mean_vis", "loop_depth_mean_aud",
+        "loop_depth_hist", "loop_gate_tanh_saturation_frac", "loop_gate_ambiguous_frac",
+        "bias_loop", "bias_slot", "delta_b_mod_max",
         "raw_expand_ratio", "g_raw_mean",
         "kda_beta_e_max", "kda_beta_e_gt1_frac", "kda_state_norm_max",
         "loop_rel_diff", "loop_gamma_mean", "loop_attn_qk_std",
@@ -409,14 +582,21 @@ def test_four_stage_switches_fwd_bwd_probes_and_post_step(stage_flags):
         assert torch.is_tensor(v), k
         if v.is_floating_point():
             assert torch.isfinite(v).all(), k
+    assert model.last_probes["loop_depth_hist"].shape == (9,)
+    assert torch.allclose(model.last_probes["loop_depth_hist"].sum(), torch.tensor(1.0), atol=1e-5)
     assert model.last_probes["kda_state_norm_max"].item() > 0.0
     if not mm_on:
         assert model.last_probes["core_active_rate_vis"].item() == -1.0
         assert model.last_probes["core_active_rate_aud"].item() == -1.0
+        assert model.last_probes["loop_depth_mean_vis"].item() == -1.0
+        assert model.last_probes["loop_depth_mean_aud"].item() == -1.0
         assert 0.0 <= model.last_probes["core_active_rate_text"].item() <= 1.0
+        assert model.last_probes["loop_depth_mean_text"].item() >= 0.0
     else:
         assert 0.0 <= model.last_probes["core_active_rate_vis"].item() <= 1.0
         assert 0.0 <= model.last_probes["core_active_rate_aud"].item() <= 1.0
+        assert model.last_probes["loop_depth_mean_vis"].item() >= 0.0
+        assert model.last_probes["loop_depth_mean_aud"].item() >= 0.0
 
 
 def test_raw_expand_g16_vs_g1_zero_leakage_and_l1_intraframe_bidir():
@@ -666,9 +846,13 @@ def test_pkm_v030_d512_k192_gpu_parity_and_zero_spill():
 
 
 def test_ckpt_kda_deep3_and_generate_batch_parity():
-    """验证 ckpt_mode=kda+deep3 真实重算 KDA+ 且与 none 等价，并验证 generate_batch 垫片隔离与缓存释放。"""
+    """回归 5：自适应深度下 ckpt_mode=kda+deep3 vs none 等价，并验证 generate_batch、loop_bias_offset 与缓存清理。"""
     torch.manual_seed(71)
-    mc = _small_v3_model_cfg(seq_len=32, vocab_size=128, enable_core_skip=False, slot_rand_open_prob=0.0, raw_drop_prob=0.0)
+    mc = _small_v3_model_cfg(
+        seq_len=32, vocab_size=128, enable_core_skip=True,
+        loop_explore_prob=0.0, slot_rand_open_prob=0.0, raw_drop_prob=0.0,
+        loop_max_steps=4, loop_target_depth=2.0, loop_warmup_depth=2.0,
+    )
     m_none = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
     m_ckpt = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
     m_ckpt.load_state_dict(m_none.state_dict())
@@ -676,23 +860,37 @@ def test_ckpt_kda_deep3_and_generate_batch_parity():
 
     x = torch.randint(0, 128, (2, 16))
     y = torch.randint(0, 128, (2, 16))
-    _, loss_n = m_none(x, y, loop_steps=4)
-    _, loss_c = m_ckpt(x, y, loop_steps=4)
+    _, loss_n = m_none(x, y, loop_steps=None)
+    _, loss_c = m_ckpt(x, y, loop_steps=None)
     assert torch.allclose(loss_n, loss_c, atol=1e-5, rtol=1e-5)
     loss_n.backward()
     loss_c.backward()
     assert torch.allclose(m_none.prelude[0].attn.wq.weight.grad, m_ckpt.prelude[0].attn.wq.weight.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(m_none.w_loop.weight.grad, m_ckpt.w_loop.weight.grad, atol=1e-4, rtol=1e-4)
 
-    # 验证 generate_batch 右填充因果隔离与缓存清理
+    # 验证 loop_bias_offset 不篡改 bias_loop 缓冲且真实改变深度/输出
     m_none.eval()
+    prev_bl = float(m_none.bias_loop.item())
+    with torch.no_grad():
+        lo_low, _ = m_none(x, loop_steps=None, loop_bias_offset=-5.0)
+        d_low = float(m_none.last_probes["loop_depth_mean"].item())
+        lo_high, _ = m_none(x, loop_steps=None, loop_bias_offset=5.0)
+        d_high = float(m_none.last_probes["loop_depth_mean"].item())
+    assert d_high > d_low
+    assert (lo_high - lo_low).abs().max().item() > 1e-4
+    assert float(m_none.bias_loop.item()) == pytest.approx(prev_bl)
+
+    # 验证 generate_batch 右填充因果隔离、loop_bias_offset 透传与缓存清理
     p0 = [1, 5, 9, 13]
     p1 = [2, 6, 10, 14, 18, 22, 26]
     with torch.no_grad():
-        lo0, _ = m_none(torch.tensor([p0]), loop_steps=2, last_token_only=True)
-        lo1, _ = m_none(torch.tensor([p1]), loop_steps=2, last_token_only=True)
+        lo0, _ = m_none(torch.tensor([p0]), loop_steps=None, last_token_only=True, loop_bias_offset=1.0)
+        lo1, _ = m_none(torch.tensor([p1]), loop_steps=None, last_token_only=True, loop_bias_offset=1.0)
         exp0 = int(lo0[0, -1].argmax().item())
         exp1 = int(lo1[0, -1].argmax().item())
-        out_b = m_none.generate_batch([p0, p1], max_new_tokens=1, temperature=1e-6, top_k=1, loop_steps=2)
+        out_b = m_none.generate_batch(
+            [p0, p1], max_new_tokens=1, temperature=1e-6, top_k=1, loop_steps=None, loop_bias_offset=1.0,
+        )
     assert out_b[0] == p0 + [exp0]
     assert out_b[1] == p1 + [exp1]
     assert not hasattr(m_none, "_eval_wte_cache")
@@ -700,16 +898,17 @@ def test_ckpt_kda_deep3_and_generate_batch_parity():
 
 
 def test_core_skip_softcap_prevents_bias_hijack_and_r1_infi_grad():
-    """回归：1) Core-Skip C=4.0 软限幅确保 bias_core=-6 能压制 100x 原始 logit；2) R=1 时 infi_scorer 仍有 0 梯度。"""
+    """回归：1) LoopGate C=4.0 软限幅确保 bias_loop=-6 能压制 100x 原始 logit；2) R=1 时 infi_scorer 仍有 0 梯度。"""
     torch.manual_seed(17)
     mc = _small_v3_model_cfg(
-        seq_len=16, vocab_size=128, core_explore_prob=0.0, slot_rand_open_prob=0.0,
+        seq_len=16, vocab_size=128, loop_explore_prob=0.0, slot_rand_open_prob=0.0,
         raw_drop_prob=0.0, enable_multimodal=False,
     )
     model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
     with torch.no_grad():
-        model.w_core.weight.fill_(100.0)
-        model.bias_core.fill_(-6.0)
+        model.w_loop.weight.fill_(100.0)
+        model.bias_loop.fill_(-6.0)
+        model.delta_b_mod.zero_()
 
     x = torch.randint(0, 128, (2, 16))
     y = torch.randint(0, 128, (2, 16))
@@ -721,3 +920,190 @@ def test_core_skip_softcap_prevents_bias_hijack_and_r1_infi_grad():
     assert model.infi_scorer.bias.grad is not None
     assert torch.all(model.infi_scorer.weight.grad == 0.0)
     assert torch.all(model.infi_scorer.bias.grad == 0.0)
+
+
+def test_bug1_slot_nonforced_cnt_and_unified_bias_slot_clamp():
+    """回归 1：NVRTC CUDA + Eager 双路径 100% 非强制开槽率 == 1.0，统一 bias_slot 负向调节与 [-3.5, 3.5] 限幅不锁死。"""
+    from src.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc
+
+    B, T, H, dh, d = 2, 16, 8, 64, 512
+    expected_nf = float(B * (T - 1))  # 仅 t=0 为边界强制位
+    devs = [("cpu", True)]
+    if torch.cuda.is_available():
+        devs.extend([("cuda", True), ("cuda", False)])
+    for dev, force_eager in devs:
+        torch.manual_seed(101)
+        x_kv = torch.randn(B, T, d, device=dev, dtype=torch.float32)
+        k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=torch.float32), dim=-1)
+        eta = torch.zeros(B, T, H, device=dev, dtype=torch.float32)
+        doc_id = torch.zeros(B, T, device=dev, dtype=torch.int32)
+        frame_id = torch.full((B, T), -1, device=dev, dtype=torch.int32)
+        mod_id = torch.zeros(B, T, device=dev, dtype=torch.int32)
+        w_b = torch.zeros(H, d, device=dev, dtype=torch.float32)
+        w_e0 = torch.zeros(H, H, device=dev, dtype=torch.float32)
+        w_e1 = torch.zeros(H, H, device=dev, dtype=torch.float32)
+        w_s = torch.zeros(H, device=dev, dtype=torch.float32)
+        w_w = torch.zeros(H, d, device=dev, dtype=torch.float32)
+        b_w = torch.zeros(H, device=dev, dtype=torch.float32)
+        bias_l = torch.tensor(5.0, device=dev, dtype=torch.float32)
+        delta_b = torch.zeros(H, device=dev, dtype=torch.float32)
+        cnt = torch.zeros((), device=dev, dtype=torch.float32)
+        hard = torch.zeros(H, device=dev, dtype=torch.float32)
+
+        u_b, _, forced = fused_slot_prepare_kv_gate_nvrtc(
+            x_kv, k, eta, doc_id, frame_id, mod_id,
+            w_b, w_e0, w_e1, w_s, w_w, b_w, bias_l, delta_b,
+            enable_slot_compression=True, record_stats=True,
+            step_nonforced_cnt=cnt, step_nonforced_hard=hard,
+            force_eager=force_eager,
+        )
+        assert bool((u_b[:, 1:] > 0.0).all().item())
+        assert bool((~forced[:, 1:]).all().item())
+        assert cnt.item() == pytest.approx(expected_nf), f"{dev}/eager={force_eager}: cnt={cnt.item()}"
+        assert torch.allclose(hard / cnt, torch.ones(H, device=dev), atol=1e-6)
+
+        # 验证 s_raw 推满 (+100/-100) 且 bias_slot 在 ±3.5 极限时 u_b 仍可跨 0 翻转不锁死
+        w_b_hi = torch.full((H, d), 100.0, device=dev, dtype=torch.float32)
+        x_pos = torch.ones(1, 4, d, device=dev, dtype=torch.float32)
+        x_neg = -x_pos
+        u_pos_at_m35, _, _ = fused_slot_prepare_kv_gate_nvrtc(
+            x_pos, k[:1, :4], eta[:1, :4], doc_id[:1, :4], frame_id[:1, :4], mod_id[:1, :4],
+            w_b_hi, w_e0, w_e1, w_s, w_w, b_w, torch.tensor(-3.5, device=dev), delta_b,
+            enable_slot_compression=True, record_stats=False, force_eager=force_eager,
+        )
+        u_neg_at_p35, _, _ = fused_slot_prepare_kv_gate_nvrtc(
+            x_neg, k[:1, :4], eta[:1, :4], doc_id[:1, :4], frame_id[:1, :4], mod_id[:1, :4],
+            w_b_hi, w_e0, w_e1, w_s, w_w, b_w, torch.tensor(3.5, device=dev), delta_b,
+            enable_slot_compression=True, record_stats=False, force_eager=force_eager,
+        )
+        assert bool((u_pos_at_m35 > 0.0).all().item())
+        assert bool((u_neg_at_p35 < 0.0).all().item())
+
+    # 模型级 post_step() 验证统一 bias_slot 负向更新、双层同步及 [-3.5, 3.5] 限幅
+    mc = _small_v3_model_cfg(
+        seq_len=16, vocab_size=128, enable_multimodal=False,
+        slot_rand_open_prob=0.0, slot_warmup_rate=0.35, slot_target_rate=0.125,
+        slot_bias_lr=0.1, loop_explore_prob=0.0,
+    )
+    model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+    l5, l7 = model._slot_modules[0], model._slot_modules[1]
+    with torch.no_grad():
+        for sm in (l5, l7):
+            sm.w_b.weight.zero_()
+            sm.w_eta0.weight.zero_()
+            sm.w_eta1.weight.zero_()
+            sm.w_s.zero_()
+            sm.delta_b.zero_()
+        model.bias_slot.fill_(3.5)
+        l5.bias_layer.copy_(model.bias_slot)
+        l7.bias_layer.copy_(model.bias_slot)
+        model.bias_loop.fill_(6.0)
+
+    x = torch.randint(0, 128, (2, 16))
+    y = torch.randint(0, 128, (2, 16))
+    model(x, y, loop_steps=1)
+    assert l5._step_nonforced_cnt.item() == pytest.approx(30.0)
+    assert torch.allclose(l5._step_nonforced_hard / l5._step_nonforced_cnt, torch.ones(mc.n_head), atol=1e-6)
+    model.post_step()
+    assert model.bias_slot.item() < 3.5
+    assert l5.bias_layer.item() == pytest.approx(model.bias_slot.item())
+    assert l7.bias_layer.item() == pytest.approx(model.bias_slot.item())
+
+    # 极限钳位检验：-3.5 / +3.5
+    with torch.no_grad():
+        model.bias_slot.fill_(-3.49)
+        l5.bias_layer.copy_(model.bias_slot)
+        l7.bias_layer.copy_(model.bias_slot)
+        l5._step_nonforced_cnt.fill_(30.0)
+        l5._step_nonforced_hard.fill_(30.0)
+        l7._step_nonforced_cnt.fill_(30.0)
+        l7._step_nonforced_hard.fill_(30.0)
+    model.post_step()
+    assert model.bias_slot.item() == pytest.approx(-3.5)
+    with torch.no_grad():
+        model.bias_slot.fill_(3.49)
+        l5.bias_layer.copy_(model.bias_slot)
+        l7.bias_layer.copy_(model.bias_slot)
+        l5._step_nonforced_cnt.fill_(30.0)
+        l5._step_nonforced_hard.zero_()
+        l7._step_nonforced_cnt.fill_(30.0)
+        l7._step_nonforced_hard.zero_()
+    model.post_step()
+    assert model.bias_slot.item() == pytest.approx(3.5)
+
+
+def test_bug2_loop_gate_controller_live_and_delta_b_mod_floor():
+    """回归 2：LoopGate 控制器真生效（未套 no_grad），30 步将平均深度拉向目标，delta_b_mod 托底与回落正常。"""
+    torch.manual_seed(202)
+    mc = _small_v3_model_cfg(
+        seq_len=16, vocab_size=128, enable_core_skip=True, enable_multimodal=True,
+        loop_max_steps=6, loop_warmup_depth=2.5, loop_target_depth=2.5,
+        loop_warmup_steps=1, loop_min_mod_depth=0.5, loop_explore_prob=0.0, loop_bias_lr=0.15,
+    )
+    model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+    with torch.no_grad():
+        model.bias_loop.fill_(3.5)
+        model.delta_b_mod.zero_()
+        model.w_loop.weight.mul_(20.0)
+
+    B, T = 2, 16
+    x = torch.randint(0, 128, (B, T))
+    y = torch.randint(0, 128, (B, T))
+    init_bias = float(model.bias_loop.item())
+    depths = []
+    for i in range(30):
+        model(x, y, loop_steps=None)
+        if i == 0:
+            # 关键回归断言：训练态前向后 _step_loop_tok_cnt 必须 > 0（未误套 no_grad！）
+            assert model._step_loop_tok_cnt.sum().item() > 0.0
+        depths.append(float(model.last_probes["loop_depth_mean"].item()))
+        model.post_step()
+
+    assert model.bias_loop.item() < init_bias - 0.5
+    assert abs(depths[-1] - 2.5) < abs(depths[0] - 2.5)
+
+    # delta_b_mod 防饿死托底与回落：视觉模态 depth=0 < 0.5 -> >0；depth=6 > 0.5 -> 回落
+    mod_id = torch.zeros((B, T), dtype=torch.uint8)
+    mod_id[:, 2:6] = 1
+    y_mm = y.clone()
+    y_mm[:, 2:6] = -100
+    frame_id = torch.full((B, T), -1, dtype=torch.int32)
+    frame_id[:, 2:6] = 0
+    vp = torch.randint(0, 256, (8, 3, 16, 16), dtype=torch.uint8)
+    with torch.no_grad():
+        model.bias_loop.fill_(-5.0)
+        model.delta_b_mod.zero_()
+    model(x, y_mm, modality_id=mod_id, frame_id=frame_id, vision_patches=vp, loop_steps=None)
+    assert model.last_probes["loop_depth_mean_vis"].item() == pytest.approx(0.0)
+    model.post_step()
+    raised_dm = float(model.delta_b_mod[1].item())
+    assert raised_dm > 0.0
+
+    with torch.no_grad():
+        model.bias_loop.fill_(5.0)
+    model(x, y_mm, modality_id=mod_id, frame_id=frame_id, vision_patches=vp, loop_steps=None)
+    assert model.last_probes["loop_depth_mean_vis"].item() > 0.5
+    model.post_step()
+    assert model.delta_b_mod[1].item() < raised_dm
+
+
+def test_step0_defaults_and_mid_depth_distribution():
+    """验证 Step 0 默认初值（bias_loop=0.45, bias_slot=-0.25, slot_s_cap_ratio=3.0, w_loop_meta=[-0.35, 1.0]）及中间深度档真实分布。"""
+    torch.manual_seed(0)
+    mc = _small_v3_model_cfg(
+        seq_len=32, vocab_size=128, enable_core_skip=True, enable_multimodal=False,
+    )
+    model = build_loop_omni_v3_model(mc, compute_dtype=torch.float32).train()
+    assert model.cfg.slot_s_cap_ratio == pytest.approx(3.0)
+    assert model.bias_loop.item() == pytest.approx(0.45)
+    assert model.bias_slot.item() == pytest.approx(-0.25)
+    assert torch.allclose(model.w_loop_meta, torch.tensor([-0.35, 1.0]))
+
+    x = torch.randint(0, mc.vocab_size, (2, 32))
+    y = torch.randint(0, mc.vocab_size, (2, 32))
+    _, loss = model(x, y, loop_steps=None)
+    assert torch.isfinite(loss)
+    hist = model.last_probes["loop_depth_hist"]
+    assert hist.shape == (9,)
+    assert torch.allclose(hist.sum(), torch.tensor(1.0), atol=1e-5)
+    assert hist[2:8].sum().item() > 0.05

@@ -49,7 +49,7 @@ V3_MUON_ALLOWED_LEAVES: frozenset[str] = MUON_ALLOWED_LEAVES | frozenset({
     "proj.weight",
 })
 _V3_CTRL_EXACT_SEGMENTS: frozenset[str] = _CTRL_EXACT_SEGMENTS | frozenset({
-    "w_beta_e", "w_beta_w", "w_b", "w_eta0", "w_eta1", "w_w", "w_core",
+    "w_beta_e", "w_beta_w", "w_b", "w_eta0", "w_eta1", "w_w", "w_core", "w_loop",
 })
 
 

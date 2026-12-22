@@ -869,6 +869,12 @@ _CORE_ACTIVE_RATE_MOD_KEYS = (
     "core_active_rate_aud",
 )
 
+_LOOP_DEPTH_MEAN_MOD_KEYS = (
+    "loop_depth_mean_text",
+    "loop_depth_mean_vis",
+    "loop_depth_mean_aud",
+)
+
 
 @contextlib.contextmanager
 def _preserve_v3_probes(raw_model: torch.nn.Module):
@@ -886,6 +892,10 @@ def _preserve_v3_probes(raw_model: torch.nn.Module):
     c_den = getattr(raw_model, "_last_core_active_den", None)
     snap_num = c_num.detach().clone() if torch.is_tensor(c_num) else None
     snap_den = c_den.detach().clone() if torch.is_tensor(c_den) else None
+    l_num = getattr(raw_model, "_last_loop_depth_num", None)
+    l_den = getattr(raw_model, "_last_loop_depth_den", None)
+    snap_l_num = l_num.detach().clone() if torch.is_tensor(l_num) else None
+    snap_l_den = l_den.detach().clone() if torch.is_tensor(l_den) else None
     try:
         yield
     finally:
@@ -895,6 +905,10 @@ def _preserve_v3_probes(raw_model: torch.nn.Module):
             c_num.copy_(snap_num)
         if snap_den is not None and torch.is_tensor(c_den):
             c_den.copy_(snap_den)
+        if snap_l_num is not None and torch.is_tensor(l_num):
+            l_num.copy_(snap_l_num)
+        if snap_l_den is not None and torch.is_tensor(l_den):
+            l_den.copy_(snap_l_den)
 
 
 def _all_reduce_sum_tensor(t: torch.Tensor, dist_ctx: DistContext) -> torch.Tensor:
@@ -918,8 +932,9 @@ def _all_reduce_min_int64(val: int, dist_ctx: DistContext) -> int:
 def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dict[str, Any]:
     """收集 LoopOmniV3Model.last_probes（仅在 log/eval 步转换标量，零常驻同步开销）。
 
-    DDP 下对 `core_active_rate_{text,vis,aud}` 禁止直接均值归约 `-1.0` 缺失哨兵：
-    优先使用模型记录的 `(num, den)` 做精确全局 token 加权归约；若缺失缓冲则回退有效卡掩码归约。
+    DDP 下对 `core_active_rate_{text,vis,aud}` 与 `loop_depth_mean_{text,vis,aud}`
+    禁止直接均值归约 `-1.0` 缺失哨兵：优先使用模型记录的 `(num, den)` 做精确全局 token 加权归约；
+    若缺失缓冲则回退有效卡掩码归约。
     """
     raw = getattr(raw_model, "last_probes", None)
     has_raw = isinstance(raw, dict) and bool(raw)
@@ -945,6 +960,19 @@ def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dic
                     global_mod_rates[m_key] = round(r_val, 6) if math.isfinite(r_val) else r_val
                 else:
                     global_mod_rates[m_key] = -1.0
+        l_num = getattr(raw_model, "_last_loop_depth_num", None)
+        l_den = getattr(raw_model, "_last_loop_depth_den", None)
+        if torch.is_tensor(l_num) and torch.is_tensor(l_den) and l_num.numel() == 3 and l_den.numel() == 3:
+            packed_l = torch.cat([l_num.detach().float().reshape(3), l_den.detach().float().reshape(3)], dim=0)
+            packed_l = _all_reduce_sum_tensor(packed_l, dist_ctx)
+            g_lnum, g_lden = packed_l[:3], packed_l[3:]
+            for idx_m, m_key in enumerate(_LOOP_DEPTH_MEAN_MOD_KEYS):
+                d_val = float(g_lden[idx_m].item())
+                if d_val > 0.0:
+                    r_val = float(g_lnum[idx_m].item()) / d_val
+                    global_mod_rates[m_key] = round(r_val, 6) if math.isfinite(r_val) else r_val
+                else:
+                    global_mod_rates[m_key] = -1.0
 
     out: dict[str, Any] = {}
     for raw_key in sorted(raw.keys(), key=str):
@@ -956,7 +984,7 @@ def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dic
         if torch.is_tensor(v):
             t = v.detach().float().clone()
             if dist_ctx.distributed and t.numel() > 0:
-                if key in _CORE_ACTIVE_RATE_MOD_KEYS:
+                if key in _CORE_ACTIVE_RATE_MOD_KEYS or key in _LOOP_DEPTH_MEAN_MOD_KEYS:
                     valid = (t >= 0.0).float()
                     v_sum = torch.where(t >= 0.0, t, torch.zeros_like(t))
                     packed = torch.stack([v_sum.reshape(()), valid.reshape(())])
@@ -1033,15 +1061,35 @@ def evaluate_v3_health_probe(
         elif float(sat_frac) > 0.70:
             warnings.append(f"slot_gate_tanh_saturation_frac={float(sat_frac):.3f} > 0.70")
 
+    loop_sat_frac = probes.get("loop_gate_tanh_saturation_frac")
+    if isinstance(loop_sat_frac, (int, float)) and not in_warmup:
+        if float(loop_sat_frac) > 0.90:
+            redlines.append(f"loop_gate_tanh_saturation_frac={float(loop_sat_frac):.3f} > 0.90")
+        elif float(loop_sat_frac) > 0.70:
+            warnings.append(f"loop_gate_tanh_saturation_frac={float(loop_sat_frac):.3f} > 0.70")
+
+    ovf_cnt = probes.get("slot_overflow_count")
+    if isinstance(ovf_cnt, (int, float)) and math.isfinite(float(ovf_cnt)) and float(ovf_cnt) > 0:
+        warnings.append(f"slot_overflow_count={int(ovf_cnt)} > 0")
+
     if not in_warmup and v3_cfg.get("enable_core_skip", False):
-        min_vis = float(v3_cfg.get("core_min_vis_rate", 0.15))
-        min_aud = float(v3_cfg.get("core_min_aud_rate", 0.15))
-        vis_r = probes.get("core_active_rate_vis")
-        aud_r = probes.get("core_active_rate_aud")
-        if isinstance(vis_r, (int, float)) and float(vis_r) >= 0.0 and float(vis_r) < 0.5 * min_vis:
-            warnings.append(f"core_active_rate_vis={float(vis_r):.3f} < 0.5*floor({min_vis:.2f})")
-        if isinstance(aud_r, (int, float)) and float(aud_r) >= 0.0 and float(aud_r) < 0.5 * min_aud:
-            warnings.append(f"core_active_rate_aud={float(aud_r):.3f} < 0.5*floor({min_aud:.2f})")
+        if "loop_depth_mean_vis" in probes or "loop_depth_mean_aud" in probes:
+            min_d = float(v3_cfg.get("loop_min_mod_depth", 0.15))
+            vis_d = probes.get("loop_depth_mean_vis")
+            aud_d = probes.get("loop_depth_mean_aud")
+            if isinstance(vis_d, (int, float)) and float(vis_d) >= 0.0 and float(vis_d) < 0.5 * min_d:
+                warnings.append(f"loop_depth_mean_vis={float(vis_d):.3f} < 0.5*floor({min_d:.2f})")
+            if isinstance(aud_d, (int, float)) and float(aud_d) >= 0.0 and float(aud_d) < 0.5 * min_d:
+                warnings.append(f"loop_depth_mean_aud={float(aud_d):.3f} < 0.5*floor({min_d:.2f})")
+        else:
+            min_vis = float(v3_cfg.get("core_min_vis_rate", 0.15))
+            min_aud = float(v3_cfg.get("core_min_aud_rate", 0.15))
+            vis_r = probes.get("core_active_rate_vis")
+            aud_r = probes.get("core_active_rate_aud")
+            if isinstance(vis_r, (int, float)) and float(vis_r) >= 0.0 and float(vis_r) < 0.5 * min_vis:
+                warnings.append(f"core_active_rate_vis={float(vis_r):.3f} < 0.5*floor({min_vis:.2f})")
+            if isinstance(aud_r, (int, float)) and float(aud_r) >= 0.0 and float(aud_r) < 0.5 * min_aud:
+                warnings.append(f"core_active_rate_aud={float(aud_r):.3f} < 0.5*floor({min_aud:.2f})")
 
     if criticals:
         status = "critical"
@@ -1757,6 +1805,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     loop_omni_cfg = _get_loop_cfg(cfg)
     is_loop_arch = cfg.model.arch in ("loop_omni", "loop_omni_v3")
     is_v3_arch = (cfg.model.arch == "loop_omni_v3")
+    v3_native_adaptive = bool(is_v3_arch and loop_omni_cfg.get("enable_core_skip", False))
+    loop_max_steps_val = int(loop_omni_cfg.get("loop_max_steps", 8))
+    loop_target_depth_val = float(loop_omni_cfg.get("loop_target_depth", 2.5))
+    loop_warmup_depth_val = float(loop_omni_cfg.get("loop_warmup_depth", 4.0))
+    loop_warmup_steps_val = int(loop_omni_cfg.get("loop_warmup_steps", 1000))
+    loop_min_mod_depth_val = float(loop_omni_cfg.get("loop_min_mod_depth", 0.15))
+    last_adaptive_r = int(round(loop_target_depth_val))
     default_pre_l = 2 if is_v3_arch else 4
     default_coda_l = 2 if is_v3_arch else 4
     bias_clamp_val = float(getattr(getattr(raw_model, "cfg", None), "bias_clamp", 2.0))
@@ -1771,6 +1826,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     muon_clip_tau_val = float(loop_omni_cfg.get("muon_clip_tau", 0.0))
     use_random_loop_steps = bool(
         is_loop_arch
+        and not v3_native_adaptive
         and loop_train_min > 0
         and loop_train_max > loop_train_min
     )
@@ -1793,24 +1849,31 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     if cfg.train.optimizer == "normuon":
         run.log_line(f"[optim] {format_optimizer_ledger(optimizer)}")
     if is_loop_arch:
-        if loop_probs is not None:
-            r_vals = torch.arange(loop_train_min, loop_train_max + 1, dtype=torch.float64)
-            mean_r = float((r_vals * loop_probs).sum().item())
-            if loop_train_peak > 0:
-                loop_desc = (
-                    f"峰值={loop_train_peak} 对称衰减 [{loop_train_min}, {loop_train_max}] "
-                    f"(decay={loop_train_decay}, E[R]={mean_r:.2f})"
-                )
-            else:
-                loop_desc = (
-                    f"峰值=1 几何递减 [{loop_train_min}, {loop_train_max}] "
-                    f"(decay={loop_train_decay}, E[R]={mean_r:.2f})"
-                )
-        elif use_random_loop_steps:
-            loop_desc = f"随机循环 [{loop_train_min}, {loop_train_max}] (基准 {loop_steps_val})"
+        if v3_native_adaptive:
+            run.log_line(
+                f"[{cfg.model.arch}] 原生逐词自适应深度 R∈[0, {loop_max_steps_val}] "
+                f"(target={loop_target_depth_val}, warmup={loop_warmup_depth_val}->{loop_target_depth_val}/{loop_warmup_steps_val}s, "
+                f"floor={loop_min_mod_depth_val})"
+            )
         else:
-            loop_desc = f"固定循环 {loop_steps_val}"
-        run.log_line(f"[{cfg.model.arch}] {loop_desc} | muon_clip_tau={muon_clip_tau_val}")
+            if loop_probs is not None:
+                r_vals = torch.arange(loop_train_min, loop_train_max + 1, dtype=torch.float64)
+                mean_r = float((r_vals * loop_probs).sum().item())
+                if loop_train_peak > 0:
+                    loop_desc = (
+                        f"峰值={loop_train_peak} 对称衰减 [{loop_train_min}, {loop_train_max}] "
+                        f"(decay={loop_train_decay}, E[R]={mean_r:.2f})"
+                    )
+                else:
+                    loop_desc = (
+                        f"峰值=1 几何递减 [{loop_train_min}, {loop_train_max}] "
+                        f"(decay={loop_train_decay}, E[R]={mean_r:.2f})"
+                    )
+            elif use_random_loop_steps:
+                loop_desc = f"随机循环 [{loop_train_min}, {loop_train_max}] (基准 {loop_steps_val})"
+            else:
+                loop_desc = f"固定循环 {loop_steps_val}"
+            run.log_line(f"[{cfg.model.arch}] {loop_desc} | muon_clip_tau={muon_clip_tau_val}")
     run.log_line(f"数据 train {data['train_tokens']:,} / val {data['val_tokens']:,} token")
     run.log_line(f"训练 {total_steps} 步 × {cfg.train.batch_tokens} token"
                  f"（micro {micro} × local_accum {local_accum} × world {dist_ctx.world_size}）")
@@ -2123,12 +2186,19 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 "criticals": verdict["criticals"],
             }
             run.log_metrics(record)
+            slot_l5 = v3_probes.get("slot_hard_rate_l5", v3_probes.get("slot_hard_rate_L5", "n/a"))
+            slot_l7 = v3_probes.get("slot_hard_rate_l7", v3_probes.get("slot_hard_rate_L7", "n/a"))
             run.log_line(
                 f"[health-v3] step {step_done} | status={verdict['status']} | "
-                f"core_act(t/v/a)={v3_probes.get('core_active_rate_text', 'n/a')}/"
-                f"{v3_probes.get('core_active_rate_vis', 'n/a')}/"
-                f"{v3_probes.get('core_active_rate_aud', 'n/a')} | "
-                f"slot_sat={v3_probes.get('slot_gate_tanh_saturation_frac', 'n/a')} | "
+                f"depth(all/t/v/a)={v3_probes.get('loop_depth_mean', 'n/a')}/"
+                f"{v3_probes.get('loop_depth_mean_text', 'n/a')}/"
+                f"{v3_probes.get('loop_depth_mean_vis', 'n/a')}/"
+                f"{v3_probes.get('loop_depth_mean_aud', 'n/a')} | "
+                f"slot(L5/L7)={slot_l5}/{slot_l7} | "
+                f"sat(s/l)={v3_probes.get('slot_gate_tanh_saturation_frac', 'n/a')}/"
+                f"{v3_probes.get('loop_gate_tanh_saturation_frac', 'n/a')} | "
+                f"ovf={v3_probes.get('slot_overflow_count', 'n/a')} | "
+                f"bias(l/s)={v3_probes.get('bias_loop', 'n/a')}/{v3_probes.get('bias_slot', 'n/a')} | "
                 f"g_raw={v3_probes.get('g_raw_mean', 'n/a')}"
             )
             if verdict["criticals"]:
@@ -2338,7 +2408,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         *,
         allow_pause_now: bool,
     ) -> tuple[float, float]:
-        nonlocal wddm_warn_last_step, defer_wddm_pause
+        nonlocal wddm_warn_last_step, defer_wddm_pause, last_adaptive_r
         dt_safe = max(float(dt), 1e-6)
         tok_per_sec = cfg.train.batch_tokens / dt_safe
         step_done = int(meta["completed"])
@@ -2361,7 +2431,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         }
         if lr_sched_name in ("wsd", "cosine"):
             step_record["lr_phase"] = lr_phase(step_idx_0, cfg.train)
-        if is_loop_arch:
+        if v3_native_adaptive:
+            step_record["loop_steps"] = last_adaptive_r
+        elif is_loop_arch:
             eff_r = step_loop_steps_m if step_loop_steps_m is not None else loop_steps_val
             step_record["loop_steps"] = eff_r
 
@@ -2431,10 +2503,24 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             v3_probes = _extract_v3_probes(raw_model, dist_ctx)
             if v3_probes:
                 step_record.update(v3_probes)
+                if v3_native_adaptive:
+                    ld_m = v3_probes.get("loop_depth_mean")
+                    if isinstance(ld_m, (int, float)) and math.isfinite(float(ld_m)):
+                        last_adaptive_r = int(round(float(ld_m)))
+                        step_record["loop_steps"] = last_adaptive_r
+                        eff_layers = prelude_layers_val + core_layers_val * last_adaptive_r + coda_layers_val
+                slot_l5 = v3_probes.get("slot_hard_rate_l5", v3_probes.get("slot_hard_rate_L5", "-"))
+                slot_l7 = v3_probes.get("slot_hard_rate_l7", v3_probes.get("slot_hard_rate_L7", "-"))
                 v3_probe_str = (
-                    f" | core_r={v3_probes.get('core_active_rate_text', '-')}/"
-                    f"{v3_probes.get('core_active_rate_vis', '-')}/"
-                    f"{v3_probes.get('core_active_rate_aud', '-')}"
+                    f" | depth(all/t/v/a)={v3_probes.get('loop_depth_mean', '-')}/"
+                    f"{v3_probes.get('loop_depth_mean_text', '-')}/"
+                    f"{v3_probes.get('loop_depth_mean_vis', '-')}/"
+                    f"{v3_probes.get('loop_depth_mean_aud', '-')}"
+                    f" slot(L5/L7)={slot_l5}/{slot_l7}"
+                    f" sat(s/l)={v3_probes.get('slot_gate_tanh_saturation_frac', '-')}/"
+                    f"{v3_probes.get('loop_gate_tanh_saturation_frac', '-')}"
+                    f" ovf={v3_probes.get('slot_overflow_count', '-')}"
+                    f" bias(l/s)={v3_probes.get('bias_loop', '-')}/{v3_probes.get('bias_slot', '-')}"
                     f" g_raw={v3_probes.get('g_raw_mean', '-')}"
                 )
 
@@ -2532,7 +2618,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 else:
                     mb_r = step_loop_steps
                     if is_v3_arch:
-                        if use_random_loop_steps:
+                        if v3_native_adaptive:
+                            mb_r = None
+                        elif use_random_loop_steps:
                             mb_r = sync_loop_steps(
                                 r_min=loop_train_min,
                                 r_max=loop_train_max,
@@ -2591,7 +2679,21 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
             lr_now = max(g["lr"] for g in optimizer.param_groups)
             completed = step + 1
-            if is_loop_arch:
+            if v3_native_adaptive:
+                eff_r = last_adaptive_r
+                if not use_async_cuda_readback:
+                    lp = getattr(raw_model, "last_probes", None)
+                    ld_t = lp.get("loop_depth_mean") if isinstance(lp, dict) else None
+                    if torch.is_tensor(ld_t) and ld_t.numel() == 1:
+                        ld_v = float(ld_t.detach().item())
+                        if math.isfinite(ld_v):
+                            eff_r = int(round(ld_v))
+                            last_adaptive_r = eff_r
+                    elif isinstance(ld_t, (int, float)) and math.isfinite(float(ld_t)):
+                        eff_r = int(round(float(ld_t)))
+                        last_adaptive_r = eff_r
+                eff_layers = prelude_layers_val + core_layers_val * eff_r + coda_layers_val
+            elif is_loop_arch:
                 eff_r = step_loop_steps if step_loop_steps is not None else loop_steps_val
                 eff_layers = prelude_layers_val + core_layers_val * eff_r + coda_layers_val
             else:

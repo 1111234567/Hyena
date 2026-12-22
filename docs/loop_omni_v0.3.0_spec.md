@@ -1,6 +1,6 @@
 # Loop-Omni v0.3.0（199M 全原生全模态 · 全链路自适应基座）正式设计规格书
 
-> **文档状态**：**设计定稿（Opus 5.5 High 红队审毒定版，待代码落地）** —— 本文档锁死下一代 **Loop-Omni `v0.3.0`**（`198.98M` 全原生全模态基座 + 真连续 `R_t=0` 跳核 + `L1` 滑窗 3D 交错 MRoPE 帧内双向 + `L5 / L7` 纯 NoPE 每头自适应压槽全 MHA-8 + 全层共享 MQA 原文缓存与每查询因果展开）的完整数学方程、参数账本、NVRTC 内核流水线与分期验证规范。  
+> **文档状态**：**原生逐词自适应双统一预算定版（已修 Bug 1/2，待 Step 0 重训）** —— 本文档锁死下一代 **Loop-Omni `v0.3.0`**（`198.98M` 全原生全模态基座 + `LoopGate(h^(r), Δh^(r))` 原生逐词自适应深度 `R_t ∈ {0, 1, ..., 8}` + 纵横对称双统一全局预算 `bias_loop / bias_slot` + `L1` 滑窗 3D 交错 MRoPE 帧内双向 + `L5 / L7` 纯 NoPE 每头弹性压槽全 MHA-8 + 全层共享 MQA 原文缓存与每查询因果展开）的完整数学方程、参数账本、NVRTC 内核流水线与分期验证规范。  
 > **与现网基线的关系**：现网已完成代码落地与 1.5B 验证的基线仍是 **`Loop-Omni v0.2.1`**（见 [`../src/loop_omni.py`](../src/loop_omni.py) 与 [`../model-training.md`](../model-training.md)）；历史 `50M (v0.1.0–v0.2.1)` 实测与 `8.3B-A1.3B` 早期 MLA 规划档案保留于 [`loop_omni_infinity_master_spec.md`](loop_omni_infinity_master_spec.md)。
 
 ---
@@ -11,18 +11,22 @@
 `Loop-Omni v0.3.0` 不再依靠任何静态固定块大小（如 `4/64/128/512` 固定分块）、跨头强行共享的 GQA/MLA 降维妥协，或手工多模态剪枝规则（`GOP-95% / TimeChat / OmniZip / VisionZip`），而是把**全链路四级计算全部做成“由信息密度原生自适应驱动”**，从预训练第 0 步原生长进权重里并直通 `1M` 上下文：
 
 1. **输入层极轻原生多模态前端 + 离线鲁棒事件预处理**：视觉采用 4 层 `3×3` `ConvStem`（原生动态 `16×16` 网格，按需对齐 16 的倍数且不强制 224 缩放模糊），音频采用 `12.5 Hz`（`80ms`）1D 卷积流；高帧率视频去冗余降级为**离线数据预处理**的鲁棒抗抖帧差门，模型主体专注序列建模本身；
-2. **`2L Prelude → R_t = 0 / R ≥ 1` 真连续跳核门**：经 `L0 (KDA+)` + `L1 (4096 滑窗 3D 交错 MRoPE + 帧内全双向)` 提取规范化锚点 $e_t$ 并写入**全层共享 MQA 原文缓存 `k_raw, v_raw`**；随后因果门以 STE 真连续方式决定是否进核——`a_t = 0`（`R_t = 0`）仅**不出 query、不过 Core/Coda 的 FFN/MoE、不跑循环**，但**全序列所有 token 照样把 K/V 写进 `L5(r=1)` 与 `L7` 压槽池并更新 `L6 KDA+` 状态**，既省去 90%+ 冗余算力，又保证多模态块在 Core/Coda 内 100% 物理可达、可被回查；
-3. **Core 内 `75% KDA+` × `25% 纯 NoPE 全 MHA-8 每头弹性压槽` × `每查询因果 MQA 原文展开`**：保留 8 个（8.3B 下 16 个）完整独立 KV 头，按各头注意力惊喜度与语义边界以 `1:1 ~ 64:1` 弹性建槽（配合 `SSMax` 抗长程稀释）；命中高离散度粗槽时，由每个查询独立选出自己的 `top-k_raw` 因果原文词做微注意残差展开（`G=16` 并集仅作访存合并，绝不跨查询泄题）；
+2. **`2L Prelude → LoopGate(h^(r), Δh^(r))` 原生逐词自适应深度（`R_t ∈ {0, 1, ..., 8}`）**：经 `L0 (KDA+)` + `L1 (4096 滑窗 3D 交错 MRoPE + 帧内全双向)` 提取规范化锚点 $e_t$ 并写入**全层共享 MQA 原文缓存 `k_raw, v_raw`**；随后每圈由统一因果门 `LoopGate` 按 `(h^(r), Δh^(r))` 以 STE 真连续方式逐词决定是否继续晋级——`R_t = 0` 仅**不出 query、不过 Core/Coda 的 FFN/MoE、不跑循环**，但**全序列所有 token 照样把 K/V 写进 `L5(r=0)` 与 `L7` 压槽池并更新 `L6 KDA+` 状态**，既省去冗余算力，又保证多模态块在 Core/Coda 内 100% 物理可达、可被回查；
+3. **Core 内 `75% KDA+` × `25% 纯 NoPE 全 MHA-8 每头弹性压槽` × `每查询因果 MQA 原文展开`**：保留 8 个（8.3B 下 16 个）完整独立 KV 头，按各头注意力惊喜度与语义边界以 `1:1 ~ 64:1` 弹性建槽（`L5 + L7` 16 头跨层共享 1 个全局市场价 `bias_slot`，配合 `SSMax` 抗长程稀释）；命中高离散度粗槽时，由每个查询独立选出自己的 `top-k_raw` 因果原文词做微注意残差展开（`G=16` 并集仅作访存合并，绝不跨查询泄题）；
 4. **Core 细粒度非对称 MoE × `DynPKM` × 零 $\phi(r)$ `InfiLoop`**：`1×1536` 宽共享主逻辑承接跨模态通用推理，`64×256 top-4` 细粒度窄副专家自然分化出视觉/听觉/代码/数理子电路（高组合自由度，每专家保持 `1/16` 曝光度），`DynPKM` 外置静态事实，循环深思专攻高熵难点。
+
+> **纵横对称两套全局市场价（无辅损动态定价 + 互补松弛防饿死）**：
+> - **纵轴思考预算（`bias_loop`）**：`LoopGate(h^(r), Δh^(r))` 逐词自适应深度 $R_t \in \{0, 1, \dots, 8\}$，全模型/全模态共用 **1 个统一价格 `bias_loop`**（限幅 `[-3.5, 3.5]`，前 `1000` 步由 `4.0` 线性退火至 `2.5` 遍）+ 互补松弛防饿死托底 `delta_b_mod[3] >= 0`（最低 `0.15` 遍，平时为 `0`）；
+> - **横轴开槽预算（`bias_slot`）**：`L5 + L7` 共 `16` 个头跨层共用 **1 个统一价格 `bias_slot`**（限幅 `[-3.5, 3.5]`，前 `1000` 步由 `0.35` 线性退火至 `0.125`）+ 单头互补松弛防饿死托底 `delta_b[H] >= 0`（最低 `0.02`，平时为 `0`）。
 
 ### 1.2 从 `v0.2.1` 到 `v0.3.0` 的关键跨越与速查卡
 
 | 维度 | 现网 `v0.2.1` (50M 探针已完训) | **`v0.3.0` (199M 全原生全模态 · 本规格定稿)** | 跨尺度对齐 (`8.3B-A1.3B` 参考缩放) |
 | :--- | :--- | :--- | :--- |
 | **模型定位与模态** | 50M 纯文本探针（`47.89M / 31.11M` 非词表） | **199M 原生图文音视频全模态理解 + 文本输出**（`198.98M / 165.42M` 非词表） | 同构放大直通 `8.3B-A1.3B` |
-| **骨干拓扑 / $d$** | `(4, 4, 4)` 12 层, `d=256` | **`(2L 极薄 Prelude, 4L 重 Core × R, 2L 极薄 Coda)`** 8 唯一层（`R=4` 等效 20 层）, `d=512` | `(2, 8, 2)` 或 `(4, 8, 4)`, `d=2048` |
-| **计算自适应（`R=0`）** | 全 token 强进 Core（`R ∈ [1, 8]`） | **STE 真连续门 `R_t = 0 / R≥1`**（`a_t=0` 不出 query、不过 FFN/MoE/循环，但仍写入 `L5/L7` KV 与 `L6` 状态） | 同构 `R_t = 0 / R≥1` + 3 模态偏置 |
-| **序列混合器（3:1）** | 9 `KDA` (`β∈(0,1)`) + 3 `MLA` (`c_kv`, `1:1` KV) | **5 `KDA+` (`β∈(0,2)` WY 等价复用) + `L1` 4096 滑窗 + `L5/L7` 全 `MHA-8` 弹性压槽 (`ρ=1/8`)** | 12 `KDA+` + 滑窗 `L_pre` + `MHA-16` (`ρ=1/16`) |
+| **骨干拓扑 / $d$** | `(4, 4, 4)` 12 层, `d=256` | **`(2L 极薄 Prelude, 4L 重 Core × R_t, 2L 极薄 Coda)`** 8 唯一层（`R_t ∈ {0..8}`，标称 `2.5` 遍 / `R=4` 等效 20 层）, `d=512` | `(2, 8, 2)` 或 `(4, 8, 4)`, `d=2048` |
+| **计算自适应（`R_t`）** | 全 token 强进 Core（`R ∈ [1, 8]`） | **`LoopGate(h^(r), Δh^(r))` 原生逐词自适应深度 `R_t ∈ {0..8}`** + 统一价格 `bias_loop`（`4.0 → 2.5`）+ `delta_b_mod[3]` 托底 `0.15`（`R_t=0` 不出 query、不过 FFN/MoE/循环，仍写 `L5/L7` KV 与 `L6` 状态） | 同构逐词自适应 `R_t ∈ {0..8}` + 统一 `bias_loop` & `delta_b_mod[3]` |
+| **序列混合器（3:1）** | 9 `KDA` (`β∈(0,1)`) + 3 `MLA` (`c_kv`, `1:1` KV) | **5 `KDA+` (`β∈(0,2)` WY 等价复用) + `L1` 4096 滑窗 + `L5/L7` 全 `MHA-8` 弹性压槽（跨层统一 `bias_slot: 0.35 → 0.125`, `ρ=1/8`）** | 12 `KDA+` + 滑窗 `L_pre` + `MHA-16` (`ρ=1/16`) |
 | **精确原文兜底** | 无（全靠 MLA `1:1` 存 KV） | **全层共享 MQA 原文缓存 `k_raw, v_raw [N, 64]`（`d_raw=128`）+ 每查询因果 `top-k_raw` 微注意** | 紧凑共享 MQA 原文缓存 `d_raw=256` |
 | **位置编码** | 1D Partial-RoPE (`L3/L7`) + NoPE (`L11`) | **`L1` 4096 滑窗 3D 交错 MRoPE `(t,h,w)` + 帧内全双向；`L5 / L7` 全 NoPE + 默认 `SSMax`** | 前段滑窗 3D 交错 MRoPE + 深段/Coda 全 NoPE |
 | **MoE 与记忆库** | PC `1×256+8×256`; Core `1×512+12×128`; `DynPKM 2×128²` | **PC `1×512+8×384 (k=2)`; Core `1×1536+64×256 (k=4)`; `DynPKM 2×192² (36,864槽, v=512)`** | Core `1×1536+96×1280` 细粒度等比缩放 |
@@ -43,18 +47,18 @@ flowchart LR
         RAW["全层共享 MQA 原文缓存 k_raw, v_raw [N, 64] (1M 仅 256 MiB)"]
     end
 
-    subgraph GATE["R_t = 0 / R>=1 STE 真连续跳核门 (3模态独立 bias_core + 视听下限 + 5% 探索)"]
-        SKIP_MM["a_t=0 纯多模态跳过块: 不出Query/不过FFN/不循环, 写 L5(r=1)/L7 KV + 更 L6 KDA+"]
-        SKIP_TXT["a_t=0 低信息文本词: 写 L5(r=1) KV, 跑完整 2L Coda"]
-        ACT["a_t=1 活跃子集 A 压实 -> 进 Core 跑同深度 R (Core内全处 c_t 插值)"]
+    subgraph GATE["LoopGate(h^(r), dh^(r)) 逐词 0..8 收缩循环 (统一 bias_loop: 4.0->2.5 + delta_b_mod[3] 托底 + 5% 单步零污染探索)"]
+        SKIP_MM["R_t=0 纯多模态跳过块 (skip_mm): 不出Query/不过FFN/不循环, 写 L5(r=0)/L7 KV + 更 L6 KDA+"]
+        SKIP_TXT["R_t=0 低信息文本词: 写 L5(r=0) KV, 跑完整 2L Coda"]
+        ACT["real_keep (p_r>=0.5) 压实晋级 r+1; explore 仅探1步且 c_fwd=0 (STE dc/dp=2, 不晋级/不脏状态)"]
     end
 
-    subgraph CORE["4L 重 Core x R (L2-L4:KDA+ [WY复用], L5:MHA-8 NoPE 弹性压槽)"]
-        MHA["全序列写 L5(r=1) 压槽; 活跃集读槽 + 每查询独立因果 top-k_raw MQA 微注意"]
+    subgraph CORE["4L 重 Core x R_t (L2-L4:KDA+ [WY复用], L5:MHA-8 NoPE 弹性压槽; 跨层统一 bias_slot)"]
+        MHA["L5 仅 r=0 全序列建槽一次, r>=0 活跃集读槽 + 每查询独立因果 top-k_raw MQA 微注意"]
         MOE["Core 细粒度非对称 MoE (1536共享 + 64x256 top-4) + DynPKM-Core + InfiLoop"]
     end
 
-    subgraph CODA["2L 极薄 Coda (L6:KDA+, L7:MHA-8 NoPE 弹性压槽)"]
+    subgraph CODA["2L 极薄 Coda (L6:KDA+, L7:MHA-8 NoPE 弹性压槽; 与 L5 共享 bias_slot)"]
         OUT["仅输出文本跑完 L6/L7 FFN -> AnchorRMSNorm + tied lm_head NTP 输出"]
     end
 
@@ -62,9 +66,9 @@ flowchart LR
     P_OUT --> RAW & GATE
     SKIP_MM --> MHA & CODA
     SKIP_TXT --> MHA & CODA
-    ACT --> MHA --> MOE --> MHA
+    ACT --> MHA --> MOE -->|"Telescoping 步进后回评 LoopGate"| ACT
     RAW -.->|"每查询各自因果选槽, 并集仅合并访存"| MHA
-    ACT -->|"STE真连续 e + c_t(h_R - e)"| CODA
+    ACT -->|"累加 h_post_core += c_r(h_cand - h_cur)"| CODA
 ```
 
 ---
@@ -73,7 +77,7 @@ flowchart LR
 
 ### 2.1 `Loop-Omni v0.3.0` 逐模块精确参数账本（全 64/16 对齐）
 
-全局规格：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json) 并保持 `tie_embeddings=True`）、`d = 512`、`H = 8` 全独立头、`d_h = 64`、`rank = 128`（KDA 门/衰减低秩）、全层共享 MQA 原文缓存 `d_raw = 128`（`64k + 64v`）、`M_max = 64`。经脚本精确核算，**推理唯一总参数 `198,976,355`（`198.98M`）、非词表容量 `165,421,923`（`165.42M`，为 `v0.2.1` 50M `31.11M` 的 `5.32×`）**：
+全局规格：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json) 并保持 `tie_embeddings=True`）、`d = 512`、`H = 8` 全独立头、`d_h = 64`、`rank = 128`（KDA 门/衰减低秩）、全层共享 MQA 原文缓存 `d_raw = 128`（`64k + 64v`）、`M_max = 64`。经脚本精确核算，**推理唯一总参数 `198,976,869`（`198.98M`）、非词表容量 `165,422,437`（`165.42M`，为 `v0.2.1` 50M `31.11M` 的 `5.32×`）**：
 
 | 模块分区 | 层索引与详细结构 | 单层参数量 | 总参数量 | 占唯一总参比例 |
 | :--- | :--- | ---: | ---: | ---: |
@@ -84,16 +88,18 @@ flowchart LR
 | **Prelude/Coda 均衡 MoE（4 层）** | `1×512 共享 + 8×384 路由`（`Top-2`，归一化门控，路由输入 `512` 维） | `5,510,144` | `22,040,576` | `11.08%` |
 | **Core 细粒度非对称 MoE（4 层）** | `1×1536 宽共享主逻辑 + 64×256 细粒度副专家`（`Top-4`，不归一化门控，路由输入 `[h; Δh]` `1024` 维→`64` 专家） | `27,591,680` | `110,366,720` | `55.47%` |
 | **全局共享双层 `DynPKM`** | 挂载 `Prelude` 出口 + 每圈 `Core` 出口；`2 头 × 192×192 = 36,864 槽, val_dim=512, topk=8`（值表 `18,874,368` + 键/门/投 `837,122`） | — | `19,711,490` | `9.91%` |
-| **控制核与跨模态归一化** | 3 模态独立 `AnchorRMSNorm` + `prelude_norm` + `Core-Skip` 门（含 3 个无梯度 `bias_core` 缓冲）+ `InfiLoop` 打分 + `final_norm` | — | `4,609` | `<0.01%` |
-| **★ 模型总唯一参数（推理常驻）** | **非嵌入 `165,421,923` (`165.42M`) + 绑定嵌入 `33,554,432` (`33.55M`)** | — | **`198,976,355`** | **`100.00%`** |
+| **控制核与跨模态归一化** | 3 模态独立 `AnchorRMSNorm` + `prelude_norm` + `skip_norm` + `LoopGate` 门 `w_loop: BF16Linear(2d→1, bias=False)`（`1,024` 参，比原 `w_core` `+512` 参）+ `w_loop_meta[2]`（`2` 参，FP32 深度/相对增量标量权重）+ `InfiLoop` 打分 + `final_norm`（无梯度持久缓冲 `bias_loop` / `delta_b_mod[3]` / `bias_slot` / `delta_b[H]` 不计参数） | — | **`5,123`** | `<0.01%` |
+| **★ 模型总唯一参数（推理常驻）** | **非嵌入 `165,422,437` (`165.42M`) + 绑定嵌入 `33,554,432` (`33.55M`)** | — | **`198,976,869`** | **`100.00%`** |
 
 > **为什么 Core MoE 采用 `64×256 top-4` 细粒度路由？**：相比同激活宽度、半数专家的双倍宽方案，路由专家总参数完全同为 `25,165,824 / 层`、单 token 激活 FFN FLOPs 完全相同、每个专家被选中比例同为 `k/E = 1/16`（每 `1B` 训练 token 约 `6.25e7` 次访问，毫无过稀疏风险），仅增加极微量的路由投影开销，却换来 **`4×` 细粒度知识组合自由度**（DeepSeekMoE 验证有效），更利于视觉/听觉/代码/数理子电路自然正交分工。
+>
+> **控制参数与无梯度缓冲备注**：`bias_loop`（`()` FP32）、`delta_b_mod`（`(3,)` FP32）、`bias_slot`（`()` FP32，镜像至 `L5/L7` `bias_layer`）与各层 `delta_b[H]`（`(8,)` FP32）均作为无梯度持久缓冲随权重保存与 DDP 同步，不计入可训练参数账本；`w_loop.weight` 在优化器中归入 `adamw_ctrl`（`wd=0.01`），严禁进入 `NorMuon`；1D 标量参数 `w_loop_meta[2]`（初值 `[-0.35, 1.0]`，FP32）归入 `adamw_nodcy`（`weight_decay=0.0`）。
 
 #### 不同自适应深度与模态下的单 token 真实活跃非嵌入算力账（vs 唯一非嵌入 `165.42M`）
-- **`R = 0` 纯输入视觉/音频跳过块**（跑 `2L Prelude` + 入口 `DynPKM` + 写 MQA 原文缓存 + 写 `L5(r=1)` 与 `L7` K/V 槽 + 更新 `L6 KDA+` 状态；**不出 query、不过 Core/Coda FFN/MoE、不跑循环**）：骨干活跃 **`9.86M`**（加上对应 `1.07M` Vision 或 `0.98M` Audio stem 后约 **`10.9M`**，不到非嵌入总参的 **7%**，既极致省算力又保住 Core/Coda 100% 物理可达）；
-- **`R = 0` 低信息文本虚词**（`2L Prelude` + 写 `L5(r=1)` K/V + 完整 `2L Coda` 出 NTP 预测，跳过 Core）：仅活跃 **`14.90M`**；
-- **`R = 1` 活跃精算词**：唯一活跃非嵌入 **`36.81M`**；
-- **`R = 4` 标称深思活跃词**（等效展开 20 层；`L5` K/V 仅在 `r=1` 写 1 份，`r=2..4` 省去 K/V 投影）：FLOPs 等效活跃 **`102.54M`**（加上共享 `wte/lm_head` 算力总计在 `136M` 级）。
+- **`R_t = 0` 纯输入视觉/音频跳过块**（跑 `2L Prelude` + 入口 `DynPKM` + 写 MQA 原文缓存 + 写 `L5(r=0)` 与 `L7` K/V 槽 + 更新 `L6 KDA+` 状态；**不出 query、不过 Core/Coda FFN/MoE、不跑循环**）：骨干活跃 **`9.86M`**（加上对应 `1.07M` Vision 或 `0.98M` Audio stem 后约 **`10.9M`**，不到非嵌入总参的 **7%**，既极致省算力又保住 Core/Coda 100% 物理可达）；
+- **`R_t = 0` 低信息文本虚词**（`2L Prelude` + 写 `L5(r=0)` K/V + 完整 `2L Coda` 出 NTP 预测，跳过 Core）：仅活跃 **`14.90M`**；
+- **`R_t = 1` 活跃精算词**：唯一活跃非嵌入 **`36.81M`**（`w_loop` `+512` 参折合 `+0.0005M`，四舍五入不变）；
+- **`R_t = 4` 深思活跃词**（等效展开 20 层；`L5` K/V 仅在 `r=0` 写 1 份，`r=1..3` 省去 K/V 投影；退火稳态全模型平均深度目标为 `2.5` 遍）：FLOPs 等效活跃 **`102.54M`**（加上共享 `wte/lm_head` 算力总计在 `136M` 级）。
 
 ### 2.2 全 `MHA` 异构压槽 vs `GQA` 与 `MLA` 的真实显存与信息论对比
 
@@ -132,46 +138,80 @@ flowchart LR
 4. **视觉梯度补足策略**：
    - 砍掉容易发生方向塌缩且双路不闭合的训练期掩码预测头，Phase 3 起步优先靠**密集 OCR、文档版面解析、图表与稠密图文描述的文本 NTP 损失**配合视听模态进核下限向 `ConvStem` 与 `Prelude` 提供真实梯度；若后续消融验证视觉语义仍不足，再可选挂载**训练期冻结教师特征蒸馏**（如 `SigLIP2-B` patch 特征对齐，推理阶段丢弃保持 0 参数）。
 
-### 3.2 `R_t = 0` 真连续无断层跳核门控与 `InfiLoop` 协同
+### 3.2 原生逐词自适应深度 `LoopGate(h^(r), Δh^(r))` 与统一思考预算
 
-1. **防符号反转 STE 跳核方程与统一 `c_t` 插值**：
+1. **逐词收缩门控方程（`r = 0, 1, ..., R_max - 1`，`R_max = 8`）**：
    - 经 `2L Prelude` + `DynPKM-Pre` 输出规范化锚点 $e_t = \operatorname{prelude\_norm}(\text{Prelude}(x_t))$；全序列同时经共享投影写入 **`MQA 原文缓存 k_raw[t], v_raw[t]`**（§3.5）。
-   - 因果计算按模态配好偏置的入核概率与硬判定，训练期对 $p^{\text{core}}_t < 0.5$ 以 `5%` 概率随机抽样进核探索集 $\mathcal{E}_{\text{exp}}$：
+   - 初始令 $h_t^{(0)} = e_t,\; \Delta h_t^{(0)} = \mathbf{0},\; h_t^{\text{post\_core}} = e_t,\; D_t^{(0)} = \mathbf{0}$，活跃池初始化为全序列。在每一圈 $r$，对仍在活跃池 `alive` 内的有效 token 拼接规范化隐态与软底归一化增量，经 `w_loop: BF16Linear(2d → 1, bias=False)`（默认 `normal_(0, 0.02)` 初始化，**严禁零初始化**）并叠加可学深度/相对增量元特征 `w_loop_meta[2]`（FP32，初值 `[-0.35, 1.0]`，入 `adamw_nodcy` 零权重衰减）打分：
 
-$$p^{\text{core}}_t = \sigma\!\big(w_{\text{core}}^\top \operatorname{RMSNorm}(e_t) + \text{bias}_{\text{core}}[\text{mod}_t]\big), \qquad a_t = \mathbb{I}\!\big[p^{\text{core}}_t \ge 0.5 \;\lor\; t \in \mathcal{E}_{\text{exp}}\big] \in \{0, 1\}$$
+$$s_{t,r}^{\text{raw}} = w_{\text{loop}}^\top \big[\operatorname{skip\_norm}(h_t^{(r)});\; \operatorname{soft\_floor\_norm}(\Delta h_t^{(r)})\big] + w_{\text{meta},0}\,\log\!\big(1 + \operatorname{sg}(D_t^{(r)})\big) + w_{\text{meta},1}\,\log\!\big(1 + \operatorname{sg}(\text{rel\_dh}_t^{(r)})\big)$$
 
-   - 为彻底消灭探索 token 上 $2p-1 < 0$ 导致前向反向取反、梯度与活跃集互搏的 S0 硬伤，令探索 token 前向插值权重严格为 $c_t^{\text{fwd}} = 0$，仅用 STE 传回正向门梯度 $\frac{\partial c_t}{\partial p_t} \equiv 2$：
+$$\operatorname{soft\_floor\_norm}(x) = \frac{x}{\sqrt{\operatorname{mean}(x^2) + 0.05^2}}, \qquad \text{rel\_dh}_t^{(r)} = \begin{cases} \dfrac{\operatorname{RMS}(\Delta h_t^{(r)})}{\operatorname{RMS}(h_t^{(r)}) + 10^{-6}}, & D_t^{(r)} > 0 \\ 0, & D_t^{(r)} = 0 \end{cases}$$
 
-$$c_t^{\text{fwd}} = \begin{cases} 0, & a_t = 0 \text{ 或 } (p^{\text{core}}_t < 0.5 \land t \in \mathcal{E}_{\text{exp}}) \\ 2\,p^{\text{core}}_t - 1, & p^{\text{core}}_t \ge 0.5 \end{cases}, \qquad c_t = \operatorname{sg}(c_t^{\text{fwd}}) + 2\big(p^{\text{core}}_t - \operatorname{sg}(p^{\text{core}}_t)\big)$$
+$$u_{t,r} = C \tanh\!\left(\frac{s_{t,r}^{\text{raw}}}{C}\right) + \text{bias}_{\text{loop}} + \text{loop\_bias\_offset} + \delta b^{\text{mod}}_{\text{mod}_t}, \qquad p_{t,r} = \sigma(u_{t,r})$$
 
-$$h_t^{\text{post\_core}} = e_t + c_t\,(h_{t,R} - e_t)$$
+   - 两项元特征均经 `sg`（`detach()`）阻断梯度以防 Core / `InfiLoop` 扭曲隐状态作弊骗取深度；`r=0`（`D=0`）时两项严格为 `0`，采用 `log1p` 保持尺度平稳、跨深度可外推，`w_loop_meta` 本身正常接收门控梯度。
+   - 其中 $C = 4.0$，`bias_loop` 为全模型/全模态共享单一思考价格（标量 FP32，初值 `0.45`，限幅 `[-3.5, 3.5]` 严格 `< C`），`delta_b_mod[3] >= 0` 为三模态互补松弛防饿死托底（初值 `0.0`，限幅 `[0.0, 3.5]`），`loop_bias_offset` 为推理期实时旋钮（默认 `0.0`，不修改训练缓冲）。
 
-   - **Core 内真连续耦合规则（确保跨 `R=0 ↔ R≥1` 门拿到上下文价值梯度）**：
-     不仅出口用 $c_t$，Core 内部**所有对外产生影响的状态与键值写入全部用 $c_t$ 插值**：
-     - **`L2–L4 KDA+` 写入与衰减**：将自身内容驱动的遗忘/擦/写系数均乘以 $c_t$（$\beta^e_t \leftarrow c_t \beta^e_t,\; \beta^w_t \leftarrow c_t \beta^w_t,\; \log \alpha^{\text{data}}_t \leftarrow c_t \log \alpha^{\text{data}}_t$），使 $c_t = 0$ 时 `KDA+` 精确退化为纯粹受时间/跳步间隔支配的线性衰减恒等传输；
-     - **`L5 (r=1)` 压槽全序列 K/V 写入**：即使 $a_t = 0$ 的被跳过 token（含纯多模态块），其 K/V **照样写入 `L5 (r=1)` 压槽池**——全序列统一按统一公式取写槽输入：
-       $$x_t^{\text{kv},L5} = e_t + c_t\,(h_t^{(r=1,\text{pre-L5})} - e_t)$$
-       （对 $a_t=0$ 自然化简为 $e_t$；同时送入 `L5` 打槽门的惊喜度 $\tilde{\eta}_{t}(L4)$ 也乘 $c_t$，$a_t=0$ 为 $0$）。
-2. **`a_t = 0` 的精确语义（极低算力且 100% 物理可达）**：
-   - **`a_t = 0` 不再跳过状态/键值构建，而是“不出 Query、不过 Core/Coda 的 FFN/MoE、不跑循环”**：
-     - `a_t = 0` 的**纯输入多模态块**：除了已在 `Prelude` 写入共享 `MQA 原文缓存` 外，依然用 $e_t$ 廉价把 K/V 写进 `L5(r=1)` 与 `L7` 的压槽池、照样更新 `L6 KDA+` 矩阵状态（每块仅约 `+2.38M` MAC，相对 `R=4` 仍省约 **90%**）；仅跳过 Query 侧注意力计算与所有 FFN/MoE；
-     - `a_t = 0` 的**文本/输出槽位**：跳过 Core 后走完整 `2L Coda`（更新 `L6`、写/读 `L7`、跑 `Coda MoE` 与 `lm_head`）完成 NTP 输出。
-3. **分模态独立 `bias_core[3]` 与视听保底配额 + 统一 `InfiLoop` 深度**：
-   - 为避免单批图文比例波动引发单偏置大幅震荡，并防止本身无 NTP 损失的图像/音频块在全局 `0.40` 预算下被系统性饿死踢光，将 `bias_core` 拆分为**文本 / 视觉 / 音频 3 个独立标量**（`post_step()` 零 `.item()` 原地更新），其中预设视觉/音频最低进核率下限（如 $\rho_{\text{text}} \approx 0.65,\; \rho_{\text{vis}} \ge 0.15,\; \rho_{\text{aud}} \ge 0.15$）；
-   - 压实活跃集 $\mathcal{A} = \{t : a_t = 1\}$ 在同一微批内共享统一循环深度 $R$（`v0.2.1` 对称几何采样 `peak=4, [1,8], decay=0.72`），保留 `anchor_orth_decay=0.55` 与 `infi_unit_d1=True, beta=0.88`；`L5` 仅在 `r=1` 写唯一 1 份弹性槽，$r \ge 2$ 仅刷新 Query 多跳读取，回传至锚定 KV 的梯度缩放 `1/R`。
+2. **真晋级与单步零污染探索（STE `dc/dp = 2`）**：
+   - 真晋级判定仅看 $p_{t,r} \ge 0.5$；训练期（`self.training` 且 `loop_explore_prob = 0.05 > 0`）对未通过的有效位以 `5%` 概率抽样入探索集：
+
+$$\text{real\_keep}_{t,r} = (p_{t,r} \ge 0.5) \land \text{alive\_valid}_{t,r}, \qquad \text{explore}_{t,r} = (\text{rand}_{t,r} < 0.05) \land (\neg\,\text{real\_keep}_{t,r}) \land \text{alive\_valid}_{t,r}$$
+
+$$\text{run\_mask}_{t,r} = \text{real\_keep}_{t,r} \lor \text{explore}_{t,r}$$
+
+   - 为彻底消灭探索位负权重取反与 `KDA+` 状态脏写，探索位前向系数严格为 `0` 且**绝不晋级 `r + 1`**，仅用 STE 回传正向门梯度 $\frac{\partial c}{\partial p} \equiv 2$：
+
+$$c_{t,r}^{\text{fwd}} = \begin{cases} 2\,p_{t,r} - 1, & \text{real\_keep}_{t,r} = 1 \\ 0, & \text{otherwise} \end{cases}, \qquad c_{t,r} = \Big(\operatorname{sg}(c_{t,r}^{\text{fwd}}) + 2\big(p_{t,r} - \operatorname{sg}(p_{t,r})\big)\Big) \cdot \mathbb{I}[\text{alive\_valid}_{t,r}]$$
+
+   - 压实执行集 `run_mask` 进入单圈 Core 时，非运行位 / padding 位强制置 `c_run = 0`（并设 `reset_run |= (~run_mask)` 与 `query_indices_run = -1`），确保不论是否触发物理压实均零污染。
+   - **仅 `real_keep` 晋级下一圈**：每个 token 的实际思考深度为 $R_t = \sum_{r=0}^{R_{\max}-1} \mathbb{I}[\text{real\_keep}_{t,r}] \in \{0, 1, \dots, 8\}$，`explore` 位仅在当圈探 1 步，绝不计入 `token_depth`、绝不进入 `r + 1`。
+
+3. **Telescoping 步进更新与 Core 内真连续耦合**：
+   - 经单圈 Core（`L2–L4 KDA+ → L5 → Core MoE → DynPKM-Core → InfiLoop(is_first=(r==0))`，保留 `anchor_orth_decay=0.55` 与 `infi_unit_d1=True, beta=0.88`）产出候选状态 $h_t^{\text{cand}}$ 后，统一做 Telescoping 增量叠加：
+
+$$\Delta h_t^{\text{step},r} = c_{t,r}\,(h_t^{\text{cand}} - h_t^{(r)}), \qquad h_t^{(r+1)} = h_t^{(r)} + \Delta h_t^{\text{step},r}, \qquad h_t^{\text{post\_core}} \leftarrow h_t^{\text{post\_core}} + \Delta h_t^{\text{step},r}$$
+
+   - 下一圈门控差分输入直接取 $\Delta h_t^{(r+1)} = \Delta h_t^{\text{step},r}$（非 `r=0` 或非连续压实布局下经 `scatter_add` 回写全序列 `h_post_core`）。
+   - **Core 内真连续耦合**：`L2–L4 KDA+` 内部内容驱动的擦/写/遗忘系数均乘以 $c_{t,r}$（$\beta^e \leftarrow c\,\beta^e,\; \beta^w \leftarrow c\,\beta^w,\; \log\alpha^{\text{data}} \leftarrow c\,\log\alpha^{\text{data}}$），使探索位与未运行位（$c^{\text{fwd}}=0$）在 `KDA+` 内精确退化为纯时间/跳步衰减恒等传输，**绝不脏写 `KDA+` 状态**。
+
+4. **`L5` 单次建槽、动态 `kv_scale` 与 `skip_mm` 100% 物理可达**：
+   - **`L5` 仅在 `r = 0` 全序列建槽一次**（`record_stats=True`，支持 `slot_bias_offset`），全序列写槽输入与打槽惊喜度统一取：
+
+$$x_t^{\text{kv},L5} = e_t + c_{t,0}\,(h_t^{(r=0,\text{pre-L5})} - e_t), \qquad \tilde{\eta}_t^{L5} = c_{t,0}\,\tilde{\eta}_t(L4, r=0)$$
+
+     （未运行位与 `explore` 位自然化简为 $e_t$ 与 $0$）；后续 `r >= 1` 仅刷新活跃子集 Query 读槽。
+   - **锚定 KV 反向动态缩放**：因逐词收缩下每圈运行 token 数递减，不再写死静态 `1/R`，而是在循环结束后向 `_ScaleGradFn` 单元素列表引用 `kv_scale_ref[0]` 动态回填：
+
+$$\text{kv\_scale} = \frac{\text{r0\_tokens}}{\max(\text{r0\_tokens},\, \text{total\_run\_tokens})}$$
+
+   - **`skip_mm` 语义与零前向污染**：记 `entered_real_0 = real_keep_{t,0}`，定义 **`skip_mm = (mod != 0) & (~entered_real_0)`**。因为 `explore` 位 `entered_real_0 == False`，仍严格留在 `skip_mm` 内（无探索 vs 有探索前向 `loss` 严格一致）。所有 `skip_mm` 多模态块照样用 $e_t$ 把 K/V 写进 `L5(r=0)` 与 `L7` 压槽池、照样更新 `L6 KDA+` 矩阵状态（仅跳过 Query 与 Core/Coda FFN/MoE/循环，相对 `R=4` 省约 **90%** 算力并保住 **100% 物理可达**）；`R_t = 0` 的文本词走完整 `2L Coda` 出 NTP 输出。
+
+5. **统一思考预算 `bias_loop` 与互补松弛 `delta_b_mod[3]`（`post_step()`）**：
+   - **梯度开关作用域铁律（修 Bug 2）**：`forward()` 必须在进入任何 `with torch.no_grad():` 之前预先捕获 `grad_enabled = torch.is_grad_enabled()`，仅当 `self.training and grad_enabled` 时累加步内深度和 `_step_loop_depth_sum[3]` 与计数 `_step_loop_tok_cnt[3]`（仅计 `real_keep`）。
+   - `post_step()` 经 DDP 归约后计算全模型/全模态平均深度 $\bar{R}_{\text{global}} = \frac{\sum_m \text{sum}_m}{\max(1, \sum_m \text{cnt}_m)}$，在前 `loop_warmup_steps = 1000` 步内把目标从 `loop_warmup_depth = 4.0` 线性退火至 `loop_target_depth = 2.5` 遍，原地更新统一价格 `bias_loop`（默认 $\eta_l = 0.01$，无数据时保持不变）：
+
+$$R_{\text{target}}(t) = 4.0 + \operatorname{clip}\!\left(\frac{t}{1000},\, 0,\, 1\right)(2.5 - 4.0), \qquad \text{bias\_loop} \leftarrow \operatorname{clip}\!\left(\text{bias\_loop} + \eta_l \tanh\!\left(\frac{R_{\text{target}}(t) - \bar{R}_{\text{global}}}{0.5}\right),\; -3.5,\; 3.5\right)$$
+
+   - **模态防饿死托底 `delta_b_mod[3] >= 0`**：预设最低深度 `loop_min_mod_depth = 0.15` 遍，对文本/视觉/音频分别更新：
+
+$$\delta b^{\text{mod}}_m \leftarrow \operatorname{clip}\!\left(\delta b^{\text{mod}}_m + \eta_l \cdot \operatorname{clip}\!\left(\frac{R_{\min} - \bar{R}_m}{\max(R_{\min}, 10^{-4})},\; -0.5,\; 2.0\right),\; 0.0,\; 3.5\right)$$
+
+     模态低于 `0.15` 时短暂抬升托底救活，一旦高于 `0.15` 立即回落至 **`0.0`**（平时为 `0`）。
+   - **DDP、`dw_accum` 与推理旋钮**：`steps_run == 0 / 1` 时通过 `_dummy_tie` 挂接未执行子模块防 DDP 失步；循环结束时将所有非空 `core_*_accums` 字典的 `"remaining"` 统一设为实际 `steps_run`（确保首次反向正确 flush）。推理期通过 `forward(..., loop_bias_offset=0.0, slot_bias_offset=0.0)`（已透传 `generate / generate_batch / generate_iter`）免重训实时调节思考深度与开槽松紧；当 `enable_core_skip=False`（如 `p1a`）时，退回兼容模式（固定/微批随机 `R` 无门控循环）。
 
 ### 3.3 75% 层 `KDA+`（非膨胀反射态 + WY 直接复用 + 双时间半群衰减）
 
 在 `v0.2.1` KDA 上做三项关键升级：
 - **L2 归一化键/查询 + 共用键双标量擦写 + 物理时间与跳步联合衰减**：
-  $$\log \alpha_{t,h} = c_t \cdot \log \sigma\!\big(W_{a2}\operatorname{SiLU}(W_{a1}x_t) + a_{\text{bias}}\big) - \operatorname{softplus}(w_{\Delta t, h})\,\Delta t_{\text{phys}} - \operatorname{softplus}(w_{n, h})\,\Delta n_{\text{skip}}$$
-  *(在 Prelude `L0` 与 Coda `L6` 恒取 $c_t \equiv 1,\; \Delta n_{\text{skip}} \equiv 1$；纯文本 token 的 `t_phys` 继承前一个多模态 token 时间戳，纯文本文档为 `0`，连续跳过或纯文本期间严格靠 $\Delta n_{\text{skip}}$ 提供位置衰减，绝不丢失间隔信息。)*
-  $$\hat{q}_t = \operatorname{L2Norm}(q_t),\quad \hat{k}_t = \operatorname{L2Norm}(k_t),\quad \beta_t^e = 2\,c_t\,\sigma(W_{\beta e} x_t) \in [0, 2)^H,\quad \beta_t^w = c_t\,\sigma(W_{\beta w} x_t) \in [0, 1)^H$$
+  $$\log \alpha_{t,h} = c_{t,r} \cdot \log \sigma\!\big(W_{a2}\operatorname{SiLU}(W_{a1}x_t) + a_{\text{bias}}\big) - \operatorname{softplus}(w_{\Delta t, h})\,\Delta t_{\text{phys}} - \operatorname{softplus}(w_{n, h})\,\Delta n_{\text{skip}}$$
+  *(在 Prelude `L0` 与 Coda `L6` 恒取 $c_{t,r} \equiv 1,\; \Delta n_{\text{skip}} \equiv 1$；纯文本 token 的 `t_phys` 继承前一个多模态 token 时间戳，纯文本文档为 `0`，连续跳过或纯文本期间严格靠 $\Delta n_{\text{skip}}$ 提供位置衰减，绝不丢失间隔信息。)*
+  $$\hat{q}_t = \operatorname{L2Norm}(q_t),\quad \hat{k}_t = \operatorname{L2Norm}(k_t),\quad \beta_t^e = 2\,c_{t,r}\,\sigma(W_{\beta e} x_t) \in [0, 2)^H,\quad \beta_t^w = c_{t,r}\,\sigma(W_{\beta w} x_t) \in [0, 1)^H$$
   $$S_{\text{dec}} = (1-\text{reset}_t)\operatorname{diag}(\alpha_t) S_{t-1},\qquad \hat{v}_t = S_{\text{dec}}^\top \hat{k}_t,\qquad \delta_t = v_t - \hat{v}_t$$
   $$S_t = S_{\text{dec}} - \beta_t^e \hat{k}_t \hat{v}_t^\top + \beta_t^w \hat{k}_t v_t^\top,\qquad y_t = W_o\!\left(\operatorname{AnchorRMSNorm}_{\text{head}}(S_t^\top \hat{q}_t) \odot \sigma(g_t)\right)$$
 - **两项核心工程性质**：
   1. **$\beta_t^e \neq \beta_t^w$ 直接复用标准 Chunkwise Parallel WY（无需新写异构核）**：令等效写入值向量 $v'_t = \frac{\beta_t^w}{\beta_t^e + 10^{-6}}\,v_t$，则矩阵递推立即化简为 $S_t = (I - \beta_t^e \hat{k}_t \hat{k}_t^\top) S_{\text{dec}} + \beta_t^e \hat{k}_t {v'}_t^\top$，与标准 Single-$\beta$ KDA 块并行格式完全等价；仅当 $\beta_t^e > 1$ 时分块三角求逆 $(I + \operatorname{tril}(\beta KK^\top))^{-1}$ **全程使用 FP32** 保住数值条件数；
-  2. **有界归一化相对惊喜度与明确来源**：将同层对下层注意力传出的 `stopgrad` 压缩惊喜度严格归一至 $[0, 1]$，并锁定跨层来源仅用于两个压槽注意力层（**`L5 ← c_t · η̃(L4, r=1)`，`L7 ← η̃(L6)`**）：
+  2. **有界归一化相对惊喜度与明确来源**：将同层对下层注意力传出的 `stopgrad` 压缩惊喜度严格归一至 $[0, 1]$，并锁定跨层来源仅用于两个压槽注意力层（**`L5 ← c_{t,0} · η̃(L4, r=0)`，`L7 ← η̃(L6)`**）：
 
 $$\tilde{\eta}_{t,h} = \operatorname{stopgrad}\!\left(\frac{\|\delta_{t,h}\|_2}{\|v_{t,h}\|_2 + \|\hat{v}_{t,h}\|_2 + 10^{-6}}\right) \in [0, 1]^H$$
 
@@ -184,7 +224,9 @@ $$\tilde{\eta}_{t,h} = \operatorname{stopgrad}\!\left(\frac{\|\delta_{t,h}\|_2}{
    - 结合相对特征、前一`KDA+` 惊喜度（同源文档/同帧滞后 `1` 步）与相邻余弦异质度，以 $C=4.0$ 有界限幅：
 
 $$s_{t,h}^{\text{raw}} = w_{b,h}^\top \operatorname{RMSNorm}(x_t) + w_{\eta,0,h}^\top \tilde{\eta}_t + w_{\eta,1,h}^\top \tilde{\eta}_{t-1} + w_{s,h}\!\left(1 - \cos(k_{t,h}, k_{t-1,h})\right)$$
-$$u_{t,h} = C \tanh\!\left(\frac{s_{t,h}^{\text{raw}}}{C}\right) + \text{bias}_{\text{layer}} + \delta b_h,\qquad p^b_{t,h} = \sigma(u_{t,h}),\qquad w_{t,h} = \sigma(w_{w,h}^\top \operatorname{RMSNorm}(x_t) + b_{w,h})$$
+$$u_{t,h} = C \tanh\!\left(\frac{s_{t,h}^{\text{raw}}}{C}\right) + \text{bias}_{\text{slot}} + \text{slot\_bias\_offset} + \delta b_{l,h},\qquad p^b_{t,h} = \sigma(u_{t,h}),\qquad w_{t,h} = \sigma(w_{w,h}^\top \operatorname{RMSNorm}(x_t) + b_{w,h})$$
+
+   *(内核参数名保持 `bias_layer` 并镜像全局 `bias_slot`；推理期可选叠加 `slot_bias_offset` 而不改写持久缓冲。)*
 
 2. **前向硬二值开槽 + `2%` 随机强开破局 + 位置计数 `age`**：
    - 定义 **`age_{t,h}` 严格为当前槽内包含的输入序列位置个数（即使 `w_eff ≈ 0` 的跳过词也加 `1`）**，从结构上封死 `len_s` 越界与 `uint16` 溢出并确保阶段 1 `±64` 开放尾槽窗口严格成立；
@@ -210,7 +252,14 @@ $$\text{scale}^{\text{ss}}_{t,h} = \frac{1 + \gamma^{\text{ss}}_h \log\!\big(\ma
    - **硬开槽门 $u_{t,h}$ 梯度（仅在 `forced_open == 0` 时传回，强制开槽位严格屏蔽 STE）**：
      $$\frac{\partial\mathcal{L}}{\partial u^b_{j+1,h}}\Big|_{b=1,\,\text{forced}=0} = p(1-p)\left\langle \frac{m_{s+1}\nabla z_s - m_s\nabla z_{s+1}}{m_s+m_{s+1}},\, z_s - z_{s+1}\right\rangle$$
      彻底**删除旧稿中 `b=0` 处加绝对值的伪梯度公式**（数学上把槽拆段的一阶损失差恒为 `0`，加 `|\cdot|` 会单向把 87.5% 位置推向多开槽直至 `tanh` 饱和失效）；改由上述 **`2%` 随机强开槽**让原本合并位置变成 `b=1` 直接回吃这条精确带符号合并梯度（若后续做消融需要显式分裂梯度，可启用含 key 差 × value 差交叉项的二阶主阶分裂公式作为备选对比）。
-6. **无辅损市场定价 + 互补松弛防饿死**：保持 `post_step()` 原地更新 $\text{bias}_{\text{layer}}$（暖启 `0.40 → 0.125`，仅统计硬开槽率，剔除 `forced_open` 边界扰动）与 $\delta b_h \ge 0$（$\rho_{\min}=0.02$ 托底）。
+6. **跨层统一市场定价 `bias_slot` + Bug 1 单头分母修复 + 互补松弛防饿死**：
+   - **跨层统一价格**：`L5 + L7` 共 `16` 个独立头跨层共用 **1 个全局标量缓冲 `bias_slot`**（FP32，初值 `-0.25`，限幅 **`[-3.5, 3.5]`**，严格 `< C = 4.0` 以防触顶锁死；`post_step()` 后同步镜像至各层 `sm.bias_layer`）；
+   - **Bug 1 修复后的单头分母口径**：在 `slot_prepare_kv_gate_fwd_kernel`（`if (h == 0)`）、`_slot_prepare_kv_gate_eager` 与 `SlotElasticAttention.prepare_kv_cache` eager 回退（`nonforced[:, :, 0]`）三条路径上，非强制分母 `nonforced_cnt` **严格按每个 token 计 1 次**（剔除 `forced_open` 边界，分子 `nonforced_hard[h]` 仍逐头累加），保证单头开槽率 $\hat{\rho}_{l,h} = \text{hard}_{l,h} / \text{cnt}_l \in [0, 1]$ 与跨层全局开槽率 $\bar{\rho}_{\text{global}} = \frac{\sum_l \sum_h \text{hard}_{l,h}}{H \sum_l \text{cnt}_l} \in [0, 1]$ 彻底消除 `8×` 偏差；
+   - **退火目标与单头容量护栏**：前 `slot_warmup_steps = 1000` 步内由 `slot_warmup_rate = 0.35` 线性退火至 `slot_target_rate = 0.125`，配合 `slot_s_cap_ratio = 3.0` 将均分到各 `(b, h)` 的训练静态槽池单头硬上限提至 **`per_bh_cap = 0.75 · T`**（`S_cap = max(B·H, ceil(3.0 · 0.25 · B · H · T))`），覆盖暖启期单头尖峰与边界强制开槽而不发生溢出截断（不影响 1M 推理分页 KV 显存占用）：
+
+$$\rho_{\text{target}}(t) = 0.35 + \operatorname{clip}\!\left(\frac{t}{1000},\, 0,\, 1\right)(0.125 - 0.35), \qquad \text{bias\_slot} \leftarrow \operatorname{clip}\!\left(\text{bias\_slot} + \eta_s \tanh\!\left(\frac{\rho_{\text{target}}(t) - \bar{\rho}_{\text{global}}}{0.1}\right),\; -3.5,\; 3.5\right)$$
+
+   - **单头防饿死托底与推理旋钮**：每层每头保留 `delta_b[H] >= 0`（初值 `0.0`，限幅 `[0.0, 3.5]`，最低率 $\rho_{\min} = 0.02$，高于阈值回落为 `0`）；推理期可通过 `SlotElasticAttention.forward(..., slot_bias_offset=0.0)` 在临时 `bias_layer + slot_bias_offset` 张量上免重训调节压槽松紧，绝不污染持久缓冲 `bias_slot` / `bias_layer`。
 
 ### 3.5 全层共享 `MQA` 原文缓存与每查询因果展开
 
@@ -247,7 +296,7 @@ $$\text{ExpandScore}_{t,s,h} = \alpha^{\text{coarse}}_{t,s,h}\cdot\big(\beta_{0,
 
 严格遵循现网 [`../src/kda_nvrtc.py`](../src/kda_nvrtc.py) / [`../src/moe_nvrtc.py`](../src/moe_nvrtc.py) 红线（纯 `ctypes` 调 `nvrtc` + `nvcuda`、`#include` 零头文件 PTX `mma.m16n8k16` + 16B-XOR SMEM、`local_spill_bytes == 0` 门禁、零 `.item()` 同步）：
 
-1. **Stage 0 静态 Arena 与无溢出护栏**（仅服务 `L5 / L7`）：预分配全局扁平闭槽池 `K_slot, V_slot [S_cap, d_h]`（`S_cap = ceil(1.25 · ρ · B · H · T)`）、`M_slot[S_cap]`、`Span_slot[S_cap] (int32 start, uint16 len)`。若极少数步超过 `S_cap`，前缀扫描核就地按末端比例合并入尾槽，绝对保住 `CUDAGraph` 静态显存地址与零越界；可选配 `int32 pos_map[N]`。
+1. **Stage 0 静态 Arena 与无溢出护栏**（仅服务 `L5 / L7`）：预分配全局扁平闭槽池 `K_slot, V_slot [S_cap, d_h]`（`S_cap = max(B·H, ceil(s_cap_ratio · 0.25 · B · H · T))`，按 `(b, h)` 均分得 `per_bh_cap = max(1, S_cap // (B·H))`；默认 `s_cap_ratio = 3.0` 对应单头硬上限 **`0.75 · T`**，防暖启期单头尖峰与强制边界开槽溢出；**不影响 1M 推理分页 KV 显存**）、`M_slot[S_cap]`、`Span_slot[S_cap] (int32 start, uint16 len)`。若极少数步超过 `per_bh_cap`，前缀扫描核就地按末端比例合并入尾槽，绝对保住 `CUDAGraph` 静态显存地址与零越界；可选配 `int32 pos_map[N]`。
 2. **Stage 1 `slot_scan_compact_fwd / bwd`**：
    - 利用极简 5 元组仿射结合律 `(1-b, w_eff·k, w_eff·v, w_eff, w_eff·‖k‖²)` 在寄存器与 Warp `__shfl_up_sync` 上以 `M_max = 64` 块内分段扫描压实闭槽；
    - **关键省显存技巧（依托位置计数 `age <= 64` 严格成立）**：训练期绝不物化 `[B, H, T, d_h]` 开放尾槽状态！Stage 2 Attention 核读取第 `q_tile`（`B_M=64`）时，仅把 `[q0 - 64, q0 + 64)` 窗口的原始 `(k, v, b, w_eff)` 载入 SMEM 就地算出当前块内准确开放尾槽并入在线 Softmax（反向核内同步累加开放尾槽前缀读取对 `w` 的梯度；`forced_open` 位置屏蔽 `u` 的 STE）。
@@ -284,21 +333,21 @@ $$\text{ExpandScore}_{t,s,h} = \alpha^{\text{coarse}}_{t,s,h}\cdot\big(\beta_{0,
 - **10%–15% 音频 + 音画同步流**：ASR 转写、语音对话、环境声事件与视频音轨对齐（用统一 `80ms` 刻度交错时间轴对齐视频帧与 `12.5 Hz` 音频流）。
 
 ### 5.2 四阶段单因子工程落地与验收路线（代码实现严格按序推进）
-1. **Phase 1a（纯文本 KDA+ 与 `L5/L7` NoPE 弹性压槽，不开跳核）**：在纯文本上先落地 `KDA+`（`β∈(0,2)` + 头 Norm + WY 等价复用 + `Δn_skip` 衰减 + 有界 $\tilde{\eta}$）+ `L1` 滑窗 + `L5/L7` 纯 NoPE 每头弹性槽（`2%` 随机强开槽 + 删伪梯度 + 双路径 `dw` + 屏蔽强制位 STE + 默认 `SSMax` + 市场定价），确认 0 头饿死、0 溢出且稳赢纯文本基线；
-2. **Phase 1b（单因子接入 `R_t=0` 真连续跳核门）**：加入 STE 修正版 `c_t`、Core 内全处 `c_t` 插值与 `a_t=0` 保留写 KV/更新 `L6` 语义，验证跳过算力与 PPL 无损并存；
+1. **Phase 1a（纯文本 KDA+ 与 `L5/L7` NoPE 弹性压槽，不开 `LoopGate` 跳核）**：在纯文本上先落地 `KDA+`（`β∈(0,2)` + 头 Norm + WY 等价复用 + `Δn_skip` 衰减 + 有界 $\tilde{\eta}$）+ `L1` 滑窗 + `L5/L7` 纯 NoPE 每头弹性槽（`2%` 随机强开槽 + 删伪梯度 + 双路径 `dw` + 屏蔽强制位 STE + 默认 `SSMax` + Bug 1 修复 + 跨层统一 `bias_slot: 0.35 → 0.125`, `[-3.5, 3.5]`, `s_cap_ratio=3.0`），确认 0 头饿死、0 溢出且稳赢纯文本基线（此阶段 `enable_core_skip=False` 仍保留随机整批 `R` 采样兼容路径）；
+2. **Phase 1b（单因子接入 `LoopGate(h^(r), Δh^(r))` 原生逐词自适应深度）**：启用 `enable_core_skip=True`（**此后训练循环传 `mb_r=None`，不再使用随机整批 `R` 采样**），接入统一 `bias_loop`（`4.0 → 2.5`）、`delta_b_mod[3]`（`0.15` 托底）、单步零污染探索（`c_fwd=0` 不晋级）、Telescoping 更新、动态 `kv_scale` 与 `skip_mm` 保留写 KV/更 `L6` 语义，验证自适应深度分布健康、算力节省与 PPL 无损并存；
 3. **Phase 2（共享 MQA 原文缓存与每查询因果展开闭环）**：接入全局 `k_raw, v_raw [N, 64]`、`ExpandScore` 每查询独立 `top-k_raw` 掩码展开、`G=16/1` 无泄漏验证 + 中心化路由 STE + 15% Raw-Drop，在合成多针/长文 NIAH 验证“粗槽定位 → 指针展开还原”；
-4. **Phase 3（200M 原生全模态联训）**：接入 `4层 ConvStem (1.07M) + Audio 12.5Hz Stem (0.98M) + 独立 AnchorRMSNorm`、`L1` 滑窗 `3D 交错 MRoPE + frame_id` 双向掩码、分模态 3 偏置 `bias_core[3]` 与视听最低进核率下限、离线鲁棒视频事件流，用密集 OCR/描述 NTP 联训（冻结教师蒸馏留作后续单因子消融开关）。
+4. **Phase 3（200M 原生全模态联训）**：接入 `4层 ConvStem (1.07M) + Audio 12.5Hz Stem (0.98M) + 独立 AnchorRMSNorm`、`L1` 滑窗 `3D 交错 MRoPE + frame_id` 双向掩码、统一 `bias_loop + delta_b_mod[3]` 防饿死托底（`0.15` 遍）与离线鲁棒视频事件流，用密集 OCR/描述 NTP 联训（冻结教师蒸馏留作后续单因子消融开关）。
 
 ### 5.3 九项生死监控探针（`metrics.jsonl` 必录指标）
-1. **硬开槽率与分化健康度**：`slot_hard_rate[layer]`、`slot_min_head_rate / slot_max_head_rate`（确认防饿死有效且各头自动拉出 2%–40% 真实分化）；
-2. **开槽门饱和度监控（红线）**：`slot_gate_tanh_saturation_frac`（统计 $|s^{\text{raw}}/C| > 2$ 或饱和边界占比，防止门打满失去分辨力）与 `p_b ∈ [0.4, 0.6]` 模糊占比；
-3. **分模态 `R=0` 跳核率（红线）**：`core_active_rate_text` vs `core_active_rate_vis` vs `core_active_rate_aud`（各自对照独立偏置目标，硬约束视听进核率不跌破保护下限）；
+1. **硬开槽率、统一开槽价与溢出护栏**：`slot_hard_rate[layer]`、`slot_min_head_rate / slot_max_head_rate`、`bias_slot`（应稳态位于 `(-3.5, 3.5)` 且不钉死）、`slot_overflow_count`（应恒为 `0`，`> 0` 触发 warn）；确认防饿死有效且各头自动拉出 2%–40% 真实分化；
+2. **开槽门饱和度监控（红线）**：`slot_gate_tanh_saturation_frac`（统计 $|s^{\text{raw}}/4| > 2$ 占比，防止门打满失去分辨力）与 `p_b ∈ [0.4, 0.6]` 模糊占比；
+3. **原生逐词自适应深度与 `LoopGate` 监控（红线）**：`loop_depth_mean`、`loop_depth_mean_text / loop_depth_mean_vis / loop_depth_mean_aud`（DDP 按 `_last_loop_depth_num / _last_loop_depth_den` 精确加权归约，非 warmup 期校验视听不低于 `0.5 × loop_min_mod_depth`；兼容键 `core_active_rate_{text,vis,aud}` 继续记录 `R_t >= 1` 进核率）、`loop_depth_hist`（长度 9：`0..7, >=8` token 占比，总和为 `1.0`）、`loop_gate_tanh_saturation_frac`（非 warmup 期 `> 0.70` warn、`> 0.90` 红线）、`loop_gate_ambiguous_frac`（`p_r ∈ [0.4, 0.6]` 占比）、`bias_loop` 与 `delta_b_mod_max`（平时为 `0.0`，防饿死托底介入时短暂 `> 0`）；`enable_core_skip=True` 下不再使用随机整批 `R` 采样；
 4. **原文表因果零泄漏检验（红线）**：定期抽检将展开批大小从 `G=16` 切换为 `G=1`，断言**前向 loss 与输出 logits 在浮点误差内严格一致**；
 5. **原文表回查健康度**：`raw_expand_ratio`（动态跳过比例）、`g_raw_mean`（稳定在 `> 0.1` 防失活且不顶死 `1.0` 偷懒）、`Raw-Drop` 关断后的独立粗槽 PPL 差；
 6. **`β > 1` KDA+ 稳定性**：WY 块内 FP32 三角求逆条件数最大值与 `S_norm` 上界；
-7. **Loop 稳定性**：各圈 `r` 注意力熵与 `q·k` 分布稳定（防 `r=1` 锚定 KV 过拟合漂移）；
+7. **Loop 稳定性**：各圈 `r` 的 `loop_gamma_mean`、注意力熵、`q·k` 分布与 `loop_rel_diff` 稳定（防 `r=0` 锚定 KV 过拟合漂移）；
 8. **针词双口径召回（必测硬门槛）**：大海捞针专门切分 **“针词独立成槽 (`L_s=1`)” vs “针词被合并进粗槽 (`L_s>=2`) 经原文表展开恢复”** 两项指标；
-9. **视觉端到端可达性探针**：对比启用/屏蔽 `a=0` 多模态写入 `L5/L7` KV 与 `L6` 状态的纯看图小字 OCR / 细粒度问答准确率差。
+9. **视觉端到端可达性探针**：对比启用/屏蔽 `skip_mm`（`R_t=0`）多模态写入 `L5/L7` KV 与 `L6` 状态的纯看图小字 OCR / 细粒度问答准确率差。
 
 ---
 
@@ -309,8 +358,10 @@ $$\text{ExpandScore}_{t,s,h} = \alpha^{\text{coarse}}_{t,s,h}\cdot\big(\beta_{0,
 1. **连续软开槽 + `L_rate` 平方辅损**：存在精确“全员 $b_t \equiv \rho$ 零压缩作弊不动点”，推理一刀切直接塌成 `1` 个槽；
 2. **`z_t = (1-b_t)z_{t-1} + b_t c_t` 错推 & 开放尾槽权重写 `0`**：前者扔掉后续新词，后者破坏质量守恒律 $\sum g = \sum w$ 制造超级 Sink；
 3. **`b=0` 处加绝对值 $|\langle\nabla z, z_{\text{suf}}-z_{\text{pre}}\rangle|$ 伪梯度**：一阶分裂增益恒为 `0`，套绝对值会让 87.5% 位置单向推高 `u` 把 `tanh` 推至饱和使开槽门彻底失效（改用 `2%` 随机强开槽回吃 `b=1` 真梯度）；
-4. **探索 token 上使用 `2p - 1` (`p < 0.5`) 负系数 & 仅在 Core 出口乘 `c_t`**：前者前向把残差取反、反向把 Core 往反方向训；后者导致边界对下游其实仍是硬跳变，且无 NTP 损失的多模态块拿不到上下文梯度会被 `bias_core` 集体饿死；
+4. **探索 token 上使用 `2p - 1` (`p < 0.5`) 负系数 & 仅在 Core 出口乘 `c_t`**：前者前向把残差取反、反向把 Core 往反方向训；后者导致边界对下游其实仍是硬跳变，且无 NTP 损失的多模态块拿不到上下文梯度会被门控偏置（原 `bias_core`）集体饿死；
 5. **`a=0` 跳过全网所有 KV/状态写入 & `L1` 强开压槽**：前者让被跳过多模态块在 Core/Coda 数学上不可达、回查指针溢出现 `uint16`；后者制造层内依赖死锁且无兜底破坏帧内双向；
 6. **`G=16` 组内并集选词共享 Softmax 掩码 & 512 维逐层重算 `W_raw`**：前者导致位置 `q` 偷看 `q+1..q+15` 未来信息、`G=1` 解码必塌；后者招致 `8×` QKVO 重投影算力且无法用前面 KDA+ 掩盖跨 PCIe 读取；
 7. **在 `d_h=64`（32 频段）上硬拆 4 轴做 `Welford-4D` 高斯阻尼 RoPE & 单层 16×16 线性视觉映射 & 无双路无 EMA 的 `Latent JEPA`**：分别导致纯文本丢 62.5% 频段 / 80ms 与 1h 尺度两头失效 / 跨行假质心、200M OCR 欠拟合、以及必然发生的方向塌缩与 `MOE -.-> PRE` 断路；
-8. **未 `.detach()` / 无上界 $\tilde{\eta}_t$、手工剪枝四件套、`τ / φ(r)` 惩罚、同 Softmax 内挖洞替粗槽、UVA Zero-Copy 读 CPU**：全数永久移出本基座。
+8. **未 `.detach()` / 无上界 $\tilde{\eta}_t$、手工剪枝四件套、`τ / φ(r)` 惩罚、同 Softmax 内挖洞替粗槽、UVA Zero-Copy 读 CPU**：全数永久移出本基座；
+9. **地雷 A（已踩）：按头统计分子却在头循环内对单标量分母累加 `H` 次（`8×` 分母 Bug）+ `bias` 限幅等于 `tanh` 上界 `C=4.0`**：在 `slot_prepare_kv_gate_fwd_kernel` 及 eager 路径中，单标量 `nonforced_cnt` 被累加了 `H=8` 倍，致使观测开槽率 `layer_rate <= 0.125` 永远低于退火目标、`bias` 被单向顶至 `+4.0`；叠加限幅 `== C = 4.0` 与 `tanh` 上界完全重合，封死所有 token 翻回 `u < 0` 的通道，最终引发 **`100%` 全开槽与 `tanh` 饱和熔断**（现已按 `h == 0` / `[:, :, 0]` 修复单头分母，并将跨层统一 `bias_slot` 严格限幅 `[-3.5, 3.5] < C=4.0`、配合 `s_cap_ratio=3.0`）；
+10. **地雷 B（已踩）：在 `with torch.no_grad():` 块内写 `if torch.is_grad_enabled():`（恒为 `False`）**：导致训练期深度/跳核控制器的步内统计条件恒假，在 **18,000 步内产生 0 次更新**、控制器完全失灵（现已强制在进入任何 `with torch.no_grad():` 前预先捕获 `grad_enabled = torch.is_grad_enabled()`）。
