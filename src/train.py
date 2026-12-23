@@ -2198,7 +2198,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 f"sat(s/l)={v3_probes.get('slot_gate_tanh_saturation_frac', 'n/a')}/"
                 f"{v3_probes.get('loop_gate_tanh_saturation_frac', 'n/a')} | "
                 f"ovf={v3_probes.get('slot_overflow_count', 'n/a')} | "
-                f"bias(l/s)={v3_probes.get('bias_loop', 'n/a')}/{v3_probes.get('bias_slot', 'n/a')} | "
+                f"lam(l/s)={v3_probes.get('lambda_loop', 'n/a')}/{v3_probes.get('lambda_slot', 'n/a')} | "
+                f"b(l/s)={v3_probes.get('b_loop', 'n/a')}/{v3_probes.get('b_slot_mean', 'n/a')} | "
                 f"g_raw={v3_probes.get('g_raw_mean', 'n/a')}"
             )
             if verdict["criticals"]:
@@ -2356,14 +2357,22 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     micro_grad_scale = 1.0 / float(local_accum)
 
     loss_acc = torch.zeros((), dtype=torch.float32, device=device)
+    cur_lr_mult_ref = [1.0]
     raw_post_step = getattr(raw_model, "post_step", None)
     if raw_post_step is not None:
         try:
-            supports_reduce_fn = "reduce_fn" in inspect.signature(raw_post_step).parameters
+            ps_params = inspect.signature(raw_post_step).parameters
+            supports_reduce_fn = "reduce_fn" in ps_params
+            supports_lr_mult = "lr_mult" in ps_params
         except (TypeError, ValueError):
             supports_reduce_fn = False
-        if supports_reduce_fn and dist_ctx.distributed:
+            supports_lr_mult = False
+        if supports_reduce_fn and dist_ctx.distributed and supports_lr_mult:
+            post_step_fn = lambda: raw_post_step(reduce_fn=reduce_mean_tensor, lr_mult=cur_lr_mult_ref[0])
+        elif supports_reduce_fn and dist_ctx.distributed:
             post_step_fn = lambda: raw_post_step(reduce_fn=reduce_mean_tensor)
+        elif supports_lr_mult:
+            post_step_fn = lambda: raw_post_step(lr_mult=cur_lr_mult_ref[0])
         else:
             post_step_fn = raw_post_step
     else:
@@ -2520,7 +2529,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     f" sat(s/l)={v3_probes.get('slot_gate_tanh_saturation_frac', '-')}/"
                     f"{v3_probes.get('loop_gate_tanh_saturation_frac', '-')}"
                     f" ovf={v3_probes.get('slot_overflow_count', '-')}"
-                    f" bias(l/s)={v3_probes.get('bias_loop', '-')}/{v3_probes.get('bias_slot', '-')}"
+                    f" lam(l/s)={v3_probes.get('lambda_loop', '-')}/{v3_probes.get('lambda_slot', '-')}"
+                    f" b(l/s)={v3_probes.get('b_loop', '-')}/{v3_probes.get('b_slot_mean', '-')}"
                     f" g_raw={v3_probes.get('g_raw_mean', '-')}"
                 )
 
@@ -2559,7 +2569,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     try:
         for step in range(start_step, total_steps):
-            set_lr(optimizer, lr_at(step))
+            cur_lr_mult_ref[0] = float(lr_at(step))
+            set_lr(optimizer, cur_lr_mult_ref[0])
             step_in_run = step - start_step
             slot = step_in_run & 1
 

@@ -62,11 +62,12 @@ def _dummy_v3_model_build_helper(vocab_size: int = 257, d_model: int = 32):
             self.proj = nn.Linear(d_model, d_model, bias=False)
             self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
             self.lm_head.weight = self.wte.weight
-            self.register_buffer("bias_loop", torch.zeros((), dtype=torch.float32))
-            self.register_buffer("delta_b_mod", torch.zeros(3, dtype=torch.float32))
-            self.register_buffer("bias_slot", torch.zeros((), dtype=torch.float32))
-            self.register_buffer("bias_layer", torch.zeros(2, dtype=torch.float32))
-            self.register_buffer("delta_b", torch.zeros(4, dtype=torch.float32))
+            self.register_buffer("lambda_loop", torch.full((), 0.008, dtype=torch.float32))
+            self.register_buffer("mu_loop_mod", torch.zeros(3, dtype=torch.float32))
+            self.register_buffer("lambda_slot", torch.full((), 0.001, dtype=torch.float32))
+            self.register_buffer("b_loop", torch.full((), 0.45, dtype=torch.float32))
+            self.register_buffer("b_slot", torch.full((4,), -0.25, dtype=torch.float32))
+            self.register_buffer("mu_slot_head", torch.zeros(4, dtype=torch.float32))
             self.register_buffer("expert_bias", torch.zeros(8, dtype=torch.float32))
             self.register_buffer("pkm_counts", torch.zeros(16, dtype=torch.int64))
             self.raw_group_size = 16
@@ -124,9 +125,12 @@ def _dummy_v3_model_build_helper(vocab_size: int = 257, d_model: int = 32):
                 "loop_depth_hist": torch.tensor([0.1, 0.2, 0.3, 0.2, 0.1, 0.05, 0.03, 0.01, 0.01], device=idx.device),
                 "loop_gate_tanh_saturation_frac": torch.tensor(0.05, device=idx.device),
                 "loop_gate_ambiguous_frac": torch.tensor(0.16, device=idx.device),
-                "bias_loop": self.bias_loop.detach().clone(),
-                "bias_slot": self.bias_slot.detach().clone(),
-                "delta_b_mod_max": self.delta_b_mod.detach().amax(),
+                "lambda_loop": self.lambda_loop.detach().clone(),
+                "lambda_slot": self.lambda_slot.detach().clone(),
+                "b_loop": self.b_loop.detach().clone(),
+                "b_slot_mean": self.b_slot.detach().mean(),
+                "mu_loop_mod_max": self.mu_loop_mod.detach().amax(),
+                "mu_slot_head_max": self.mu_slot_head.detach().amax(),
                 "raw_expand_ratio": torch.tensor(0.35, device=idx.device),
                 "g_raw_mean": torch.tensor(0.42, device=idx.device),
                 "kda_wy_cond_max": torch.tensor(3.1, device=idx.device),
@@ -139,21 +143,20 @@ def _dummy_v3_model_build_helper(vocab_size: int = 257, d_model: int = 32):
             return logits, loss
 
         @torch.no_grad()
-        def post_step(self, reduce_fn=None) -> None:
+        def post_step(self, reduce_fn=None, lr_mult: float = 1.0) -> None:
+            del lr_mult
             rank_val = float(dist.get_rank() + 1) if dist.is_initialized() else 1.0
-            self.bias_loop.add_(0.01 * rank_val)
-            self.delta_b_mod.add_(0.004 * rank_val)
-            self.bias_slot.add_(0.015 * rank_val)
-            self.bias_layer.add_(0.02 * rank_val)
-            self.delta_b.add_(0.005 * rank_val)
+            self.lambda_loop.add_(0.01 * rank_val)
+            self.mu_loop_mod.add_(0.004 * rank_val)
+            self.lambda_slot.add_(0.015 * rank_val)
+            self.mu_slot_head.add_(0.005 * rank_val)
             self.expert_bias.add_(0.003 * rank_val)
             self.pkm_counts.add_(int(rank_val * 2))
             if reduce_fn is not None:
-                reduce_fn(self.bias_loop)
-                reduce_fn(self.delta_b_mod)
-                reduce_fn(self.bias_slot)
-                reduce_fn(self.bias_layer)
-                reduce_fn(self.delta_b)
+                reduce_fn(self.lambda_loop)
+                reduce_fn(self.mu_loop_mod)
+                reduce_fn(self.lambda_slot)
+                reduce_fn(self.mu_slot_head)
                 reduce_fn(self.expert_bias)
                 reduce_fn(self.pkm_counts)
 
@@ -217,11 +220,10 @@ def _worker_gloo_2rank_ddp(rank: int, world_size: int, port: int, out_dir: str) 
             "drawn_r": drawn_r,
             "wte_sum": float(raw_model.wte.weight.sum().item()),
             "proj_sum": float(raw_model.proj.weight.sum().item()),
-            "bias_loop": float(raw_model.bias_loop.item()),
-            "delta_b_mod": raw_model.delta_b_mod.tolist(),
-            "bias_slot": float(raw_model.bias_slot.item()),
-            "bias_layer": raw_model.bias_layer.tolist(),
-            "delta_b": raw_model.delta_b.tolist(),
+            "lambda_loop": float(raw_model.lambda_loop.item()),
+            "mu_loop_mod": raw_model.mu_loop_mod.tolist(),
+            "lambda_slot": float(raw_model.lambda_slot.item()),
+            "mu_slot_head": raw_model.mu_slot_head.tolist(),
             "expert_bias": raw_model.expert_bias.tolist(),
             "pkm_counts": raw_model.pkm_counts.tolist(),
             "ds_global": ds_global,
@@ -387,14 +389,13 @@ def test_gloo_2rank_ddp_sync_r_and_controller_mean(tmp_path):
     assert r0["proj_sum"] == pytest.approx(r1["proj_sum"], abs=1e-6)
 
     # reduce_mean_tensor 同步全部控制器缓冲（rank0=+1*step, rank1=+2*step -> mean=+1.5*step）
-    assert r0["bias_loop"] == pytest.approx(r1["bias_loop"], abs=1e-6)
-    assert r0["bias_loop"] == pytest.approx(3 * 0.015, abs=1e-6)
-    assert r0["delta_b_mod"] == pytest.approx(r1["delta_b_mod"], abs=1e-6)
-    assert r0["delta_b_mod"][0] == pytest.approx(3 * 0.006, abs=1e-6)
-    assert r0["bias_slot"] == pytest.approx(r1["bias_slot"], abs=1e-6)
-    assert r0["bias_slot"] == pytest.approx(3 * 0.0225, abs=1e-6)
-    assert r0["bias_layer"][0] == pytest.approx(3 * 0.030, abs=1e-6)
-    assert r0["delta_b"][0] == pytest.approx(3 * 0.0075, abs=1e-6)
+    assert r0["lambda_loop"] == pytest.approx(r1["lambda_loop"], abs=1e-6)
+    assert r0["lambda_loop"] == pytest.approx(0.008 + 3 * 0.015, abs=1e-6)
+    assert r0["mu_loop_mod"] == pytest.approx(r1["mu_loop_mod"], abs=1e-6)
+    assert r0["mu_loop_mod"][0] == pytest.approx(3 * 0.006, abs=1e-6)
+    assert r0["lambda_slot"] == pytest.approx(r1["lambda_slot"], abs=1e-6)
+    assert r0["lambda_slot"] == pytest.approx(0.001 + 3 * 0.0225, abs=1e-6)
+    assert r0["mu_slot_head"][0] == pytest.approx(3 * 0.0075, abs=1e-6)
     assert r0["expert_bias"][0] == pytest.approx(3 * 0.0045, abs=1e-6)
     assert r0["pkm_counts"] == r1["pkm_counts"]
     assert r0["pkm_counts"][0] == 9  # 3 步 * mean(2, 4) = 9
@@ -601,7 +602,8 @@ def _worker_gloo_real_v3_mismatched_steps_run(rank: int, world_size: int, port: 
                 "loop_warmup_steps": 10,
                 "loop_min_mod_depth": 0.15,
                 "loop_explore_prob": 0.0,
-                "loop_bias_lr": 0.05,
+                "loop_dual_lr": 0.05,
+                "slot_dual_lr": 0.05,
                 "anchor_orth_decay": 0.55,
                 "infi_unit_d1": True,
                 "infi_beta": 0.88,
@@ -658,9 +660,9 @@ def _worker_gloo_real_v3_mismatched_steps_run(rank: int, world_size: int, port: 
         probes = train_mod._extract_v3_probes(raw_model, ctx)
         Path(out_dir, f"real_v3_rank_{rank}.json").write_text(
             json.dumps({
-                "bias_loop": float(raw_model.bias_loop.item()),
-                "bias_slot": float(raw_model.bias_slot.item()),
-                "delta_b_mod": raw_model.delta_b_mod.tolist(),
+                "lambda_loop": float(raw_model.lambda_loop.item()),
+                "lambda_slot": float(raw_model.lambda_slot.item()),
+                "mu_loop_mod": raw_model.mu_loop_mod.tolist(),
                 "loop_depth_mean_local": float(raw_model.last_probes["loop_depth_mean"].item()),
                 "probes": probes,
             }),
@@ -671,7 +673,7 @@ def _worker_gloo_real_v3_mismatched_steps_run(rank: int, world_size: int, port: 
 
 
 def test_gloo_2rank_real_v3_mismatched_steps_run_and_bias_sync(tmp_path):
-    """回归：真实 LoopOmniV3Model 2-rank Gloo DDP 下两卡 steps_run 不等（3 vs 0）无挂死且 bias_loop/bias_slot 同步一致。"""
+    """回归：真实 LoopOmniV3Model 2-rank Gloo DDP 下两卡 steps_run 不等（3 vs 0）无挂死且 lambda_loop/lambda_slot 同步一致。"""
     port = _find_free_port()
     mp.spawn(_worker_gloo_real_v3_mismatched_steps_run, args=(2, port, str(tmp_path)), nprocs=2, join=True)
 
@@ -679,9 +681,9 @@ def test_gloo_2rank_real_v3_mismatched_steps_run_and_bias_sync(tmp_path):
     r1 = json.loads((tmp_path / "real_v3_rank_1.json").read_text(encoding="utf-8"))
     assert r0["loop_depth_mean_local"] == pytest.approx(3.0)
     assert r1["loop_depth_mean_local"] == pytest.approx(0.0)
-    assert r0["bias_loop"] == pytest.approx(r1["bias_loop"], abs=1e-6)
-    assert r0["bias_slot"] == pytest.approx(r1["bias_slot"], abs=1e-6)
-    assert r0["delta_b_mod"] == pytest.approx(r1["delta_b_mod"], abs=1e-6)
+    assert r0["lambda_loop"] == pytest.approx(r1["lambda_loop"], abs=1e-6)
+    assert r0["lambda_slot"] == pytest.approx(r1["lambda_slot"], abs=1e-6)
+    assert r0["mu_loop_mod"] == pytest.approx(r1["mu_loop_mod"], abs=1e-6)
     assert r0["probes"]["loop_depth_mean"] == pytest.approx(1.5, abs=1e-5)
     assert r0["probes"]["loop_depth_mean"] == pytest.approx(r1["probes"]["loop_depth_mean"], abs=1e-6)
 
@@ -752,7 +754,7 @@ def test_train_v030_wsd_plateau_probes_resume_and_leak_abort(tmp_path, monkeypat
         "enable_raw_expand": True, "enable_core_skip": True,
         "loop_max_steps": 8, "loop_target_depth": 2.5, "loop_warmup_depth": 4.0,
         "loop_warmup_steps": 1000, "loop_min_mod_depth": 0.15,
-        "loop_explore_prob": 0.05, "loop_bias_lr": 0.01,
+        "loop_explore_prob": 0.05, "loop_dual_lr": 0.05, "slot_dual_lr": 0.05,
     }
     cfg.train.lr_schedule = "wsd"
 
@@ -788,7 +790,7 @@ def test_train_v030_wsd_plateau_probes_resume_and_leak_abort(tmp_path, monkeypat
         "core_active_rate_text", "core_active_rate_vis", "core_active_rate_aud",
         "loop_depth_mean", "loop_depth_mean_text", "loop_depth_mean_vis", "loop_depth_mean_aud",
         "loop_depth_hist", "loop_gate_tanh_saturation_frac", "loop_gate_ambiguous_frac",
-        "bias_loop", "bias_slot", "delta_b_mod_max",
+        "lambda_loop", "lambda_slot", "b_loop", "b_slot_mean", "mu_loop_mod_max", "mu_slot_head_max",
         "raw_expand_ratio", "g_raw_mean", "kda_wy_cond_max", "loop_attn_entropy",
         "slot_single_token_frac",
     ):
@@ -811,9 +813,9 @@ def test_train_v030_wsd_plateau_probes_resume_and_leak_abort(tmp_path, monkeypat
     ck_a = load_checkpoint(run_ref.run_dir / "checkpoints" / "step_000010.pt")
     ck_b = load_checkpoint(run_res.run_dir / "checkpoints" / "step_000010.pt")
     assert ck_a["data_state"] == ck_b["data_state"]
-    assert torch.equal(ck_a["model"]["bias_loop"], ck_b["model"]["bias_loop"])
-    assert torch.equal(ck_a["model"]["delta_b_mod"], ck_b["model"]["delta_b_mod"])
-    assert torch.equal(ck_a["model"]["bias_slot"], ck_b["model"]["bias_slot"])
+    assert torch.equal(ck_a["model"]["lambda_loop"], ck_b["model"]["lambda_loop"])
+    assert torch.equal(ck_a["model"]["mu_loop_mod"], ck_b["model"]["mu_loop_mod"])
+    assert torch.equal(ck_a["model"]["lambda_slot"], ck_b["model"]["lambda_slot"])
 
     # C. 注入 G=16 vs G=1 原文泄漏，验证必须立即触发 HealthAbortError
     def _leaking_v3(model_cfg, compute_dtype=None):
@@ -1282,9 +1284,12 @@ def test_real_v030_smoke_4060ti_and_resume(tmp_path):
         "loop_depth_hist",
         "loop_gate_tanh_saturation_frac",
         "loop_gate_ambiguous_frac",
-        "bias_loop",
-        "bias_slot",
-        "delta_b_mod_max",
+        "lambda_loop",
+        "lambda_slot",
+        "b_loop",
+        "b_slot_mean",
+        "mu_loop_mod_max",
+        "mu_slot_head_max",
         "raw_expand_ratio",
         "g_raw_mean",
         "kda_beta_e_max",

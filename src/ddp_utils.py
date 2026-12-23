@@ -7,7 +7,7 @@
   find_unused_parameters=False），不开 TP / EP / ZeRO-2/3；
 - Sync-R：全卡同步抽取 InfiLoop 循环次数 R（dist.broadcast 或确定性种子），消除木桶效应；
 - reduce_mean_tensor：供 model.post_step(reduce_fn=...) 跨卡平均无梯度控制器缓冲
-  （bias_loop、delta_b_mod[3]、bias_slot、delta_b[H]、expert_bias 与 DynPKM 计数）；
+  （lambda_loop、mu_loop_mod[3]、lambda_slot、mu_slot_head[H]、expert_bias 与 DynPKM 计数）；
 - WSD（Warmup -> Stable -> Cosine Decay）学习率调度与平台期拐点定位。
 """
 from __future__ import annotations

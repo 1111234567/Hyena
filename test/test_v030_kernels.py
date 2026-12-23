@@ -1526,13 +1526,13 @@ def test_slot_prepare_kv_gate_nonforced_cnt_exact_no_8x():
         w_w = torch.zeros(H, d, device=dev, dtype=torch.float32)
         b_w = torch.zeros(H, device=dev, dtype=torch.float32)
         bias_l = torch.tensor(3.0, device=dev, dtype=torch.float32)
-        delta_b = torch.zeros(H, device=dev, dtype=torch.float32)
+        b_slot = torch.zeros(H, device=dev, dtype=torch.float32)
         cnt = torch.zeros((), device=dev, dtype=torch.float32)
         hard = torch.zeros(H, device=dev, dtype=torch.float32)
 
         u_b, _, forced = fused_slot_prepare_kv_gate_nvrtc(
             x_kv, k, eta, doc_id, frame_id, mod_id,
-            w_b, w_e0, w_e1, w_s, w_w, b_w, bias_l, delta_b,
+            w_b, w_e0, w_e1, w_s, w_w, b_w, bias_l, b_slot,
             enable_slot_compression=True, record_stats=True,
             step_nonforced_cnt=cnt, step_nonforced_hard=hard,
             force_eager=force_eager,
@@ -1541,3 +1541,133 @@ def test_slot_prepare_kv_gate_nonforced_cnt_exact_no_8x():
         assert int(forced[:, :, 0].sum().item()) == B * boundary_cnt
         assert cnt.item() == pytest.approx(expected_cnt), f"{dev}/eager={force_eager}: got {cnt.item()}"
         assert torch.allclose(hard, torch.full((H,), expected_cnt, device=dev), atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需 CUDA 环境")
+def test_slot_compress_kv_and_multiround_attend_cached_parity():
+    """回归：slot_compress_kv + 多轮 slot_attend_cached (含全序列 None 与压实 query_indices) 前/反向与重复 slot_compress_and_attn 一致。"""
+    from src.slot_mha_nvrtc import (
+        slot_compress_kv,
+        slot_attend_cached,
+        slot_compress_and_attn,
+    )
+
+    torch.manual_seed(606)
+    dev = "cuda"
+    B, T, H, dh = 2, 128, 8, 64
+    q0 = torch.randn(B, T, H, dh, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    q1 = torch.randn(B, 48, H, dh, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(B, T, H, dh, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(B, T, H, dh, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    u_b = torch.randn(B, T, H, device=dev, dtype=torch.float32, requires_grad=True)
+    w_raw = torch.randn(B, T, H, device=dev, dtype=torch.float32, requires_grad=True)
+    forced = torch.zeros(B, T, H, device=dev, dtype=torch.bool)
+    forced[:, 0, :] = True
+    forced[:, 64, :] = True
+    rand_o = torch.zeros(B, T, H, device=dev, dtype=torch.bool)
+    doc_id = torch.zeros(B, T, device=dev, dtype=torch.int32)
+    doc_id[:, 64:] = 1
+    frame_id = torch.full((B, T), -1, device=dev, dtype=torch.int32)
+    sink = torch.full((H,), -2.0, device=dev, dtype=torch.float32, requires_grad=True)
+    gamma = torch.zeros(H, device=dev, dtype=torch.float32, requires_grad=True)
+    beta0 = torch.ones(H, device=dev, dtype=torch.float32, requires_grad=True)
+    beta1 = torch.ones(H, device=dev, dtype=torch.float32, requires_grad=True)
+    qidx1 = torch.sort(torch.randperm(T, device=dev)[:48]).values.to(torch.int32).unsqueeze(0).expand(B, 48).contiguous()
+
+    g0 = torch.randn(B, T, H, dh, device=dev, dtype=torch.bfloat16)
+    g1 = torch.randn(B, 48, H, dh, device=dev, dtype=torch.bfloat16)
+
+    # Reference: repeated slot_compress_and_attn
+    ref_tensors = [t.detach().clone().requires_grad_(True) for t in (q0, q1, k, v, u_b, w_raw, sink, gamma, beta0, beta1)]
+    rq0, rq1, rk, rv, rub, rw, rsink, rgam, rb0, rb1 = ref_tensors
+    ro0, _ = slot_compress_and_attn(rq0, rk, rv, rub, rw, forced, rand_o, doc_id, frame_id, rsink, rgam,
+                                    query_indices=None, m_max=64, s_cap_ratio=3.0, expand_beta0=rb0, expand_beta1=rb1)
+    ro1, _ = slot_compress_and_attn(rq1, rk, rv, rub, rw, forced, rand_o, doc_id, frame_id, rsink, rgam,
+                                    query_indices=qidx1, m_max=64, s_cap_ratio=3.0, expand_beta0=rb0, expand_beta1=rb1)
+    ((ro0.float() * g0.float()).sum() + (ro1.float() * g1.float()).sum()).backward()
+
+    # Cached: slot_compress_kv ONCE + 2x slot_attend_cached
+    cache_tensors = [t.detach().clone().requires_grad_(True) for t in (q0, q1, k, v, u_b, w_raw, sink, gamma, beta0, beta1)]
+    cq0, cq1, ck, cv, cub, cw, csink, cgam, cb0, cb1 = cache_tensors
+    comp = slot_compress_kv(ck, cv, cub, cw, forced, rand_o, doc_id, frame_id, m_max=64, s_cap_ratio=3.0)
+    co0, _ = slot_attend_cached(cq0, comp, doc_id, frame_id, csink, cgam, query_indices=None, expand_beta0=cb0, expand_beta1=cb1)
+    co1, _ = slot_attend_cached(cq1, comp, doc_id, frame_id, csink, cgam, query_indices=qidx1, expand_beta0=cb0, expand_beta1=cb1)
+    ((co0.float() * g0.float()).sum() + (co1.float() * g1.float()).sum()).backward()
+
+    assert torch.allclose(ro0.float(), co0.float(), atol=1e-3, rtol=1e-3)
+    assert torch.allclose(ro1.float(), co1.float(), atol=1e-3, rtol=1e-3)
+    names = ("q0", "q1", "k", "v", "u_b", "w_raw", "sink", "gamma", "beta0", "beta1")
+    for nm, rt, ct in zip(names, ref_tensors, cache_tensors):
+        if rt.grad is None and ct.grad is None:
+            continue
+        assert rt.grad is not None and ct.grad is not None, nm
+        diff = (rt.grad.float() - ct.grad.float()).abs().max().item()
+        scale = max(1.0, rt.grad.float().abs().max().item())
+        # BF16 输出梯度单 ULP 约为 7.8e-3，其余 FP32 标量/门控梯度维持严格 < 5e-3
+        tol = 1e-2 if rt.dtype == torch.bfloat16 else 5e-3
+        assert diff / scale < tol, f"{nm}: rel_diff={diff / scale:.6e} (abs={diff:.6e}, dtype={rt.dtype})"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需 CUDA 环境")
+def test_fused_slot_prepare_detach_gate_and_zero_spill():
+    """回归：fused_slot_prepare_kv_gate_nvrtc (inv_sqrt_d, C=6.0, b_slot, detach_s_raw_inputs=True) 与 eager 对齐且 0 local spill。"""
+    from src.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc, get_slot_mha_kernel_info
+
+    info = get_slot_mha_kernel_info(head_dim=64)
+    assert info["local_spill_bytes"] == 0, f"slot_mha kernel local spill: {info}"
+
+    torch.manual_seed(707)
+    dev = "cuda"
+    B, T, H, dh, d = 2, 32, 8, 64, 512
+    base_x = torch.randn(B, T, d, device=dev, dtype=torch.bfloat16)
+    base_k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=torch.bfloat16), dim=-1)
+    base_eta = torch.randn(B, T, H, device=dev, dtype=torch.float32) * 0.2
+    doc_id = torch.zeros(B, T, device=dev, dtype=torch.int32)
+    doc_id[:, 16:] = 1
+    frame_id = torch.full((B, T), -1, device=dev, dtype=torch.int32)
+    mod_id = torch.zeros(B, T, device=dev, dtype=torch.int32)
+    base_wb = torch.randn(H, d, device=dev, dtype=torch.float32) * 0.5
+    base_e0 = torch.randn(H, H, device=dev, dtype=torch.float32) * 0.1
+    base_e1 = torch.randn(H, H, device=dev, dtype=torch.float32) * 0.1
+    base_ws = torch.randn(H, device=dev, dtype=torch.float32) * 0.1
+    base_ww = torch.randn(H, d, device=dev, dtype=torch.float32) * 0.05
+    base_wwb = torch.randn(H, device=dev, dtype=torch.float32) * 0.05
+    base_bl = torch.zeros((), device=dev, dtype=torch.float32)
+    base_bslot = torch.linspace(-0.5, 0.5, H, device=dev, dtype=torch.float32)
+    gu = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    gw = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+
+    def _run(force_eager: bool):
+        xs = [t.detach().clone().requires_grad_(True) for t in (base_x, base_k, base_eta, base_wb, base_e0, base_e1, base_ws, base_ww, base_wwb, base_bl, base_bslot)]
+        u_b, w_raw, forced = fused_slot_prepare_kv_gate_nvrtc(
+            xs[0], xs[1], xs[2], doc_id, frame_id, mod_id,
+            xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10],
+            enable_slot_compression=True, record_stats=False,
+            detach_s_raw_inputs=True, force_eager=force_eager,
+        )
+        ((u_b * gu).sum() + (w_raw * gw).sum()).backward()
+        return u_b, w_raw, forced, xs
+
+    u_e, w_e, f_e, xs_e = _run(True)
+    u_n, w_n, f_n, xs_n = _run(False)
+    assert torch.equal(f_e, f_n)
+    assert torch.allclose(u_e, u_n, atol=2e-3, rtol=2e-3)
+    assert torch.allclose(w_e, w_n, atol=2e-3, rtol=2e-3)
+    assert xs_n[1].grad is None or xs_n[1].grad.abs().max().item() == 0.0
+    assert xs_n[2].grad is None or xs_n[2].grad.abs().max().item() == 0.0
+    # 验证 detach_s_raw_inputs=True 下 d_x 仅来自 w_raw（改变 w_b 绝不改变 d_x）
+    u_only = fused_slot_prepare_kv_gate_nvrtc(
+        base_x.detach().clone().requires_grad_(True),
+        base_k.detach().clone().requires_grad_(True),
+        base_eta.detach().clone().requires_grad_(True),
+        doc_id, frame_id, mod_id,
+        base_wb, base_e0, base_e1, base_ws, base_ww, base_wwb, base_bl, base_bslot,
+        enable_slot_compression=True, record_stats=False,
+        detach_s_raw_inputs=True, force_eager=False,
+    )
+    assert xs_n[0].grad is not None and xs_e[0].grad is not None
+    assert torch.allclose(xs_e[0].grad.float(), xs_n[0].grad.float(), atol=2e-3, rtol=2e-3)
+    assert torch.allclose(xs_e[10].grad, xs_n[10].grad, atol=2e-3, rtol=2e-3)
+    del u_only
+    for idx_g in (3, 4, 5, 6, 7, 8, 9, 10):
+        assert torch.allclose(xs_e[idx_g].grad.float(), xs_n[idx_g].grad.float(), atol=2e-2, rtol=2e-2), f"arg {idx_g}"

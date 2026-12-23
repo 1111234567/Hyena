@@ -56,14 +56,14 @@
       "loop_warmup_steps": 1000,
       "loop_min_mod_depth": 0.15,
       "loop_explore_prob": 0.05,
-      "loop_bias_lr": 0.01,
+      "loop_dual_lr": 0.08,
       "slot_target_rate": 0.125,
       "slot_warmup_rate": 0.35,
       "slot_warmup_steps": 1000,
       "slot_rand_open_prob": 0.02,
       "slot_min_head_rate": 0.02,
-      "slot_bias_lr": 0.01,
-      "slot_s_cap_ratio": 3.0,
+      "slot_dual_lr": 0.08,
+      "slot_s_cap_ratio": 4.0,
       "raw_drop_prob": 0.15,
       "fp8_core_moe_and_head": false
     }

@@ -100,14 +100,14 @@ DEFAULT_LOOP_OMNI_V3_PARAMS: dict[str, Any] = {
     "loop_warmup_steps": 1000,
     "loop_min_mod_depth": 0.15,
     "loop_explore_prob": 0.05,
-    "loop_bias_lr": 0.01,
+    "loop_dual_lr": 0.08,
     "slot_target_rate": 0.125,
     "slot_warmup_rate": 0.35,
     "slot_warmup_steps": 1000,
     "slot_rand_open_prob": 0.02,
     "slot_min_head_rate": 0.02,
-    "slot_bias_lr": 0.01,
-    "slot_s_cap_ratio": 3.0,
+    "slot_dual_lr": 0.08,
+    "slot_s_cap_ratio": 4.0,
     "raw_drop_prob": 0.15,
     "fp8_core_moe_and_head": False,
 }
@@ -461,9 +461,9 @@ def _derive_loop_omni_v3(raw: object, depth: int, n_embd: int, head_dim: int) ->
     _check(0.0 < merged["loop_warmup_depth"] <= merged["loop_max_steps"], "loop_warmup_depth 必须在 (0, loop_max_steps] 范围内", "model.loop_omni_v3")
     _check(merged["loop_warmup_steps"] >= 0, "loop_warmup_steps 必须 >= 0", "model.loop_omni_v3")
     _check(0.0 <= merged["loop_min_mod_depth"] <= merged["loop_target_depth"], "loop_min_mod_depth 必须在 [0, loop_target_depth] 范围内", "model.loop_omni_v3")
-    _check(0.0 <= merged["loop_explore_prob"] <= 1.0 and merged["loop_bias_lr"] >= 0.0, "loop_explore_prob / loop_bias_lr 非法", "model.loop_omni_v3")
+    _check(0.0 <= merged["loop_explore_prob"] <= 1.0 and merged["loop_dual_lr"] >= 0.0, "loop_explore_prob / loop_dual_lr 非法", "model.loop_omni_v3")
     _check(0.0 < merged["slot_target_rate"] <= 1.0 and 0.0 < merged["slot_warmup_rate"] <= 1.0, "slot_target_rate / slot_warmup_rate 必须在 (0, 1] 范围内", "model.loop_omni_v3")
-    _check(merged["slot_warmup_steps"] >= 0 and merged["slot_bias_lr"] >= 0.0, "slot_warmup_steps / slot_bias_lr 非法", "model.loop_omni_v3")
+    _check(merged["slot_warmup_steps"] >= 0 and merged["slot_dual_lr"] >= 0.0, "slot_warmup_steps / slot_dual_lr 非法", "model.loop_omni_v3")
     _check(0.0 <= merged["slot_rand_open_prob"] <= 1.0 and 0.0 <= merged["slot_min_head_rate"] <= 1.0, "slot_rand_open_prob / slot_min_head_rate 非法", "model.loop_omni_v3")
     _check(merged["slot_s_cap_ratio"] >= 1.0, "slot_s_cap_ratio 必须 >= 1.0", "model.loop_omni_v3")
     _check(0.0 <= merged["raw_drop_prob"] < 1.0, "raw_drop_prob 必须在 [0, 1) 范围内", "model.loop_omni_v3")

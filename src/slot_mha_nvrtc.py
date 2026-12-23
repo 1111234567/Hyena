@@ -9931,6 +9931,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void slot_prepare_kv_gate_fwd_ke
     const int total_warps = gridDim.x * 4;
     const int warp_gid = blockIdx.x * 4 + warp;
     const float inv_d = 1.0f / (float)d;
+    const float inv_sqrt_d = rsqrtf((float)d);
     const float bias_l = sh_bias_l;
     const int n_chunks_d = (d + 31) >> 5;
 
@@ -10028,9 +10029,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void slot_prepare_kv_gate_fwd_ke
             }
 
             if (lane == 0) {
-                const float s_r = dot_b + e_dot + sh_ws[h] * cos_diff;
-                const float th = tanhf(s_r * 0.25f);
-                const float u_v = 4.0f * th + bias_l + sh_db[h];
+                const float s_r = dot_b * inv_sqrt_d + e_dot + sh_ws[h] * cos_diff + sh_db[h];
+                const float th = tanhf(s_r * (1.0f / 6.0f));
+                const float u_v = 6.0f * th + bias_l;
                 const float w_v = dot_w + sh_wwb[h];
                 const long long out_i = (long long)bt * H + h;
                 s_raw_out[out_i] = s_r;
@@ -10042,7 +10043,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void slot_prepare_kv_gate_fwd_ke
                         if (h == 0) atomicAdd(&sh_stats[H], 1);
                         if (u_v >= 0.0f) atomicAdd(&sh_stats[h], 1);
                     }
-                    if (fabsf(s_r) > 8.0f) atomicAdd(&sh_stats[H + 1], 1);
+                    if (fabsf(s_r) > 12.0f) atomicAdd(&sh_stats[H + 1], 1);
                     const float p_b = 1.0f / (1.0f + expf(-u_v));
                     if (p_b >= 0.4f && p_b <= 0.6f) atomicAdd(&sh_stats[H + 2], 1);
                 }
@@ -10123,12 +10124,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
     int has_gw,
     int req_mask
 ) {
-    // req_mask: bit0=dx, bit1=deta, bit2=dwb, bit3=dwe0, bit4=dwe1, bit5=dww, bit6=dwwb, bit7=dbias, bit8=ddelta
+    // req_mask: bit0=dx, bit1=deta, bit2=dwb, bit3=dwe0, bit4=dwe1, bit5=dww, bit6=dwwb, bit7=dbias, bit8=ddelta, bit9=detach_gate_in
     __shared__ float sh_dsr[PREP_MAX_H];
     __shared__ float sh_gw[PREP_MAX_H];
     __shared__ float sh_dwe0[PREP_MAX_H * PREP_MAX_H];
     __shared__ float sh_dwe1[PREP_MAX_H * PREP_MAX_H];
     __shared__ float sh_dwwb[PREP_MAX_H];
+    __shared__ float sh_dbl[PREP_MAX_H];
     __shared__ float sh_ddb[PREP_MAX_H];
     __shared__ float sh_we0[PREP_MAX_H * PREP_MAX_H];
     __shared__ float sh_we1[PREP_MAX_H * PREP_MAX_H];
@@ -10147,6 +10149,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
     const bool need_dwwb = (req_mask & 64) != 0;
     const bool need_dbias = (req_mask & 128) != 0;
     const bool need_ddelta = (req_mask & 256) != 0;
+    const bool detach_gate_in = (req_mask & 512) != 0;
 
     for (int i = tid; i < hh; i += 128) {
         sh_dwe0[i] = 0.0f;
@@ -10156,6 +10159,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
     }
     if (tid < H) {
         sh_dwwb[tid] = 0.0f;
+        sh_dbl[tid] = 0.0f;
         sh_ddb[tid] = 0.0f;
     }
     __syncthreads();
@@ -10173,6 +10177,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
 
     const int total_bt = B * T;
     const float inv_d = 1.0f / (float)d;
+    const float inv_sqrt_d = rsqrtf((float)d);
     const bool do_x_work = (need_dx || need_dwb || need_dww);
 
     for (int bt = blockIdx.x; bt < total_bt; bt += gridDim.x) {
@@ -10188,9 +10193,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
             float gw_v = 0.0f;
             if (has_gu) {
                 const float gu_v = grad_u_b[h_base + tid];
-                const float th = tanhf(s_raw_in[h_base + tid] * 0.25f);
+                const float th = tanhf(s_raw_in[h_base + tid] * (1.0f / 6.0f));
                 dsr_v = gu_v * (1.0f - th * th);
-                if (need_dbias || need_ddelta) sh_ddb[tid] += gu_v;
+                if (need_dbias) sh_dbl[tid] += gu_v;
+                if (need_ddelta) sh_ddb[tid] += dsr_v;
             }
             if (has_gw) {
                 gw_v = grad_w_raw[h_base + tid];
@@ -10236,7 +10242,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
                     for (int h = 0; h < H; ++h) {
                         de += sh_dsr[h] * sh_we0[h * H + tid];
                         if (nxt_sseg) {
-                            const float th_n = tanhf(s_raw_in[h_base + H + h] * 0.25f);
+                            const float th_n = tanhf(s_raw_in[h_base + H + h] * (1.0f / 6.0f));
                             const float dsr_nh = grad_u_b[h_base + H + h] * (1.0f - th_n * th_n);
                             de += dsr_nh * sh_we1[h * H + tid];
                         }
@@ -10264,11 +10270,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
                         const int idx = (c << 7) + tid;
                         if (idx < d) {
                             const float xn = xv[c];
-                            if (need_dwb && has_gu) dwb_r[c][h] += dsr_h * xn;
+                            if (need_dwb && has_gu) dwb_r[c][h] += (dsr_h * inv_sqrt_d) * xn;
                             if (need_dww && has_gw) dww_r[c][h] += gw_h * xn;
                             if (need_dx) {
                                 float acc = 0.0f;
-                                if (has_gu) acc += dsr_h * __ldg(&w_b[h_off + idx]);
+                                if (has_gu && !detach_gate_in) acc += (dsr_h * inv_sqrt_d) * __ldg(&w_b[h_off + idx]);
                                 if (has_gw) acc += gw_h * __ldg(&w_w[h_off + idx]);
                                 dxn[c] += acc;
                             }
@@ -10343,7 +10349,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_x_
     }
     if (need_dbias && tid == 0) {
         float s = 0.0f;
-        for (int h = 0; h < H; ++h) s += sh_ddb[h];
+        for (int h = 0; h < H; ++h) s += sh_dbl[h];
         if (s != 0.0f) atomicAdd(&d_bias_layer[0], s);
     }
 }
@@ -10392,11 +10398,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_prepare_kv_gate_bwd_k_
             const float ws_h = w_s[h];
             float dsr_c = 0.0f, dsr_n = 0.0f;
             if (sseg) {
-                const float th = tanhf(s_raw_in[h_base + h] * 0.25f);
+                const float th = tanhf(s_raw_in[h_base + h] * (1.0f / 6.0f));
                 dsr_c = grad_u_b[h_base + h] * (1.0f - th * th);
             }
             if (nxt_sseg) {
-                const float th_n = tanhf(s_raw_in[h_base + H + h] * 0.25f);
+                const float th_n = tanhf(s_raw_in[h_base + H + h] * (1.0f / 6.0f));
                 dsr_n = grad_u_b[h_base + H + h] * (1.0f - th_n * th_n);
             }
 
@@ -12179,6 +12185,963 @@ class _SlotCompressAndAttnNVRTC(torch.autograd.Function):
         )
 
 
+class _SlotCompressKVNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        u_b: torch.Tensor,
+        w_raw: torch.Tensor,
+        forced_open: torch.Tensor,
+        rand_open: torch.Tensor,
+        doc_id: torch.Tensor,
+        frame_id: torch.Tensor,
+        m_max: int,
+        s_cap_ratio: float,
+        bwd_accum: dict[str, Any],
+    ):
+        B, T, H, dh = k.shape
+        device = k.device
+        io_dtype = k.dtype
+        dtype_code = _dtype_to_code(io_dtype)
+        BH = B * H
+        S_cap = max(max(1, BH), math.ceil(s_cap_ratio * 0.25 * max(1, B) * max(1, H) * max(1, T)))
+        n_ckpt = max(1, (T + 63) // 64)
+        n_chunks = max(1, (T + 63) // 64)
+        is_bf16 = (dtype_code == 1)
+
+        k_c = k if k.is_contiguous() else k.contiguous()
+        v_c = v if (v.dtype == io_dtype and v.is_contiguous()) else v.to(dtype=io_dtype).contiguous()
+        ub_f = u_b if (u_b.dtype == torch.float32 and u_b.is_contiguous()) else u_b.to(dtype=torch.float32).contiguous()
+        wr_f = w_raw if (w_raw.dtype == torch.float32 and w_raw.is_contiguous()) else w_raw.to(dtype=torch.float32).contiguous()
+        fo_u8 = forced_open.contiguous() if forced_open.dtype in (torch.bool, torch.uint8) else forced_open.to(torch.uint8).contiguous()
+        ro_u8 = rand_open.contiguous() if rand_open.dtype in (torch.bool, torch.uint8) else rand_open.to(torch.uint8).contiguous()
+        doc_i = doc_id if (doc_id.dtype == torch.int32 and doc_id.is_contiguous()) else doc_id.to(dtype=torch.int32).contiguous()
+        frm_i = frame_id if (frame_id.dtype == torch.int32 and frame_id.is_contiguous()) else frame_id.to(dtype=torch.int32).contiguous()
+
+        open_tok = torch.zeros((1,), dtype=torch.float32, device=device)
+        slot_starts = torch.empty((S_cap,), dtype=torch.int32, device=device)
+        slot_lens = torch.empty((S_cap,), dtype=torch.int32, device=device)
+        slot_ends = torch.empty((S_cap,), dtype=torch.int32, device=device)
+        slot_disp = torch.empty((S_cap,), dtype=torch.float32, device=device)
+        head_offs = torch.empty((BH + 1,), dtype=torch.int32, device=device)
+        hard_rate_layer = torch.empty((), dtype=torch.float32, device=device)
+        hard_rate_per_head = torch.empty((H,), dtype=torch.float32, device=device)
+        overflow_count = torch.empty((), dtype=torch.int32, device=device)
+
+        K_slot = torch.empty((S_cap, dh), dtype=torch.float32, device=device)
+        V_slot = torch.empty((S_cap, dh), dtype=torch.float32, device=device)
+        if is_bf16:
+            K_slot_bf16 = torch.empty((S_cap, dh), dtype=torch.bfloat16, device=device)
+            V_slot_bf16 = torch.empty((S_cap, dh), dtype=torch.bfloat16, device=device)
+            k_bf16_ptr = int(K_slot_bf16.data_ptr())
+            v_bf16_ptr = int(V_slot_bf16.data_ptr())
+        else:
+            K_slot_bf16 = torch.empty(0, dtype=torch.bfloat16, device=device)
+            V_slot_bf16 = torch.empty(0, dtype=torch.bfloat16, device=device)
+            k_bf16_ptr = 0
+            v_bf16_ptr = 0
+        M_slot = torch.empty((S_cap,), dtype=torch.float32, device=device)
+        log_M_slot = torch.empty((S_cap,), dtype=torch.float32, device=device)
+        slot_docs = torch.empty((S_cap,), dtype=torch.int32, device=device)
+        slot_frames = torch.empty((S_cap,), dtype=torch.int32, device=device)
+        bh_flags = torch.empty((BH,), dtype=torch.int32, device=device)
+        cap_bh = torch.empty((BH,), dtype=torch.int32, device=device)
+        Tail_ckpt = torch.empty((BH, n_ckpt, 2 * dh + 4), dtype=torch.float32, device=device)
+        b_flags = torch.empty((BH, T), dtype=torch.uint8, device=device)
+        w_eff_buf = torch.empty((BH, T), dtype=torch.float32, device=device)
+        w_sig_buf = torch.empty((BH, T), dtype=torch.float32, device=device)
+        p_b_buf = torch.empty((BH, T), dtype=torch.float32, device=device)
+        sorted_bh_list = torch.empty((BH,), dtype=torch.int32, device=device)
+
+        if B > 0 and T > 0 and H > 0:
+            maj, min_ = _device_cap(device)
+            kern = _get_slot_kernels(dh, maj, min_, top_k=4)
+            funcs = kern["funcs"]
+            stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
+            sc = _get_scratch()
+            u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
+
+            chunk_meta = torch.empty((BH, n_chunks, 12), dtype=torch.int32, device=device)
+            chunk_age_in = torch.empty((BH, n_chunks), dtype=torch.int32, device=device)
+            chunk_slots_before = torch.empty((BH, n_chunks), dtype=torch.int32, device=device)
+            raw_n_closed = torch.empty((BH,), dtype=torch.int32, device=device)
+            head_hard_cnt = torch.empty((BH,), dtype=torch.float32, device=device)
+            head_nonf_cnt = torch.empty((BH,), dtype=torch.float32, device=device)
+            tmp_worklist_cursor = torch.empty((1,), dtype=torch.int32, device=device)
+            bh_has_ovf_neg = torch.empty((BH,), dtype=torch.int32, device=device)
+
+            grid_chunks = (BH * n_chunks + 3) // 4
+
+            # 1a. slot_count_heads_kernel
+            u64[0].value = ub_f.data_ptr()
+            u64[1].value = fo_u8.data_ptr()
+            u64[2].value = ro_u8.data_ptr()
+            u64[3].value = doc_i.data_ptr()
+            u64[4].value = frm_i.data_ptr()
+            u64[5].value = chunk_meta.data_ptr()
+            i32[0].value = B
+            i32[1].value = T
+            i32[2].value = H
+            i32[3].value = int(m_max)
+            i32[4].value = n_chunks
+            for i in range(6):
+                pa[i] = sc.u64_addr[i]
+            for j in range(5):
+                pa[6 + j] = sc.i32_addr[j]
+            _launch_raw(funcs["slot_count_heads_kernel"], grid_chunks, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+            # 1b. slot_plan_arena_kernel
+            u64[0].value = chunk_meta.data_ptr()
+            u64[1].value = chunk_age_in.data_ptr()
+            u64[2].value = chunk_slots_before.data_ptr()
+            u64[3].value = bh_flags.data_ptr()
+            u64[4].value = raw_n_closed.data_ptr()
+            u64[5].value = head_hard_cnt.data_ptr()
+            u64[6].value = head_nonf_cnt.data_ptr()
+            u64[7].value = head_offs.data_ptr()
+            u64[8].value = cap_bh.data_ptr()
+            u64[9].value = overflow_count.data_ptr()
+            u64[10].value = hard_rate_layer.data_ptr()
+            u64[11].value = hard_rate_per_head.data_ptr()
+            u64[12].value = slot_starts.data_ptr()
+            u64[13].value = slot_lens.data_ptr()
+            u64[14].value = slot_ends.data_ptr()
+            u64[15].value = slot_disp.data_ptr()
+            u64[16].value = log_M_slot.data_ptr()
+            u64[17].value = sorted_bh_list.data_ptr()
+            u64[18].value = tmp_worklist_cursor.data_ptr()
+            u64[19].value = bh_has_ovf_neg.data_ptr()
+            i32[0].value = B
+            i32[1].value = H
+            i32[2].value = S_cap
+            i32[3].value = int(m_max)
+            i32[4].value = n_chunks
+            for i in range(20):
+                pa[i] = sc.u64_addr[i]
+            for j in range(5):
+                pa[20 + j] = sc.i32_addr[j]
+            _launch_raw(funcs["slot_plan_arena_kernel"], 1, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+            # 1c. slot_scan_compact_fwd_kernel (Pass 1)
+            if n_chunks > 1:
+                chunk_pref_buf = torch.empty((BH, n_chunks, 2 * dh + 8), dtype=torch.float32, device=device)
+                chunk_out_buf = torch.empty((BH, n_chunks, 2 * dh + 8), dtype=torch.float32, device=device)
+                pref_ptr = int(chunk_pref_buf.data_ptr())
+                cout_ptr = int(chunk_out_buf.data_ptr())
+            else:
+                chunk_pref_buf = torch.empty(0, dtype=torch.float32, device=device)
+                chunk_out_buf = torch.empty(0, dtype=torch.float32, device=device)
+                pref_ptr = 0
+                cout_ptr = 0
+
+            u64[0].value = k_c.data_ptr()
+            u64[1].value = v_c.data_ptr()
+            u64[2].value = ub_f.data_ptr()
+            u64[3].value = wr_f.data_ptr()
+            u64[4].value = fo_u8.data_ptr()
+            u64[5].value = ro_u8.data_ptr()
+            u64[6].value = doc_i.data_ptr()
+            u64[7].value = frm_i.data_ptr()
+            u64[8].value = head_offs.data_ptr()
+            u64[9].value = cap_bh.data_ptr()
+            u64[10].value = chunk_age_in.data_ptr()
+            u64[11].value = chunk_slots_before.data_ptr()
+            u64[12].value = K_slot.data_ptr()
+            u64[13].value = V_slot.data_ptr()
+            u64[14].value = k_bf16_ptr
+            u64[15].value = v_bf16_ptr
+            u64[16].value = M_slot.data_ptr()
+            u64[17].value = log_M_slot.data_ptr()
+            u64[18].value = slot_starts.data_ptr()
+            u64[19].value = slot_lens.data_ptr()
+            u64[20].value = slot_ends.data_ptr()
+            u64[21].value = slot_disp.data_ptr()
+            u64[22].value = slot_docs.data_ptr()
+            u64[23].value = slot_frames.data_ptr()
+            u64[24].value = Tail_ckpt.data_ptr()
+            u64[25].value = pref_ptr
+            u64[26].value = cout_ptr
+            u64[27].value = b_flags.data_ptr()
+            u64[28].value = w_eff_buf.data_ptr()
+            u64[29].value = w_sig_buf.data_ptr()
+            u64[30].value = p_b_buf.data_ptr()
+            i32[0].value = B
+            i32[1].value = T
+            i32[2].value = H
+            i32[3].value = int(m_max)
+            i32[4].value = n_ckpt
+            i32[5].value = n_chunks
+            i32[6].value = dtype_code
+            for i in range(31):
+                pa[i] = sc.u64_addr[i]
+            for j in range(7):
+                pa[31 + j] = sc.i32_addr[j]
+            _launch_raw(funcs["slot_scan_compact_fwd_kernel"], grid_chunks, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+            # 1d. slot_scan_fwd_pass2_kernel
+            if n_chunks > 1:
+                u64[0].value = k_c.data_ptr()
+                u64[1].value = v_c.data_ptr()
+                u64[2].value = doc_i.data_ptr()
+                u64[3].value = frm_i.data_ptr()
+                u64[4].value = cap_bh.data_ptr()
+                u64[5].value = chunk_age_in.data_ptr()
+                u64[6].value = chunk_slots_before.data_ptr()
+                u64[7].value = b_flags.data_ptr()
+                u64[8].value = w_eff_buf.data_ptr()
+                u64[9].value = w_sig_buf.data_ptr()
+                u64[10].value = pref_ptr
+                u64[11].value = cout_ptr
+                u64[12].value = K_slot.data_ptr()
+                u64[13].value = V_slot.data_ptr()
+                u64[14].value = k_bf16_ptr
+                u64[15].value = v_bf16_ptr
+                u64[16].value = M_slot.data_ptr()
+                u64[17].value = log_M_slot.data_ptr()
+                u64[18].value = slot_starts.data_ptr()
+                u64[19].value = slot_lens.data_ptr()
+                u64[20].value = slot_ends.data_ptr()
+                u64[21].value = slot_disp.data_ptr()
+                u64[22].value = slot_docs.data_ptr()
+                u64[23].value = slot_frames.data_ptr()
+                u64[24].value = Tail_ckpt.data_ptr()
+                u64[25].value = bh_has_ovf_neg.data_ptr()
+                i32[0].value = B
+                i32[1].value = T
+                i32[2].value = H
+                i32[3].value = int(m_max)
+                i32[4].value = n_ckpt
+                i32[5].value = n_chunks
+                i32[6].value = dtype_code
+                for i in range(26):
+                    pa[i] = sc.u64_addr[i]
+                for j in range(7):
+                    pa[26 + j] = sc.i32_addr[j]
+                _launch_raw(funcs["slot_scan_fwd_pass2_kernel"], grid_chunks, 1, 1, 128, 1, 1, stream_ptr, pa)
+        else:
+            slot_starts.fill_(-1)
+            slot_lens.zero_()
+            slot_ends.fill_(-1)
+            slot_disp.zero_()
+            head_offs.zero_()
+            hard_rate_layer.zero_()
+            hard_rate_per_head.zero_()
+            overflow_count.zero_()
+
+        ctx.mark_non_differentiable(
+            K_slot, V_slot, K_slot_bf16, V_slot_bf16, M_slot, log_M_slot,
+            slot_starts, slot_lens, slot_ends, slot_disp, slot_docs, slot_frames,
+            head_offs, bh_flags, cap_bh, Tail_ckpt, b_flags, w_eff_buf, w_sig_buf, p_b_buf,
+            sorted_bh_list, hard_rate_layer, hard_rate_per_head, overflow_count,
+        )
+        ctx.save_for_backward(
+            k_c, v_c, head_offs, K_slot, V_slot, M_slot,
+            slot_starts, slot_ends, b_flags, w_eff_buf, w_sig_buf, p_b_buf,
+        )
+        ctx.bwd_accum = bwd_accum
+        ctx.meta = (
+            B, T, H, dh, S_cap, n_ckpt, n_chunks, dtype_code, io_dtype,
+            v.dtype, u_b.dtype, w_raw.dtype,
+        )
+        return (
+            open_tok, K_slot, V_slot, K_slot_bf16, V_slot_bf16, M_slot, log_M_slot,
+            slot_starts, slot_lens, slot_ends, slot_disp, slot_docs, slot_frames,
+            head_offs, bh_flags, cap_bh, Tail_ckpt, b_flags, w_eff_buf, w_sig_buf, p_b_buf,
+            sorted_bh_list, hard_rate_layer, hard_rate_per_head, overflow_count,
+        )
+
+    @staticmethod
+    def backward(ctx, _g_open, *_rest):
+        (
+            k_c, v_c, head_offs, K_slot, V_slot, M_slot,
+            slot_starts, slot_ends, b_flags, w_eff_buf, w_sig_buf, p_b_buf,
+        ) = ctx.saved_tensors
+        B, T, H, dh, S_cap, _n_ckpt, n_chunks, dtype_code, io_dtype, dt_v, dt_u, dt_w = ctx.meta
+        device = k_c.device
+        accum = ctx.bwd_accum
+        dK_slot = accum["dK"]
+        dV_slot = accum["dV"]
+        dM_slot = accum["dM"]
+        G_k_by_t = accum["G_k"]
+        G_v_by_t = accum["G_v"]
+        G_c_by_t = accum["G_c"]
+        inv_om_by_t = accum["inv_om"]
+        gv_is_bf16 = int(accum["gv_is_bf16"])
+        accum["dK"] = None
+        accum["dV"] = None
+        accum["dM"] = None
+        accum["G_k"] = None
+        accum["G_v"] = None
+        accum["G_c"] = None
+        accum["inv_om"] = None
+        accum["gv_is_bf16"] = 0
+
+        if B == 0 or T == 0 or H == 0 or dK_slot is None:
+            return (
+                torch.zeros_like(k_c) if ctx.needs_input_grad[0] else None,
+                torch.zeros((B, T, H, dh), dtype=dt_v, device=device) if ctx.needs_input_grad[1] else None,
+                torch.zeros((B, T, H), dtype=dt_u, device=device) if ctx.needs_input_grad[2] else None,
+                torch.zeros((B, T, H), dtype=dt_w, device=device) if ctx.needs_input_grad[3] else None,
+                None, None, None, None, None, None, None,
+            )
+
+        BH = B * H
+        dk_out = torch.empty((B, T, H, dh), dtype=io_dtype, device=device)
+        dv_out = torch.empty((B, T, H, dh), dtype=io_dtype, device=device)
+        dw_raw_out = torch.empty((B, T, H), dtype=torch.float32, device=device)
+        du_b_out = torch.empty((B, T, H), dtype=torch.float32, device=device)
+
+        maj, min_ = _device_cap(device)
+        kern = _get_slot_kernels(dh, maj, min_, top_k=4)
+        funcs = kern["funcs"]
+        stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
+        sc = _get_scratch()
+        u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
+
+        grid_chunks = (BH * n_chunks + 3) // 4
+        if n_chunks > 1:
+            chunk_bwd_suf_buf = torch.empty((BH, n_chunks, 6 * dh + 4), dtype=torch.float32, device=device)
+            chunk_bwd_meta = torch.empty((BH, n_chunks, 4), dtype=torch.int32, device=device)
+            suf_ptr = int(chunk_bwd_suf_buf.data_ptr())
+            meta_ptr = int(chunk_bwd_meta.data_ptr())
+        else:
+            chunk_bwd_suf_buf = torch.empty(0, dtype=torch.float32, device=device)
+            chunk_bwd_meta = torch.empty(0, dtype=torch.int32, device=device)
+            suf_ptr = 0
+            meta_ptr = 0
+
+        u64[0].value = k_c.data_ptr()
+        u64[1].value = v_c.data_ptr()
+        u64[2].value = head_offs.data_ptr()
+        u64[3].value = K_slot.data_ptr()
+        u64[4].value = V_slot.data_ptr()
+        u64[5].value = M_slot.data_ptr()
+        u64[6].value = slot_starts.data_ptr()
+        u64[7].value = slot_ends.data_ptr()
+        u64[8].value = dK_slot.data_ptr()
+        u64[9].value = dV_slot.data_ptr()
+        u64[10].value = dM_slot.data_ptr()
+        u64[11].value = G_k_by_t.data_ptr()
+        u64[12].value = G_v_by_t.data_ptr()
+        u64[13].value = G_c_by_t.data_ptr()
+        u64[14].value = inv_om_by_t.data_ptr()
+        u64[15].value = b_flags.data_ptr()
+        u64[16].value = w_eff_buf.data_ptr()
+        u64[17].value = w_sig_buf.data_ptr()
+        u64[18].value = p_b_buf.data_ptr()
+        u64[19].value = dk_out.data_ptr()
+        u64[20].value = dv_out.data_ptr()
+        u64[21].value = dw_raw_out.data_ptr()
+        u64[22].value = du_b_out.data_ptr()
+        u64[23].value = suf_ptr
+        u64[24].value = meta_ptr
+        i32[0].value = B
+        i32[1].value = T
+        i32[2].value = H
+        i32[3].value = n_chunks
+        i32[4].value = dtype_code
+        i32[5].value = gv_is_bf16
+        for i in range(25):
+            pa[i] = sc.u64_addr[i]
+        for j in range(6):
+            pa[25 + j] = sc.i32_addr[j]
+        _launch_raw(funcs["slot_scan_bwd_kernel"], grid_chunks, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+        if n_chunks > 1:
+            chunk_bwd_in_buf = torch.empty((BH, n_chunks, 6 * dh + 4), dtype=torch.float32, device=device)
+            u64[0].value = suf_ptr
+            u64[1].value = meta_ptr
+            u64[2].value = chunk_bwd_in_buf.data_ptr()
+            i32[0].value = B
+            i32[1].value = H
+            i32[2].value = n_chunks
+            for i in range(3):
+                pa[i] = sc.u64_addr[i]
+            for j in range(3):
+                pa[3 + j] = sc.i32_addr[j]
+            _launch_raw(funcs["slot_scan_bwd_merge_kernel"], grid_chunks, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+            u64[0].value = k_c.data_ptr()
+            u64[1].value = v_c.data_ptr()
+            u64[2].value = head_offs.data_ptr()
+            u64[3].value = K_slot.data_ptr()
+            u64[4].value = V_slot.data_ptr()
+            u64[5].value = M_slot.data_ptr()
+            u64[6].value = slot_ends.data_ptr()
+            u64[7].value = dK_slot.data_ptr()
+            u64[8].value = dV_slot.data_ptr()
+            u64[9].value = dM_slot.data_ptr()
+            u64[10].value = G_k_by_t.data_ptr()
+            u64[11].value = G_v_by_t.data_ptr()
+            u64[12].value = G_c_by_t.data_ptr()
+            u64[13].value = inv_om_by_t.data_ptr()
+            u64[14].value = b_flags.data_ptr()
+            u64[15].value = w_eff_buf.data_ptr()
+            u64[16].value = w_sig_buf.data_ptr()
+            u64[17].value = p_b_buf.data_ptr()
+            u64[18].value = chunk_bwd_in_buf.data_ptr()
+            u64[19].value = meta_ptr
+            u64[20].value = dk_out.data_ptr()
+            u64[21].value = dv_out.data_ptr()
+            u64[22].value = dw_raw_out.data_ptr()
+            u64[23].value = du_b_out.data_ptr()
+            i32[0].value = B
+            i32[1].value = T
+            i32[2].value = H
+            i32[3].value = n_chunks
+            i32[4].value = dtype_code
+            i32[5].value = gv_is_bf16
+            for i in range(24):
+                pa[i] = sc.u64_addr[i]
+            for j in range(6):
+                pa[24 + j] = sc.i32_addr[j]
+            _launch_raw(funcs["slot_scan_bwd_pass2_kernel"], grid_chunks, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+        return (
+            dk_out if ctx.needs_input_grad[0] else None,
+            (dv_out if dt_v == io_dtype else dv_out.to(dtype=dt_v)) if ctx.needs_input_grad[1] else None,
+            (du_b_out if dt_u == torch.float32 else du_b_out.to(dtype=dt_u)) if ctx.needs_input_grad[2] else None,
+            (dw_raw_out if dt_w == torch.float32 else dw_raw_out.to(dtype=dt_w)) if ctx.needs_input_grad[3] else None,
+            None, None, None, None, None, None, None,
+        )
+
+
+def slot_compress_kv(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    u_b: torch.Tensor,
+    w_raw: torch.Tensor,
+    forced_open: torch.Tensor,
+    rand_open: torch.Tensor,
+    doc_id: torch.Tensor,
+    frame_id: torch.Tensor,
+    *,
+    m_max: int = 64,
+    s_cap_ratio: float = 3.0,
+) -> dict[str, Any]:
+    """仅执行 Stage-1 压槽扫描并缓存单一 S_cap 槽表，供多轮 slot_attend_cached 零重复复用。"""
+    B, T, H, dh = k.shape
+    io_dtype = k.dtype
+    dtype_code = _dtype_to_code(io_dtype)
+    S_cap = max(max(1, B * H), math.ceil(float(s_cap_ratio) * 0.25 * max(1, B) * max(1, H) * max(1, T)))
+    n_ckpt = max(1, (T + 63) // 64)
+    k_c = k if k.is_contiguous() else k.contiguous()
+    v_c = v if (v.dtype == io_dtype and v.is_contiguous()) else v.to(dtype=io_dtype).contiguous()
+    doc_i = doc_id if (doc_id.dtype == torch.int32 and doc_id.is_contiguous()) else doc_id.to(dtype=torch.int32).contiguous()
+    frm_i = frame_id if (frame_id.dtype == torch.int32 and frame_id.is_contiguous()) else frame_id.to(dtype=torch.int32).contiguous()
+    bwd_accum: dict[str, Any] = {
+        "dK": None, "dV": None, "dM": None,
+        "G_k": None, "G_v": None, "G_c": None, "inv_om": None, "gv_is_bf16": 0,
+    }
+    (
+        open_tok, K_slot, V_slot, K_slot_bf16, V_slot_bf16, M_slot, log_M_slot,
+        slot_starts, slot_lens, slot_ends, slot_disp, slot_docs, slot_frames,
+        head_offs, bh_flags, cap_bh, Tail_ckpt, b_flags, w_eff_buf, w_sig_buf, p_b_buf,
+        sorted_bh_list, hard_rate_layer, hard_rate_per_head, overflow_count,
+    ) = _SlotCompressKVNVRTC.apply(
+        k_c, v_c, u_b, w_raw, forced_open, rand_open, doc_i, frm_i,
+        int(m_max), float(s_cap_ratio), bwd_accum,
+    )
+    return {
+        "open_tok": open_tok,
+        "k_c": k_c.detach(),
+        "v_c": v_c.detach(),
+        "doc_i": doc_i.detach(),
+        "frm_i": frm_i.detach(),
+        "K_slot": K_slot,
+        "V_slot": V_slot,
+        "K_slot_bf16": K_slot_bf16,
+        "V_slot_bf16": V_slot_bf16,
+        "M_slot": M_slot,
+        "log_M_slot": log_M_slot,
+        "slot_starts": slot_starts,
+        "slot_lens": slot_lens,
+        "slot_ends": slot_ends,
+        "slot_disp": slot_disp,
+        "slot_docs": slot_docs,
+        "slot_frames": slot_frames,
+        "head_offs": head_offs,
+        "bh_flags": bh_flags,
+        "cap_bh": cap_bh,
+        "Tail_ckpt": Tail_ckpt,
+        "b_flags": b_flags,
+        "w_eff_buf": w_eff_buf,
+        "w_sig_buf": w_sig_buf,
+        "p_b_buf": p_b_buf,
+        "sorted_bh_list": sorted_bh_list,
+        "hard_rate_layer": hard_rate_layer,
+        "hard_rate_per_head": hard_rate_per_head,
+        "overflow_count": overflow_count,
+        "bwd_accum": bwd_accum,
+        "meta": (B, T, H, dh, S_cap, n_ckpt, dtype_code, io_dtype),
+    }
+
+
+class _SlotAttendCachedNVRTC(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        open_tok: torch.Tensor,
+        k_c: torch.Tensor,
+        v_c: torch.Tensor,
+        doc_i: torch.Tensor,
+        frm_i: torch.Tensor,
+        sink_sigma: torch.Tensor,
+        ssmax_gamma: torch.Tensor,
+        query_indices: torch.Tensor | None,
+        expand_beta0: torch.Tensor | None,
+        expand_beta1: torch.Tensor | None,
+        head_offs: torch.Tensor,
+        bh_flags: torch.Tensor,
+        K_slot_bf16: torch.Tensor,
+        V_slot_bf16: torch.Tensor,
+        K_slot: torch.Tensor,
+        V_slot: torch.Tensor,
+        M_slot: torch.Tensor,
+        log_M_slot: torch.Tensor,
+        slot_starts: torch.Tensor,
+        slot_lens: torch.Tensor,
+        slot_ends: torch.Tensor,
+        slot_disp: torch.Tensor,
+        slot_docs: torch.Tensor,
+        slot_frames: torch.Tensor,
+        Tail_ckpt: torch.Tensor,
+        b_flags: torch.Tensor,
+        w_eff_buf: torch.Tensor,
+        sorted_bh_list: torch.Tensor,
+        meta: tuple[Any, ...],
+        top_k: int,
+        bwd_accum: dict[str, Any],
+    ):
+        B, T, H, dh, S_cap, n_ckpt, dtype_code, io_dtype = meta
+        T_q = q.shape[1]
+        device = q.device
+        BH = B * H
+        is_bf16 = (dtype_code == 1)
+        if is_bf16:
+            n_q_blks = max(1, (T_q + 63) // 64)
+        else:
+            n_q_blks = max(1, (T_q + 3) // 4)
+
+        q_c = q if (q.dtype == io_dtype and q.is_contiguous()) else q.to(dtype=io_dtype).contiguous()
+        ss_f = sink_sigma if (sink_sigma.dtype == torch.float32 and sink_sigma.is_contiguous()) else sink_sigma.to(dtype=torch.float32).contiguous()
+        sg_f = ssmax_gamma if (ssmax_gamma.dtype == torch.float32 and ssmax_gamma.is_contiguous()) else ssmax_gamma.to(dtype=torch.float32).contiguous()
+
+        has_qidx = 1 if query_indices is not None else 0
+        if query_indices is not None:
+            qidx_i = query_indices if (query_indices.dtype == torch.int32 and query_indices.is_contiguous()) else query_indices.to(dtype=torch.int32).contiguous()
+            qidx_ptr = int(qidx_i.data_ptr())
+        else:
+            qidx_i = torch.empty(0, dtype=torch.int32, device=device)
+            qidx_ptr = 0
+
+        has_eb0 = 1 if expand_beta0 is not None else 0
+        eb0_f = (expand_beta0 if (expand_beta0.dtype == torch.float32 and expand_beta0.is_contiguous()) else expand_beta0.to(dtype=torch.float32).contiguous()) if has_eb0 else torch.empty(0, dtype=torch.float32, device=device)
+        eb0_ptr = int(eb0_f.data_ptr()) if has_eb0 else 0
+
+        has_eb1 = 1 if expand_beta1 is not None else 0
+        eb1_f = (expand_beta1 if (expand_beta1.dtype == torch.float32 and expand_beta1.is_contiguous()) else expand_beta1.to(dtype=torch.float32).contiguous()) if has_eb1 else torch.empty(0, dtype=torch.float32, device=device)
+        eb1_ptr = int(eb1_f.data_ptr()) if has_eb1 else 0
+
+        out = torch.empty((B, T_q, H, dh), dtype=io_dtype, device=device)
+        top_slot_starts = torch.empty((B, T_q, H, top_k), dtype=torch.int32, device=device)
+        top_slot_lens = torch.empty((B, T_q, H, top_k), dtype=torch.int32, device=device)
+        top_slot_alpha = torch.empty((B, T_q, H, top_k), dtype=torch.float32, device=device)
+        top_slot_disp = torch.empty((B, T_q, H, top_k), dtype=torch.float32, device=device)
+        lse_out = torch.empty((B, T_q, H), dtype=torch.float32, device=device)
+        scale_ss_out = torch.empty((B, T_q, H), dtype=torch.float32, device=device)
+        n_vis_out = torch.empty((B, T_q, H), dtype=torch.int32, device=device)
+        open_start_out = torch.empty((B, T_q, H), dtype=torch.int32, device=device)
+        open_len_out = torch.empty((B, T_q, H), dtype=torch.int32, device=device)
+        open_m_out = torch.empty((B, T_q, H), dtype=torch.float32, device=device)
+
+        if B > 0 and T > 0 and T_q > 0 and H > 0:
+            maj, min_ = _device_cap(device)
+            kern = _get_slot_kernels(dh, maj, min_, top_k=top_k)
+            funcs = kern["funcs"]
+            stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
+            sc = _get_scratch()
+            u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
+
+            worklist_cursor = torch.zeros((1,), dtype=torch.int32, device=device)
+            k_slot_ptr = int(K_slot_bf16.data_ptr()) if is_bf16 else int(K_slot.data_ptr())
+            v_slot_ptr = int(V_slot_bf16.data_ptr()) if is_bf16 else int(V_slot.data_ptr())
+
+            total_tasks = BH * n_q_blks
+            grid_p = max(1, min(total_tasks, kern["sm_count"] * 4))
+            u64[0].value = q_c.data_ptr()
+            u64[1].value = k_c.data_ptr()
+            u64[2].value = v_c.data_ptr()
+            u64[3].value = qidx_ptr
+            u64[4].value = doc_i.data_ptr()
+            u64[5].value = frm_i.data_ptr()
+            u64[6].value = ss_f.data_ptr()
+            u64[7].value = sg_f.data_ptr()
+            u64[8].value = eb0_ptr
+            u64[9].value = eb1_ptr
+            u64[10].value = head_offs.data_ptr()
+            u64[11].value = bh_flags.data_ptr()
+            u64[12].value = k_slot_ptr
+            u64[13].value = v_slot_ptr
+            u64[14].value = log_M_slot.data_ptr()
+            u64[15].value = slot_starts.data_ptr()
+            u64[16].value = slot_lens.data_ptr()
+            u64[17].value = slot_ends.data_ptr()
+            u64[18].value = slot_disp.data_ptr()
+            u64[19].value = slot_docs.data_ptr()
+            u64[20].value = slot_frames.data_ptr()
+            u64[21].value = Tail_ckpt.data_ptr()
+            u64[22].value = b_flags.data_ptr()
+            u64[23].value = w_eff_buf.data_ptr()
+            u64[24].value = sorted_bh_list.data_ptr()
+            u64[25].value = worklist_cursor.data_ptr()
+            u64[26].value = out.data_ptr()
+            u64[27].value = lse_out.data_ptr()
+            u64[28].value = scale_ss_out.data_ptr()
+            u64[29].value = n_vis_out.data_ptr()
+            u64[30].value = open_start_out.data_ptr()
+            u64[31].value = open_len_out.data_ptr()
+            u64[32].value = open_m_out.data_ptr()
+            u64[33].value = top_slot_starts.data_ptr()
+            u64[34].value = top_slot_lens.data_ptr()
+            u64[35].value = top_slot_alpha.data_ptr()
+            u64[36].value = top_slot_disp.data_ptr()
+            i32[0].value = B
+            i32[1].value = T
+            i32[2].value = T_q
+            i32[3].value = H
+            i32[4].value = n_ckpt
+            i32[5].value = n_q_blks
+            i32[6].value = has_qidx
+            i32[7].value = has_eb0
+            i32[8].value = has_eb1
+            i32[9].value = dtype_code
+            for i in range(37):
+                pa[i] = sc.u64_addr[i]
+            n_fwd_ints = 9 if is_bf16 else 10
+            for j in range(n_fwd_ints):
+                pa[37 + j] = sc.i32_addr[j]
+            fwd_kname = "slot_attn_fwd_bf16_tc_kernel" if is_bf16 else "slot_attn_fwd_kernel"
+            _launch_raw(funcs[fwd_kname], grid_p, 1, 1, 128, 1, 1, stream_ptr, pa)
+        else:
+            out.zero_()
+            top_slot_starts.zero_()
+            top_slot_lens.zero_()
+            top_slot_alpha.zero_()
+            top_slot_disp.zero_()
+
+        ctx.mark_non_differentiable(top_slot_starts, top_slot_lens, top_slot_disp)
+        ctx.save_for_backward(
+            q_c, k_c, v_c, out, ss_f, doc_i, frm_i, qidx_i,
+            head_offs, bh_flags, K_slot, V_slot, K_slot_bf16, V_slot_bf16, M_slot, log_M_slot,
+            slot_starts, slot_lens, slot_ends, slot_docs, slot_frames,
+            Tail_ckpt, b_flags, w_eff_buf,
+            lse_out, scale_ss_out, n_vis_out, open_start_out, top_slot_starts, top_slot_lens, top_slot_alpha,
+        )
+        ctx.bwd_accum = bwd_accum
+        ctx.meta = (
+            B, T, T_q, H, dh, S_cap, n_ckpt, n_q_blks, has_qidx, dtype_code, io_dtype, top_k,
+            q.dtype, sink_sigma.dtype, ssmax_gamma.dtype,
+        )
+        return out, top_slot_starts, top_slot_lens, top_slot_alpha, top_slot_disp
+
+    @staticmethod
+    def backward(ctx, grad_out, _g1, _g2, grad_top_alpha, _g4):
+        (
+            q_c, k_c, v_c, out, ss_f, doc_i, frm_i, qidx_i,
+            head_offs, bh_flags, K_slot, V_slot, K_slot_bf16, V_slot_bf16, M_slot, log_M_slot,
+            slot_starts, slot_lens, slot_ends, slot_docs, slot_frames,
+            Tail_ckpt, b_flags, w_eff_buf,
+            lse_in, scale_ss_in, n_vis_in, open_start_in, top_slot_starts, top_slot_lens, top_slot_alpha,
+        ) = ctx.saved_tensors
+        (
+            B, T, T_q, H, dh, S_cap, n_ckpt, n_q_blks, has_qidx, dtype_code, io_dtype, top_k,
+            dt_q, dt_ss, dt_sg,
+        ) = ctx.meta
+        device = q_c.device
+        is_bf16 = (dtype_code == 1)
+        accum = ctx.bwd_accum
+
+        none_tail = (None,) * 24
+        if B == 0 or T == 0 or T_q == 0 or H == 0:
+            return (
+                torch.zeros((B, T_q, H, dh), dtype=dt_q, device=device) if ctx.needs_input_grad[0] else None,
+                torch.zeros((1,), dtype=torch.float32, device=device) if ctx.needs_input_grad[1] else None,
+                None, None, None, None,
+                torch.zeros((H,), dtype=dt_ss, device=device) if ctx.needs_input_grad[6] else None,
+                torch.zeros((H,), dtype=dt_sg, device=device) if ctx.needs_input_grad[7] else None,
+                *none_tail,
+            )
+
+        do_c = (
+            torch.zeros((B, T_q, H, dh), dtype=io_dtype, device=device)
+            if grad_out is None
+            else (grad_out if (grad_out.dtype == io_dtype and grad_out.is_contiguous()) else grad_out.to(dtype=io_dtype).contiguous())
+        )
+        has_dtop = 1 if (grad_top_alpha is not None and grad_top_alpha.numel() > 0) else 0
+        if has_dtop:
+            dtop_f = grad_top_alpha if (grad_top_alpha.dtype == torch.float32 and grad_top_alpha.is_contiguous()) else grad_top_alpha.to(dtype=torch.float32).contiguous()
+            dtop_ptr = int(dtop_f.data_ptr())
+        else:
+            dtop_f = torch.empty(0, dtype=torch.float32, device=device)
+            dtop_ptr = 0
+
+        BH = B * H
+        dq_out = torch.empty((B, T_q, H, dh), dtype=io_dtype, device=device)
+        d_sink_out = torch.zeros((H,), dtype=torch.float32, device=device)
+        d_gamma_out = torch.zeros((H,), dtype=torch.float32, device=device)
+
+        D_q_buf = torch.empty((B, T_q, H), dtype=torch.float32, device=device)
+        # 严格清零防止多轮累加时未活跃槽尾区出现垃圾/NaN
+        dK_r = torch.zeros((S_cap, dh), dtype=torch.float32, device=device)
+        dV_r = torch.zeros((S_cap, dh), dtype=torch.float32, device=device)
+        dM_r = torch.zeros((S_cap,), dtype=torch.float32, device=device)
+        direct_store = 1 if (has_qidx == 0 and T_q == T) else 0
+        gv_is_bf16 = 1 if (direct_store and is_bf16) else 0
+        gv_dtype = torch.bfloat16 if gv_is_bf16 else torch.float32
+        if direct_store:
+            G_k_r = torch.empty((BH, T, dh), dtype=gv_dtype, device=device)
+            G_v_r = torch.empty((BH, T, dh), dtype=gv_dtype, device=device)
+            G_c_r = torch.empty((BH, T), dtype=torch.float32, device=device)
+            inv_om_r = torch.empty((BH, T), dtype=torch.float32, device=device)
+        else:
+            G_k_r = torch.zeros((BH, T, dh), dtype=torch.float32, device=device)
+            G_v_r = torch.zeros((BH, T, dh), dtype=torch.float32, device=device)
+            G_c_r = torch.zeros((BH, T), dtype=torch.float32, device=device)
+            inv_om_r = torch.zeros((BH, T), dtype=torch.float32, device=device)
+
+        maj, min_ = _device_cap(device)
+        kern = _get_slot_kernels(dh, maj, min_, top_k=top_k)
+        funcs = kern["funcs"]
+        stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
+        qidx_ptr = int(qidx_i.data_ptr()) if has_qidx else 0
+        sc = _get_scratch()
+        u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
+
+        # 3a. slot_attn_bwd_q
+        u64[0].value = q_c.data_ptr()
+        u64[1].value = k_c.data_ptr()
+        u64[2].value = v_c.data_ptr()
+        u64[3].value = out.data_ptr()
+        u64[4].value = do_c.data_ptr()
+        u64[5].value = qidx_ptr
+        u64[6].value = doc_i.data_ptr()
+        u64[7].value = frm_i.data_ptr()
+        u64[8].value = ss_f.data_ptr()
+        u64[9].value = lse_in.data_ptr()
+        u64[10].value = scale_ss_in.data_ptr()
+        u64[11].value = n_vis_in.data_ptr()
+        u64[12].value = open_start_in.data_ptr()
+        u64[13].value = top_slot_starts.data_ptr()
+        u64[14].value = top_slot_lens.data_ptr()
+        u64[15].value = top_slot_alpha.data_ptr()
+        u64[16].value = dtop_ptr
+        u64[17].value = head_offs.data_ptr()
+        u64[18].value = bh_flags.data_ptr()
+        u64[19].value = int(K_slot_bf16.data_ptr()) if is_bf16 else K_slot.data_ptr()
+        u64[20].value = int(V_slot_bf16.data_ptr()) if is_bf16 else V_slot.data_ptr()
+        u64[21].value = log_M_slot.data_ptr()
+        u64[22].value = slot_starts.data_ptr()
+        u64[23].value = slot_lens.data_ptr()
+        u64[24].value = slot_ends.data_ptr()
+        u64[25].value = slot_docs.data_ptr()
+        u64[26].value = slot_frames.data_ptr()
+        u64[27].value = Tail_ckpt.data_ptr()
+        u64[28].value = b_flags.data_ptr()
+        u64[29].value = w_eff_buf.data_ptr()
+        u64[30].value = dq_out.data_ptr()
+        u64[31].value = D_q_buf.data_ptr()
+        u64[32].value = d_sink_out.data_ptr()
+        u64[33].value = d_gamma_out.data_ptr()
+        u64[34].value = G_k_r.data_ptr()
+        u64[35].value = G_v_r.data_ptr()
+        u64[36].value = G_c_r.data_ptr()
+        u64[37].value = inv_om_r.data_ptr()
+        i32[0].value = B
+        i32[1].value = T
+        i32[2].value = T_q
+        i32[3].value = H
+        i32[4].value = n_ckpt
+        i32[5].value = has_qidx
+        i32[6].value = has_dtop
+        if is_bf16:
+            i32[7].value = direct_store
+            i32[8].value = gv_is_bf16
+        else:
+            i32[7].value = dtype_code
+            i32[8].value = direct_store
+        for i in range(38):
+            pa[i] = sc.u64_addr[i]
+        for j in range(9):
+            pa[38 + j] = sc.i32_addr[j]
+        bwdq_kname = "slot_attn_bwd_q_bf16_tc_kernel" if is_bf16 else "slot_attn_bwd_q_kernel"
+        _launch_raw(funcs[bwdq_kname], BH, n_q_blks, 1, 128, 1, 1, stream_ptr, pa)
+
+        # 3b. slot_attn_bwd_kv
+        max_slot_warps = max(1, min(T, S_cap))
+        if is_bf16:
+            bs_kv = 64 if dh == 64 else 32
+            threads_kv = 128 if dh == 64 else 64
+            n_slot_blks = (max_slot_warps + bs_kv - 1) // bs_kv
+        else:
+            threads_kv = 128
+            n_slot_blks = (max_slot_warps + 3) // 4
+
+        if is_bf16 and dh == 64 and T_q > 64 and n_slot_blks >= 2:
+            u64[0].value = head_offs.data_ptr()
+            u64[1].value = dK_r.data_ptr()
+            u64[2].value = dV_r.data_ptr()
+            u64[3].value = dM_r.data_ptr()
+            i32[0].value = T_q
+            i32[1].value = n_slot_blks
+            pa[0] = sc.u64_addr[0]
+            pa[1] = sc.u64_addr[1]
+            pa[2] = sc.u64_addr[2]
+            pa[3] = sc.u64_addr[3]
+            pa[4] = sc.i32_addr[0]
+            pa[5] = sc.i32_addr[1]
+            _launch_raw(funcs["slot_zero_active_slots_kernel"], BH, 1, 1, 128, 1, 1, stream_ptr, pa)
+
+        u64[0].value = q_c.data_ptr()
+        u64[1].value = do_c.data_ptr()
+        u64[2].value = qidx_ptr
+        u64[3].value = doc_i.data_ptr()
+        u64[4].value = frm_i.data_ptr()
+        u64[5].value = lse_in.data_ptr()
+        u64[6].value = scale_ss_in.data_ptr()
+        u64[7].value = D_q_buf.data_ptr()
+        u64[8].value = top_slot_starts.data_ptr()
+        u64[9].value = top_slot_lens.data_ptr()
+        u64[10].value = dtop_ptr
+        u64[11].value = head_offs.data_ptr()
+        u64[12].value = bh_flags.data_ptr()
+        u64[13].value = int(K_slot_bf16.data_ptr()) if is_bf16 else K_slot.data_ptr()
+        u64[14].value = int(V_slot_bf16.data_ptr()) if is_bf16 else V_slot.data_ptr()
+        u64[15].value = M_slot.data_ptr()
+        u64[16].value = log_M_slot.data_ptr()
+        u64[17].value = slot_starts.data_ptr()
+        u64[18].value = slot_lens.data_ptr()
+        u64[19].value = slot_ends.data_ptr()
+        u64[20].value = slot_docs.data_ptr()
+        u64[21].value = slot_frames.data_ptr()
+        u64[22].value = dK_r.data_ptr()
+        u64[23].value = dV_r.data_ptr()
+        u64[24].value = dM_r.data_ptr()
+        i32[0].value = B
+        i32[1].value = T
+        i32[2].value = T_q
+        i32[3].value = H
+        i32[4].value = has_qidx
+        i32[5].value = has_dtop
+        i32[6].value = dtype_code
+        for i in range(25):
+            pa[i] = sc.u64_addr[i]
+        n_bwdkv_ints = 6 if is_bf16 else 7
+        for j in range(n_bwdkv_ints):
+            pa[25 + j] = sc.i32_addr[j]
+        bwdkv_kname = "slot_attn_bwd_kv_bf16_tc_kernel" if is_bf16 else "slot_attn_bwd_kv_kernel"
+        _launch_raw(funcs[bwdkv_kname], BH, n_slot_blks, 1, threads_kv, 1, 1, stream_ptr, pa)
+
+        if accum["dK"] is None:
+            accum["dK"] = dK_r
+            accum["dV"] = dV_r
+            accum["dM"] = dM_r
+            accum["G_k"] = G_k_r
+            accum["G_v"] = G_v_r
+            accum["G_c"] = G_c_r
+            accum["inv_om"] = inv_om_r
+            accum["gv_is_bf16"] = gv_is_bf16
+        else:
+            accum["dK"].add_(dK_r)
+            accum["dV"].add_(dV_r)
+            accum["dM"].add_(dM_r)
+            if accum["gv_is_bf16"]:
+                accum["G_k"] = accum["G_k"].float()
+                accum["G_v"] = accum["G_v"].float()
+                accum["gv_is_bf16"] = 0
+            accum["G_k"].add_(G_k_r.float() if gv_is_bf16 else G_k_r)
+            accum["G_v"].add_(G_v_r.float() if gv_is_bf16 else G_v_r)
+            accum["G_c"].add_(G_c_r)
+            torch.maximum(accum["inv_om"], inv_om_r, out=accum["inv_om"])
+
+        return (
+            (dq_out if dt_q == io_dtype else dq_out.to(dtype=dt_q)) if ctx.needs_input_grad[0] else None,
+            torch.zeros((1,), dtype=torch.float32, device=device) if ctx.needs_input_grad[1] else None,
+            None, None, None, None,
+            (d_sink_out if dt_ss == torch.float32 else d_sink_out.to(dtype=dt_ss)) if ctx.needs_input_grad[6] else None,
+            (d_gamma_out if dt_sg == torch.float32 else d_gamma_out.to(dtype=dt_sg)) if ctx.needs_input_grad[7] else None,
+            *none_tail,
+        )
+
+
+def slot_attend_cached(
+    q: torch.Tensor,
+    compressed_kv: dict[str, Any],
+    doc_id: torch.Tensor,
+    frame_id: torch.Tensor,
+    sink_sigma: torch.Tensor,
+    ssmax_gamma: torch.Tensor,
+    *,
+    query_indices: torch.Tensor | None = None,
+    expand_beta0: torch.Tensor | None = None,
+    expand_beta1: torch.Tensor | None = None,
+    top_k: int = 4,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """直接读取 slot_compress_kv 缓存好的单一槽表，并将梯度原地累加回其 bwd_accum。"""
+    del doc_id, frame_id  # 已绑定于 compressed_kv 缓存中
+    out, t_st, t_ln, t_al, t_dp = _SlotAttendCachedNVRTC.apply(
+        q,
+        compressed_kv["open_tok"],
+        compressed_kv["k_c"],
+        compressed_kv["v_c"],
+        compressed_kv["doc_i"],
+        compressed_kv["frm_i"],
+        sink_sigma,
+        ssmax_gamma,
+        query_indices,
+        expand_beta0,
+        expand_beta1,
+        compressed_kv["head_offs"],
+        compressed_kv["bh_flags"],
+        compressed_kv["K_slot_bf16"],
+        compressed_kv["V_slot_bf16"],
+        compressed_kv["K_slot"],
+        compressed_kv["V_slot"],
+        compressed_kv["M_slot"],
+        compressed_kv["log_M_slot"],
+        compressed_kv["slot_starts"],
+        compressed_kv["slot_lens"],
+        compressed_kv["slot_ends"],
+        compressed_kv["slot_disp"],
+        compressed_kv["slot_docs"],
+        compressed_kv["slot_frames"],
+        compressed_kv["Tail_ckpt"],
+        compressed_kv["b_flags"],
+        compressed_kv["w_eff_buf"],
+        compressed_kv["sorted_bh_list"],
+        compressed_kv["meta"],
+        int(top_k),
+        compressed_kv["bwd_accum"],
+    )
+    aux = {
+        "slot_starts": compressed_kv["slot_starts"],
+        "slot_lens": compressed_kv["slot_lens"],
+        "slot_disp": compressed_kv["slot_disp"],
+        "slot_head_offs": compressed_kv["head_offs"],
+        "top_slot_starts": t_st,
+        "top_slot_lens": t_ln,
+        "top_slot_alpha": t_al,
+        "top_slot_disp": t_dp,
+        "hard_rate_layer": compressed_kv["hard_rate_layer"],
+        "hard_rate_per_head": compressed_kv["hard_rate_per_head"],
+        "overflow_count": compressed_kv["overflow_count"],
+    }
+    return out, aux
+
+
 def slot_compress_and_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -12198,7 +13161,7 @@ def slot_compress_and_attn(
     expand_beta1: torch.Tensor | None = None,
     top_k: int = 4,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """每头弹性压槽全 MHA：CUDA 且 dh in (64, 128) 自动走 NVRTC，否则回退 eager。"""
+    """每头弹性压槽全 MHA：CUDA 且 dh in (64, 128) 自动走两段式 NVRTC，否则回退 eager。"""
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("q/k/v 必须为 4D 张量")
     B, T_q, H, dh = q.shape
@@ -12222,25 +13185,17 @@ def slot_compress_and_attn(
         and top_k in (4, 8)
         and q.dtype in (torch.float32, torch.bfloat16, torch.float16)
     ):
-        out, s_st, s_ln, s_dp, s_ho, t_st, t_ln, t_al, t_dp, hrl, hrh, ovc = _SlotCompressAndAttnNVRTC.apply(
-            q, k, v, u_b, w_raw, forced_open, rand_open, doc_id, frame_id,
-            sink_sigma, ssmax_gamma, query_indices, int(m_max), float(s_cap_ratio),
-            expand_beta0, expand_beta1, int(top_k),
+        comp = slot_compress_kv(
+            k, v, u_b, w_raw, forced_open, rand_open, doc_id, frame_id,
+            m_max=int(m_max), s_cap_ratio=float(s_cap_ratio),
         )
-        aux = {
-            "slot_starts": s_st,
-            "slot_lens": s_ln,
-            "slot_disp": s_dp,
-            "slot_head_offs": s_ho,
-            "top_slot_starts": t_st,
-            "top_slot_lens": t_ln,
-            "top_slot_alpha": t_al,
-            "top_slot_disp": t_dp,
-            "hard_rate_layer": hrl,
-            "hard_rate_per_head": hrh,
-            "overflow_count": ovc,
-        }
-        return out, aux
+        return slot_attend_cached(
+            q, comp, doc_id, frame_id, sink_sigma, ssmax_gamma,
+            query_indices=query_indices,
+            expand_beta0=expand_beta0,
+            expand_beta1=expand_beta1,
+            top_k=int(top_k),
+        )
 
     return slot_compress_and_attn_eager(
         q, k, v, u_b, w_raw, forced_open, rand_open, doc_id, frame_id,
@@ -12698,6 +13653,7 @@ def _slot_prepare_kv_gate_eager(
     step_nonforced_hard: torch.Tensor | None = None,
     last_tanh_sat_frac: torch.Tensor | None = None,
     last_ambig_frac: torch.Tensor | None = None,
+    detach_s_raw_inputs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, d = x_kv.shape
     H = k.shape[2]
@@ -12728,24 +13684,27 @@ def _slot_prepare_kv_gate_eager(
         forced_open = boundary.unsqueeze(-1).expand(B, T, H)
 
     x_norm = torch.nn.functional.rms_norm(x_kv.float(), (d,), eps=1e-6)
-    eta_f = eta_tilde.float()
+    x_gate = x_norm.detach() if detach_s_raw_inputs else x_norm
+    k_gate = k.detach().float() if detach_s_raw_inputs else k.float()
+    eta_f = eta_tilde.detach().float() if detach_s_raw_inputs else eta_tilde.float()
     same_seg = (same_doc & same_frame & same_mod).unsqueeze(-1)
     eta_prev = torch.where(
         same_seg,
         torch.cat([torch.zeros((B, 1, H), dtype=torch.float32, device=device), eta_f[:, :-1]], dim=1),
         torch.zeros_like(eta_f),
     )
-    k_unit = torch.nn.functional.normalize(k.float(), dim=-1, eps=1e-6)
+    k_unit = torch.nn.functional.normalize(k_gate, dim=-1, eps=1e-6)
     k_prev = torch.cat([torch.zeros((B, 1, H, k.shape[3]), dtype=torch.float32, device=device), k_unit[:, :-1]], dim=1)
     cos_diff = torch.where(same_seg, 1.0 - (k_unit * k_prev).sum(dim=-1), torch.zeros_like(eta_f))
 
-    w_b_out = torch.nn.functional.linear(x_norm, w_b_weight.float())
+    inv_sqrt_d = 1.0 / math.sqrt(float(d))
+    w_b_out = torch.nn.functional.linear(x_gate, w_b_weight.float()) * inv_sqrt_d
     w_eta0_out = torch.nn.functional.linear(eta_f, w_eta0_weight.float())
     w_eta1_out = torch.nn.functional.linear(eta_prev, w_eta1_weight.float())
-    s_raw = w_b_out + w_eta0_out + w_eta1_out + w_s.float().view(1, 1, H) * cos_diff
+    s_raw = w_b_out + w_eta0_out + w_eta1_out + w_s.float().view(1, 1, H) * cos_diff + delta_b.float().view(1, 1, H)
 
-    C = 4.0
-    u_b = C * torch.tanh(s_raw / C) + bias_layer.float() + delta_b.float().view(1, 1, H)
+    C = 6.0
+    u_b = C * torch.tanh(s_raw / C) + bias_layer.float()
     w_raw = torch.nn.functional.linear(x_norm, w_w_weight.float(), w_w_bias.float())
 
     if record_stats:
@@ -12791,6 +13750,7 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
         step_nonforced_hard: torch.Tensor | None,
         last_tanh_sat_frac: torch.Tensor | None,
         last_ambig_frac: torch.Tensor | None,
+        detach_s_raw_inputs: bool = False,
     ):
         B, T, d = x_kv.shape
         H, dh = k.shape[2], k.shape[3]
@@ -12919,6 +13879,7 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
             x_kv.dtype, k.dtype, eta_tilde.dtype,
             w_b_weight.dtype, w_eta0_weight.dtype, w_eta1_weight.dtype,
             w_s.dtype, w_w_weight.dtype, w_w_bias.dtype, bias_layer.dtype, delta_b.dtype,
+            bool(detach_s_raw_inputs),
         )
         return u_b, w_raw, forced_open
 
@@ -12928,6 +13889,7 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
         (
             B, T, d, H, dh, x_code, k_code,
             dt_x, dt_k, dt_eta, dt_wb, dt_we0, dt_we1, dt_ws, dt_ww, dt_wwb, dt_bl, dt_db,
+            detach_s_raw_inputs,
         ) = ctx.meta
         device = x_c.device
 
@@ -12942,17 +13904,9 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
         gu_f = (grad_u_b if (grad_u_b.dtype == torch.float32 and grad_u_b.is_contiguous()) else grad_u_b.to(dtype=torch.float32).contiguous()) if has_gu else torch.empty(0, dtype=torch.float32, device=device)
         gw_f = (grad_w_raw if (grad_w_raw.dtype == torch.float32 and grad_w_raw.is_contiguous()) else grad_w_raw.to(dtype=torch.float32).contiguous()) if has_gw else torch.empty(0, dtype=torch.float32, device=device)
 
-        req_mask = (
-            (1 if req_dx else 0)
-            | (2 if req_deta else 0)
-            | (4 if req_dwb else 0)
-            | (8 if req_dwe0 else 0)
-            | (16 if req_dwe1 else 0)
-            | (32 if req_dww else 0)
-            | (64 if req_dwwb else 0)
-            | (128 if req_dbl else 0)
-            | (256 if req_ddb else 0)
-        )
+        eff_req_dx = req_dx and (has_gw or (has_gu and not detach_s_raw_inputs))
+        eff_req_deta = req_deta and (not detach_s_raw_inputs)
+        eff_req_dk = req_dk and (not detach_s_raw_inputs)
 
         maj, min_ = _device_cap(device)
         kern = _get_prep_kernels(maj, min_)
@@ -12961,8 +13915,8 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
         sc = _get_scratch()
         u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
 
-        d_x = torch.empty_like(x_c) if (req_dx and (has_gu or has_gw)) else None
-        d_eta = torch.empty((B, T, H), dtype=torch.float32, device=device) if (req_deta and has_gu) else None
+        d_x = torch.empty_like(x_c) if eff_req_dx else None
+        d_eta = torch.empty((B, T, H), dtype=torch.float32, device=device) if (eff_req_deta and has_gu) else None
         d_wb = torch.zeros((H, d), dtype=torch.float32, device=device) if (req_dwb and has_gu) else None
         d_we0 = torch.zeros((H, H), dtype=torch.float32, device=device) if (req_dwe0 and has_gu) else None
         d_we1 = torch.zeros((H, H), dtype=torch.float32, device=device) if (req_dwe1 and has_gu) else None
@@ -12981,9 +13935,10 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
             | (64 if d_wwb is not None else 0)
             | (128 if d_bl is not None else 0)
             | (256 if d_db is not None else 0)
+            | (512 if detach_s_raw_inputs else 0)
         )
 
-        if req_mask != 0:
+        if (req_mask & 511) != 0:
             grid_x = max(1, min(B * T, max(32, kern["sm_count"] * 4)))
             u64[0].value = x_c.data_ptr()
             u64[1].value = eta_f.data_ptr()
@@ -13024,7 +13979,7 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
         elif d_eta is not None:
             d_eta.zero_()
 
-        d_k = torch.empty_like(k_c) if (req_dk and has_gu) else None
+        d_k = torch.empty_like(k_c) if (eff_req_dk and has_gu) else None
         d_ws = torch.zeros((H,), dtype=torch.float32, device=device) if (req_dws and has_gu) else None
         if d_k is not None or d_ws is not None:
             grid_k = max(1, min((B * T + 3) // 4, max(32, kern["sm_count"] * 8)))
@@ -13040,7 +13995,7 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
             i32[2].value = H
             i32[3].value = dh
             i32[4].value = k_code
-            i32[5].value = 1 if req_dk else 0
+            i32[5].value = 1 if eff_req_dk else 0
             i32[6].value = 1 if req_dws else 0
             for i in range(7):
                 pa[i] = sc.u64_addr[i]
@@ -13063,7 +14018,7 @@ class _FusedSlotPrepareKVGateNVRTC(torch.autograd.Function):
             (d_wwb if dt_wwb == torch.float32 else d_wwb.to(dtype=dt_wwb)) if d_wwb is not None else None,
             (d_bl if dt_bl == torch.float32 else d_bl.to(dtype=dt_bl)) if d_bl is not None else None,
             (d_db if dt_db == torch.float32 else d_db.to(dtype=dt_db)) if d_db is not None else None,
-            None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
         )
 
 
@@ -13089,6 +14044,7 @@ def fused_slot_prepare_kv_gate_nvrtc(
     step_nonforced_hard: torch.Tensor | None = None,
     last_tanh_sat_frac: torch.Tensor | None = None,
     last_ambig_frac: torch.Tensor | None = None,
+    detach_s_raw_inputs: bool = False,
     force_eager: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """融合 SlotElasticAttention.prepare_kv_cache 的边界检测、RMSNorm、线性、cos_diff、门控与统计更新。"""
@@ -13112,6 +14068,7 @@ def fused_slot_prepare_kv_gate_nvrtc(
             bias_layer, delta_b,
             bool(enable_slot_compression), bool(record_stats), bool(torch.is_grad_enabled()),
             step_nonforced_cnt, step_nonforced_hard, last_tanh_sat_frac, last_ambig_frac,
+            bool(detach_s_raw_inputs),
         )
     return _slot_prepare_kv_gate_eager(
         x_kv, k, eta_tilde, doc_id, frame_id, modality_id,
@@ -13123,6 +14080,7 @@ def fused_slot_prepare_kv_gate_nvrtc(
         step_nonforced_hard=step_nonforced_hard,
         last_tanh_sat_frac=last_tanh_sat_frac,
         last_ambig_frac=last_ambig_frac,
+        detach_s_raw_inputs=detach_s_raw_inputs,
     )
 
 
@@ -13132,6 +14090,8 @@ __all__ = [
     "compile_slot_mha_offline",
     "slot_compress_and_attn_eager",
     "slot_compress_and_attn",
+    "slot_compress_kv",
+    "slot_attend_cached",
     "raw_mqa_micro_attn_eager",
     "raw_mqa_micro_attn",
     "fused_slot_prepare_kv_gate_nvrtc",
