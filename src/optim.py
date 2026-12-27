@@ -52,6 +52,31 @@ _V3_CTRL_EXACT_SEGMENTS: frozenset[str] = _CTRL_EXACT_SEGMENTS | frozenset({
     "w_beta_e", "w_beta_w", "w_b", "w_eta0", "w_eta1", "w_w", "w_core", "w_loop",
 })
 
+# Loop-Omni v0.4.0 兼容扩展白/黑名单（严格隔离，绝不影响 v0.2.1 / v0.3.0 现有硬断言）
+V4_MUON_ALLOWED_LEAVES: frozenset[str] = V3_MUON_ALLOWED_LEAVES | frozenset({
+    "sleep_w_k.weight",
+    "sleep_w_v.weight",
+})
+_V4_CTRL_EXACT_SEGMENTS: frozenset[str] = _V3_CTRL_EXACT_SEGMENTS | frozenset({
+    "w_fetch",
+    "sleep_w_eta",
+    "w_eta",
+    "coord_mlp",
+})
+_V4_FORBIDDEN_MUON_SEGMENTS: frozenset[str] = frozenset({
+    "raw_w_beta_loop",
+    "raw_w_beta_slot",
+    "raw_w_beta_bw",
+    "b_loop",
+    "b_slot",
+    "b_fetch",
+    "w_ent",
+    "b_eta",
+    "sleep_gamma_logit",
+    "gamma_logit",
+    "w_loop_meta",
+})
+
 
 _POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
     (3.4445, -4.7750, 2.0315),
@@ -793,12 +818,23 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
         raise ValueError(f"不支持的 optimizer={opt_kind!r}（仅支持 'adamw' 或 'normuon'）")
 
     m_cfg = getattr(model, "cfg", None)
-    is_v3 = bool(
+    is_v4 = bool(
+        getattr(model, "_is_loop_omni_v4", False)
+        or (m_cfg is not None and getattr(m_cfg, "arch", None) == "loop_omni_v4")
+    )
+    is_v3 = (not is_v4) and bool(
         getattr(model, "_is_loop_omni_v3", False)
         or (m_cfg is not None and getattr(m_cfg, "arch", None) == "loop_omni_v3")
     )
-    ctrl_segments = _V3_CTRL_EXACT_SEGMENTS if is_v3 else _CTRL_EXACT_SEGMENTS
-    muon_whitelist = V3_MUON_ALLOWED_LEAVES if is_v3 else MUON_ALLOWED_LEAVES
+    if is_v4:
+        ctrl_segments = _V4_CTRL_EXACT_SEGMENTS
+        muon_whitelist = V4_MUON_ALLOWED_LEAVES
+    elif is_v3:
+        ctrl_segments = _V3_CTRL_EXACT_SEGMENTS
+        muon_whitelist = V3_MUON_ALLOWED_LEAVES
+    else:
+        ctrl_segments = _CTRL_EXACT_SEGMENTS
+        muon_whitelist = MUON_ALLOWED_LEAVES
 
     core_scale = float(getattr(m_cfg, "core_lr_scale", 0.5)) if m_cfg is not None else 0.5
     adamw_lr_scale = float(getattr(m_cfg, "adamw_lr_scale", 0.125)) if m_cfg is not None else 0.125
@@ -881,6 +917,27 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig) -> torch.optim.Opt
             "NorMuon 白名单硬断言失败：以下参数不在 MUON_ALLOWED_LEAVES 允许集合或维度非法："
             + ", ".join(disallowed)
         )
+
+    if is_v4:
+        leaked_v4 = [
+            f"{n} (ndim={p.ndim})"
+            for n, p in muon_assigned
+            if (
+                id(p) in norm_param_ids
+                or id(p) in conv_param_ids
+                or id(p) in embed_param_ids
+                or p.ndim not in (2, 3)
+                or any(seg in _V4_CTRL_EXACT_SEGMENTS for seg in n.lower().split("."))
+                or any(seg in _V4_FORBIDDEN_MUON_SEGMENTS for seg in n.lower().split("."))
+                or "bias" in n.lower().split(".")[-1]
+                or "conv" in n.lower().split(".")[-1]
+            )
+        ]
+        if leaked_v4:
+            raise ValueError(
+                "Loop-Omni v0.4.0 NorMuon 隔离硬断言失败：以下控制/偏置/归一/卷积参数禁止进入 NorMuon："
+                + ", ".join(leaked_v4)
+            )
 
     adamw_lr = cfg.lr * adamw_lr_scale
     param_groups = [

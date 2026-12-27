@@ -480,7 +480,7 @@ def terminal_status_from_stats(stats: dict) -> str | None:
         return None
     if gen.get("event") == "exit":
         reason = gen.get("reason")
-        return reason if reason in ("done", "stopped", "error") else "ended"
+        return reason if reason in ("done", "stopped", "error", "health_abort") else "ended"
     return None
 
 
@@ -537,7 +537,7 @@ def queue_run_status(runs_dir: Path, run_name: str | None) -> str | None:
     stats = metrics_stats(run_dir)
     st = terminal_status_from_stats(stats)
     if st is not None:
-        return st
+        return "error" if st == "health_abort" else st
     has_trace = any(p.is_file() for p in
                     (run_dir / "metrics.jsonl", run_dir / "job.json",
                      run_dir / "intent.json"))
@@ -559,7 +559,8 @@ def run_terminal_status(runs_dir: Path, run_name: str | None) -> str | None:
     run_dir = resolve_run_dir(runs_dir, run_name)
     if run_dir is None:
         return None
-    return terminal_status_from_stats(metrics_stats(run_dir))
+    st = terminal_status_from_stats(metrics_stats(run_dir))
+    return "error" if st == "health_abort" else st
 
 
 def classify_status(run_dir: Path, stats: dict, *,

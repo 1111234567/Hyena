@@ -90,7 +90,12 @@ def main(argv=None) -> None:
             raise SystemExit(
                 f"该 run 为 FP8 实验路径，但设备不支持：{device}（需要 CUDA 算力 >= 8.9）"
             )
-        enable_matmul_fp8(model)
+        if hasattr(model, "enable_selective_fp8"):
+            model.enable_selective_fp8()
+        elif hasattr(model, "enable_fp8"):
+            model.enable_fp8()
+        else:
+            enable_matmul_fp8(model)
     model.load_state_dict(payload.pop("model"))
     payload.pop("optimizer", None)
     restore_rng(payload["rng"])
@@ -105,16 +110,45 @@ def main(argv=None) -> None:
                              "manual": True})
 
     if args.eval:
-        data = prepare_corpus(cfg.data, tokenizer, PROJECT_ROOT)
-        if data["kind"] == "encoded":
-            val_stream = TokenStream(data["files"], cfg.model.sequence_len, device,
-                                     start=data["val_start"])
-        else:
-            val_stream = TokenStream([data["val_path"]], cfg.model.sequence_len, device)
-        batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
         token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32,
                                    device=device)
-        bpb = evaluate_bpb(model, batches, token_bytes)
+        if cfg.data.kind == "mm_v3":
+            from .mm_dataloader import MMShardedDataset
+            from .train import _evaluate_mm_v3_bpb, _move_batch_to_device
+
+            corpus_path = Path(cfg.data.corpus)
+            if not corpus_path.is_absolute():
+                corpus_path = PROJECT_ROOT / corpus_path
+            val_stream = MMShardedDataset(
+                corpus_path,
+                sequence_len=int(cfg.model.sequence_len),
+                split="val",
+                rank=0,
+                world_size=1,
+                seed=cfg.train.seed,
+                device=device,
+                require_gate=True,
+            )
+            if hasattr(val_stream, "reset"):
+                val_stream.reset()
+            eval_batches_list = []
+            for _ in range(cfg.eval.eval_batches):
+                b_raw = (
+                    val_stream.next_batch(EVAL_BATCH_ROWS)
+                    if hasattr(val_stream, "next_batch")
+                    else next(val_stream)
+                )
+                eval_batches_list.append(_move_batch_to_device(b_raw, device))
+            bpb = _evaluate_mm_v3_bpb(model, eval_batches_list, token_bytes)
+        else:
+            data = prepare_corpus(cfg.data, tokenizer, PROJECT_ROOT)
+            if data["kind"] == "encoded":
+                val_stream = TokenStream(data["files"], cfg.model.sequence_len, device,
+                                         start=data["val_start"])
+            else:
+                val_stream = TokenStream([data["val_path"]], cfg.model.sequence_len, device)
+            batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
+            bpb = evaluate_bpb(model, batches, token_bytes)
         print(f"[eval] step {step} | val bpb {bpb:.4f}")
         _append_metric(run_dir, {"event": "eval", "step": step, "val_bpb": bpb,
                                  "manual": True})

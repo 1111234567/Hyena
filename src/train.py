@@ -19,17 +19,18 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import statistics
 import time
 import traceback
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
 from .checkpoint import (assert_matches, checkpoint_name, latest_checkpoint,
                          load_checkpoint, restore_rng, save_checkpoint)
 from .common import Timer, pick_compute_dtype, pick_device, seed_all, supports_fp8
-from .config import Config, config_to_dict, load_config
+from .config import Config, TrainConfig, config_to_dict, load_config
 from .dataloader import AsyncCudaPrefetcher, TokenStream, take_eval_batches
 from .dataset import prepare_corpus
 from .ddp_utils import (
@@ -404,6 +405,134 @@ def _apply_batch_tokens_override(cfg: Config, batch_tokens: int | None) -> Confi
     )
 
 
+def _extract_tokens_seen(payload: dict, start_step: int, fallback_batch_tokens: int) -> int:
+    """从检查点提取已训练物理 token 总数（优先显式 tokens_seen，回退 start_step * old_batch_tokens）。"""
+    raw_ts = payload.get("tokens_seen")
+    if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts >= 0:
+        return int(raw_ts)
+    ds = payload.get("data_state")
+    if isinstance(ds, dict):
+        ds_ts = ds.get("tokens_seen")
+        if isinstance(ds_ts, int) and not isinstance(ds_ts, bool) and ds_ts >= 0:
+            return int(ds_ts)
+    return max(0, int(start_step)) * max(1, int(fallback_batch_tokens))
+
+
+def _compute_resume_step_plan(
+    *,
+    start_step: int,
+    tokens_seen: int,
+    old_batch_tokens: int,
+    new_batch_tokens: int,
+    target_total_tokens: int,
+    cfg_num_steps: int,
+) -> tuple[int, int]:
+    """计算续训时的 (remaining_steps, resolved_total_steps)。
+
+    当 batch_tokens 发生变化（例如多卡数切换 --resume --auto-align-batch）时，按物理剩余 token 数
+    remaining_tokens = max(0, target_total_tokens - tokens_seen) 折算剩余步数，而非直接用
+    total_tokens // new_batch_tokens 忽略旧批大小下已消耗的 token 预算。
+    """
+    if int(old_batch_tokens) == int(new_batch_tokens):
+        resolved_total = int(cfg_num_steps)
+        rem_steps = max(0, resolved_total - int(start_step))
+        return rem_steps, resolved_total
+    rem_tokens = max(0, int(target_total_tokens) - int(tokens_seen))
+    if rem_tokens == 0:
+        return 0, int(start_step)
+    bt = max(1, int(new_batch_tokens))
+    rem_steps = (rem_tokens + bt - 1) // bt
+    return rem_steps, int(start_step) + rem_steps
+
+
+def _build_lr_schedule(
+    train_cfg: TrainConfig,
+    *,
+    start_step: int,
+    plan_diffs: list[str],
+    saved_num_steps: int | None = None,
+) -> tuple[Callable[[int], float], int, str | None]:
+    """构造 (lr_at, wsd_plateau_end, log_note)。
+
+    - 无 plan_diffs：沿原曲线原坐标执行。
+    - plan_diffs 非空（预算延长或跨卡数批变更续训）：
+      - WSD：锚定总训练步数口径的退火步数 decay_steps（不塌缩为 0.1 * remaining_steps）；
+        若 start_step >= warmup_steps 则绝不重跑预热（若已进入退火期且剩余步数 <= decay_steps，
+        自检查点末步倍率 start_frac 平滑余弦退火至 final_lr_frac）。
+      - linear / cosine：保持既有接管段平滑接入语义。
+    """
+    lr_sched_name = str(getattr(train_cfg, "lr_schedule", "linear")).lower()
+    if not plan_diffs:
+        def lr_at(step: int) -> float:
+            return compute_lr_multiplier(step, train_cfg)
+
+        wsd_plateau_end = wsd_decay_start_step(train_cfg) if lr_sched_name == "wsd" else -1
+        return lr_at, wsd_plateau_end, None
+
+    prev_num_steps = int(saved_num_steps) if saved_num_steps is not None else int(train_cfg.num_steps)
+    snap_train = replace(train_cfg, num_steps=prev_num_steps)
+    start_frac = compute_lr_multiplier(max(start_step - 1, 0), snap_train) if start_step > 0 else 0.0
+    rem_steps = max(1, int(train_cfg.num_steps) - int(start_step))
+
+    if lr_sched_name == "wsd":
+        total_num_steps = int(train_cfg.num_steps)
+        full_decay_start = wsd_decay_start_step(train_cfg)
+        total_decay_steps = max(0, total_num_steps - full_decay_start)
+        seg_warmup = (
+            0
+            if int(start_step) >= int(train_cfg.warmup_steps)
+            else max(0, int(train_cfg.warmup_steps) - int(start_step))
+        )
+
+        # 已处于退火期且剩余步数不超过总退火长度：直接自 start_frac 单调余弦退火至 final_lr_frac
+        if seg_warmup == 0 and start_frac < 1.0 - 1e-6 and rem_steps <= total_decay_steps:
+            final_frac = float(train_cfg.final_lr_frac)
+
+            def lr_at(step: int) -> float:
+                rel = max(0, int(step) - int(start_step))
+                if rel >= rem_steps - 1:
+                    return final_frac
+                t = (rel + 1) / float(rem_steps)
+                cosine_decay = 0.5 * (1.0 + math.cos(math.pi * t))
+                return final_frac + (start_frac - final_frac) * cosine_decay
+
+            note = (
+                f"[lr] WSD 退火段接管：剩余 {rem_steps} 步（不重复预热），"
+                f"起点倍率 {start_frac:.3f} -> {final_frac:.3f}"
+            )
+            return lr_at, int(start_step), note
+
+        seg_decay_steps = min(total_decay_steps, max(0, rem_steps - seg_warmup))
+        seg_train = replace(
+            train_cfg,
+            num_steps=rem_steps,
+            warmup_steps=seg_warmup,
+            wsd_decay_steps=seg_decay_steps,
+        )
+        wsd_plateau_end = int(start_step) + wsd_decay_start_step(seg_train)
+
+        def lr_at(step: int) -> float:
+            return compute_lr_multiplier(step - start_step, seg_train, start_frac=start_frac)
+
+        note = (
+            f"[lr] WSD 接管段：剩余 {rem_steps} 步，剩余预热 {seg_warmup} 步，"
+            f"锚定总退火 {seg_decay_steps} 步（平台止于 step {wsd_plateau_end}），"
+            f"起点倍率 {start_frac:.3f}"
+        )
+        return lr_at, wsd_plateau_end, note
+
+    seg_train = replace(train_cfg, num_steps=rem_steps, warmup_steps=train_cfg.warmup_steps)
+
+    def lr_at(step: int) -> float:
+        return compute_lr_multiplier(step - start_step, seg_train, start_frac=start_frac)
+
+    note = (
+        f"[lr] 延长接管段：段长 {seg_train.num_steps} 步，"
+        f"起点倍率 {start_frac:.3f}（自检查点末步连续接入）"
+    )
+    return lr_at, -1, note
+
+
 VALID_CKPT_MODES: tuple[str, ...] = ("all", "kda", "deep3", "kda+deep3", "none")
 
 
@@ -419,12 +548,25 @@ def _compute_grad_norm(parameters) -> torch.Tensor:
 
 
 def _apply_grad_checkpoint_override(cfg: Config, grad_checkpoint: bool | None) -> Config:
-    """按 CLI --grad-checkpoint / --no-grad-checkpoint 覆写 model.loop_omni(.grad_checkpoint)。
+    """按 CLI --grad-checkpoint / --no-grad-checkpoint 覆写 model.loop_omni*(.grad_checkpoint)。
 
     缺省 None 不改动配置；显式传值时与 checkpoint.py `_EXEC_EQUIV_FIELDS` 协同放行续训切换。
     """
     if grad_checkpoint is None:
         return cfg
+    if cfg.model.arch == "loop_omni_v4":
+        v4_dict = getattr(cfg.model, "loop_omni_v4", None)
+        if isinstance(v4_dict, dict):
+            updated_v4 = {**v4_dict, "grad_checkpoint": bool(grad_checkpoint)}
+            if not grad_checkpoint:
+                updated_v4["ckpt_mode"] = "none"
+            return replace(
+                cfg,
+                model=replace(
+                    cfg.model,
+                    loop_omni_v4=updated_v4,
+                ),
+            )
     if cfg.model.arch == "loop_omni_v3":
         v3_dict = getattr(cfg.model, "loop_omni_v3", None)
         if isinstance(v3_dict, dict):
@@ -444,7 +586,7 @@ def _apply_grad_checkpoint_override(cfg: Config, grad_checkpoint: bool | None) -
                 ),
             )
     if cfg.model.arch != "loop_omni" or cfg.model.loop_omni is None:
-        raise ValueError("--grad-checkpoint / --no-grad-checkpoint 仅适用于 arch=loop_omni 模型")
+        raise ValueError("--grad-checkpoint / --no-grad-checkpoint 仅适用于 arch=loop_omni* 模型")
     return replace(
         cfg,
         model=replace(
@@ -463,9 +605,14 @@ def _resolve_ckpt_mode(
     if ckpt_mode is None:
         return _apply_grad_checkpoint_override(cfg, grad_checkpoint), None
     mode = str(ckpt_mode)
-    if mode not in VALID_CKPT_MODES:
+    allowed_modes = (
+        ("none", "all", "deep3", "kda+deep3")
+        if cfg.model.arch == "loop_omni_v4"
+        else VALID_CKPT_MODES
+    )
+    if mode not in allowed_modes:
         raise ValueError(
-            f"--ckpt-mode={mode!r} 非法：仅支持 {', '.join(VALID_CKPT_MODES)}"
+            f"--ckpt-mode={mode!r} 非法：仅支持 {', '.join(allowed_modes)}"
         )
     has_loop_dict = (
         (cfg.model.arch == "loop_omni" and cfg.model.loop_omni is not None)
@@ -476,15 +623,28 @@ def _resolve_ckpt_mode(
                 or cfg.model.loop_omni is not None
             )
         )
+        or (
+            cfg.model.arch == "loop_omni_v4"
+            and getattr(cfg.model, "loop_omni_v4", None) is not None
+        )
     )
     if not has_loop_dict:
-        raise ValueError("--ckpt-mode 仅适用于 arch=loop_omni 模型")
+        raise ValueError("--ckpt-mode 仅适用于 arch=loop_omni* 模型")
     mode_enables_ckpt = (mode != "none")
     if grad_checkpoint is not None and bool(grad_checkpoint) != mode_enables_ckpt:
         raise ValueError(
             f"--ckpt-mode={mode} 与 --{'grad-checkpoint' if grad_checkpoint else 'no-grad-checkpoint'} 冲突"
         )
-    return _apply_grad_checkpoint_override(cfg, mode_enables_ckpt), mode
+    updated = _apply_grad_checkpoint_override(cfg, mode_enables_ckpt)
+    if cfg.model.arch == "loop_omni_v4" and isinstance(updated.model.loop_omni_v4, dict):
+        updated = replace(
+            updated,
+            model=replace(
+                updated.model,
+                loop_omni_v4={**updated.model.loop_omni_v4, "ckpt_mode": mode},
+            ),
+        )
+    return updated, mode
 
 
 class _CudaGraphMicroStep:
@@ -822,7 +982,10 @@ class _NoopRunLogger:
 
 
 def _get_loop_cfg(cfg: Config) -> dict[str, Any]:
-    """统一读取 loop_omni 或 loop_omni_v3 子配置字典。"""
+    """统一读取 loop_omni_v4 / loop_omni_v3 / loop_omni 子配置字典。"""
+    v4_cfg = getattr(cfg.model, "loop_omni_v4", None)
+    if isinstance(v4_cfg, dict):
+        return v4_cfg
     v3_cfg = getattr(cfg.model, "loop_omni_v3", None)
     if isinstance(v3_cfg, dict):
         return v3_cfg
@@ -831,9 +994,28 @@ def _get_loop_cfg(cfg: Config) -> dict[str, Any]:
     return {}
 
 
+def _is_loop_omni_v4_model(raw_model: torch.nn.Module) -> bool:
+    """判断模型实例是否为 LoopOmniV4Model（不强制在 GPT 路径导入 loop_omni_v4）。"""
+    if getattr(raw_model, "_is_loop_omni_v4", False):
+        return True
+    try:
+        from .loop_omni_v4 import LoopOmniV4Model
+        return isinstance(raw_model, LoopOmniV4Model)
+    except ImportError:
+        return False
+
+
 def _build_model_for_cfg(model_cfg, compute_dtype: torch.dtype | None = None) -> torch.nn.Module:
-    """按 arch 分派模型构建：loop_omni_v3 走 v0.3.0 工厂；gpt/loop_omni 复用 build_model（兼容测试桩）。"""
-    if getattr(model_cfg, "arch", "gpt") == "loop_omni_v3":
+    """按 arch 分派模型构建：loop_omni_v3/v4 走对应工厂；gpt/loop_omni 复用 build_model（兼容测试桩）。"""
+    arch = getattr(model_cfg, "arch", "gpt")
+    if arch == "loop_omni_v4":
+        from . import loop_omni_v4 as _v4_mod
+        factory = getattr(_v4_mod, "build_loop_omni_v4_model", None)
+        if callable(factory):
+            return factory(model_cfg, compute_dtype=compute_dtype)
+        cls = getattr(_v4_mod, "LoopOmniV4Model")
+        return cls(model_cfg, compute_dtype=compute_dtype)
+    if arch == "loop_omni_v3":
         from . import loop_omni_v3 as _v3_mod
         factory = getattr(_v3_mod, "build_loop_omni_v3_model", None)
         if callable(factory):
@@ -1102,6 +1284,73 @@ def evaluate_v3_health_probe(
     return {"status": status, "warnings": warnings, "redlines": redlines, "criticals": criticals}
 
 
+def evaluate_v4_health_probe(
+    probes: dict[str, Any],
+    *,
+    step_done: int,
+    warmup_steps: int,
+    v4_cfg: dict[str, Any],
+    loss_val: float,
+    grad_norm_val: float,
+) -> dict[str, Any]:
+    """按 Loop-Omni v0.4.0 生死监控探针判定健康状态。"""
+    _ = v4_cfg
+    warnings: list[str] = []
+    redlines: list[str] = []
+    criticals: list[str] = []
+
+    if not math.isfinite(loss_val):
+        criticals.append(f"loss={loss_val} (NaN/Inf)")
+    if not math.isfinite(grad_norm_val):
+        criticals.append(f"grad_norm={grad_norm_val} (NaN/Inf)")
+
+    if "raw_leak_check_passed" in probes and probes.get("raw_leak_check_passed") is False:
+        criticals.append(
+            f"原文表因果泄漏检验失败 (max_diff={probes.get('raw_leak_check_max_diff')})"
+        )
+
+    kda_s_norm = probes.get("kda_state_norm_max")
+    if isinstance(kda_s_norm, (int, float)) and not isinstance(kda_s_norm, bool):
+        if not math.isfinite(float(kda_s_norm)) or float(kda_s_norm) > 1e4:
+            criticals.append(f"kda_state_norm_max={kda_s_norm} 异常爆炸")
+
+    for scalar_key in (
+        "kda_beta_e_max",
+        "lambda_loop", "lambda_slot", "lambda_bw",
+        "lambda_loop_eff", "lambda_slot_eff", "lambda_bw_eff",
+        "w_beta_loop", "w_beta_slot", "w_beta_bw",
+    ):
+        v = probes.get(scalar_key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)):
+            criticals.append(f"{scalar_key}={v} (NaN/Inf)")
+
+    in_warmup = warmup_steps > 0 and step_done <= warmup_steps
+    for sat_key in (
+        "slot_gate_tanh_saturation_frac",
+        "loop_gate_tanh_saturation_frac",
+        "fetch_gate_tanh_saturation_frac",
+    ):
+        sat_val = probes.get(sat_key)
+        if isinstance(sat_val, (int, float)) and not isinstance(sat_val, bool):
+            if not math.isfinite(float(sat_val)):
+                criticals.append(f"{sat_key}={sat_val} (NaN/Inf)")
+            elif not in_warmup:
+                if float(sat_val) > 0.90:
+                    redlines.append(f"{sat_key}={float(sat_val):.3f} > 0.90")
+                elif float(sat_val) > 0.70:
+                    warnings.append(f"{sat_key}={float(sat_val):.3f} > 0.70")
+
+    if criticals:
+        status = "critical"
+    elif redlines:
+        status = "redline"
+    elif warnings:
+        status = "warn"
+    else:
+        status = "ok"
+    return {"status": status, "warnings": warnings, "redlines": redlines, "criticals": criticals}
+
+
 def _open_mm_v3_streams(
     cfg: Config,
     root: Path,
@@ -1186,11 +1435,12 @@ def _invoke_model_forward(
     grad_scale: float | None = None,
     supports_grad_scale: bool = False,
     forward_params: set[str] | None = None,
+    extra_kw: dict[str, Any] | None = None,
 ):
-    """统一前向分派：兼容 (x, y) 文本元组与 v0.3.0 多模态字典批次。"""
+    """统一前向分派：兼容 (x, y) 文本元组与 v0.3.0/v0.4.0 多模态字典批次，支持透传 Pareto β / record_stats。"""
+    params = forward_params or set()
     if isinstance(batch, dict):
         kw: dict[str, Any] = {}
-        params = forward_params or set()
         if "batch" in params:
             kw["batch"] = batch
         else:
@@ -1205,16 +1455,23 @@ def _invoke_model_forward(
             kw["loop_steps"] = loop_steps
         if grad_scale is not None and supports_grad_scale:
             kw["grad_scale"] = grad_scale
+        if extra_kw:
+            for k, v in extra_kw.items():
+                if not params or k in params:
+                    kw[k] = v
         return model(**kw)
 
     x, y = batch
-    if supports_grad_scale:
-        if loop_steps is not None:
-            return model(x, y, loop_steps=loop_steps, grad_scale=grad_scale)
-        return model(x, y, grad_scale=grad_scale)
+    call_kw: dict[str, Any] = {}
     if loop_steps is not None:
-        return model(x, y, loop_steps=loop_steps)
-    return model(x, y)
+        call_kw["loop_steps"] = loop_steps
+    if grad_scale is not None and supports_grad_scale:
+        call_kw["grad_scale"] = grad_scale
+    if extra_kw:
+        for k, v in extra_kw.items():
+            if not params or k in params:
+                call_kw[k] = v
+    return model(x, y, **call_kw)
 
 
 @torch.no_grad()
@@ -1525,6 +1782,215 @@ def _run_v3_eval_checks(
     return out
 
 
+@torch.no_grad()
+def _run_v4_eval_checks(
+    raw_model: torch.nn.Module,
+    sample_batch: Any,
+    v4_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """评估期轻量抽检 Loop-Omni v0.4.0 原文表因果隔离/增益、视觉可达性与 Pareto β 扫描（不依赖 v3 内核）。"""
+    out: dict[str, Any] = {}
+    if sample_batch is None:
+        return out
+    was_training = raw_model.training
+    has_last_probes = hasattr(raw_model, "last_probes")
+    saved_probes = raw_model.last_probes if has_last_probes else None
+    raw_model.eval()
+    try:
+        try:
+            f_params = set(inspect.signature(raw_model.forward).parameters)
+        except (TypeError, ValueError):
+            f_params = set()
+
+        def _extract_depth_mean() -> float:
+            lp = getattr(raw_model, "last_probes", None)
+            if not isinstance(lp, dict):
+                return float("nan")
+            d_val = lp.get("depth_mean", lp.get("loop_depth_mean"))
+            if torch.is_tensor(d_val) and d_val.numel() == 1:
+                return float(d_val.detach().float().item())
+            if isinstance(d_val, (int, float)):
+                return float(d_val)
+            return float("nan")
+
+        if isinstance(sample_batch, dict):
+            sub: Any = {}
+            b_lim = min(1, int(sample_batch["tokens"].size(0))) if "tokens" in sample_batch else 1
+            mod_sub = sample_batch["modality_id"][:b_lim] if "modality_id" in sample_batch else None
+            n_vis_sub = int((mod_sub == 1).sum().item()) if mod_sub is not None else None
+            n_aud_sub = int((mod_sub == 2).sum().item()) if mod_sub is not None else None
+            for k, v in sample_batch.items():
+                if not torch.is_tensor(v) or v.ndim == 0:
+                    sub[k] = v
+                elif k == "vision_patches" and n_vis_sub is not None:
+                    sub[k] = v[:n_vis_sub]
+                elif k in ("audio_mels", "audio_seg_id") and n_aud_sub is not None:
+                    sub[k] = v[:n_aud_sub]
+                else:
+                    sub[k] = v[:b_lim]
+        else:
+            x0, y0 = sample_batch
+            sub = (x0[:1], y0[:1])
+            n_vis_sub = 0
+
+        # 1. 原文微注意因果零泄漏抽检（v4 FP32 G vs G=1 + 末尾未来词 +50 对抗扰动）
+        slot_mods = getattr(raw_model, "_slot_modules", None)
+        if v4_cfg.get("enable_raw_expand", False) and slot_mods and len(slot_mods) > 0:
+            doc_k: torch.Tensor | None = None
+            if isinstance(sub, dict) and "doc_id" in sub and torch.is_tensor(sub["doc_id"]):
+                doc_k = sub["doc_id"][:1].to(dtype=torch.int32)
+            elif isinstance(sub, tuple) and len(sub) >= 1 and torch.is_tensor(sub[0]):
+                doc_k = torch.zeros((1, int(sub[0].size(1))), dtype=torch.int32, device=sub[0].device)
+            if doc_k is not None and int(doc_k.size(1)) >= 2:
+                try:
+                    from .slot_mha_v4_nvrtc import raw_mqa_micro_attn_v4
+
+                    sm0 = slot_mods[0]
+                    T_k = min(int(doc_k.size(1)), 256)
+                    doc_k = doc_k[:, :T_k].contiguous()
+                    H_k = int(sm0.theta_raw.numel())
+                    d_raw_half = int(getattr(sm0.q_raw_proj, "shape", (H_k, 64, 64))[-1])
+                    dev_k = doc_k.device
+                    gen_k = torch.Generator(device=dev_k).manual_seed(0)
+                    q_k = torch.randn((1, T_k, H_k, d_raw_half), dtype=torch.float32, device=dev_k, generator=gen_k)
+                    k_k = torch.randn((1, T_k, d_raw_half), dtype=torch.float32, device=dev_k, generator=gen_k)
+                    v_k = torch.randn((1, T_k, d_raw_half), dtype=torch.float32, device=dev_k, generator=gen_k)
+                    top_k = max(1, int(getattr(sm0, "raw_top_slots", v4_cfg.get("raw_top_slots", 4))))
+                    starts_k = torch.zeros((1, T_k, H_k, top_k), dtype=torch.int32, device=dev_k)
+                    lens_k = torch.ones((1, T_k, H_k, top_k), dtype=torch.int32, device=dev_k)
+                    t_adv = T_k - 1
+                    starts_k[:, :, :, 0] = torch.arange(T_k, dtype=torch.int32, device=dev_k).view(1, T_k, 1)
+                    starts_k[:, t_adv - 1, :, 0] = t_adv
+                    starts_k[:, t_adv, :, 0] = t_adv
+                    alpha_k = torch.full((1, T_k, H_k, top_k), 0.25, dtype=torch.float32, device=dev_k)
+                    qpos_k = torch.arange(T_k, dtype=torch.int32, device=dev_k).unsqueeze(0)
+                    theta_k = sm0.theta_raw.detach().float()
+                    lam_k = float(getattr(sm0, "raw_lambda_route", v4_cfg.get("raw_lambda_route", 0.1)))
+                    mraw_k = int(getattr(sm0, "max_raw_tokens", v4_cfg.get("max_raw_tokens", 96)))
+                    g_cfg = max(2, int(getattr(sm0, "raw_group_size", v4_cfg.get("raw_group_size", 10))))
+
+                    og_k, _ = raw_mqa_micro_attn_v4(
+                        q_k, k_k, v_k, starts_k, lens_k, alpha_k, qpos_k, doc_k, theta_k,
+                        lambda_route=lam_k, max_raw_tokens=mraw_k, group_size=g_cfg,
+                    )
+                    o1_k, _ = raw_mqa_micro_attn_v4(
+                        q_k, k_k, v_k, starts_k, lens_k, alpha_k, qpos_k, doc_k, theta_k,
+                        lambda_route=lam_k, max_raw_tokens=mraw_k, group_size=1,
+                    )
+                    kernel_diff = float((og_k - o1_k).abs().max().item())
+                    k_adv = k_k.clone()
+                    v_adv = v_k.clone()
+                    k_adv[:, -1:] += 50.0
+                    v_adv[:, -1:] += 50.0
+                    og_adv, _ = raw_mqa_micro_attn_v4(
+                        q_k, k_adv, v_adv, starts_k, lens_k, alpha_k, qpos_k, doc_k, theta_k,
+                        lambda_route=lam_k, max_raw_tokens=mraw_k, group_size=g_cfg,
+                    )
+                    future_diff = float((og_adv[:, :-1] - og_k[:, :-1]).abs().max().item())
+                    max_diff = max(kernel_diff, future_diff)
+                    passed = bool(
+                        math.isfinite(max_diff)
+                        and kernel_diff <= 1e-4
+                        and future_diff <= 1e-4
+                    )
+                    out["raw_leak_check_kernel_diff"] = round(kernel_diff, 7)
+                    out["raw_leak_check_future_diff"] = round(future_diff, 7)
+                    out["raw_leak_check_max_diff"] = round(max_diff, 7)
+                    out["raw_leak_check_passed"] = passed
+                except ImportError:
+                    pass
+
+        # 2. Raw-Drop 增益抽检（同时支持 mm_v3 字典批次与 bpe/byte 元组批次；保存 loss_with/depth_with 供复用）
+        loss_with: torch.Tensor | None = None
+        depth_with: float | None = None
+        if (
+            v4_cfg.get("enable_raw_expand", False)
+            and "enable_raw_expand" in f_params
+        ):
+            if has_last_probes:
+                raw_model.last_probes = {}
+            _, loss_with = _invoke_model_forward(
+                raw_model, sub, forward_params=f_params, extra_kw={"record_stats": False},
+            )
+            depth_with = _extract_depth_mean()
+            _, loss_no_raw = _invoke_model_forward(
+                raw_model, sub,
+                forward_params=f_params,
+                extra_kw={"enable_raw_expand": False, "record_stats": False},
+            )
+            if loss_with is not None and loss_no_raw is not None:
+                l_with = float(loss_with.item())
+                l_no = float(loss_no_raw.item())
+                out["raw_drop_eval_loss_with_raw"] = round(l_with, 6)
+                out["raw_drop_eval_loss_no_raw"] = round(l_no, 6)
+                out["raw_drop_eval_loss_diff"] = round(l_no - l_with, 6)
+                out["raw_drop_eval_ppl_diff"] = round(
+                    math.exp(min(l_no, 20.0)) - math.exp(min(l_with, 20.0)), 6
+                )
+
+        # 3. 视觉可达性抽检（复用 loss_with，消除重复 base_loss 前向）
+        if hasattr(raw_model, "probe_visual_reachability") and callable(getattr(raw_model, "probe_visual_reachability")):
+            vis_res = raw_model.probe_visual_reachability(sub)
+            if isinstance(vis_res, dict):
+                out.update(_to_python_probe_value(vis_res))
+        elif isinstance(sub, dict) and (n_vis_sub or 0) > 0 and "enable_multimodal" in f_params:
+            base_loss = loss_with
+            if base_loss is None:
+                _, base_loss = _invoke_model_forward(
+                    raw_model, sub, forward_params=f_params, extra_kw={"record_stats": False},
+                )
+            _, loss_no_mm = _invoke_model_forward(
+                raw_model, sub,
+                forward_params=f_params,
+                extra_kw={"enable_multimodal": False, "record_stats": False},
+            )
+            if base_loss is not None and loss_no_mm is not None:
+                vis_diff = float(loss_no_mm.item()) - float(base_loss.item())
+                out["vis_reachability_loss_diff"] = round(vis_diff, 6)
+                out["vis_reachability_abs_diff"] = round(abs(vis_diff), 6)
+
+        # 4. Pareto β_compute 轻量扫描（单行 B=1，β ∈ (2.0, 1.0, 0.5, 0.2)，record_stats=False；复用 β=1.0）
+        if "beta_compute" in f_params:
+            sweep_losses: dict[str, float | None] = {}
+            sweep_depths: dict[str, float | None] = {}
+            all_finite = True
+            for b_val in (2.0, 1.0, 0.5, 0.2):
+                b_key = f"{b_val:.1f}"
+                if (
+                    b_val == 1.0
+                    and loss_with is not None
+                    and depth_with is not None
+                    and math.isfinite(depth_with)
+                ):
+                    ce_v = float(loss_with.item())
+                    dp_v = depth_with
+                else:
+                    if has_last_probes:
+                        raw_model.last_probes = {}
+                    _, b_loss = _invoke_model_forward(
+                        raw_model,
+                        sub,
+                        forward_params=f_params,
+                        extra_kw={"beta_compute": float(b_val), "record_stats": False},
+                    )
+                    ce_v = float(b_loss.item()) if b_loss is not None else float("nan")
+                    dp_v = _extract_depth_mean()
+                l_ok = math.isfinite(ce_v)
+                d_ok = math.isfinite(dp_v)
+                sweep_losses[b_key] = round(ce_v, 6) if l_ok else None
+                sweep_depths[b_key] = round(dp_v, 6) if d_ok else None
+                if not (l_ok and d_ok):
+                    all_finite = False
+            out["beta_sweep_losses"] = sweep_losses
+            out["beta_sweep_depths"] = sweep_depths
+            out["beta_sweep_finite"] = bool(all_finite)
+    finally:
+        if has_last_probes:
+            raw_model.last_probes = saved_probes
+        raw_model.train(was_training)
+    return out
+
+
 def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None,
                  max_steps: int | None = None,
                  project_root: Path | None = None,
@@ -1533,7 +1999,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                  kda_ckpt_step: int | None = None,
                  ckpt_mode: str | None = None,
                  dist_ctx: DistContext | None = None,
-                 allow_batch_change: bool = False) -> dict:
+                 allow_batch_change: bool = False,
+                 target_total_tokens: int | None = None) -> dict:
     """跑一次完整训练。max_steps 非空时截断步数（冒烟 / 测试用）。
 
     resume=True 时从 run 目录的最新检查点恢复全部状态（模型 / 优化器 / 数据流
@@ -1604,11 +2071,22 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     if effective_ckpt_mode is None and v3_or_v2_cfg:
         cfg_cm = v3_or_v2_cfg.get("ckpt_mode")
         if cfg_cm is not None:
-            effective_ckpt_mode = str(cfg_cm)
+            cfg_cm_s = str(cfg_cm)
+            if cfg_cm_s != "none":
+                effective_ckpt_mode = cfg_cm_s
+            elif bool(v3_or_v2_cfg.get("grad_checkpoint", False)):
+                effective_ckpt_mode = "all"
+            else:
+                effective_ckpt_mode = "none"
     if effective_ckpt_mode is not None:
-        if effective_ckpt_mode not in VALID_CKPT_MODES:
+        allowed_modes = (
+            ("none", "all", "deep3", "kda+deep3")
+            if cfg.model.arch == "loop_omni_v4"
+            else VALID_CKPT_MODES
+        )
+        if effective_ckpt_mode not in allowed_modes:
             raise ValueError(
-                f"ckpt_mode={effective_ckpt_mode!r} 非法：仅支持 {', '.join(VALID_CKPT_MODES)}"
+                f"ckpt_mode={effective_ckpt_mode!r} 非法：仅支持 {', '.join(allowed_modes)}"
             )
         if hasattr(raw_model, "set_ckpt_mode"):
             raw_model.set_ckpt_mode(effective_ckpt_mode)
@@ -1712,6 +2190,55 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             v3_kernels = _collect_v3_kernels()
         if v3_kernels and not resume and dist_ctx.is_main:
             _merge_env_json(run.run_dir / "env.json", {"v3_kernels": v3_kernels})
+    elif cfg.model.arch == "loop_omni_v4" and device.type == "cuda":
+        def _collect_v4_kernels() -> dict[str, Any]:
+            vk: dict[str, Any] = {}
+            for tag, mod_name, info_fn_name, avail_fn_name in (
+                ("kda_plus_v4", "kda_plus_v4_nvrtc", "get_kda_plus_v4_kernel_info", "kda_plus_v4_available"),
+                ("slot_mha_v4", "slot_mha_v4_nvrtc", "get_slot_mha_v4_kernel_info", "slot_mha_v4_available"),
+            ):
+                try:
+                    mod = __import__(f"{__package__}.{mod_name}", fromlist=[info_fn_name, avail_fn_name])
+                    info_fn = getattr(mod, info_fn_name, None)
+                    avail_fn = getattr(mod, avail_fn_name, None)
+                    if callable(info_fn):
+                        sig_p = set(inspect.signature(info_fn).parameters)
+                        info = info_fn(head_dim=cfg.model.head_dim) if "head_dim" in sig_p else info_fn()
+                        vk[tag] = info
+                        if dist_ctx.is_main:
+                            run.log_line(
+                                f"[{tag}] sm={info.get('sm')} bin={info.get('bin_kind')} "
+                                f"cache_hit={info.get('cache_hit')} "
+                                f"spill={info.get('local_spill_bytes', 0)}B "
+                                f"max_regs={info.get('max_regs', -1)}"
+                            )
+                        if info.get("available") and int(info.get("local_spill_bytes", 0)) > 0:
+                            raise RuntimeError(
+                                f"NVRTC {tag} 核存在局部内存溢出（违反 §4 零溢出门禁）：{info}"
+                            )
+                    elif callable(avail_fn):
+                        avail = bool(avail_fn())
+                        vk[tag] = {"available": avail}
+                        if dist_ctx.is_main:
+                            run.log_line(f"[{tag}] available={avail}")
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    if dist_ctx.is_main:
+                        run.log_line(f"[{tag}] NVRTC 核信息采集跳过：{exc!r}")
+            return vk
+
+        if dist_ctx.distributed:
+            if dist_ctx.is_main:
+                v4_kernels = _collect_v4_kernels()
+                ddp_barrier()
+            else:
+                ddp_barrier()
+                v4_kernels = _collect_v4_kernels()
+        else:
+            v4_kernels = _collect_v4_kernels()
+        if v4_kernels and not resume and dist_ctx.is_main:
+            _merge_env_json(run.run_dir / "env.json", {"v4_kernels": v4_kernels})
 
     total_steps = cfg.train.num_steps if max_steps is None else min(cfg.train.num_steps, max_steps)
     micro = cfg.train.micro_batch_size
@@ -1725,6 +2252,11 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     # ---- 续训：从检查点恢复全部状态（在 DDP 包装前载入，确保多卡初态一致） ----
     start_step = 0
+    tokens_seen_at_start = 0
+    resolved_target_total_tokens = (
+        int(target_total_tokens) if target_total_tokens is not None else int(cfg.train.total_tokens)
+    )
+    saved_num_steps: int | None = None
     plan_diffs: list[str] = []
     if resume:
         ckpt_path = latest_checkpoint(run.run_dir)
@@ -1736,6 +2268,44 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             payload, cfg=cfg, tokenizer=tokenizer, allow_batch_change=allow_batch_change
         )
         start_step = int(payload["step"])
+        saved_train_dict = (payload.get("config") or {}).get("train") or {}
+        if "num_steps" in saved_train_dict:
+            saved_num_steps = int(saved_train_dict["num_steps"])
+        old_batch_tokens = int(saved_train_dict.get("batch_tokens", cfg.train.batch_tokens))
+        tokens_seen_at_start = _extract_tokens_seen(payload, start_step, old_batch_tokens)
+        saved_cfg_total = int(saved_train_dict.get("total_tokens", resolved_target_total_tokens))
+        saved_ds = payload.get("data_state") if isinstance(payload.get("data_state"), dict) else {}
+        saved_true_target = saved_ds.get("target_total_tokens")
+        if (
+            isinstance(saved_true_target, int)
+            and not isinstance(saved_true_target, bool)
+            and saved_true_target > 0
+            and resolved_target_total_tokens == saved_cfg_total
+        ):
+            resolved_target_total_tokens = int(saved_true_target)
+        if old_batch_tokens != int(cfg.train.batch_tokens):
+            rem_steps, resolved_num_steps = _compute_resume_step_plan(
+                start_step=start_step,
+                tokens_seen=tokens_seen_at_start,
+                old_batch_tokens=old_batch_tokens,
+                new_batch_tokens=int(cfg.train.batch_tokens),
+                target_total_tokens=resolved_target_total_tokens,
+                cfg_num_steps=int(cfg.train.num_steps),
+            )
+            cfg = replace(
+                cfg,
+                train=replace(
+                    cfg.train,
+                    num_steps=resolved_num_steps,
+                    total_tokens=resolved_num_steps * int(cfg.train.batch_tokens),
+                ),
+            )
+            total_steps = cfg.train.num_steps if max_steps is None else min(cfg.train.num_steps, max_steps)
+            run.log_line(
+                f"[resume] 批大小变更 ({old_batch_tokens:,} -> {cfg.train.batch_tokens:,} tok/step): "
+                f"已训 {tokens_seen_at_start:,} / 目标 {resolved_target_total_tokens:,} tok，"
+                f"剩余 {rem_steps} 步 -> 折算总步数 {cfg.train.num_steps}"
+            )
         if start_step >= total_steps:
             raise ValueError(
                 f"检查点已完成 {start_step} 步，达到目标 {total_steps} 步，无需续训")
@@ -1801,19 +2371,37 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         gradient_as_bucket_view=True,
         find_unused_parameters=False,
     )
+    if dist_ctx.distributed and bool(getattr(cfg.train, "ddp_bf16_compress", False)):
+        from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import bf16_compress_hook
+        if hasattr(model, "register_comm_hook"):
+            model.register_comm_hook(state=None, hook=bf16_compress_hook)
+            run.log_line("[ddp] 已注册 bf16_compress_hook 梯度通信压缩钩子")
 
     loop_omni_cfg = _get_loop_cfg(cfg)
-    is_loop_arch = cfg.model.arch in ("loop_omni", "loop_omni_v3")
     is_v3_arch = (cfg.model.arch == "loop_omni_v3")
+    is_v4_arch = (cfg.model.arch == "loop_omni_v4") or _is_loop_omni_v4_model(raw_model)
+    is_loop_arch = cfg.model.arch in ("loop_omni", "loop_omni_v3", "loop_omni_v4") or is_v4_arch
     v3_native_adaptive = bool(is_v3_arch and loop_omni_cfg.get("enable_core_skip", False))
+    v4_native_adaptive = bool(is_v4_arch and loop_omni_cfg.get("enable_core_skip", False))
+    is_native_adaptive = v3_native_adaptive or v4_native_adaptive
+    pareto_beta_prob = float(getattr(cfg.train, "pareto_beta_prob", 0.20))
+    pareto_beta_min = float(getattr(cfg.train, "pareto_beta_min", 0.2))
+    pareto_beta_max = float(getattr(cfg.train, "pareto_beta_max", 2.0))
+    log_pareto_beta_min = math.log(max(pareto_beta_min, 1e-6))
+    log_pareto_beta_max = math.log(max(pareto_beta_max, pareto_beta_min, 1e-6))
+    pareto_start_step = (
+        min(500, max(1, int(cfg.train.warmup_steps) // 2))
+        if total_steps > 50
+        else 0
+    )
     loop_max_steps_val = int(loop_omni_cfg.get("loop_max_steps", 8))
     loop_target_depth_val = float(loop_omni_cfg.get("loop_target_depth", 2.5))
     loop_warmup_depth_val = float(loop_omni_cfg.get("loop_warmup_depth", 4.0))
     loop_warmup_steps_val = int(loop_omni_cfg.get("loop_warmup_steps", 1000))
     loop_min_mod_depth_val = float(loop_omni_cfg.get("loop_min_mod_depth", 0.15))
     last_adaptive_r = int(round(loop_target_depth_val))
-    default_pre_l = 2 if is_v3_arch else 4
-    default_coda_l = 2 if is_v3_arch else 4
+    default_pre_l = 2 if (is_v3_arch or is_v4_arch) else 4
+    default_coda_l = 2 if (is_v3_arch or is_v4_arch) else 4
     bias_clamp_val = float(getattr(getattr(raw_model, "cfg", None), "bias_clamp", 2.0))
     prelude_layers_val = int(loop_omni_cfg.get("prelude_layers", default_pre_l))
     core_layers_val = int(loop_omni_cfg.get("core_layers", 4))
@@ -1826,7 +2414,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     muon_clip_tau_val = float(loop_omni_cfg.get("muon_clip_tau", 0.0))
     use_random_loop_steps = bool(
         is_loop_arch
-        and not v3_native_adaptive
+        and not is_native_adaptive
         and loop_train_min > 0
         and loop_train_max > loop_train_min
     )
@@ -1849,7 +2437,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     if cfg.train.optimizer == "normuon":
         run.log_line(f"[optim] {format_optimizer_ledger(optimizer)}")
     if is_loop_arch:
-        if v3_native_adaptive:
+        if v4_native_adaptive:
+            run.log_line(
+                f"[{cfg.model.arch}] 原生逐词自适应深度 R∈[0, {loop_max_steps_val}] "
+                f"(target={loop_target_depth_val}, warmup={loop_warmup_depth_val}->{loop_target_depth_val}/{loop_warmup_steps_val}s) "
+                f"| Pareto β∈[{pareto_beta_min}, {pareto_beta_max}] prob={pareto_beta_prob:.2f} start_step={pareto_start_step}"
+            )
+        elif v3_native_adaptive:
             run.log_line(
                 f"[{cfg.model.arch}] 原生逐词自适应深度 R∈[0, {loop_max_steps_val}] "
                 f"(target={loop_target_depth_val}, warmup={loop_warmup_depth_val}->{loop_target_depth_val}/{loop_warmup_steps_val}s, "
@@ -1878,35 +2472,16 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     run.log_line(f"训练 {total_steps} 步 × {cfg.train.batch_tokens} token"
                  f"（micro {micro} × local_accum {local_accum} × world {dist_ctx.world_size}）")
 
-    # 学习率取用函数：默认原曲线原坐标；计划延长时切换为「接管段」——
-    # 段坐标（自 start_step 起）+ 起点倍率接管，与旧段终点连续衔接。
+    # 学习率取用函数：默认原曲线原坐标；计划变更 / 跨卡数续训时交由 _build_lr_schedule 衔接
     lr_sched_name = str(getattr(cfg.train, "lr_schedule", "linear")).lower()
-    if plan_diffs:
-        snap_train = replace(
-            cfg.train, num_steps=int(payload["config"]["train"]["num_steps"]))
-        start_frac = compute_lr_multiplier(max(start_step - 1, 0), snap_train)
-        seg_warmup = (
-            0
-            if (lr_sched_name == "wsd" and start_step >= snap_train.warmup_steps and abs(start_frac - 1.0) < 1e-6)
-            else cfg.train.warmup_steps
-        )
-        seg_train = replace(cfg.train, num_steps=cfg.train.num_steps - start_step, warmup_steps=seg_warmup)
-        run.log_line(f"[lr] 延长接管段：段长 {seg_train.num_steps} 步，"
-                     f"起点倍率 {start_frac:.3f}（自检查点末步连续接入）")
-
-        def lr_at(step: int) -> float:
-            return compute_lr_multiplier(step - start_step, seg_train, start_frac=start_frac)
-
-        wsd_plateau_end = (
-            start_step + wsd_decay_start_step(seg_train)
-            if lr_sched_name == "wsd"
-            else -1
-        )
-    else:
-        def lr_at(step: int) -> float:
-            return compute_lr_multiplier(step, cfg.train)
-
-        wsd_plateau_end = wsd_decay_start_step(cfg.train) if lr_sched_name == "wsd" else -1
+    lr_at, wsd_plateau_end, lr_note = _build_lr_schedule(
+        cfg.train,
+        start_step=start_step,
+        plan_diffs=plan_diffs,
+        saved_num_steps=saved_num_steps,
+    )
+    if lr_note:
+        run.log_line(lr_note)
 
     timer = Timer(device)
     is_wddm_8gb = False
@@ -1957,11 +2532,18 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                         )
                         eval_batches_list.append(_move_batch_to_device(b_raw, device))
                     bpb_val = _evaluate_mm_v3_bpb(raw_model, eval_batches_list, token_bytes)
-                    last_v3_eval_checks = _run_v3_eval_checks(
-                        raw_model,
-                        eval_batches_list[0] if eval_batches_list else None,
-                        v3_or_v2_cfg,
-                    )
+                    if is_v4_arch:
+                        last_v3_eval_checks = _run_v4_eval_checks(
+                            raw_model,
+                            eval_batches_list[0] if eval_batches_list else None,
+                            v3_or_v2_cfg,
+                        )
+                    else:
+                        last_v3_eval_checks = _run_v3_eval_checks(
+                            raw_model,
+                            eval_batches_list[0] if eval_batches_list else None,
+                            v3_or_v2_cfg,
+                        )
             if dist_ctx.distributed:
                 bpb_val = float(broadcast_object(bpb_val, src=0))
                 last_v3_eval_checks = broadcast_object(last_v3_eval_checks, src=0) or {}
@@ -1971,7 +2553,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 with _preserve_v3_probes(raw_model):
                     batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
                     bpb_val = evaluate_bpb(raw_model, batches, token_bytes)
-                    if is_v3_arch and batches:
+                    if is_v4_arch and batches:
+                        last_v3_eval_checks = _run_v4_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
+                    elif is_v3_arch and batches:
                         last_v3_eval_checks = _run_v3_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
             bpb_val = float(broadcast_object(bpb_val, src=0))
             last_v3_eval_checks = broadcast_object(last_v3_eval_checks, src=0) or {}
@@ -1981,7 +2565,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             with _preserve_v3_probes(raw_model):
                 batches = take_eval_batches(val_stream, cfg.eval.eval_batches, EVAL_BATCH_ROWS)
                 bpb_val = evaluate_bpb(raw_model, batches, token_bytes)
-                if is_v3_arch and batches:
+                if is_v4_arch and batches:
+                    last_v3_eval_checks = _run_v4_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
+                elif is_v3_arch and batches:
                     last_v3_eval_checks = _run_v3_eval_checks(raw_model, batches[0], v3_or_v2_cfg)
 
         ev_rec: dict[str, Any] = {"event": "eval", "step": step, "val_bpb": bpb_val}
@@ -1992,6 +2578,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             extra_str = (
                 f" | raw_leak_diff={last_v3_eval_checks['raw_leak_check_max_diff']:.2e}"
                 f"(pass={last_v3_eval_checks.get('raw_leak_check_passed')})"
+            )
+        if "beta_sweep_depths" in last_v3_eval_checks:
+            bs_d = last_v3_eval_checks["beta_sweep_depths"]
+            extra_str += (
+                f" | beta_depth(2/1/0.5/0.2)={bs_d.get('2.0')}/{bs_d.get('1.0')}/"
+                f"{bs_d.get('0.5')}/{bs_d.get('0.2')}"
+                f"(fin={last_v3_eval_checks.get('beta_sweep_finite')})"
             )
         run.log_line(f"[eval] step {step} | val bpb {bpb_val:.4f}{extra_str}")
         run.log_metrics(ev_rec)
@@ -2065,6 +2658,13 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         else:
             ds_global = gather_data_states(local_ds, dist_ctx)
 
+        ds_global = dict(ds_global)
+        ds_global["tokens_seen"] = int(
+            tokens_seen_at_start + max(0, int(step_done) - int(start_step)) * int(cfg.train.batch_tokens)
+        )
+        if resolved_target_total_tokens != int(cfg.train.total_tokens):
+            ds_global["target_total_tokens"] = int(resolved_target_total_tokens)
+
         if dist_ctx.is_main:
             fname = filename if filename is not None else checkpoint_name(step_done)
             path = run.run_dir / "checkpoints" / fname
@@ -2116,6 +2716,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     has_diag = hasattr(raw_model, "diagnostic_stats")
     has_step_stats = hasattr(raw_model, "step_window_stats") or hasattr(raw_model, "pop_step_stats")
     has_v3_probes = is_v3_arch
+    has_v4_probes = is_v4_arch
+    has_adaptive_probes = has_v3_probes or has_v4_probes
     loss_window: deque[float] = deque(maxlen=50)
     grad_high_window: deque[int] = deque(maxlen=50)
     norm_tps_window: deque[float] = deque(maxlen=100)
@@ -2161,6 +2763,58 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
     def do_health_probe(step_done: int, loss_val: float, grad_norm_val: float) -> dict[str, Any]:
         nonlocal consecutive_redlines
+
+        if is_v4_arch and not has_diag:
+            v4_probes = _extract_v3_probes(raw_model, dist_ctx)
+            if last_v3_eval_checks:
+                v4_probes.update(last_v3_eval_checks)
+            verdict = evaluate_v4_health_probe(
+                v4_probes,
+                step_done=step_done,
+                warmup_steps=cfg.train.warmup_steps,
+                v4_cfg=v3_or_v2_cfg,
+                loss_val=loss_val,
+                grad_norm_val=grad_norm_val,
+            )
+            record = {
+                "event": "health",
+                "step": step_done,
+                "status": verdict["status"],
+                **v4_probes,
+                "loss": round(loss_val, 6) if math.isfinite(loss_val) else loss_val,
+                "grad_norm": round(grad_norm_val, 4) if math.isfinite(grad_norm_val) else grad_norm_val,
+                "warnings": verdict["warnings"],
+                "redlines": verdict["redlines"],
+                "criticals": verdict["criticals"],
+            }
+            run.log_metrics(record)
+            run.log_line(
+                f"[health-v4] step {step_done} | status={verdict['status']} | "
+                f"depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', 'n/a'))} | "
+                f"slot={v4_probes.get('slot_rate', 'n/a')} | "
+                f"fetch={v4_probes.get('fetch_rate', 'n/a')} | "
+                f"lam(l/s/bw)={v4_probes.get('lambda_loop', 'n/a')}/"
+                f"{v4_probes.get('lambda_slot', 'n/a')}/"
+                f"{v4_probes.get('lambda_bw', 'n/a')} | "
+                f"w_beta(l/s/bw)={v4_probes.get('w_beta_loop', 'n/a')}/"
+                f"{v4_probes.get('w_beta_slot', 'n/a')}/"
+                f"{v4_probes.get('w_beta_bw', 'n/a')} | "
+                f"kda_be_max={v4_probes.get('kda_beta_e_max', 'n/a')}"
+            )
+            if verdict["criticals"]:
+                abort_with_checkpoint(step_done, verdict["criticals"], record)
+            if verdict["redlines"]:
+                if step_done >= cfg.train.warmup_steps:
+                    consecutive_redlines += 1
+                    if consecutive_redlines >= 2:
+                        abort_with_checkpoint(
+                            step_done,
+                            [f"连续 {consecutive_redlines} 次红线越界: " + "; ".join(verdict["redlines"])],
+                            record,
+                        )
+            else:
+                consecutive_redlines = 0
+            return record
 
         if is_v3_arch and not has_diag:
             v3_probes = _extract_v3_probes(raw_model, dist_ctx)
@@ -2336,6 +2990,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         and not dist_ctx.distributed
         and not is_mm_v3
         and not is_v3_arch
+        and not is_v4_arch
         and cfg.train.compute != "fp8"
         and (total_steps - start_step) > 2
     )
@@ -2440,7 +3095,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         }
         if lr_sched_name in ("wsd", "cosine"):
             step_record["lr_phase"] = lr_phase(step_idx_0, cfg.train)
-        if v3_native_adaptive:
+        if is_native_adaptive:
             step_record["loop_steps"] = last_adaptive_r
         elif is_loop_arch:
             eff_r = step_loop_steps_m if step_loop_steps_m is not None else loop_steps_val
@@ -2508,7 +3163,29 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     )
 
         v3_probe_str = ""
-        if is_log_m and has_v3_probes:
+        if is_log_m and has_v4_probes:
+            v4_probes = _extract_v3_probes(raw_model, dist_ctx)
+            if v4_probes:
+                step_record.update(v4_probes)
+                if v4_native_adaptive:
+                    ld_m = v4_probes.get("depth_mean", v4_probes.get("loop_depth_mean"))
+                    if isinstance(ld_m, (int, float)) and math.isfinite(float(ld_m)):
+                        last_adaptive_r = int(round(float(ld_m)))
+                        step_record["loop_steps"] = last_adaptive_r
+                        eff_layers = prelude_layers_val + core_layers_val * last_adaptive_r + coda_layers_val
+                v3_probe_str = (
+                    f" | depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', '-'))}"
+                    f" slot={v4_probes.get('slot_rate', '-')}"
+                    f" fetch={v4_probes.get('fetch_rate', '-')}"
+                    f" lam(l/s/bw)={v4_probes.get('lambda_loop', '-')}/"
+                    f"{v4_probes.get('lambda_slot', '-')}/"
+                    f"{v4_probes.get('lambda_bw', '-')}"
+                    f" w_beta(l/s/bw)={v4_probes.get('w_beta_loop', '-')}/"
+                    f"{v4_probes.get('w_beta_slot', '-')}/"
+                    f"{v4_probes.get('w_beta_bw', '-')}"
+                    f" kda_be_max={v4_probes.get('kda_beta_e_max', '-')}"
+                )
+        elif is_log_m and has_v3_probes:
             v3_probes = _extract_v3_probes(raw_model, dist_ctx)
             if v3_probes:
                 step_record.update(v3_probes)
@@ -2574,7 +3251,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             step_in_run = step - start_step
             slot = step_in_run & 1
 
-            if is_v3_arch:
+            if is_v3_arch or is_v4_arch:
                 step_loop_steps = None
             else:
                 step_loop_steps = (
@@ -2619,7 +3296,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 else:
                     batch = prefetcher.next_batch(micro)
 
-                if not is_v3_arch and not is_mm_v3 and not dist_ctx.distributed:
+                if not is_v3_arch and not is_v4_arch and not is_mm_v3 and not dist_ctx.distributed:
                     x, y = batch
                     cg_runner.run_micro_step(
                         x, y, loss_acc,
@@ -2628,7 +3305,37 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     )
                 else:
                     mb_r = step_loop_steps
-                    if is_v3_arch:
+                    mb_extra_kw: dict[str, Any] | None = None
+                    if is_v4_arch:
+                        if v4_native_adaptive:
+                            mb_r = None
+                        else:
+                            mb_r = loop_steps_val
+                        if mb_r is not None:
+                            step_r_list.append(int(mb_r))
+                        pareto_rng = random.Random(
+                            (int(cfg.train.seed) ^ (int(step) * 1000003 + int(mb_idx) * 9176)) & 0xFFFFFFFF
+                        )
+                        is_pareto = (
+                            pareto_beta_prob > 0.0
+                            and step >= pareto_start_step
+                            and pareto_rng.random() < pareto_beta_prob
+                        )
+                        if is_pareto:
+                            mb_extra_kw = {
+                                "beta_compute": math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max)),
+                                "beta_storage": math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max)),
+                                "beta_bw": math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max)),
+                                "record_stats": False,
+                            }
+                        else:
+                            mb_extra_kw = {
+                                "beta_compute": 1.0,
+                                "beta_storage": 1.0,
+                                "beta_bw": 1.0,
+                                "record_stats": True,
+                            }
+                    elif is_v3_arch:
                         if v3_native_adaptive:
                             mb_r = None
                         elif use_random_loop_steps:
@@ -2657,6 +3364,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                             grad_scale=(micro_grad_scale if supports_grad_scale else None),
                             supports_grad_scale=supports_grad_scale,
                             forward_params=forward_params,
+                            extra_kw=mb_extra_kw,
                         )
                         if supports_grad_scale:
                             mb_loss.backward()
@@ -2669,7 +3377,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     # 下一步首微批已入 GPU 队列，此时同步并读回上一步标量零空闲气泡
                     _flush_pending_step(allow_pause_now=False)
 
-            if is_v3_arch and step_r_list:
+            if (is_v3_arch or is_v4_arch) and step_r_list:
                 step_loop_steps = (
                     step_r_list[0]
                     if len(set(step_r_list)) == 1
@@ -2690,11 +3398,15 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
             lr_now = max(g["lr"] for g in optimizer.param_groups)
             completed = step + 1
-            if v3_native_adaptive:
+            if is_native_adaptive:
                 eff_r = last_adaptive_r
                 if not use_async_cuda_readback:
                     lp = getattr(raw_model, "last_probes", None)
-                    ld_t = lp.get("loop_depth_mean") if isinstance(lp, dict) else None
+                    ld_t = (
+                        lp.get("depth_mean", lp.get("loop_depth_mean"))
+                        if isinstance(lp, dict)
+                        else None
+                    )
                     if torch.is_tensor(ld_t) and ld_t.numel() == 1:
                         ld_v = float(ld_t.detach().item())
                         if math.isfinite(ld_v):
@@ -2713,7 +3425,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             is_log_step = (step % cfg.train.log_every == 0 or step == total_steps - 1)
             need_eval = (completed % cfg.eval.eval_every == 0 or step == total_steps - 1)
             is_warmup_probe = (cfg.train.warmup_steps > 0 and completed == cfg.train.warmup_steps)
-            need_health = bool((has_diag or has_v3_probes) and (need_eval or is_warmup_probe))
+            need_health = bool((has_diag or has_adaptive_probes) and (need_eval or is_warmup_probe))
             need_sample = bool(
                 cfg.eval.sample_every > 0
                 and (completed % cfg.eval.sample_every == 0 or step == total_steps - 1)
@@ -2812,7 +3524,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 did_eval = True
 
             # Tier-2 健康探针：warmup_steps 首次 + eval_every（及末步）执行
-            if (has_diag or has_v3_probes) and (did_eval or is_warmup_probe):
+            if (has_diag or has_adaptive_probes) and (did_eval or is_warmup_probe):
                 _run_with_graph_oom_fallback(do_health_probe, completed, loss_val, grad_norm_val)
 
             if need_plateau_master:
@@ -2862,7 +3574,17 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         run.log_line(f"训练停止（已跑 {completed}/{total_steps} 步）")
     else:
         run.log_line(f"训练结束 | 最终 val bpb {final_bpb}")
-    return {"final_bpb": final_bpb, "steps": completed, "stopped": stopped}
+    return {
+        "final_bpb": final_bpb,
+        "steps": completed,
+        "stopped": stopped,
+        "resolved_train": {
+            "batch_tokens": int(cfg.train.batch_tokens),
+            "total_tokens": int(cfg.train.total_tokens),
+            "micro_batch_size": int(cfg.train.micro_batch_size),
+            "num_steps": int(cfg.train.num_steps),
+        },
+    }
 
 
 def _read_intent(path: Path) -> dict | None:
@@ -2951,6 +3673,7 @@ def main(argv=None) -> None:
             if dist_ctx.distributed:
                 run_dir = Path(str(broadcast_object(str(run_dir) if dist_ctx.is_main else "", src=0)))
 
+        pre_align_total_tokens = int(cfg.train.total_tokens)
         if args.batch_tokens is not None and args.micro_batch_size is not None:
             mb = int(args.micro_batch_size)
             if mb < 1:
@@ -3017,12 +3740,18 @@ def main(argv=None) -> None:
                     if (
                         (args.grad_checkpoint is not None or args.ckpt_mode is not None)
                         and isinstance(intent.get("model"), dict)
-                        and isinstance(intent["model"].get("loop_omni"), dict)
-                        and isinstance(cfg.model.loop_omni, dict)
                     ):
-                        intent["model"]["loop_omni"]["grad_checkpoint"] = bool(
-                            cfg.model.loop_omni["grad_checkpoint"]
-                        )
+                        for sub_key, cfg_sub in (
+                            ("loop_omni", cfg.model.loop_omni),
+                            ("loop_omni_v3", cfg.model.loop_omni_v3),
+                            ("loop_omni_v4", cfg.model.loop_omni_v4),
+                        ):
+                            if isinstance(intent["model"].get(sub_key), dict) and isinstance(cfg_sub, dict):
+                                intent["model"][sub_key]["grad_checkpoint"] = bool(
+                                    cfg_sub["grad_checkpoint"]
+                                )
+                                if sub_key == "loop_omni_v4" and "ckpt_mode" in cfg_sub:
+                                    intent["model"][sub_key]["ckpt_mode"] = str(cfg_sub["ckpt_mode"])
                     run.write_intent(intent)
                     if args.batch_tokens is not None or auto_aligned_changed:
                         (run_dir / "intent.json").write_text(
@@ -3047,15 +3776,23 @@ def main(argv=None) -> None:
         result = run_training(cfg, run, device=device, max_steps=args.max_steps,
                               resume=args.resume, use_cuda_graph=(not args.no_cuda_graph),
                               ckpt_mode=effective_ckpt_mode, dist_ctx=dist_ctx,
-                              allow_batch_change=effective_allow_batch_change)
+                              allow_batch_change=effective_allow_batch_change,
+                              target_total_tokens=pre_align_total_tokens)
         if args.resume and dist_ctx.is_main and (args.batch_tokens is not None or auto_aligned_changed):
             intent_path = run_dir / "intent.json"
             intent = _read_intent(intent_path)
             if intent is not None and isinstance(intent.get("train"), dict):
-                intent["train"]["batch_tokens"] = cfg.train.batch_tokens
-                intent["train"]["total_tokens"] = cfg.train.total_tokens
+                resolved_tr = result.get("resolved_train") if isinstance(result, dict) else None
+                intent["train"]["batch_tokens"] = int(
+                    resolved_tr["batch_tokens"] if resolved_tr else cfg.train.batch_tokens
+                )
+                intent["train"]["total_tokens"] = int(
+                    resolved_tr["total_tokens"] if resolved_tr else cfg.train.total_tokens
+                )
                 if args.micro_batch_size is not None:
-                    intent["train"]["micro_batch_size"] = cfg.train.micro_batch_size
+                    intent["train"]["micro_batch_size"] = int(
+                        resolved_tr["micro_batch_size"] if resolved_tr else cfg.train.micro_batch_size
+                    )
                 intent_path.write_text(
                     json.dumps(intent, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",

@@ -1,0 +1,2904 @@
+# -*- coding: utf-8 -*-
+"""Comprehensive verification suite for Loop-Omni v0.4.0.
+
+Covers:
+1. Spec & parameter ledger audit (`docs/loop_omni_v0.4.0_spec.md` vs `LoopOmniV4Model(200M)`).
+2. NVRTC kernel parity & safety (`slot_mha_nvrtc.py` BF16 qsub fix, `kda_plus_v4_nvrtc.py`,
+   `slot_mha_v4_nvrtc.py` L0/L1/L2 + MAX_RAW_CAP=96).
+3. Full `LoopOmniV4Model` architectural, mathematical, sleep, vision, and streaming invariants.
+4. Optimizer (`NorMuon`) audit, v0.3.0 zero-regression, config/checkpoint/generate/train E2E.
+"""
+from __future__ import annotations
+
+import ast
+import ctypes
+import json
+import math
+import pathlib
+import re
+import subprocess
+import sys
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _require_cuda() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+
+# ===========================================================================
+# 1. Spec & Cleanliness Audit
+# ===========================================================================
+
+def test_v040_spec_cleanliness_and_ledger():
+    """Verify docs/loop_omni_v0.4.0_spec.md hygiene, links, KaTeX, and exact ledger sums."""
+    spec_path = ROOT / "docs" / "loop_omni_v0.4.0_spec.md"
+    assert spec_path.is_file(), f"Missing spec: {spec_path}"
+    text = spec_path.read_text(encoding="utf-8")
+
+    # No forbidden KaTeX macros
+    assert r"\bm" not in text, "Forbidden \\bm macro found in spec"
+    assert r"\DeclareMathOperator" not in text, "Forbidden \\DeclareMathOperator found in spec"
+
+    # Balanced $$ display math blocks (ignore fenced code blocks)
+    no_code = re.sub(r"```.*?```", "", text, flags=re.S)
+    dd_count = no_code.count("$$")
+    assert dd_count > 0 and dd_count % 2 == 0, f"Unbalanced $$ count: {dd_count}"
+
+    # Verify all relative markdown links resolve to existing files
+    for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", no_code):
+        target = m.group(1).strip()
+        if target.startswith(("http://", "https://", "#", "mailto:")):
+            continue
+        rel = target.split("#", 1)[0]
+        resolved = (spec_path.parent / rel).resolve()
+        assert resolved.exists(), f"Broken relative link in spec: {target} -> {resolved}"
+
+    # Parse §2.1 parameter ledger table and verify exact numbers
+    sec21_start = text.index("### 2.1")
+    sec22_start = text.index("### 2.2", sec21_start)
+    sec21 = text[sec21_start:sec22_start]
+    row_nums: list[int] = []
+    total_row_num: int | None = None
+    for line in sec21.splitlines():
+        if not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) < 4:
+            continue
+        num_str = cols[2].replace("`", "").replace("*", "").replace(",", "").strip()
+        if not num_str.isdigit():
+            continue
+        val = int(num_str)
+        if "唯一总参数" in cols[0]:
+            total_row_num = val
+        else:
+            row_nums.append(val)
+
+    assert len(row_nums) == 10, f"Expected 10 ledger rows, got {len(row_nums)}: {row_nums}"
+    assert sum(row_nums) == 212_416_770
+    assert total_row_num == 212_416_770
+    assert row_nums[0] == 33_554_432  # tied wte/lm_head
+    assert row_nums[8] == 12_071_938  # sleep dual-wing
+    assert total_row_num - row_nums[0] == 178_862_338  # non-emb
+    assert total_row_num - row_nums[8] == 200_344_832  # waking
+    assert "212,416,770" in sec21
+    assert "178,862,338" in sec21
+    assert "200,344,832" in sec21
+    assert "12,071,938" in sec21
+
+
+# ===========================================================================
+# 2. NVRTC Kernel Parity & Safety
+# ===========================================================================
+
+def _check_nvrtc_hygiene(mod, rel_path: str) -> None:
+    mod._init_cuda_and_nvrtc()
+    nvrtc = mod._NVRTC_LIB
+    cu = mod._CU_LIB
+    assert nvrtc.nvrtcGetCUBIN.argtypes[-1] is ctypes.c_void_p
+    assert nvrtc.nvrtcGetPTX.argtypes[-1] is ctypes.c_void_p
+    assert nvrtc.nvrtcGetProgramLog.argtypes[-1] is ctypes.c_void_p
+    assert cu.cuModuleLoadData.argtypes[-1] is ctypes.c_void_p
+
+    src_text = (ROOT / rel_path).read_text(encoding="utf-8")
+    tree = ast.parse(src_text)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in ("cupy", "triton")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                assert node.module.split(".")[0] not in ("cupy", "triton")
+    for line in src_text.splitlines():
+        if "#pragma unroll" in line:
+            assert not line.lstrip().startswith("#define")
+            assert not re.search(r"#define.*#pragma\s+unroll", line)
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+def test_v030_slot_mha_bf16_qsub_fix_parity_and_zero_spill(dh: int):
+    """Verify src/slot_mha_nvrtc.py BF16 slot_attn_bwd_kv qsub fix across T_q > 64 (dh=64 & dh=128)."""
+    _require_cuda()
+    import src.slot_mha_nvrtc as slot3
+
+    assert slot3.slot_mha_available() is True
+    info = slot3.get_slot_mha_kernel_info(head_dim=dh)
+    assert info["available"] is True
+    assert info["bin_kind"] == "cubin"
+    assert info["local_spill_bytes"] == 0, f"slot_mha_nvrtc dh={dh} spilled: {info}"
+
+    torch.manual_seed(700 + dh)
+    dev = "cuda"
+    # T_q=96 > TC_KV_BQ (64 for dh=64, 48 for dh=128) forces full qsub=0,16,32,48 loop coverage!
+    B, T, T_q, H = 2, 128, 96, 2
+    q = torch.randn(B, T_q, H, dh, device=dev, dtype=torch.bfloat16)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=torch.bfloat16), dim=-1)
+    v = torch.randn(B, T, H, dh, device=dev, dtype=torch.bfloat16) * 0.5
+    u_b = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    w_raw = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    fo = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    fo[:, 0] = True
+    ro = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    doc[:, 64:] = 1
+    frm = -torch.ones(B, T, dtype=torch.int32, device=dev)
+    sink = torch.randn(H, device=dev, dtype=torch.float32) * 0.2
+    gam = torch.rand(H, device=dev, dtype=torch.float32) * 0.3
+    qidx = torch.linspace(0, T - 1, T_q, device=dev).round().to(torch.int32).unsqueeze(0).expand(B, T_q).contiguous()
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    oe, aux_e = slot3.slot_compress_and_attn_eager(
+        ae[0], ae[1], ae[2], ae[3], ae[4], fo, ro, doc, frm, ae[5], ae[6],
+        query_indices=qidx, s_cap_ratio=3.0,
+    )
+    go = torch.randn_like(oe) * 0.3
+    ga = torch.randn_like(aux_e["top_slot_alpha"]) * 0.2
+    ((oe * go).sum() + (aux_e["top_slot_alpha"] * ga).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    on, aux_n = slot3.slot_compress_and_attn(
+        an[0], an[1], an[2], an[3], an[4], fo, ro, doc, frm, an[5], an[6],
+        query_indices=qidx, s_cap_ratio=3.0,
+    )
+    ((on * go).sum() + (aux_n["top_slot_alpha"] * ga).sum()).backward()
+
+    assert (on.float() - oe.float()).abs().max().item() < 2e-2
+    names = ("q", "k", "v", "u_b", "w_raw", "sink", "gam")
+    for name, ge, gn in zip(names, ae, an):
+        assert torch.isfinite(gn.grad).all(), f"{name} non-finite grad"
+        rel = (gn.grad.float() - ge.grad.float()).norm().item() / (ge.grad.float().norm().item() + 1e-6)
+        assert rel < 0.03, f"BF16 qsub parity failed for dh={dh} {name}: rel_err={rel:.4f}"
+
+
+def test_v030_model_smoke_zero_regression():
+    """Verify v0.3.0 LoopOmniV3Model forward+backward on CUDA has zero regression after slot_mha_nvrtc fix."""
+    _require_cuda()
+    from src.loop_omni_v3 import LoopOmniV3Config, LoopOmniV3Model
+
+    torch.manual_seed(11)
+    dev = torch.device("cuda")
+    cfg = LoopOmniV3Config(
+        sequence_len=128, vocab_size=512, n_embd=256, n_head=4, head_dim=64,
+        kda_rank=64, d_raw=128, moe_shared_dim=128, moe_routed_pc=4, moe_routed_dim=128,
+        moe_pc_topk=2, moe_core_shared_dim=256, moe_routed_core=8, moe_core_routed_dim=64,
+        moe_core_topk=2, pkm_grid=16, pkm_key_dim=32, pkm_val_dim=128, pkm_topk=4,
+        enable_multimodal=False, slot_warmup_steps=0,
+    )
+    model = LoopOmniV3Model(cfg, compute_dtype=torch.bfloat16).to(dev)
+    model.init_weights()
+    model.train()
+    idx = torch.randint(1, 512, (2, 128), device=dev)
+    tgt = torch.randint(1, 512, (2, 128), device=dev)
+    _, loss = model(idx, tgt)
+    assert torch.isfinite(loss).item()
+    loss.backward()
+    grad_cnt = sum(1 for p in model.parameters() if p.grad is not None and torch.isfinite(p.grad).all())
+    assert grad_cnt > 50
+
+
+def test_kda_plus_v4_zero_spill_and_hygiene():
+    _require_cuda()
+    import src.kda_plus_v4_nvrtc as k4
+
+    assert k4.kda_plus_v4_available() is True
+    _check_nvrtc_hygiene(k4, "src/kda_plus_v4_nvrtc.py")
+    for dh in (64, 128):
+        info = k4.get_kda_plus_v4_kernel_info(head_dim=dh)
+        assert info["available"] is True
+        assert info["bin_kind"] == "cubin"
+        assert info["local_spill_bytes"] == 0, f"kda_plus_v4 dh={dh} spilled: {info}"
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_kda_plus_v4_wy_parity_and_explore_write_grad(dh: int, dtype: torch.dtype):
+    """Verify KDA+ v4 direct rhs FP32/BF16 parity + non-zero beta_w grad at explore (be=bw=0)."""
+    _require_cuda()
+    import src.kda_plus_v4_nvrtc as k4
+
+    torch.manual_seed(800 + dh + (1 if dtype == torch.bfloat16 else 0))
+    dev = "cuda"
+    B, T, H = 2, 133, 3
+
+    q = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, dh, device=dev, dtype=dtype) * 0.5
+    log_alpha = -F.softplus(torch.randn(B, T, H, dh, device=dev, dtype=torch.float32) + 1.0)
+    beta_e = torch.rand(B, T, H, device=dev, dtype=torch.float32) * 1.9
+    beta_w = torch.rand(B, T, H, device=dev, dtype=torch.float32) * 0.95
+    # Mark explicit explore positions with exact beta_e = beta_w = 0.0
+    explore_pos = [5, 17, 64, 99, 130]
+    for p in explore_pos:
+        beta_e[:, p, :] = 0.0
+        beta_w[:, p, :] = 0.0
+    beta_e[:, 20:30, :] = 1.8  # reflective beta_e > 1
+    reset_mask = torch.zeros(B, T, dtype=torch.bool, device=dev)
+    reset_mask[0, 33] = True
+    reset_mask[1, 64] = True
+    s0 = torch.randn(B, H, dh, dh, device=dev, dtype=torch.float32) * 0.1
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (q, k, v, log_alpha, beta_e, beta_w, s0)]
+    ye, ee, fe = k4.kda_plus_chunk_wy_v4_eager(
+        ae[0], ae[1], ae[2], ae[3], ae[4], ae[5], reset_mask, ae[6], return_final_state=True,
+    )
+    gy = torch.randn_like(ye) * 0.3
+    gf = torch.randn_like(fe) * 0.3
+    ((ye * gy).sum() + (fe * gf).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (q, k, v, log_alpha, beta_e, beta_w, s0)]
+    yn, en, fn = k4.kda_plus_chunk_wy_v4_nvrtc(
+        an[0], an[1], an[2], an[3], an[4], an[5], reset_mask, an[6], return_final_state=True,
+    )
+    ((yn * gy).sum() + (fn * gf).sum()).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 2e-2
+    assert (yn.float() - ye.float()).abs().max().item() < tol
+    assert (en - ee).abs().max().item() < tol
+    assert (fn - fe).abs().max().item() < tol
+    for idx_i, (ge, gn) in enumerate(zip(ae, an)):
+        assert torch.isfinite(gn.grad).all()
+        assert (gn.grad.float() - ge.grad.float()).abs().max().item() < tol, f"grad mismatch arg {idx_i}"
+
+    # Crucially: explore (be=bw=0) MUST have non-zero beta_w gradient!
+    dbw_explore = an[5].grad[:, explore_pos, :].abs().mean().item()
+    assert dbw_explore > 1e-3, f"Explore beta_w grad vanished: {dbw_explore}"
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_kda_plus_v4_fused_dwconv_parity_zero_leak_and_streaming(dh: int, dtype: torch.dtype):
+    """Verify fused_kda_qkv_dwconv_l2norm_v4 parity, m_fwd explore zero-leak, and streaming dwconv_state."""
+    _require_cuda()
+    import src.kda_plus_v4_nvrtc as k4
+
+    torch.manual_seed(900 + dh + (1 if dtype == torch.bfloat16 else 0))
+    dev = "cuda"
+    B, T, H = 2, 36, 4
+    D = H * dh
+
+    qkv = torch.randn(B, T, 3 * D, device=dev, dtype=dtype)
+    qc = torch.randn(D, 1, 4, device=dev, dtype=torch.float32) * 0.25
+    kc = torch.randn(D, 1, 4, device=dev, dtype=torch.float32) * 0.25
+    vc = torch.randn(D, 1, 4, device=dev, dtype=torch.float32) * 0.25
+    rm = torch.zeros(B, T, dtype=torch.bool, device=dev)
+    rm[:, 0] = True
+    rm[0, 14] = True
+    rm[1, 33] = True
+    qz = torch.zeros(B, T, dtype=torch.bool, device=dev)
+    qz[0, 9] = True
+    m_fwd = torch.ones(B, T, dtype=torch.bool, device=dev)
+    explore_pos = [4, 11, 22, 31]
+    for p in explore_pos:
+        m_fwd[:, p] = False
+    init_state = torch.randn(B, 3 * D, 3, device=dev, dtype=torch.float32) * 0.2
+
+    # 1. NVRTC vs Eager fwd + bwd + final_conv_state parity
+    ae = [t.clone().detach().requires_grad_(True) for t in (qkv, qc, kc, vc)]
+    qe, ke, ve, ste = k4.fused_kda_qkv_dwconv_l2norm_v4_eager(
+        ae[0], ae[1], ae[2], ae[3], rm, q_zero_mask=qz, m_fwd_mask=m_fwd,
+        H=H, dh=dh, dwconv_state=init_state, return_final_conv_state=True,
+    )
+    gq, gk, gv = torch.randn_like(qe) * 0.2, torch.randn_like(ke) * 0.2, torch.randn_like(ve) * 0.2
+    ((qe * gq).sum() + (ke * gk).sum() + (ve * gv).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (qkv, qc, kc, vc)]
+    qn, kn, vn, stn = k4.fused_kda_qkv_dwconv_l2norm_v4(
+        an[0], an[1], an[2], an[3], rm, q_zero_mask=qz, m_fwd_mask=m_fwd,
+        H=H, dh=dh, dwconv_state=init_state, return_final_conv_state=True,
+    )
+    ((qn * gq).sum() + (kn * gk).sum() + (vn * gv).sum()).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 2.5e-2
+    assert (qn.float() - qe.float()).abs().max().item() < tol
+    assert (kn.float() - ke.float()).abs().max().item() < tol
+    assert (vn.float() - ve.float()).abs().max().item() < tol
+    assert (stn.float() - ste.float()).abs().max().item() < tol
+    assert an[0].grad[0, 9, :D].abs().max().item() == 0.0  # q_zero_mask zeroes q_proj input before DWConv
+    for i, (ge, gn) in enumerate(zip(ae, an)):
+        assert torch.isfinite(gn.grad).all()
+        if dtype == torch.float32:
+            assert (gn.grad - ge.grad).abs().max().item() < 1e-4
+        else:
+            rel = (gn.grad.float() - ge.grad.float()).norm().item() / (ge.grad.float().norm().item() + 1e-5)
+            assert rel < 0.03, f"dwconv BF16 grad mismatch arg {i}: rel={rel}"
+
+    # 2. Explore zero-leak test: perturb qkv at m_fwd==False by +100 -> real tokens bit-identical, explore changes
+    with torch.no_grad():
+        qkv_pert = qkv.clone()
+        for p in explore_pos:
+            qkv_pert[:, p, :] += 100.0
+        q0, k0, v0 = k4.fused_kda_qkv_dwconv_l2norm_v4(
+            qkv, qc, kc, vc, rm, q_zero_mask=qz, m_fwd_mask=m_fwd, H=H, dh=dh,
+        )
+        q1, k1, v1 = k4.fused_kda_qkv_dwconv_l2norm_v4(
+            qkv_pert, qc, kc, vc, rm, q_zero_mask=qz, m_fwd_mask=m_fwd, H=H, dh=dh,
+        )
+        assert (q1[m_fwd] - q0[m_fwd]).abs().max().item() == 0.0
+        assert (k1[m_fwd] - k0[m_fwd]).abs().max().item() == 0.0
+        assert (v1[m_fwd] - v0[m_fwd]).abs().max().item() == 0.0
+        assert (v1[~m_fwd] - v0[~m_fwd]).abs().mean().item() > 1.0  # explore self-tap preserved
+
+    # 3. Streaming dwconv_state equivalence: prefill T-4 + 4x T=1 steps == full T
+    with torch.no_grad():
+        q_full, k_full, v_full, st_full = k4.fused_kda_qkv_dwconv_l2norm_v4(
+            qkv, qc, kc, vc, rm, q_zero_mask=qz, m_fwd_mask=m_fwd,
+            H=H, dh=dh, dwconv_state=None, return_final_conv_state=True,
+        )
+        split = T - 4
+        q_pre, k_pre, v_pre, st = k4.fused_kda_qkv_dwconv_l2norm_v4(
+            qkv[:, :split], qc, kc, vc, rm[:, :split], q_zero_mask=qz[:, :split],
+            m_fwd_mask=m_fwd[:, :split], H=H, dh=dh, dwconv_state=None,
+            return_final_conv_state=True,
+        )
+        qs, ks, vs = [q_pre], [k_pre], [v_pre]
+        for t in range(split, T):
+            qt, kt, vt, st = k4.fused_kda_qkv_dwconv_l2norm_v4(
+                qkv[:, t : t + 1], qc, kc, vc, rm[:, t : t + 1],
+                q_zero_mask=qz[:, t : t + 1], m_fwd_mask=m_fwd[:, t : t + 1],
+                H=H, dh=dh, dwconv_state=st, return_final_conv_state=True,
+            )
+            qs.append(qt)
+            ks.append(kt)
+            vs.append(vt)
+        q_cat = torch.cat(qs, dim=1)
+        k_cat = torch.cat(ks, dim=1)
+        v_cat = torch.cat(vs, dim=1)
+        st_tol = 1e-5 if dtype == torch.float32 else 2e-2
+        assert (q_cat.float() - q_full.float()).abs().max().item() < st_tol
+        assert (k_cat.float() - k_full.float()).abs().max().item() < st_tol
+        assert (v_cat.float() - v_full.float()).abs().max().item() < st_tol
+        assert (st.float() - st_full.float()).abs().max().item() < st_tol
+
+
+def test_slot_mha_v4_zero_spill_hygiene_and_invariants():
+    """Verify slot_mha_v4_nvrtc zero spill, pure w_eff, pure causal SSMax(N_vis), M_1=inf, alpha/len ExpandScore."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    assert s4.slot_mha_v4_available() is True
+    _check_nvrtc_hygiene(s4, "src/slot_mha_v4_nvrtc.py")
+    for dh in (64, 128):
+        info = s4.get_slot_mha_v4_kernel_info(head_dim=dh)
+        assert info["available"] is True
+        assert info["bin_kind"] == "cubin"
+        assert info["local_spill_bytes"] == 0, f"slot_mha_v4 dh={dh} spilled: {info}"
+
+    torch.manual_seed(1001)
+    dev = "cuda"
+
+    # 1. Pure w_eff = sigmoid(w_raw) (b=1 still has non-zero dw_raw!), pure causal SSMax(N_vis), M_1=inf
+    B, T, H, dh = 1, 128, 2, 64
+    q = F.normalize(torch.randn(B, T, H, dh, device=dev), dim=-1)
+    k_fill = F.normalize(torch.randn(1, 1, H, dh, device=dev), dim=-1).expand(B, T, H, dh).contiguous()
+    v_fill = torch.randn(1, 1, H, dh, device=dev).expand(B, T, H, dh).contiguous()
+    u_low = torch.full((B, T, H), -6.0, device=dev)
+    u_high = torch.full((B, T, H), +4.0, device=dev)
+    w_raw = torch.full((B, T, H), -1.5, device=dev)
+    fo = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    fo[:, 0, :] = True
+    ro = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    sink = torch.full((H,), -1.5, device=dev)
+    gam = torch.full((H,), 0.4, device=dev)
+
+    # Pure causal SSMax(N_vis) + pure w_eff -> sweeping slot_bias -6 to +4 gives ~0 drift on identical filler!
+    o_low, _ = s4.slot_compress_and_attn_v4(q, k_fill, v_fill, u_low, w_raw, fo, ro, doc, sink, gam)
+    o_high, _ = s4.slot_compress_and_attn_v4(q, k_fill, v_fill, u_high, w_raw, fo, ro, doc, sink, gam)
+    assert (o_low - o_high).abs().max().item() < 5e-5
+
+    # M_1=inf: 128 identical filler tokens with m_max=1_000_000 produces 0 closed slots (only open tail) vs m_max=32
+    o_m32, aux_m32 = s4.slot_compress_and_attn_v4(q, k_fill, v_fill, u_low, w_raw, fo, ro, doc, sink, gam, m_max=32)
+    o_minf, aux_minf = s4.slot_compress_and_attn_v4(q, k_fill, v_fill, u_low, w_raw, fo, ro, doc, sink, gam, m_max=1_000_000)
+    assert int(aux_minf["slot_head_offs"][-1].item()) == 0
+    assert int(aux_m32["slot_head_offs"][-1].item()) > 0
+    assert (o_m32 - o_minf).abs().max().item() < 5e-5
+
+    # Pure w_eff decoupled from b: at b=1 positions, dw_raw MUST be non-zero!
+    k_var = F.normalize(torch.randn(B, 16, H, dh, device=dev), dim=-1)
+    v_var = torch.randn(B, 16, H, dh, device=dev)
+    q_var = torch.randn(B, 16, H, dh, device=dev)
+    u_var = torch.full((B, 16, H), -5.0, device=dev)
+    u_var[:, 4, :] = +5.0
+    u_var[:, 8, :] = +5.0
+    w_var = torch.randn(B, 16, H, device=dev, requires_grad=True)
+    fo_var = torch.zeros(B, 16, H, dtype=torch.bool, device=dev)
+    fo_var[:, 0, :] = True
+    ro_var = torch.zeros(B, 16, H, dtype=torch.bool, device=dev)
+    doc_var = torch.zeros(B, 16, dtype=torch.int32, device=dev)
+    o_var, _ = s4.slot_compress_and_attn_v4(q_var, k_var, v_var, u_var, w_var, fo_var, ro_var, doc_var, sink, gam)
+    (o_var * torch.randn_like(o_var)).sum().backward()
+    assert w_var.grad[:, 0, :].abs().mean().item() > 1e-4
+    assert w_var.grad[:, 4, :].abs().mean().item() > 1e-4
+    assert w_var.grad[:, 8, :].abs().mean().item() > 1e-4
+
+    # 2. alpha/len fractional knapsack ExpandScore: short needle slot (len=2) beats long filler slot (len=30)
+    # Slot 0: [0..29] (len=30, k=e0), Slot 1: [30..31] (len=2, k=e0), Open tail: [32..33]
+    # Because Slot 0 has 15x mass, alpha_0 > alpha_1, yet alpha_1/len_1 == alpha_0/len_0; if k_1 slightly closer to q,
+    # alpha_1/len_1 > alpha_0/len_0 even though alpha_0 >> alpha_1 -> Slot 1 MUST rank #1!
+    T_kn = 34
+    k_kn = torch.zeros(1, T_kn, 1, dh, device=dev)
+    k_kn[0, :30, 0, 0] = 1.0  # long slot (len=30)
+    k_kn[0, 30:32, 0, 0] = 1.0
+    k_kn[0, 30:32, 0, 1] = 0.25  # short needle slot (len=2) aligned with q
+    k_kn = F.normalize(k_kn, dim=-1)
+    v_kn = torch.randn(1, T_kn, 1, dh, device=dev)
+    q_kn = torch.zeros(1, T_kn, 1, dh, device=dev)
+    q_kn[0, 33, 0, 0] = 1.0
+    q_kn[0, 33, 0, 1] = 2.0
+    u_kn = torch.full((1, T_kn, 1), -8.0, device=dev)
+    u_kn[0, 30, 0] = +8.0
+    u_kn[0, 32, 0] = +8.0
+    w_kn = torch.zeros(1, T_kn, 1, device=dev)  # uniform w_eff=0.5
+    fo_kn = torch.zeros(1, T_kn, 1, dtype=torch.bool, device=dev)
+    fo_kn[0, 0, 0] = True
+    ro_kn = torch.zeros(1, T_kn, 1, dtype=torch.bool, device=dev)
+    doc_kn = torch.zeros(1, T_kn, dtype=torch.int32, device=dev)
+    _, aux_kn = s4.slot_compress_and_attn_v4(
+        q_kn, k_kn, v_kn, u_kn, w_kn, fo_kn, ro_kn, doc_kn,
+        torch.tensor([-10.0], device=dev), torch.tensor([0.0], device=dev),
+        expand_beta0=torch.tensor([1.0], device=dev), expand_beta1=torch.tensor([0.0], device=dev),
+        top_k=2,
+    )
+    # At query t=33, both slot 0 (start=0, len=30) and slot 1 (start=30, len=2) are visible:
+    # alpha_0 > alpha_1 due to 15x mass, yet slot 1 has higher alpha/len -> ranked #1!
+    assert int(aux_kn["top_slot_starts"][0, 33, 0, 0].item()) == 30
+    assert int(aux_kn["top_slot_lens"][0, 33, 0, 0].item()) == 2
+    assert int(aux_kn["top_slot_starts"][0, 33, 0, 1].item()) == 0
+    assert aux_kn["top_slot_alpha"][0, 33, 0, 1].item() > aux_kn["top_slot_alpha"][0, 33, 0, 0].item()
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_slot_mha_v4_nvrtc_vs_eager_parity(dh: int, dtype: torch.dtype):
+    """Verify slot_compress_and_attn_v4 FP32 & BF16 fwd+bwd parity (T_q=80 exercises full qsub loop)."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    torch.manual_seed(1100 + dh + (1 if dtype == torch.bfloat16 else 0))
+    dev = "cuda"
+    B, T, T_q, H = 2, 112, 80, 2
+
+    q = torch.randn(B, T_q, H, dh, device=dev, dtype=dtype)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, dh, device=dev, dtype=dtype) * 0.5
+    u_b = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    w_raw = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    fo = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    fo[:, 0] = True
+    ro = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    ro[0, 15, 1] = True
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    doc[:, 56:] = 1
+    sink = torch.randn(H, device=dev, dtype=torch.float32) * 0.2
+    gam = torch.rand(H, device=dev, dtype=torch.float32) * 0.3
+    qidx = torch.linspace(0, T - 1, T_q, device=dev).round().to(torch.int32).unsqueeze(0).expand(B, T_q).contiguous()
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    oe, aux_e = s4.slot_compress_and_attn_v4_eager(
+        ae[0], ae[1], ae[2], ae[3], ae[4], fo, ro, doc, ae[5], ae[6], query_indices=qidx,
+    )
+    go = torch.randn_like(oe) * 0.3
+    ga = torch.randn_like(aux_e["top_slot_alpha"]) * 0.2
+    ((oe * go).sum() + (aux_e["top_slot_alpha"] * ga).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    on, aux_n = s4.slot_compress_and_attn_v4(
+        an[0], an[1], an[2], an[3], an[4], fo, ro, doc, an[5], an[6], query_indices=qidx,
+    )
+    ((on * go).sum() + (aux_n["top_slot_alpha"] * ga).sum()).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 2.5e-2
+    assert (on.float() - oe.float()).abs().max().item() < tol
+    for idx_i, (ge, gn) in enumerate(zip(ae, an)):
+        assert torch.isfinite(gn.grad).all()
+        if dtype == torch.float32:
+            assert (gn.grad - ge.grad).abs().max().item() < 1e-4, f"FP32 grad mismatch {idx_i}"
+        else:
+            rel = (gn.grad.float() - ge.grad.float()).norm().item() / (ge.grad.float().norm().item() + 1e-5)
+            assert rel < 0.03, f"BF16 grad mismatch {idx_i}: rel={rel:.4f}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("group_size", [10, 16])
+def test_raw_mqa_v4_max_cap_96_nvrtc_no_fallback(dtype: torch.dtype, group_size: int, monkeypatch):
+    """Verify MAX_RAW_CAP=96 runs strictly on NVRTC (no eager fallback) and matches eager parity."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    torch.manual_seed(1200 + group_size + (1 if dtype == torch.bfloat16 else 0))
+    dev = "cuda"
+    B, T, T_q, H, K = 2, 128, 32, 4, 5
+
+    qr = torch.randn(B, T_q, H, 64, device=dev, dtype=dtype)
+    kr = torch.randn(B, T, 64, device=dev, dtype=dtype)
+    vr = torch.randn(B, T, 64, device=dev, dtype=dtype)
+    qp = torch.arange(96, 96 + T_q, device=dev, dtype=torch.int32).unsqueeze(0).expand(B, T_q).contiguous()
+    # Select 5 disjoint slots spanning 80 tokens (> 64, <= 96!) before query_pos
+    ts = torch.zeros((B, T_q, H, K), device=dev, dtype=torch.int32)
+    tl = torch.zeros((B, T_q, H, K), device=dev, dtype=torch.int32)
+    for k_i in range(K):
+        ts[..., k_i] = k_i * 16
+        tl[..., k_i] = 16  # 5 * 16 = 80 raw tokens (> 64!)
+    ta = (torch.rand(B, T_q, H, K, device=dev, dtype=torch.float32) * 0.2 + 0.05)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    th = torch.randn(H, device=dev, dtype=torch.float32) * 0.1
+
+    # Eager reference first
+    ae = [t.clone().detach().requires_grad_(True) for t in (qr, kr, vr, ta, th)]
+    oe, aux_e = s4.raw_mqa_micro_attn_v4_eager(
+        ae[0], ae[1], ae[2], ts, tl, ae[3], qp, doc, ae[4],
+        max_raw_tokens=96, group_size=group_size,
+    )
+    go = torch.randn_like(oe) * 0.3
+    (oe * go).sum().backward()
+
+    # Poison eager fallback so NVRTC path is strictly enforced!
+    def _forbid_eager(*args, **kwargs):
+        raise AssertionError("raw_mqa_micro_attn_v4 unexpectedly fell back to eager!")
+
+    monkeypatch.setattr(s4, "raw_mqa_micro_attn_eager", _forbid_eager)
+
+    an = [t.clone().detach().requires_grad_(True) for t in (qr, kr, vr, ta, th)]
+    on, aux_n = s4.raw_mqa_micro_attn_v4(
+        an[0], an[1], an[2], ts, tl, an[3], qp, doc, an[4],
+        max_raw_tokens=96, group_size=group_size,
+    )
+    (on * go).sum().backward()
+
+    assert int(aux_n["raw_token_counts"].max().item()) == 80  # strictly > 64 and <= 96!
+    assert torch.equal(aux_n["raw_token_counts"], aux_e["raw_token_counts"])
+    tol = 1e-4 if dtype == torch.float32 else 2.5e-2
+    assert (on.float() - oe.float()).abs().max().item() < tol
+    for idx_i, (ge, gn) in enumerate(zip(ae, an)):
+        assert torch.isfinite(gn.grad).all()
+        if dtype == torch.float32:
+            assert (gn.grad - ge.grad).abs().max().item() < 1e-4, f"FP32 raw grad {idx_i}"
+        else:
+            rel = (gn.grad.float() - ge.grad.float()).norm().item() / (ge.grad.float().norm().item() + 1e-5)
+            assert rel < 0.03, f"BF16 raw grad {idx_i}: rel={rel:.4f}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_l2_pack_hot_read_and_twohop_equivalence(dtype: torch.dtype):
+    """Verify l2_pack_pages_v4 mass/bbox invariants + l2_hot_read_v4 vs l2_twohop_expand_attn_v4 equivalence."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    torch.manual_seed(1300 + (1 if dtype == torch.bfloat16 else 0))
+    dev = "cuda"
+    B, T, H, dh = 2, 192, 2, 64
+    page_size = 16
+
+    q = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, dh, device=dev, dtype=dtype) * 0.5
+    u_b = torch.full((B, T, H), +1.2, device=dev, dtype=torch.float32)  # ~75% open -> many L1 slots & L2 pages
+    w_raw = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    fo = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    fo[:, 0] = True
+    ro = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    doc[:, 96:] = 1
+    sink = torch.randn(H, device=dev, dtype=torch.float32) * 0.2
+    gam = torch.rand(H, device=dev, dtype=torch.float32) * 0.3
+
+    # 1. Pack pages & verify mass conservation, doc boundary respect, and [k_min, k_max] upper bound
+    comp = s4.slot_compress_kv_v4(k, v, u_b, w_raw, fo, ro, doc)
+    pages_n = s4.l2_pack_pages_v4(
+        comp["K_slot"], comp["V_slot"], comp["M_slot"], comp["slot_docs"], comp["head_offs"],
+        page_size=page_size,
+    )
+    pages_e = s4.l2_pack_pages_v4_eager(
+        comp["K_slot"], comp["V_slot"], comp["M_slot"], comp["slot_docs"], comp["head_offs"],
+        page_size=page_size,
+    )
+    P_tot = int(pages_n["page_m"].numel())
+    assert P_tot >= 4, f"Expected >= 4 L2 pages, got {P_tot}"
+    assert torch.equal(pages_n["page_head_offs"], pages_e["page_head_offs"])
+    assert torch.equal(pages_n["page_slot_start"], pages_e["page_slot_start"])
+    assert torch.equal(pages_n["page_slot_cnt"], pages_e["page_slot_cnt"])
+    assert torch.equal(pages_n["page_docs"], pages_e["page_docs"])
+    assert (pages_n["page_m"] - pages_e["page_m"]).abs().max().item() < 1e-4
+    assert (pages_n["page_k_mean"] - pages_e["page_k_mean"]).abs().max().item() < 1e-4
+    assert (pages_n["page_v_mean"] - pages_e["page_v_mean"]).abs().max().item() < 1e-4
+    assert (pages_n["page_k_min"] - pages_e["page_k_min"]).abs().max().item() < 1e-4
+    assert (pages_n["page_k_max"] - pages_e["page_k_max"]).abs().max().item() < 1e-4
+
+    # Verify doc purity, exact mass conservation, and [k_min, k_max] strict upper bound on every page
+    slot_k = comp["K_slot"].float()
+    slot_m = comp["M_slot"].float()
+    slot_docs = comp["slot_docs"]
+    qq = F.normalize(torch.randn(64, dh, device=dev), dim=-1)
+    for p_i in range(P_tot):
+        s0 = int(pages_n["page_slot_start"][p_i].item())
+        cnt = int(pages_n["page_slot_cnt"][p_i].item())
+        assert 1 <= cnt <= page_size
+        # Strictly single doc_id per page
+        assert (slot_docs[s0 : s0 + cnt] == pages_n["page_docs"][p_i]).all().item()
+        # Exact mass conservation
+        assert abs(pages_n["page_m"][p_i].item() - slot_m[s0 : s0 + cnt].sum().item()) < 1e-4
+        # Strict [k_min, k_max] upper bound: sum_i max(q_i k_min_i, q_i k_max_i) >= max_{s in p} q.k_s
+        k_sub = slot_k[s0 : s0 + cnt]
+        true_max = (qq @ k_sub.T).amax(dim=-1)
+        kmin = pages_n["page_k_min"][p_i]
+        kmax = pages_n["page_k_max"][p_i]
+        bbox = torch.maximum(qq * kmin.unsqueeze(0), qq * kmax.unsqueeze(0)).sum(dim=-1)
+        assert (bbox - true_max).min().item() >= -1e-4
+
+    # 2. l2_hot_read_v4 & l2_twohop_expand_attn_v4 parity (fwd + bwd) with zero overflow (u_b ~ N(0,1))
+    u_b_no_ovf = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    ae = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b_no_ovf, w_raw, sink, gam)]
+    comp_e = s4.slot_compress_kv_v4_eager(ae[1], ae[2], ae[3], ae[4], fo, ro, doc, s_cap_ratio=4.0)
+    pe = s4.l2_pack_pages_v4_eager(
+        comp_e["K_slot"], comp_e["V_slot"], comp_e["M_slot"], comp_e["slot_docs"], comp_e["head_offs"],
+        page_size=page_size,
+    )
+    oh_e, ent_e, tpi_e = s4.l2_hot_read_v4_eager(ae[0], comp_e, pe, doc, ae[5], ae[6], top_k2=4)
+    of_e, aux_e = s4.l2_twohop_expand_attn_v4_eager(ae[0], comp_e, pe, tpi_e, doc, ae[5], ae[6], top_k=4)
+    gh = torch.randn_like(oh_e) * 0.2
+    gf = torch.randn_like(of_e) * 0.2
+    ((oh_e * gh).sum() + (of_e * gf).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b_no_ovf, w_raw, sink, gam)]
+    comp_n = s4.slot_compress_kv_v4(an[1], an[2], an[3], an[4], fo, ro, doc, s_cap_ratio=4.0)
+    assert int(comp_n["overflow_count"].item()) == 0
+    pn = s4.l2_pack_pages_v4(
+        comp_n["K_slot"], comp_n["V_slot"], comp_n["M_slot"], comp_n["slot_docs"], comp_n["head_offs"],
+        page_size=page_size,
+    )
+    oh_n, ent_n, tpi_n = s4.l2_hot_read_v4(an[0], comp_n, pn, doc, an[5], an[6], top_k2=4)
+    of_n, aux_n = s4.l2_twohop_expand_attn_v4(an[0], comp_n, pn, tpi_n, doc, an[5], an[6], top_k=4)
+    ((oh_n * gh).sum() + (of_n * gf).sum()).backward()
+
+    assert torch.isfinite(ent_n).all() and ent_n.min().item() >= -1e-6 and ent_n.max().item() <= 1.0 + 1e-6
+    tol = 1e-4 if dtype == torch.float32 else 2.5e-2
+    assert (oh_n.float() - oh_e.float()).abs().max().item() < tol
+    assert (ent_n - ent_e).abs().max().item() < tol
+    assert (of_n.float() - of_e.float()).abs().max().item() < tol
+    for idx_i, (ge, gn) in enumerate(zip(ae, an)):
+        assert torch.isfinite(gn.grad).all()
+        if dtype == torch.float32:
+            assert (gn.grad - ge.grad).abs().max().item() < 1e-3, f"L2 FP32 grad {idx_i}"
+        else:
+            rel = (gn.grad.float() - ge.grad.float()).norm().item() / (ge.grad.float().norm().item() + 1e-4)
+            assert rel < 0.05, f"L2 BF16 grad {idx_i}: rel={rel:.4f}"
+
+    # 2b. Verify eager vs NVRTC parity EVEN UNDER OVERFLOW (u_b=+1.2, s_cap_ratio=3.0) incl. overflow_count & u_b grad!
+    if dtype == torch.float32:
+        aoe = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+        coe = s4.slot_compress_kv_v4_eager(aoe[1], aoe[2], aoe[3], aoe[4], fo, ro, doc, s_cap_ratio=3.0)
+        poe = s4.l2_pack_pages_v4_eager(
+            coe["K_slot"], coe["V_slot"], coe["M_slot"], coe["slot_docs"], coe["head_offs"], page_size=page_size,
+        )
+        ohe, ente, tpie = s4.l2_hot_read_v4_eager(aoe[0], coe, poe, doc, aoe[5], aoe[6], top_k2=4)
+        ofe, _ = s4.l2_twohop_expand_attn_v4_eager(aoe[0], coe, poe, tpie, doc, aoe[5], aoe[6], top_k=4)
+        ((ohe * gh).sum() + (ofe * gf).sum()).backward()
+
+        aon = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+        con = s4.slot_compress_kv_v4(aon[1], aon[2], aon[3], aon[4], fo, ro, doc, s_cap_ratio=3.0)
+        pon = s4.l2_pack_pages_v4(
+            con["K_slot"], con["V_slot"], con["M_slot"], con["slot_docs"], con["head_offs"], page_size=page_size,
+        )
+        ohn, entn, tpin = s4.l2_hot_read_v4(aon[0], con, pon, doc, aon[5], aon[6], top_k2=4)
+        ofn, _ = s4.l2_twohop_expand_attn_v4(aon[0], con, pon, tpin, doc, aon[5], aon[6], top_k=4)
+        ((ohn * gh).sum() + (ofn * gf).sum()).backward()
+
+        assert int(con["overflow_count"].item()) > 0
+        assert int(coe["overflow_count"].item()) == int(con["overflow_count"].item())
+        assert (ohn - ohe).abs().max().item() < 1e-4
+        assert (entn - ente).abs().max().item() < 1e-4
+        assert (ofn - ofe).abs().max().item() < 1e-4
+        for idx_i, (ge, gn) in enumerate(zip(aoe, aon)):
+            assert (gn.grad - ge.grad).abs().max().item() < 1e-3, f"Overflow L2 grad mismatch {idx_i}"
+
+    # 3. Exact equivalences when top_k2 >= n_pages (and top_page_idx == -1):
+    # (a) l2_twohop_expand_attn_v4(top_k2 >= n_pages) == slot_compress_and_attn_v4_eager (fwd + ALL bwd incl u_b!)
+    # (b) l2_twohop_expand_attn_v4(top_page_idx == -1) == l2_hot_read_v4
+    # (c) On uniform-key/value sequence, l2_hot_read_v4 == l2_twohop_expand_attn_v4 == slot_attend_cached_v4!
+    if dtype == torch.float32:
+        # Full L1 + merge-STE grad equivalence when top_k2 >= n_pages
+        ar = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b_no_ovf, w_raw, sink, gam)]
+        or_, _ = s4.slot_compress_and_attn_v4_eager(ar[0], ar[1], ar[2], ar[3], ar[4], fo, ro, doc, ar[5], ar[6], s_cap_ratio=4.0)
+        (or_ * gf).sum().backward()
+
+        al = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b_no_ovf, w_raw, sink, gam)]
+        comp_l = s4.slot_compress_kv_v4(al[1], al[2], al[3], al[4], fo, ro, doc, s_cap_ratio=4.0)
+        pl = s4.l2_pack_pages_v4(
+            comp_l["K_slot"], comp_l["V_slot"], comp_l["M_slot"], comp_l["slot_docs"], comp_l["head_offs"],
+            page_size=page_size,
+        )
+        _, _, tpi_all = s4.l2_hot_read_v4(al[0].detach(), comp_l, pl, doc, al[5].detach(), al[6].detach(), top_k2=64)
+        of_all, _ = s4.l2_twohop_expand_attn_v4(al[0], comp_l, pl, tpi_all, doc, al[5], al[6])
+        (of_all * gf).sum().backward()
+        assert (of_all - or_).abs().max().item() < 1e-5
+        for idx_i, (gr, gl) in enumerate(zip(ar, al)):
+            assert (gl.grad - gr.grad).abs().max().item() < 1e-4, f"L2 top_k2>=n_pages grad mismatch arg {idx_i}"
+
+        with torch.no_grad():
+            o_l1, _ = s4.slot_attend_cached_v4(q, comp, doc, sink, gam)
+            oh_c, _, tpi_c = s4.l2_hot_read_v4(q, comp, pages_n, doc, sink, gam, top_k2=64)
+            o_2hop_c, _ = s4.l2_twohop_expand_attn_v4(q, comp, pages_n, tpi_c, doc, sink, gam)
+            assert (o_2hop_c - o_l1).abs().max().item() < 1e-5
+
+            # top_page_idx == -1 (no pages expanded) == l2_hot_read_v4
+            tpi_none = torch.full_like(tpi_c[:, :, :, :4], -1)
+            o_2hop_none, _ = s4.l2_twohop_expand_attn_v4(q, comp, pages_n, tpi_none, doc, sink, gam)
+            assert (o_2hop_none - oh_c).abs().max().item() < 1e-5
+
+            # Uniform K, V per doc: L2 hot read MUST equal L2 two-hop expand (and L1)!
+            k_uni = F.normalize(torch.randn(1, 1, H, dh, device=dev), dim=-1).expand(B, T, H, dh).contiguous()
+            v_uni = torch.randn(1, 1, H, dh, device=dev).expand(B, T, H, dh).contiguous()
+            comp_u = s4.slot_compress_kv_v4(k_uni, v_uni, u_b_no_ovf, w_raw, fo, ro, doc, s_cap_ratio=4.0)
+            pages_u = s4.l2_pack_pages_v4(
+                comp_u["K_slot"], comp_u["V_slot"], comp_u["M_slot"], comp_u["slot_docs"], comp_u["head_offs"],
+                page_size=page_size,
+            )
+            oh_u, _, tpi_u = s4.l2_hot_read_v4(q, comp_u, pages_u, doc, sink, gam, top_k2=64)
+            of_u, _ = s4.l2_twohop_expand_attn_v4(q, comp_u, pages_u, tpi_u, doc, sink, gam)
+            assert (oh_u - of_u).abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_fused_slot_prepare_kv_gate_v4_parity(dtype: torch.dtype):
+    """Verify fused_slot_prepare_kv_gate_nvrtc (frame_id=None) FP32 & BF16 parity."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    torch.manual_seed(1350 + (1 if dtype == torch.bfloat16 else 0))
+    dev = "cuda"
+    B, T, H, dh = 2, 64, 4, 64
+    d = H * dh
+    x_kv = torch.randn(B, T, d, device=dev, dtype=dtype)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    eta = torch.rand(B, T, H, device=dev, dtype=torch.float32)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    doc[:, 32:] = 1
+    mod = torch.zeros(B, T, dtype=torch.uint8, device=dev)
+    w_b = torch.randn(H, d, device=dev, dtype=torch.float32) * 0.1
+    w_e0 = torch.randn(H, H, device=dev, dtype=torch.float32) * 0.1
+    w_e1 = torch.randn(H, H, device=dev, dtype=torch.float32) * 0.1
+    w_s = torch.randn(H, device=dev, dtype=torch.float32) * 0.1
+    w_w = torch.randn(H, d, device=dev, dtype=torch.float32) * 0.1
+    b_w = torch.randn(H, device=dev, dtype=torch.float32) * 0.1
+    bias_l = torch.zeros((), device=dev, dtype=torch.float32)
+    delta_b = torch.randn(H, device=dev, dtype=torch.float32) * 0.1
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (x_kv, w_b, w_e0, w_e1, w_s, w_w, b_w, delta_b)]
+    ub_e, wr_e, fo_e = s4.fused_slot_prepare_kv_gate_nvrtc(
+        ae[0], k, eta, doc, None, mod, ae[1], ae[2], ae[3], ae[4], ae[5], ae[6], bias_l, ae[7],
+        record_stats=False, force_eager=True,
+    )
+    gu, gw = torch.randn_like(ub_e) * 0.2, torch.randn_like(wr_e) * 0.2
+    ((ub_e * gu).sum() + (wr_e * gw).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (x_kv, w_b, w_e0, w_e1, w_s, w_w, b_w, delta_b)]
+    ub_n, wr_n, fo_n = s4.fused_slot_prepare_kv_gate_nvrtc(
+        an[0], k, eta, doc, None, mod, an[1], an[2], an[3], an[4], an[5], an[6], bias_l, an[7],
+        record_stats=False, force_eager=False,
+    )
+    ((ub_n * gu).sum() + (wr_n * gw).sum()).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 1.5e-2
+    assert torch.equal(fo_n, fo_e)
+    assert (ub_n - ub_e).abs().max().item() < tol
+    assert (wr_n - wr_e).abs().max().item() < tol
+    for idx_i, (ge, gn) in enumerate(zip(ae, an)):
+        assert torch.isfinite(gn.grad).all()
+        assert (gn.grad.float() - ge.grad.float()).abs().max().item() < tol, f"gate prep grad {idx_i}"
+
+
+# ===========================================================================
+# 3. Full Model Invariants (`LoopOmniV4Model`)
+# ===========================================================================
+
+def _small_v4_model_cfg(seq_len: int = 96, vocab_size: int = 512, **overrides):
+    from src.config import DEFAULT_LOOP_OMNI_V4_PARAMS, ModelConfig
+
+    params = dict(DEFAULT_LOOP_OMNI_V4_PARAMS)
+    params.update({
+        "kda_rank": 64,
+        "d_raw": 128,
+        "moe_shared_dim": 128,
+        "moe_routed_pc": 4,
+        "moe_routed_dim": 128,
+        "moe_pc_topk": 2,
+        "moe_core_shared_dim": 256,
+        "moe_routed_core": 8,
+        "moe_core_routed_dim": 64,
+        "moe_core_topk": 2,
+        "pkm_grid": 16,
+        "pkm_key_dim": 32,
+        "pkm_val_dim": 128,
+        "pkm_topk": 4,
+        "enable_multimodal": False,
+        "enable_sleep": False,
+        "enable_l2_fetch_gate": True,
+        "l2_page_size": 4,
+        "l2_top_pages": 4,
+        "loop_warmup_steps": 10,
+        "slot_warmup_steps": 10,
+        "bw_warmup_steps": 10,
+        "raw_drop_prob": 0.0,
+    })
+    params.update(overrides)
+    return ModelConfig(
+        depth=params["prelude_layers"] + params["core_layers"] + params["coda_layers"],
+        sequence_len=seq_len,
+        aspect_ratio=32,
+        head_dim=64,
+        n_kv_heads=None,
+        vocab_size=vocab_size,
+        n_embd=256,
+        n_head=4,
+        n_head_kv=4,
+        arch="loop_omni_v4",
+        loop_omni_v4=params,
+    )
+
+
+def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
+    """Verify LoopOmniV4Model(200M) matches spec §2.1 to the single parameter & has zero forbidden legacy items."""
+    from src.config import load_config
+    from src.loop_omni_v4 import (
+        KDAPlusAttentionV4,
+        LoopOmniV4Config,
+        SlotPyramidAttentionV4,
+        build_loop_omni_v4_model,
+    )
+
+    cfg = load_config(ROOT / "configs" / "loop-omni-200m-v0.4.0-20b.json")
+    cfg.model.vocab_size = 65536
+    model = build_loop_omni_v4_model(cfg.model, compute_dtype=torch.float32)
+
+    ledger = model.param_ledger()
+    assert model.num_params() == 212_416_770
+    assert model.num_scaling_params() == 178_862_338
+    assert ledger == {
+        "total": 212_416_770,
+        "non_emb": 178_862_338,
+        "waking": 200_344_832,
+        "sleep": 12_071_938,
+        "emb": 33_554_432,
+        "vision": 2_416_424,
+        "audio": 980_224,
+        "kda": 7_956_720,
+        "slot_and_raw": 3_305_952,
+        "pc_moe": 22_036_480,
+        "core_moe": 110_362_624,
+        "dyn_pkm": 19_711_490,
+        "norms_and_loop": 20_486,
+    }
+
+    # Verify anchor_orth_decay == 0.0 locked (reject non-zero)
+    assert model.cfg.anchor_orth_decay == 0.0
+    with pytest.raises(ValueError, match="anchor_orth_decay"):
+        LoopOmniV4Config(sequence_len=64, vocab_size=512, n_embd=256, n_head=4, head_dim=64, anchor_orth_decay=0.25)
+
+    # Verify exact 6 KDA+ : 2 SlotMHA waking layout (zero L1 sliding window!)
+    assert isinstance(model.prelude[0].attn, KDAPlusAttentionV4)
+    assert isinstance(model.prelude[1].attn, KDAPlusAttentionV4)
+    assert isinstance(model.core[0].attn, SlotPyramidAttentionV4)
+    assert isinstance(model.core[1].attn, KDAPlusAttentionV4)
+    assert isinstance(model.core[2].attn, KDAPlusAttentionV4)
+    assert isinstance(model.core[3].attn, KDAPlusAttentionV4)
+    assert isinstance(model.coda[0].attn, SlotPyramidAttentionV4)
+    assert isinstance(model.coda[1].attn, KDAPlusAttentionV4)
+    assert len(model._kda_modules) == 6
+    assert len(model._slot_modules) == 2
+
+    # Verify zero forbidden legacy components: InfiLoop, mu_loop_mod, mu_slot_head, sliding window, c_r=2p-1
+    all_names = (
+        [n for n, _ in model.named_modules()]
+        + [n for n, _ in model.named_parameters()]
+        + [n for n, _ in model.named_buffers()]
+    )
+    for forbidden in ("infi_scorer", "gamma_r", "mu_loop_mod", "mu_slot_head", "sliding_window", "l1_window"):
+        assert not any(forbidden in n for n in all_names), f"Forbidden legacy symbol found: {forbidden}"
+    v4_src = (ROOT / "src" / "loop_omni_v4.py").read_text(encoding="utf-8")
+    assert "2.0 * p_r - 1.0" not in v4_src and "2 * p_r - 1" not in v4_src
+
+
+def test_trapezoidal_probe_ste_exactness_and_beta_gradients():
+    """Verify Trapezoidal Probe STE exactness (E[dL/dp] = f(1)-f(0)) & live raw_w_beta_{loop,slot,bw} grads."""
+    from src.loop_omni_v4 import _symmetric_trapezoidal_ste, build_loop_omni_v4_model
+
+    # 1. Analytic Monte-Carlo quadratic proof for _symmetric_trapezoidal_ste (want=1 & want=0)
+    torch.manual_seed(0)
+    N = 150_000
+    eps = 0.05
+    a = 2.0
+    valid = torch.ones(N, dtype=torch.bool)
+    for m_star in (1.0, 0.85, 0.30):
+        true_delta = 0.5 * a * ((1.0 - m_star) ** 2 - m_star ** 2)
+        for p_val in (0.80, 0.20):  # want=1 and want=0
+            p = torch.full((N,), p_val, requires_grad=True)
+            want, run_mask, m_fwd, m_ste, next_keep = _symmetric_trapezoidal_ste(
+                p, valid, eps=eps, training_grad=True,
+            )
+            dh = torch.ones(N, requires_grad=True)
+            loss = (0.5 * a * (m_ste * dh - m_star) ** 2).sum()
+            loss.backward()
+            emp_dp = p.grad.mean().item()
+            assert abs(emp_dp - true_delta) < 0.03, f"m*={m_star} p={p_val}: got {emp_dp}, true {true_delta}"
+            # Crucially: even when want=0 (p=0.20), explore_1 delivers non-zero grad to Core (dh)
+            # whenever f'(1) = a * (1 - m_star) != 0!
+            if abs(1.0 - m_star) > 1e-3:
+                assert dh.grad.abs().mean().item() > 1e-3
+
+    # 2. Live CUDA model gradients into LoopGate, FetchGate, and raw_w_beta_{loop,slot,bw}
+    _require_cuda()
+    torch.manual_seed(42)
+    dev = torch.device("cuda")
+    mc = _small_v4_model_cfg(seq_len=96, vocab_size=512, l2_page_size=4, enable_l2_fetch_gate=True)
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.bfloat16).to(dev)
+    model.init_weights()
+    model.train()
+
+    # Push b_slot slightly positive so plenty of L1 slots & L2 pages form on T=96
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(0.8)
+            sm.b_fetch.fill_(0.1)
+
+    idx = torch.randint(1, 512, (2, 96), device=dev)
+    tgt = torch.randint(1, 512, (2, 96), device=dev)
+
+    # At beta != 1.0, ALL 3 raw_w_beta_* scalars + LoopGate + FetchGate MUST get finite non-zero gradients
+    model.zero_grad(set_to_none=True)
+    _, loss = model(idx, tgt, beta_compute=0.5, beta_storage=0.5, beta_bw=0.5, record_stats=False)
+    assert torch.isfinite(loss).item()
+    loss.backward()
+
+    for pname, param in (
+        ("raw_w_beta_loop", model.raw_w_beta_loop),
+        ("raw_w_beta_slot", model.raw_w_beta_slot),
+        ("raw_w_beta_bw", model.raw_w_beta_bw),
+        ("w_loop.weight", model.w_loop.weight),
+        ("b_loop", model.b_loop),
+        ("L2.w_fetch.weight", model._slot_modules[0].w_fetch.weight),
+        ("L2.b_fetch", model._slot_modules[0].b_fetch),
+        ("L6.w_fetch.weight", model._slot_modules[1].w_fetch.weight),
+        ("L6.b_fetch", model._slot_modules[1].b_fetch),
+    ):
+        assert param.grad is not None, f"Missing grad on {pname}"
+        assert torch.isfinite(param.grad).all().item(), f"Non-finite grad on {pname}"
+        assert param.grad.abs().sum().item() > 0.0, f"Zero grad on {pname}"
+
+    # At beta == 1.0 (log(1.0) == 0.0), raw_w_beta_* should have zero/None grad
+    model.zero_grad(set_to_none=True)
+    _, loss_b1 = model(idx, tgt, beta_compute=1.0, beta_storage=1.0, beta_bw=1.0, record_stats=True)
+    loss_b1.backward()
+    for p in (model.raw_w_beta_loop, model.raw_w_beta_slot, model.raw_w_beta_bw):
+        assert p.grad is None or p.grad.abs().item() == 0.0
+
+    # Verify loop_depth_hist uses raw unweighted integer depths (bucket 5 MUST be reachable during training,
+    # not skipped due to Horvitz-Thompson (1-eps)^(-r) rounding sum_{r<5} = 5.55 -> 6!)
+    with torch.no_grad():
+        model.w_loop.weight.zero_()
+        model.w_loop_meta.zero_()
+        model.b_loop.fill_(6.0)  # all tokens want=1 -> ~5% probe_skip per step -> exact d=5 tokens exist!
+    torch.manual_seed(123)
+    idx_big = torch.randint(1, 512, (4, 96), device=dev)
+    tgt_big = torch.randint(1, 512, (4, 96), device=dev)
+    _, _ = model(idx_big, tgt_big, record_stats=True)
+    hist = model.last_probes["loop_depth_hist"]
+    assert hist.shape == (9,) and abs(hist.sum().item() - 1.0) < 1e-5
+    assert hist[5].item() > 0.0, f"loop_depth_hist[5] was skipped (HT rounding bug): {hist.tolist()}"
+
+
+def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
+    """Verify critically-damped PI updates, 1 fused DDP reduce call, and record_stats=False zero mutation."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(77)
+    dev = torch.device("cuda")
+    mc = _small_v4_model_cfg(seq_len=96, vocab_size=512, l2_page_size=4, enable_l2_fetch_gate=True)
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.bfloat16).to(dev)
+    model.init_weights()
+    model.train()
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(0.8)
+
+    idx = torch.randint(1, 512, (2, 96), device=dev)
+    tgt = torch.randint(1, 512, (2, 96), device=dev)
+
+    def _snapshot():
+        return {
+            "lam_l": model.lambda_loop.clone(),
+            "lam_s": model.lambda_slot.clone(),
+            "lam_b": model.lambda_bw.clone(),
+            "eff_l": model.lambda_loop_eff.clone(),
+            "eff_s": model.lambda_slot_eff.clone(),
+            "eff_b": model.lambda_bw_eff.clone(),
+            "ema_l": model.e_ema_loop.clone(),
+            "ema_s": model.e_ema_slot.clone(),
+            "ema_b": model.e_ema_bw.clone(),
+            "step_l": model._step_loop_tok_cnt.clone(),
+            "step_s": [sm._step_nonforced_cnt.clone() for sm in model._slot_modules],
+            "step_f": [sm._step_fetch_cnt.clone() for sm in model._slot_modules],
+            "moe_b": [m.expert_bias.clone() for m in model._moe_modules],
+            "moe_c": [m._step_counts.clone() for m in model._moe_modules],
+            "pkm_b": [p.slot_bias.clone() for p in model._pkm_modules],
+            "pkm_c": [p._step_slot_counts.clone() for p in model._pkm_modules],
+        }
+
+    # 1. record_stats=False MUST cause strictly zero mutation to waking accumulators/lambdas/MoE/PKM biases
+    snap0 = _snapshot()
+    model.zero_grad(set_to_none=True)
+    _, loss_nr = model(idx, tgt, beta_compute=0.4, beta_storage=1.5, beta_bw=0.3, record_stats=False)
+    loss_nr.backward()
+    snap1 = _snapshot()
+    for k in ("lam_l", "lam_s", "lam_b", "eff_l", "eff_s", "eff_b", "ema_l", "ema_s", "ema_b", "step_l"):
+        assert torch.equal(snap0[k], snap1[k]), f"record_stats=False mutated {k}"
+    for k in ("step_s", "step_f", "moe_b", "moe_c", "pkm_b", "pkm_c"):
+        for a, b in zip(snap0[k], snap1[k]):
+            assert torch.equal(a, b), f"record_stats=False mutated {k}"
+
+    # post_step() when ALL microbatches had record_stats=False must leave lambdas & biases untouched!
+    model.post_step(reduce_fn=None, lr_mult=1.0)
+    snap2 = _snapshot()
+    for k in ("lam_l", "lam_s", "lam_b", "eff_l", "eff_s", "eff_b", "ema_l", "ema_s", "ema_b"):
+        assert torch.equal(snap0[k], snap2[k]), f"empty post_step mutated {k}"
+
+    # 2. record_stats=True + post_step(reduce_fn=...) invokes reduce_fn EXACTLY ONCE and updates lambda_*_eff smoothly
+    reduce_calls = [0]
+
+    def _counting_reduce(t: torch.Tensor) -> torch.Tensor:
+        reduce_calls[0] += 1
+        return t
+
+    prev_eff = (model.lambda_loop_eff.item(), model.lambda_slot_eff.item(), model.lambda_bw_eff.item())
+    for step_i in range(5):
+        model.zero_grad(set_to_none=True)
+        _, loss_r = model(idx, tgt, record_stats=True)
+        assert torch.isfinite(loss_r).item()
+        loss_r.backward()
+        model.post_step(reduce_fn=_counting_reduce, lr_mult=1.0)
+        assert reduce_calls[0] == step_i + 1, f"Expected 1 fused reduce_fn call per step, got {reduce_calls[0]}"
+        for buf in (
+            model.lambda_loop, model.lambda_slot, model.lambda_bw,
+            model.lambda_loop_eff, model.lambda_slot_eff, model.lambda_bw_eff,
+            model.e_ema_loop, model.e_ema_slot, model.e_ema_bw,
+        ):
+            assert torch.isfinite(buf).all().item()
+
+    cur_eff = (model.lambda_loop_eff.item(), model.lambda_slot_eff.item(), model.lambda_bw_eff.item())
+    assert cur_eff != prev_eff, "Critically-damped PI did not update lambda_*_eff"
+    assert -0.05 <= cur_eff[0] <= 2.0
+    assert -0.03 <= cur_eff[1] <= 2.0
+    assert -0.03 <= cur_eff[2] <= 2.0
+
+
+def test_vision_2d_axial_rope_invariance_isolation_and_hp1_ocr():
+    """Verify 2D Axial RoPE (base=100) translation invariance, frame isolation, H_p=1 OCR, & multimodal fwd+bwd."""
+    _require_cuda()
+    from src.loop_omni_v4 import VisionFrontendV4, apply_2d_axial_rope, build_loop_omni_v4_model
+
+    torch.manual_seed(19)
+    dev = torch.device("cuda")
+
+    # 1. Exact relative (dy, dx) translation invariance for base=100.0
+    dh = 64
+    half = dh // 2
+    n_pairs = half // 2
+    inv_freq = 100.0 ** (-2.0 * torch.arange(n_pairs, device=dev, dtype=torch.float32) / float(half))
+    q0 = torch.randn(1, 4, dh, device=dev)
+    k0 = torch.randn(1, 4, dh, device=dev)
+    y1, x1 = torch.tensor([3], device=dev), torch.tensor([5], device=dev)
+    y2, x2 = torch.tensor([11], device=dev), torch.tensor([2], device=dev)
+    dot1 = (apply_2d_axial_rope(q0, y1, x1, inv_freq) * apply_2d_axial_rope(k0, y2, x2, inv_freq)).sum(dim=-1)
+    dot2 = (apply_2d_axial_rope(q0, y1 + 7, x1 + 11, inv_freq) * apply_2d_axial_rope(k0, y2 + 7, x2 + 11, inv_freq)).sum(dim=-1)
+    assert (dot1 - dot2).abs().max().item() < 1e-5
+
+    # 2. VisionFrontendV4: strict single-frame isolation + H_p=1 single-line OCR finite (fwd+bwd)
+    vf = VisionFrontendV4(d_model=256, n_head=4, head_dim=64, rope_base=100.0).to(dev)
+    patches = torch.randint(0, 256, (16, 3, 16, 16), device=dev, dtype=torch.uint8)
+    h_pos = torch.zeros(16, dtype=torch.int64, device=dev)  # H_p = 1 single-line OCR!
+    w_pos = torch.cat([torch.arange(8, device=dev), torch.arange(8, device=dev)])
+    fg = torch.cat([torch.zeros(8, dtype=torch.int64, device=dev), torch.ones(8, dtype=torch.int64, device=dev)])
+
+    out_a = vf(patches, h_pos=h_pos, w_pos=w_pos, frame_group_id=fg)
+    assert out_a.shape == (16, 256) and torch.isfinite(out_a).all().item()
+
+    # Perturb frame 1 completely -> frame 0 must be identical!
+    patches_b = patches.clone()
+    patches_b[8:] = (patches_b[8:].to(torch.int32) ^ 0xFF).to(torch.uint8)
+    out_b = vf(patches_b, h_pos=h_pos, w_pos=w_pos, frame_group_id=fg)
+    assert (out_a[:8] - out_b[:8]).abs().max().item() < 1e-5
+
+    # Full-image H_p=1 OCR (16x384 -> 1x24 patches) finite fwd+bwd
+    img_ocr = torch.randn(1, 3, 16, 384, device=dev, requires_grad=True)
+    out_ocr = vf.forward_images(img_ocr)
+    assert out_ocr.shape == (1, 24, 256) and torch.isfinite(out_ocr).all().item()
+    out_ocr.pow(2).mean().backward()
+    assert torch.isfinite(img_ocr.grad).all().item()
+
+    # 3. Full multimodal LoopOmniV4Model fwd+bwd (text + H_p=1 vision + audio + skip_mm)
+    mc = _small_v4_model_cfg(seq_len=32, vocab_size=512, enable_multimodal=True, enable_l2_fetch_gate=False)
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.bfloat16).to(dev)
+    model.init_weights()
+    model.train()
+    B, T = 2, 32
+    idx = torch.randint(1, 512, (B, T), device=dev)
+    tgt = torch.randint(1, 512, (B, T), device=dev)
+    mod_id = torch.zeros((B, T), dtype=torch.uint8, device=dev)
+    mod_id[:, 4:10] = 1
+    mod_id[:, 14:18] = 2
+    tgt[:, 4:10] = -100
+    tgt[:, 14:18] = -100
+    frm_id = torch.full((B, T), -1, dtype=torch.int32, device=dev)
+    frm_id[:, 4:10] = 0
+    hp_m = torch.zeros((B, T), dtype=torch.int32, device=dev)  # H_p=1
+    wp_m = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    wp_m[:, 4:10] = torch.arange(6, device=dev, dtype=torch.int32)
+    vp = torch.randint(0, 256, (12, 3, 16, 16), device=dev, dtype=torch.uint8)
+    am = torch.randn(8, 80, 8, device=dev, dtype=torch.float16)
+    aseg = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=dev)
+
+    _, loss_mm = model(
+        idx, tgt, modality_id=mod_id, frame_id=frm_id, h_pos=hp_m, w_pos=wp_m,
+        vision_patches=vp, audio_mels=am, audio_seg_id=aseg,
+    )
+    assert torch.isfinite(loss_mm).item()
+    loss_mm.backward()
+    assert model.vision_stem.coord_mlp.fc1.weight.grad is not None
+    assert torch.isfinite(model.vision_stem.coord_mlp.fc1.weight.grad).all().item()
+    aud_grads = [p.grad for p in model.audio_stem.parameters() if p.grad is not None]
+    assert aud_grads and all(torch.isfinite(g).all().item() for g in aud_grads)
+
+
+def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
+    """Verify Butterfly Dual-Wing Sleep freeze/unfreeze, step-0 identity, delta_e properties, & Phase 3 E2E grads."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(2026)
+    dev = torch.device("cuda")
+    mc = _small_v4_model_cfg(seq_len=48, vocab_size=512, enable_sleep=False, enable_l2_fetch_gate=False)
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.bfloat16).to(dev)
+    model.init_weights()
+
+    sleep_named = [
+        ("sleep_prelude", model.sleep_prelude),
+        ("sleep_coda", model.sleep_coda),
+        ("norm_sleep", model.norm_sleep),
+        ("sleep_w_k", model.sleep_w_k),
+        ("sleep_w_v", model.sleep_w_v),
+        ("sleep_w_eta", model.sleep_w_eta),
+    ]
+    # 1. enable_sleep=False freezes ALL sleep wing params
+    for sname, smod in sleep_named:
+        for pn, p in smod.named_parameters():
+            assert p.requires_grad is False, f"{sname}.{pn} should be frozen when enable_sleep=False"
+    assert model.sleep_gamma_logit.requires_grad is False
+
+    # 2. Step-0 SleepPrelude exact identity (zero-init residual scaling)
+    with torch.no_grad():
+        e_probe = torch.randn(1, 16, mc.n_embd, device=dev, dtype=torch.bfloat16)
+        h_p = e_probe
+        for sblk in model.sleep_prelude:
+            h_p = sblk(h_p)
+        assert (h_p - e_probe).abs().max().item() == 0.0
+
+    # 3. Flip enable_sleep=True -> unfreezes all sleep wing params
+    model.set_stage_flags(enable_sleep=True)
+    for sname, smod in sleep_named:
+        for pn, p in smod.named_parameters():
+            assert p.requires_grad is True, f"{sname}.{pn} should be trainable when enable_sleep=True"
+    assert model.sleep_gamma_logit.requires_grad is True
+
+    # 4. Phase 3 E2E meta-update with grad_checkpoint(WakingPrelude) & non-zero prior delta_e
+    model.train()
+    x1 = torch.randint(1, 512, (1, 48), device=dev)
+    y1 = torch.randint(1, 512, (1, 48), device=dev)
+    x2 = torch.randint(1, 512, (1, 48), device=dev)
+    y2 = torch.randint(1, 512, (1, 48), device=dev)
+
+    # Start with small non-zero prior delta_e so sleep_gamma_logit actively contributes to new_delta_e!
+    prior_delta_e = {
+        k: torch.randn_like(v) * 1e-3 for k, v in model.zero_delta_e(device=dev).items()
+    }
+    phi0_before = {
+        "w_gate": model.core[-1].moe.w_gate.detach().clone(),
+        "w_up": model.core[-1].moe.w_up.detach().clone(),
+        "w_down": model.core[-1].moe.w_down.detach().clone(),
+    }
+
+    # Snapshot waking stats BEFORE Phase 3 (record_stats_seg1=False, record_stats_seg2=False)
+    # to confirm zero waking stats pollution during sleep + seg2!
+    lam_before = (model.lambda_loop.clone(), model.lambda_slot.clone(), model.lambda_bw.clone())
+    step_cnt_before = (
+        model._step_loop_tok_cnt.clone(),
+        [m._step_counts.clone() for m in model._moe_modules],
+        [p._step_slot_counts.clone() for p in model._pkm_modules],
+    )
+
+    model.zero_grad(set_to_none=True)
+    res = model.phase3_meta_sleep_step(
+        x1, y1, x2, y2,
+        delta_e=prior_delta_e,
+        backward_seg1=True,
+        beta_sleep=0.2,
+        max_sleep_steps=4,
+        record_stats_seg1=False,
+        record_stats_seg2=False,
+    )
+    assert torch.isfinite(res["loss1"]).item()
+    assert torch.isfinite(res["loss2"]).item()
+
+    # Zero ALL grads after seg1 backward so loss2.backward() ALONE proves end-to-end gradient flow
+    # through grad_checkpoint(WakingPrelude) -> SleepPrelude -> Core -> SleepCoda -> delta_e -> seg2!
+    model.zero_grad(set_to_none=True)
+    res["loss2"].backward()
+
+    # Verify phi_0 weights themselves were NOT mutated in-place by sleep_update_delta_e
+    for k, v0 in phi0_before.items():
+        assert torch.equal(getattr(model.core[-1].moe, k).detach(), v0)
+
+    # Verify zero waking stats pollution
+    assert torch.equal(model.lambda_loop, lam_before[0])
+    assert torch.equal(model.lambda_slot, lam_before[1])
+    assert torch.equal(model.lambda_bw, lam_before[2])
+    assert torch.equal(model._step_loop_tok_cnt, step_cnt_before[0])
+    for m, prev in zip(model._moe_modules, step_cnt_before[1]):
+        assert torch.equal(m._step_counts, prev)
+    for p, prev in zip(model._pkm_modules, step_cnt_before[2]):
+        assert torch.equal(p._step_slot_counts, prev)
+
+    # Verify finite non-zero gradients into ALL required modules/parameters from loss2 alone!
+    grad_targets = {
+        "WakingPrelude.L0": model.prelude[0].attn.wq.weight,
+        "WakingPrelude.L1": model.prelude[1].attn.wq.weight,
+        "SleepPrelude.0": model.sleep_prelude[0].post_attn_norm.weight,
+        "SleepPrelude.1": model.sleep_prelude[1].post_attn_norm.weight,
+        "SleepCoda.0": model.sleep_coda[0].wq.weight,
+        "SleepCoda.1": model.sleep_coda[1].wq.weight,
+        "norm_sleep": model.norm_sleep.weight,
+        "sleep_w_k": model.sleep_w_k.weight,
+        "sleep_w_v": model.sleep_w_v.weight,
+        "sleep_w_eta.weight": model.sleep_w_eta.weight,
+        "sleep_w_eta.bias": model.sleep_w_eta.bias,
+        "sleep_gamma_logit": model.sleep_gamma_logit,
+        "L5.phi_0.w_gate": model.core[-1].moe.w_gate,
+        "L5.phi_0.w_up": model.core[-1].moe.w_up,
+        "L5.phi_0.w_down": model.core[-1].moe.w_down,
+    }
+    for name, p in grad_targets.items():
+        assert p.grad is not None, f"Missing Phase 3 E2E grad on {name}"
+        assert torch.isfinite(p.grad).all().item(), f"Non-finite Phase 3 grad on {name}"
+        assert p.grad.abs().sum().item() > 0.0, f"Zero Phase 3 grad on {name}"
+
+    # 5. merge_delta_e_into_l5_shadows matches live delta_e in eval mode
+    model.eval()
+    with torch.no_grad():
+        det_delta = {k: v.detach() for k, v in res["delta_e"].items()}
+        logits_live, _ = model(x2, delta_e=det_delta, loop_steps=2)
+        model.merge_delta_e_into_l5_shadows(det_delta)
+        logits_merged, _ = model(x2, delta_e=None, loop_steps=2)
+        assert (logits_live.float() - logits_merged.float()).abs().max().item() < 5e-2
+        model.merge_delta_e_into_l5_shadows(None)  # restore clean shadows
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("enable_l2_fetch_gate", [False, True])
+def test_streaming_state_prefill_and_step_decode_equivalence(dtype: torch.dtype, enable_l2_fetch_gate: bool):
+    """Verify LoopOmniV4State prefill(T-4) + 4x step_decode matches full T-token forward (incl doc boundary)."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(314 + (1 if dtype == torch.bfloat16 else 0) + (2 if enable_l2_fetch_gate else 0))
+    dev = torch.device("cuda")
+    T = 80
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512, l2_page_size=4, l2_top_pages=4,
+        enable_l2_fetch_gate=enable_l2_fetch_gate,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=dtype).to(dev)
+    model.init_weights()
+    model.eval()
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(0.8)  # force multiple L1 slots & L2 pages across T=80
+
+    idx = torch.randint(1, 512, (2, T), device=dev)
+    doc_id = torch.zeros((2, T), dtype=torch.int32, device=dev)
+    doc_id[:, 36:] = 1
+    doc_id[1, T - 2 :] = 2  # mid-decode doc boundary reset test!
+
+    # Dynamic LoopGate (loop_steps=None) + Fixed-depth (loop_steps=2) streaming equivalence
+    with torch.no_grad():
+        if dtype == torch.float32:
+            # FP32: exact dynamic LoopGate equivalence (< 1e-4 max)
+            logits_full, _ = model(idx, doc_id=doc_id, enable_l2_fetch_gate=enable_l2_fetch_gate)
+            split = T - 4
+            logits_pre, state = model.prefill(
+                idx[:, :split], doc_id=doc_id[:, :split], enable_l2_fetch_gate=enable_l2_fetch_gate,
+            )
+            step_logits = [logits_pre]
+            for t in range(split, T):
+                lt, state = model.step_decode(
+                    idx[:, t : t + 1], state, doc_id=doc_id[:, t : t + 1],
+                    enable_l2_fetch_gate=enable_l2_fetch_gate,
+                )
+                step_logits.append(lt)
+            logits_stream = torch.cat(step_logits, dim=1)
+            diff = (logits_stream.float() - logits_full.float()).abs()
+            assert diff.max().item() < 1e-4, f"FP32 streaming max_err={diff.max().item()}"
+        else:
+            # BF16: (a) fixed loop_steps=2 avoids discrete 1-ULP p=0.5 knife-edge flips in cuBLAS M-tile
+            logits_full_f, _ = model(idx, doc_id=doc_id, loop_steps=2, enable_l2_fetch_gate=enable_l2_fetch_gate)
+            split = T - 4
+            logits_pre_f, state_f = model.prefill(
+                idx[:, :split], doc_id=doc_id[:, :split], loop_steps=2, enable_l2_fetch_gate=enable_l2_fetch_gate,
+            )
+            step_logits_f = [logits_pre_f]
+            for t in range(split, T):
+                lt, state_f = model.step_decode(
+                    idx[:, t : t + 1], state_f, doc_id=doc_id[:, t : t + 1],
+                    loop_steps=2, enable_l2_fetch_gate=enable_l2_fetch_gate,
+                )
+                step_logits_f.append(lt)
+            diff_f = (torch.cat(step_logits_f, dim=1).float() - logits_full_f.float()).abs()
+            assert diff_f.max().item() < 0.08, f"BF16 fixed-depth streaming max_err={diff_f.max().item()}"
+            assert diff_f.mean().item() < 0.01, f"BF16 fixed-depth streaming mean_err={diff_f.mean().item()}"
+
+            # (b) Dynamic LoopGate in BF16 (check mean/99th percentile + decode steps match closely)
+            logits_full_d, _ = model(idx, doc_id=doc_id, enable_l2_fetch_gate=enable_l2_fetch_gate)
+            logits_pre_d, state_d = model.prefill(
+                idx[:, :split], doc_id=doc_id[:, :split], enable_l2_fetch_gate=enable_l2_fetch_gate,
+            )
+            step_logits_d = [logits_pre_d]
+            for t in range(split, T):
+                lt, state_d = model.step_decode(
+                    idx[:, t : t + 1], state_d, doc_id=doc_id[:, t : t + 1],
+                    enable_l2_fetch_gate=enable_l2_fetch_gate,
+                )
+                step_logits_d.append(lt)
+            diff_d = (torch.cat(step_logits_d, dim=1).float() - logits_full_d.float()).abs()
+            assert diff_d.mean().item() < 0.02, f"BF16 dynamic streaming mean_err={diff_d.mean().item()}"
+            assert diff_d[:, split:].mean().item() < 0.02, f"BF16 dynamic decode mean_err={diff_d[:, split:].mean().item()}"
+
+    # Smoke test generate / generate_iter / generate_batch with beta & bias knobs (once on BF16+L2)
+    if dtype == torch.bfloat16 and enable_l2_fetch_gate:
+        prompt = idx[:1, :12]
+        gen_out = model.generate(
+            prompt, max_new_tokens=4, temperature=0.8, top_k=16,
+            beta_compute=0.5, beta_storage=0.5, beta_bw=0.5, use_streaming=True,
+        )
+        assert gen_out.shape == (1, 16)
+        streamed_toks = list(model.generate_iter(
+            prompt, max_new_tokens=4, temperature=0.0, loop_bias_offset=0.2,
+            slot_bias_offset=0.0, bw_bias_offset=-0.2, use_streaming=True,
+        ))
+        assert len(streamed_toks) == 4
+        batched = model.generate_batch([[10, 20, 30], [5, 6, 7, 8]], max_new_tokens=3, beta_compute=0.7)
+        assert len(batched) == 2 and len(batched[0]) == 6 and len(batched[1]) == 7
+
+
+# ===========================================================================
+# 4. Optimizer Audit, Configs, v0.3.0 Regression & E2E Train/Resume/Generate
+# ===========================================================================
+
+def test_v040_optimizer_audit_configs_and_v030_regression():
+    """Verify NorMuon group audit for v4 (enable_sleep=False/True), all 3 JSON configs, & v0.3.0 zero regression."""
+    from src.config import load_config
+    from src.loop_omni_v3 import build_loop_omni_v3_model
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+    from src.optim import (
+        V4_MUON_ALLOWED_LEAVES,
+        _V4_FORBIDDEN_MUON_SEGMENTS,
+        build_optimizer,
+        optimizer_group_ledger,
+    )
+
+    # 1. All 3 new v0.4.0 configs load cleanly
+    c50 = load_config(ROOT / "configs" / "loop-omni-50m-v0.4.0-local.json")
+    c200_smoke = load_config(ROOT / "configs" / "loop-omni-200m-v0.4.0-smoke.json")
+    c200_20b = load_config(ROOT / "configs" / "loop-omni-200m-v0.4.0-20b.json")
+    for c in (c50, c200_smoke, c200_20b):
+        assert c.model.arch == "loop_omni_v4"
+        assert c.train.pareto_beta_prob == pytest.approx(0.20)
+        assert c.train.pareto_beta_min == pytest.approx(0.2)
+        assert c.train.pareto_beta_max == pytest.approx(2.0)
+    assert c200_20b.train.ddp_bf16_compress is True
+
+    # 2. Build 200M v0.4.0 model and audit NorMuon groups on BOTH enable_sleep=False and enable_sleep=True
+    c200_20b.model.vocab_size = 65536
+    model = build_loop_omni_v4_model(c200_20b.model, compute_dtype=torch.float32)
+    name_by_id = {id(p): n for n, p in model.named_parameters()}
+
+    for sleep_flag, expected_trainable in ((False, 200_344_832), (True, 212_416_770)):
+        model.set_stage_flags(enable_sleep=sleep_flag)
+        opt = build_optimizer(model, c200_20b.train)
+        rows = optimizer_group_ledger(opt)
+        by_name = {r["name"]: r for r in rows}
+        assert set(by_name) == {
+            "muon_pc", "muon_core", "adamw_embed", "adamw_ctrl", "adamw_nodcy", "adamw_mem_table",
+        }
+        assert sum(r["params"] for r in rows) == expected_trainable
+
+        muon_names: list[str] = []
+        ctrl_names: set[str] = set()
+        nodcy_names: set[str] = set()
+        for g in opt.param_groups:
+            gname = g["name"]
+            for p in g["params"]:
+                pn = name_by_id[id(p)]
+                if g["kind"] == "muon":
+                    muon_names.append(pn)
+                    assert p.ndim >= 2, f"Scalar/1D leaked into NorMuon: {pn}"
+                    parts = pn.split(".")
+                    leaf = ".".join(parts[-2:]) if len(parts) >= 2 else pn
+                    assert leaf in V4_MUON_ALLOWED_LEAVES, f"Unlisted leaf in NorMuon: {pn}"
+                    assert not (set(parts) & set(_V4_FORBIDDEN_MUON_SEGMENTS)), f"Forbidden segment in NorMuon: {pn}"
+                    for bad in ("bias", "norm", "conv", "raw_w_beta", "w_fetch", "w_eta", "coord_mlp", "router", "w_loop", "w_b", "w_w", "w_ent", "gamma_logit"):
+                        assert bad not in pn, f"Control/bias/norm/conv leaked into NorMuon: {pn}"
+                elif gname == "adamw_ctrl":
+                    ctrl_names.add(pn)
+                elif gname == "adamw_nodcy":
+                    assert g["weight_decay"] == 0.0
+                    nodcy_names.add(pn)
+
+        # Control params explicitly in adamw_ctrl
+        assert "w_loop.weight" in ctrl_names
+        assert any("w_fetch.weight" in n for n in ctrl_names)
+        assert any("coord_mlp.fc1.weight" in n for n in ctrl_names)
+        # 0D/1D control scalars explicitly in adamw_nodcy (wd=0)
+        for req_nodcy in ("raw_w_beta_loop", "raw_w_beta_slot", "raw_w_beta_bw", "b_loop", "w_loop_meta"):
+            assert req_nodcy in nodcy_names, f"{req_nodcy} missing from adamw_nodcy"
+        assert any("b_fetch" in n for n in nodcy_names)
+        assert any("w_ent" in n for n in nodcy_names)
+        assert any("b_slot" in n for n in nodcy_names)
+
+        if sleep_flag:
+            assert "sleep_w_k.weight" in muon_names
+            assert "sleep_w_v.weight" in muon_names
+            assert any(n.startswith("sleep_prelude.") for n in muon_names)
+            assert any(n.startswith("sleep_coda.") for n in muon_names)
+            assert "sleep_w_eta.weight" in ctrl_names
+            assert "sleep_w_eta.bias" in nodcy_names
+            assert "sleep_gamma_logit" in nodcy_names
+        else:
+            assert not any("sleep" in n for n in muon_names)
+            assert not any("sleep" in n for n in ctrl_names)
+            assert not any("sleep" in n for n in nodcy_names)
+
+    # 3. Existing v0.3.0 optimizer audit still passes cleanly (zero regression)
+    c_v3 = load_config(ROOT / "configs" / "loop-omni-200m-v0.3.0-50b.json")
+    c_v3.model.vocab_size = 65536
+    m_v3 = build_loop_omni_v3_model(c_v3.model, compute_dtype=torch.float32)
+    opt_v3 = build_optimizer(m_v3, c_v3.train)
+    assert sum(r["params"] for r in optimizer_group_ledger(opt_v3)) == 198_976_886
+
+
+def test_v040_e2e_local_gpu_train_resume_pareto_and_generate(tmp_path, capsys):
+    """Real local GPU 5-step smoke test with configs/loop-omni-50m-v0.4.0-local.json: train -> save -> resume -> generate."""
+    _require_cuda()
+    import src.generate as generate_mod
+    import src.train as train_mod
+
+    src_cfg_path = ROOT / "configs" / "loop-omni-50m-v0.4.0-local.json"
+    raw = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+    # Adjust only logging/eval cadence so all 5 steps log & evaluate cleanly while keeping exact 50M v0.4.0 arch & corpus
+    raw["train"]["log_every"] = 1
+    raw["train"]["pareto_beta_prob"] = 0.25  # guarantee Pareto beta sampling fires across 5 steps * 4 ga = 20 microbatches
+    raw["eval"]["eval_every"] = 5
+    raw["eval"]["eval_batches"] = 2
+    raw["eval"]["sample_every"] = -1
+    raw["checkpoint"]["save_every"] = 3
+
+    cfg_path = tmp_path / "local50m_smoke.json"
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    run_dir = tmp_path / "run_50m_v4"
+
+    # Phase 1: Train steps 1..3 and save checkpoint
+    train_mod.main([
+        "--config", str(cfg_path),
+        "--run-dir", str(run_dir),
+        "--device", "cuda",
+        "--max-steps", "3",
+    ])
+    ckpt3 = run_dir / "checkpoints" / "step_000003.pt"
+    assert ckpt3.is_file(), "Checkpoint step_000003.pt not saved"
+    payload3 = torch.load(ckpt3, map_location="cpu", weights_only=True)
+    for req_key in ("lambda_loop", "lambda_slot", "lambda_bw", "lambda_loop_eff", "raw_w_beta_loop", "raw_w_beta_slot", "raw_w_beta_bw"):
+        assert req_key in payload3["model"], f"Missing v4 state key in checkpoint: {req_key}"
+
+    # Phase 2: Resume steps 4..5
+    train_mod.main([
+        "--run-dir", str(run_dir),
+        "--device", "cuda",
+        "--resume",
+        "--max-steps", "5",
+    ])
+    assert (run_dir / "checkpoints" / "step_000005.pt").is_file()
+
+    metrics = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    step_events = [m for m in metrics if m.get("event") == "step"]
+    eval_events = [m for m in metrics if m.get("event") == "eval"]
+    exit_events = [m for m in metrics if m.get("event") == "exit"]
+    assert len(step_events) == 5, f"Expected 5 step events, got {len(step_events)}"
+    assert eval_events and math.isfinite(eval_events[-1]["val_bpb"])
+    assert exit_events and exit_events[-1]["reason"] == "done"
+
+    for se in step_events:
+        assert math.isfinite(se["loss"])
+        for probe_k in ("depth_mean", "slot_rate", "fetch_rate", "lambda_loop", "lambda_slot", "lambda_bw", "w_beta_loop", "w_beta_slot", "w_beta_bw", "kda_beta_e_max"):
+            assert probe_k in se and math.isfinite(se[probe_k]), f"Missing/non-finite v4 probe {probe_k} in {se}"
+
+    # Phase 3: src.generate smoke test with all v4 hardware control flags (standard & --stream)
+    capsys.readouterr()
+    generate_mod.main([
+        "--run-dir", str(run_dir),
+        "--device", "cuda",
+        "--prompt", "关于量子计算的本质",
+        "--max-new-tokens", "6",
+        "--beta-compute", "0.5",
+        "--beta-storage", "0.5",
+        "--beta-bw", "0.5",
+        "--loop-bias-offset", "0.1",
+        "--slot-bias-offset", "0.0",
+        "--bw-bias-offset", "-0.1",
+    ])
+    out_std = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln.strip()]
+    gen_json = json.loads(out_std[-1])
+    assert gen_json["output_tokens"] == 6 and gen_json["step"] == 5
+
+    generate_mod.main([
+        "--run-dir", str(run_dir),
+        "--device", "cuda",
+        "--prompt", "def binary_search(",
+        "--max-new-tokens", "4",
+        "--beta-compute", "1.5",
+        "--stream",
+    ])
+    stream_events = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines() if ln.strip()]
+    assert stream_events[0]["event"] == "start" and stream_events[-1]["event"] == "done"
+    assert stream_events[-1]["output_tokens"] == 4
+
+
+# ===========================================================================
+# 5. P0 Fix Regression Suite (Workstreams A / B / C)
+# ===========================================================================
+
+def test_p0_bias_offset_strict_override_and_autograd_train():
+    """Verify *_bias_offset strictly overrides (never adds to) -w_beta*log(beta) in forward/prefill/step_decode,
+    while keeping raw_w_beta_* in autograd during training (DDP find_unused_parameters=False safe)."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(5001)
+    dev = torch.device("cuda")
+    T = 64
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512, l2_page_size=4, l2_top_pages=4,
+        enable_l2_fetch_gate=True, loop_explore_prob=0.0, slot_rand_open_prob=0.0,
+        bw_explore_prob=0.0, raw_drop_prob=0.0,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
+    model.init_weights()
+    with torch.no_grad():
+        model.b_loop.fill_(0.2)
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(0.6)
+            sm.b_fetch.fill_(0.1)
+
+    idx = torch.randint(1, 512, (2, T), device=dev)
+    tgt = torch.randint(1, 512, (2, T), device=dev)
+
+    # 1. Eval forward: fixing *_bias_offset makes beta_compute/storage/bw completely inert (strict override, not additive)
+    model.eval()
+    with torch.no_grad():
+        l_no_off_lo, _ = model(idx, beta_compute=0.2, beta_storage=0.2, beta_bw=0.2)
+        l_no_off_hi, _ = model(idx, beta_compute=2.0, beta_storage=2.0, beta_bw=2.0)
+        assert (l_no_off_lo - l_no_off_hi).abs().max().item() > 1e-3, "beta sweep had no effect (vacuous test)"
+
+        lb_off, sb_off, bb_off = 0.25, -0.15, 0.35
+        l_ov_lo, _ = model(
+            idx, beta_compute=0.2, beta_storage=0.2, beta_bw=0.2,
+            loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+        )
+        l_ov_hi, _ = model(
+            idx, beta_compute=2.0, beta_storage=2.0, beta_bw=2.0,
+            loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+        )
+        assert (l_ov_lo - l_ov_hi).abs().max().item() < 1e-6, "forward *_bias_offset leaked -w_beta*log(beta)"
+
+        # Explicit offset equal to -w_beta*log(0.2) matches beta=0.2 without offset even when beta=2.0 is passed
+        lb_eq = float((-model.w_beta_loop() * math.log(0.2)).item())
+        sb_eq = float((-model.w_beta_slot() * math.log(0.2)).item())
+        bb_eq = float((-model.w_beta_bw() * math.log(0.2)).item())
+        l_eq, _ = model(
+            idx, beta_compute=2.0, beta_storage=2.0, beta_bw=2.0,
+            loop_bias_offset=lb_eq, slot_bias_offset=sb_eq, bw_bias_offset=bb_eq,
+        )
+        assert (l_eq - l_no_off_lo).abs().max().item() < 1e-6
+
+        # 2. Streaming prefill + step_decode: strict override parity across beta=0.2 vs beta=2.0 AND vs full forward
+        split = T - 4
+        def _run_stream(beta_v: float) -> torch.Tensor:
+            lp, st = model.prefill(
+                idx[:, :split], beta_compute=beta_v, beta_storage=beta_v, beta_bw=beta_v,
+                loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+            )
+            outs = [lp]
+            for t in range(split, T):
+                lt, st = model.step_decode(
+                    idx[:, t:t + 1], st, beta_compute=beta_v, beta_storage=beta_v, beta_bw=beta_v,
+                    loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+                )
+                outs.append(lt)
+            return torch.cat(outs, dim=1)
+
+        st_lo = _run_stream(0.2)
+        st_hi = _run_stream(2.0)
+        assert (st_lo - st_hi).abs().max().item() < 1e-6, "prefill/step_decode *_bias_offset leaked -w_beta*log(beta)"
+        assert (st_lo - l_ov_lo).abs().max().item() < 1e-4, "prefill/step_decode mismatch vs forward under *_bias_offset"
+
+    # 3. Training mode: *_bias_offset keeps raw_w_beta_* in autograd (grad is not None, exact 0.0)
+    model.train()
+    model.zero_grad(set_to_none=True)
+    _, loss = model(
+        idx, tgt, beta_compute=0.5, beta_storage=0.5, beta_bw=0.5,
+        loop_bias_offset=0.25, slot_bias_offset=-0.15, bw_bias_offset=0.35,
+        record_stats=False,
+    )
+    assert torch.isfinite(loss).item()
+    loss.backward()
+    for pname, param in (
+        ("raw_w_beta_loop", model.raw_w_beta_loop),
+        ("raw_w_beta_slot", model.raw_w_beta_slot),
+        ("raw_w_beta_bw", model.raw_w_beta_bw),
+    ):
+        assert param.grad is not None, f"{pname}.grad dropped from autograd when *_bias_offset passed"
+        assert torch.isfinite(param.grad).all().item()
+        assert param.grad.abs().item() == 0.0, f"{pname}.grad leaked log(beta): {param.grad.item()}"
+
+
+def test_p0_post_step_preserves_fractional_dynpkm_fp32_counts():
+    """Verify post_step() preserves fractional DynPKM FP32 counts after mean reduce_fn (0.25 is NOT rounded to 0)."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(5002)
+    dev = torch.device("cuda")
+    mc = _small_v4_model_cfg(seq_len=32, vocab_size=512, pkm_grid=16)
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
+    model.init_weights()
+
+    assert len(model._pkm_modules) >= 1
+    pkm = model._pkm_modules[0]
+    M = pkm.n_slots  # 16 * 16 = 256
+    assert pkm._step_k1_counts.dtype == torch.float32
+    assert pkm._step_k2_counts.dtype == torch.float32
+    assert pkm._step_slot_counts.dtype == torch.float32
+
+    with torch.no_grad():
+        pkm.bias1.zero_()
+        pkm.bias2.zero_()
+        pkm.slot_bias.zero_()
+        pkm._step_k1_counts.fill_(1.0)
+        pkm._step_k1_counts[0] = 400.0
+        pkm._step_k2_counts.fill_(1.0)
+        pkm._step_k2_counts[0] = 400.0
+        # After /4 mean reduction: slot 0 -> 1000.0, slot 1 -> 0.0, slots 2..M-1 -> exact 0.25!
+        # Total = 1000 + 254 * 0.25 = 1063.5 >= 4 * M (1024) so slot_bias update triggers.
+        pkm._step_slot_counts.fill_(1.0)
+        pkm._step_slot_counts[0] = 4000.0
+        pkm._step_slot_counts[1] = 0.0
+
+    captured: dict[str, torch.Tensor] = {}
+    orig_update_bias = pkm.update_bias
+
+    def _spy_update_bias():
+        captured["k1"] = pkm._step_k1_counts.detach().clone()
+        captured["k2"] = pkm._step_k2_counts.detach().clone()
+        captured["slot"] = pkm._step_slot_counts.detach().clone()
+        return orig_update_bias()
+
+    pkm.update_bias = _spy_update_bias
+    try:
+        model.post_step(reduce_fn=lambda t: t / 4.0, lr_mult=1.0)
+    finally:
+        pkm.update_bias = orig_update_bias
+
+    assert captured["k1"].dtype == torch.float32
+    assert captured["k2"].dtype == torch.float32
+    assert captured["slot"].dtype == torch.float32
+    assert torch.allclose(captured["k1"][1:], torch.full_like(captured["k1"][1:], 0.25))
+    assert torch.allclose(captured["k2"][1:], torch.full_like(captured["k2"][1:], 0.25))
+    assert captured["slot"][0].item() == pytest.approx(1000.0)
+    assert captured["slot"][1].item() == pytest.approx(0.0)
+    assert torch.allclose(captured["slot"][2:], torch.full_like(captured["slot"][2:], 0.25))
+
+    # Fractional 0.25 vs 0.0 MUST produce strictly distinct slot_bias updates (would tie if rounded to 0!)
+    assert pkm.slot_bias[1].item() > pkm.slot_bias[2].item() + 1e-6
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_p0_kda_plus_v4_cpu_vs_cuda_q_zero_mask_and_detach_final_state(dh: int, dtype: torch.dtype):
+    """Verify KDA+ v4 CPU eager fallback vs CUDA NVRTC q_zero_mask parity + 11-arg _KDAPlusChunkWYNVRTC detach_final_state."""
+    _require_cuda()
+    import src.kda_plus_v4_nvrtc as k4
+    from src.loop_omni_v4 import KDAPlusAttentionV4, LoopOmniV4Config
+
+    torch.manual_seed(5003 + dh + (1 if dtype == torch.bfloat16 else 0))
+    B, T, H = 2, 70, 3
+    D = H * dh
+
+    # 1. CPU fallback vs CUDA NVRTC fused_kda_qkv_dwconv_l2norm_v4 with q_zero_mask + reset_mask + m_fwd + dwconv_state
+    qkv_cpu = torch.randn(B, T, 3 * D, dtype=dtype)
+    qc_cpu = torch.randn(D, 1, 4, dtype=torch.float32) * 0.25
+    kc_cpu = torch.randn(D, 1, 4, dtype=torch.float32) * 0.25
+    vc_cpu = torch.randn(D, 1, 4, dtype=torch.float32) * 0.25
+    st0_cpu = torch.randn(B, 3 * D, 3, dtype=torch.float32) * 0.2
+    rm_cpu = torch.zeros(B, T, dtype=torch.bool)
+    rm_cpu[0, 17] = True
+    rm_cpu[1, 40] = True
+    qz_cpu = torch.zeros(B, T, dtype=torch.bool)
+    qz_cpu[0, [0, 5, 6, 7, 33, T - 1]] = True
+    qz_cpu[1, [2, 19, 20, 65]] = True
+    mf_cpu = torch.ones(B, T, dtype=torch.bool)
+    mf_cpu[:, [10, 29, 55]] = False
+
+    ac = [t.clone().detach().requires_grad_(True) for t in (qkv_cpu, qc_cpu, kc_cpu, vc_cpu, st0_cpu)]
+    q_c, k_c, v_c, st_c = k4.fused_kda_qkv_dwconv_l2norm_v4(
+        ac[0], ac[1], ac[2], ac[3], rm_cpu,
+        q_zero_mask=qz_cpu, m_fwd_mask=mf_cpu, H=H, dh=dh,
+        dwconv_state=ac[4], return_final_conv_state=True,
+    )
+    gq = torch.randn_like(q_c) * 0.2
+    gk = torch.randn_like(k_c) * 0.2
+    gv = torch.randn_like(v_c) * 0.2
+    gst = torch.randn_like(st_c) * 0.2
+    ((q_c * gq).sum() + (k_c * gk).sum() + (v_c * gv).sum() + (st_c * gst).sum()).backward()
+
+    ag = [t.to("cuda").detach().requires_grad_(True) for t in (qkv_cpu, qc_cpu, kc_cpu, vc_cpu, st0_cpu)]
+    q_g, k_g, v_g, st_g = k4.fused_kda_qkv_dwconv_l2norm_v4(
+        ag[0], ag[1], ag[2], ag[3], rm_cpu.cuda(),
+        q_zero_mask=qz_cpu.cuda(), m_fwd_mask=mf_cpu.cuda(), H=H, dh=dh,
+        dwconv_state=ag[4], return_final_conv_state=True,
+    )
+    ((q_g * gq.cuda()).sum() + (k_g * gk.cuda()).sum() + (v_g * gv.cuda()).sum() + (st_g * gst.cuda()).sum()).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 2.5e-2
+    assert (q_g.cpu().float() - q_c.float()).abs().max().item() < tol
+    assert (k_g.cpu().float() - k_c.float()).abs().max().item() < tol
+    assert (v_g.cpu().float() - v_c.float()).abs().max().item() < tol
+    assert (st_g.cpu().float() - st_c.float()).abs().max().item() < tol
+    # q_zero_mask positions strictly zero q slice grad while keeping k/v grads alive on both CPU & CUDA
+    assert ac[0].grad[qz_cpu][:, :D].abs().max().item() == 0.0
+    assert ag[0].grad.cpu()[qz_cpu][:, :D].abs().max().item() == 0.0
+    assert ag[0].grad.cpu()[qz_cpu][:, D:].abs().mean().item() > 1e-4
+    for idx_i, (gc, gg) in enumerate(zip(ac, ag)):
+        assert torch.isfinite(gg.grad).all().item()
+        if dtype == torch.float32:
+            assert (gg.grad.cpu() - gc.grad).abs().max().item() < 1e-4, f"CPU vs CUDA q_zero_mask grad {idx_i}"
+        else:
+            rel = (gg.grad.cpu().float() - gc.grad.float()).norm().item() / (gc.grad.float().norm().item() + 1e-5)
+            assert rel < 0.03, f"CPU vs CUDA BF16 q_zero_mask grad {idx_i}: rel={rel:.4f}"
+
+    # 1b. Full KDAPlusAttentionV4 CPU vs CUDA parity with q_zero_mask (FP32)
+    if dtype == torch.float32 and dh == 64:
+        kcfg = LoopOmniV4Config(sequence_len=T, vocab_size=256, n_embd=D, n_head=H, head_dim=dh, kda_rank=32)
+        mod_cpu = KDAPlusAttentionV4(kcfg).float()
+        mod_gpu = KDAPlusAttentionV4(kcfg).float().cuda()
+        mod_gpu.load_state_dict(mod_cpu.state_dict())
+        x_in = torch.randn(B, T, D, dtype=torch.float32)
+        xc = x_in.clone().requires_grad_(True)
+        xg = x_in.cuda().requires_grad_(True)
+        oc, ec, sc = mod_cpu(xc, reset_mask=rm_cpu, q_zero_mask=qz_cpu, return_final_state=True)
+        og, eg, sg = mod_gpu(xg, reset_mask=rm_cpu.cuda(), q_zero_mask=qz_cpu.cuda(), return_final_state=True)
+        assert (og.cpu() - oc).abs().max().item() < 1e-4
+        assert (eg.cpu() - ec).abs().max().item() < 1e-4
+        assert (sg.cpu() - sc).abs().max().item() < 1e-4
+        go = torch.randn_like(oc) * 0.2
+        (oc * go).sum().backward()
+        (og * go.cuda()).sum().backward()
+        assert (xg.grad.cpu() - xc.grad).abs().max().item() < 1e-4
+
+    # 2. _KDAPlusChunkWYNVRTC 11-arg detach_final_state=True and False (direct apply + unified wrapper)
+    dev = "cuda"
+    q = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, dh, device=dev, dtype=dtype) * 0.5
+    la = -F.softplus(torch.randn(B, T, H, dh, device=dev, dtype=torch.float32) + 1.0)
+    be = torch.rand(B, T, H, device=dev, dtype=torch.float32) * 1.6
+    bw = torch.rand(B, T, H, device=dev, dtype=torch.float32) * 0.9
+    rm_g = rm_cpu.cuda()
+    s0 = torch.randn(B, H, dh, dh, device=dev, dtype=torch.float32) * 0.1
+    gy = torch.randn_like(v) * 0.3
+    gf = torch.randn_like(s0) * 0.3
+
+    for detach_flag in (False, True):
+        ae = [t.clone().detach().requires_grad_(True) for t in (q, k, v, la, be, bw, s0)]
+        ye, ee, fe = k4.kda_plus_chunk_wy_v4_eager(
+            ae[0], ae[1], ae[2], ae[3], ae[4], ae[5], rm_g, ae[6],
+            chunk_size=64, return_final_state=True, detach_final_state=detach_flag,
+        )
+        assert fe is not None and (fe.requires_grad is (not detach_flag))
+        loss_e = (ye * gy).sum() + ((fe * gf).sum() if not detach_flag else 0.0)
+        loss_e.backward()
+
+        # Unified nvrtc wrapper (tests _KDAPlusChunkWYNVRTC and _KDAPlusChunkWYBF16NVRTC)
+        an = [t.clone().detach().requires_grad_(True) for t in (q, k, v, la, be, bw, s0)]
+        yn, en, fn = k4.kda_plus_chunk_wy_v4_nvrtc(
+            an[0], an[1], an[2], an[3], an[4], an[5], rm_g, an[6],
+            chunk_size=64, return_final_state=True, detach_final_state=detach_flag,
+        )
+        assert fn is not None and (fn.requires_grad is (not detach_flag))
+        loss_n = (yn * gy).sum() + ((fn * gf).sum() if not detach_flag else 0.0)
+        loss_n.backward()
+
+        # Direct 11-arg _KDAPlusChunkWYNVRTC.apply call
+        ad = [t.clone().detach().requires_grad_(True) for t in (q, k, v, la, be, bw, s0)]
+        yd, ed, fd = k4._KDAPlusChunkWYNVRTC.apply(
+            ad[0], ad[1], ad[2], ad[3], ad[4], ad[5], rm_g, ad[6], 64, True, detach_flag,
+        )
+        assert fd.requires_grad is (not detach_flag)
+        loss_d = (yd * gy).sum() + ((fd * gf).sum() if not detach_flag else 0.0)
+        loss_d.backward()
+
+        for (y_t, e_t, f_t, args_t) in ((yn, en, fn, an), (yd, ed, fd, ad)):
+            assert (y_t.float() - ye.float()).abs().max().item() < tol
+            assert (e_t - ee).abs().max().item() < tol
+            assert (f_t - fe).abs().max().item() < tol
+            for idx_i, (ge, gn) in enumerate(zip(ae, args_t)):
+                assert gn.grad is not None and torch.isfinite(gn.grad).all().item()
+                assert (gn.grad.float() - ge.grad.float()).abs().max().item() < tol, (
+                    f"detach={detach_flag} grad mismatch arg {idx_i}"
+                )
+
+    # Specifically prove detach_final_state=False propagates non-zero grad from final_state ALONE
+    # (batch 0 has reset_mask -> s0[0] grad == 0; batch 1 has no reset + mild decay -> s0[1] grad > 1e-4)
+    rm_half = rm_g.clone()
+    rm_half[1, :] = False
+    la_mild = -0.02 * F.softplus(torch.randn(B, T, H, dh, device=dev, dtype=torch.float32))
+    af = [t.clone().detach().requires_grad_(True) for t in (q, k, v, la_mild, be, bw, s0)]
+    _, _, ff = k4._KDAPlusChunkWYNVRTC.apply(
+        af[0], af[1], af[2], af[3], af[4], af[5], rm_half, af[6], 64, True, False,
+    )
+    (ff * gf).sum().backward()
+    assert af[1].grad.abs().mean().item() > 1e-4  # k
+    assert af[2].grad.abs().mean().item() > 1e-4  # v
+    assert af[6].grad[0].abs().max().item() == 0.0  # reset wiped initial_state on batch 0
+    assert af[6].grad[1].abs().mean().item() > 1e-4  # initial_state flows to final_state on batch 1
+
+
+def test_p0_raw_top_slots_8_streaming_and_negative_expand_score_softplus():
+    """Verify raw_top_slots=8 prefill vs step_decode parity + ExpandScore softplus parity when beta0+beta1*disp < 0."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(5004)
+    dev = torch.device("cuda")
+
+    # 1. Kernel-level ExpandScore softplus parity when beta0 + beta1 * disp < 0 (both L1 & L2, top_k=8)
+    B, T, H, dh = 2, 128, 2, 64
+    q = F.normalize(torch.randn(B, T, H, dh, device=dev), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev), dim=-1)
+    v = torch.randn(B, T, H, dh, device=dev) * 0.5
+    u_b = torch.full((B, T, H), 0.7, device=dev)
+    w_raw = torch.randn(B, T, H, device=dev)
+    fo = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    fo[:, 0] = True
+    ro = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    sink = torch.randn(H, device=dev) * 0.2
+    gam = torch.rand(H, device=dev) * 0.3
+    eb0 = torch.full((H,), -2.5, device=dev)
+    eb1 = torch.full((H,), 0.8, device=dev)  # disp <= ~1.5 -> eb0 + eb1*disp < 0 everywhere!
+
+    o_e, aux_e = s4.slot_compress_and_attn_v4_eager(
+        q, k, v, u_b, w_raw, fo, ro, doc, sink, gam, expand_beta0=eb0, expand_beta1=eb1, top_k=8,
+    )
+    o_n, aux_n = s4.slot_compress_and_attn_v4(
+        q, k, v, u_b, w_raw, fo, ro, doc, sink, gam, expand_beta0=eb0, expand_beta1=eb1, top_k=8,
+    )
+    assert aux_n["top_slot_starts"].shape == (B, T, H, 8)
+    assert (o_n - o_e).abs().max().item() < 1e-4
+    assert torch.equal(aux_n["top_slot_starts"], aux_e["top_slot_starts"])
+    assert torch.equal(aux_n["top_slot_lens"], aux_e["top_slot_lens"])
+    assert (aux_n["top_slot_alpha"] - aux_e["top_slot_alpha"]).abs().max().item() < 1e-4
+
+    # L2 two-hop with top_k=8 and negative beta0 + beta1 * disp
+    comp_e = s4.slot_compress_kv_v4_eager(k, v, u_b, w_raw, fo, ro, doc, s_cap_ratio=4.0)
+    pe = s4.l2_pack_pages_v4_eager(comp_e["K_slot"], comp_e["V_slot"], comp_e["M_slot"], comp_e["slot_docs"], comp_e["head_offs"], page_size=4)
+    _, _, tpi_e = s4.l2_hot_read_v4_eager(q, comp_e, pe, doc, sink, gam, top_k2=4)
+    o2_e, aux2_e = s4.l2_twohop_expand_attn_v4_eager(
+        q, comp_e, pe, tpi_e, doc, sink, gam, expand_beta0=eb0, expand_beta1=eb1, top_k=8,
+    )
+    comp_n = s4.slot_compress_kv_v4(k, v, u_b, w_raw, fo, ro, doc, s_cap_ratio=4.0)
+    pn = s4.l2_pack_pages_v4(comp_n["K_slot"], comp_n["V_slot"], comp_n["M_slot"], comp_n["slot_docs"], comp_n["head_offs"], page_size=4)
+    _, _, tpi_n = s4.l2_hot_read_v4(q, comp_n, pn, doc, sink, gam, top_k2=4)
+    o2_n, aux2_n = s4.l2_twohop_expand_attn_v4(
+        q, comp_n, pn, tpi_n, doc, sink, gam, expand_beta0=eb0, expand_beta1=eb1, top_k=8,
+    )
+    assert aux2_n["top_slot_starts"].shape == (B, T, H, 8)
+    assert (o2_n - o2_e).abs().max().item() < 1e-4
+    assert torch.equal(aux2_n["top_slot_starts"], aux2_e["top_slot_starts"])
+    assert torch.equal(aux2_n["top_slot_lens"], aux2_e["top_slot_lens"])
+
+    # Targeted negative-z softplus ordering proof:
+    # Slot 0 ([0..1], len=2, identical k -> disp=0 -> z=-2.5, softplus=0.079)
+    # Slot 1 ([2..3], len=2, orthogonal pair whose unit-mean aligns with q -> disp>0.7 -> z>-1.8, softplus>0.15)
+    # Equal mass & equal dot(q, k_mean), both z < 0 -> softplus strictly ranks Slot 1 > Slot 0!
+    k_sp = torch.zeros(1, 6, 1, dh, device=dev)
+    k_sp[0, 0, 0, 0] = 1.0
+    k_sp[0, 1, 0, 0] = 1.0  # mean=[1,0,...], disp=0
+    k_sp[0, 2, 0, 0] = math.sqrt(0.5)
+    k_sp[0, 2, 0, 1] = math.sqrt(0.5)
+    k_sp[0, 3, 0, 0] = math.sqrt(0.5)
+    k_sp[0, 3, 0, 1] = -math.sqrt(0.5)  # mean=[sqrt(0.5),0,...], disp=sqrt(0.5)
+    k_sp[0, 4:6, 0, 2] = 1.0
+    v_sp = torch.randn(1, 6, 1, dh, device=dev)
+    q_sp = torch.zeros(1, 6, 1, dh, device=dev)
+    q_sp[0, 5, 0, 0] = 0.0  # q dot k = 0 for both slots -> identical alpha, identical len=2, only disp differs!
+    u_sp = torch.full((1, 6, 1), -8.0, device=dev)
+    u_sp[0, 2, 0] = +8.0
+    u_sp[0, 4, 0] = +8.0
+    w_sp = torch.zeros(1, 6, 1, device=dev)
+    fo_sp = torch.zeros(1, 6, 1, dtype=torch.bool, device=dev)
+    fo_sp[0, 0, 0] = True
+    ro_sp = torch.zeros(1, 6, 1, dtype=torch.bool, device=dev)
+    doc_sp = torch.zeros(1, 6, dtype=torch.int32, device=dev)
+    _, aux_sp_n = s4.slot_compress_and_attn_v4(
+        q_sp, k_sp, v_sp, u_sp, w_sp, fo_sp, ro_sp, doc_sp,
+        torch.tensor([-10.0], device=dev), torch.tensor([0.0], device=dev),
+        expand_beta0=torch.tensor([-2.5], device=dev), expand_beta1=torch.tensor([1.0], device=dev),
+        top_k=2,
+    )
+    _, aux_sp_e = s4.slot_compress_and_attn_v4_eager(
+        q_sp, k_sp, v_sp, u_sp, w_sp, fo_sp, ro_sp, doc_sp,
+        torch.tensor([-10.0], device=dev), torch.tensor([0.0], device=dev),
+        expand_beta0=torch.tensor([-2.5], device=dev), expand_beta1=torch.tensor([1.0], device=dev),
+        top_k=2,
+    )
+    assert int(aux_sp_n["top_slot_starts"][0, 5, 0, 0].item()) == 2
+    assert int(aux_sp_e["top_slot_starts"][0, 5, 0, 0].item()) == 2
+    assert int(aux_sp_n["top_slot_starts"][0, 5, 0, 1].item()) == 0
+    assert int(aux_sp_e["top_slot_starts"][0, 5, 0, 1].item()) == 0
+
+    # 2. Full model prefill vs step_decode parity with raw_top_slots=8 AND negative beta0+beta1*disp
+    T_m = 80
+    for use_l2 in (False, True):
+        mc = _small_v4_model_cfg(
+            seq_len=T_m, vocab_size=512, raw_top_slots=8, l2_page_size=4, l2_top_pages=4,
+            enable_l2_fetch_gate=use_l2, enable_raw_expand=True,
+        )
+        model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
+        model.init_weights()
+        model.eval()
+        with torch.no_grad():
+            for sm in model._slot_modules:
+                sm.b_slot.fill_(0.9)       # force > 12 closed slots so top-8 expansion is active
+                sm.b_fetch.fill_(4.0)      # force cold L2+L0 expansion during decode
+                sm.beta0.fill_(-2.5)
+                sm.beta1.fill_(-1.0)       # strictly negative beta0 + beta1 * disp < 0!
+
+        idx = torch.randint(1, 512, (2, T_m), device=dev)
+        split = T_m - 4
+        with torch.no_grad():
+            l_full, _ = model(idx, enable_l2_fetch_gate=use_l2)
+            l_pre, st = model.prefill(idx[:, :split], enable_l2_fetch_gate=use_l2)
+            steps = [l_pre]
+            for t in range(split, T_m):
+                lt, st = model.step_decode(idx[:, t:t + 1], st, enable_l2_fetch_gate=use_l2)
+                steps.append(lt)
+            l_stream = torch.cat(steps, dim=1)
+            assert (l_stream - l_full).abs().max().item() < 1e-4, (
+                f"raw_top_slots=8 negative softplus streaming mismatch (use_l2={use_l2})"
+            )
+
+
+def test_p0_l2_twohop_bwd_kv_smem_tiled_zero_spill():
+    """Verify SMEM-tiled l2_twohop_bwd_kv_kernel has local_spill_bytes == 0 across dh=64/128 and top_k=4/8."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    for dh in (64, 128):
+        info = s4.get_slot_mha_v4_kernel_info(head_dim=dh)
+        assert info["available"] is True
+        assert info["bin_kind"] == "cubin"
+        assert info["local_spill_bytes"] == 0, f"slot_mha_v4 dh={dh} spilled: {info}"
+        l2_k = info["l2_kernels"]
+        for tk in (4, 8):
+            kname = f"dh{dh}_k{tk}_l2_twohop_bwd_kv_kernel"
+            assert kname in l2_k, f"Missing {kname} in l2_kernels"
+            assert l2_k[kname]["local_spill_bytes"] == 0, f"{kname} spilled: {l2_k[kname]}"
+            assert l2_k[kname]["shared_bytes"] > 0, f"{kname} expected SMEM tiling: {l2_k[kname]}"
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mask_mode", ["rand25", "all_false"])
+def test_p0_l2_twohop_expand_active_mask_parity(dh: int, dtype: torch.dtype, mask_mode: str):
+    """Verify l2_twohop_expand_attn_v4 exact fwd+bwd parity with active_mask (25% random & all-False)."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    torch.manual_seed(5005 + dh + (1 if dtype == torch.bfloat16 else 0) + (10 if mask_mode == "all_false" else 0))
+    dev = "cuda"
+    B, T, H = 2, 128, 2
+    page_size = 8
+
+    q = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    k = F.normalize(torch.randn(B, T, H, dh, device=dev, dtype=dtype), dim=-1)
+    v = torch.randn(B, T, H, dh, device=dev, dtype=dtype) * 0.5
+    u_b = torch.randn(B, T, H, device=dev, dtype=torch.float32) + 0.3
+    w_raw = torch.randn(B, T, H, device=dev, dtype=torch.float32)
+    fo = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    fo[:, 0] = True
+    ro = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    doc[:, 64:] = 1
+    sink = torch.randn(H, device=dev, dtype=torch.float32) * 0.2
+    gam = torch.rand(H, device=dev, dtype=torch.float32) * 0.3
+    if mask_mode == "rand25":
+        amask = torch.rand(B, T, H, device=dev) < 0.25
+        amask[0, 20, 0] = True  # guarantee non-empty
+    else:
+        amask = torch.zeros(B, T, H, dtype=torch.bool, device=dev)
+
+    go = torch.randn(B, T, H, dh, device=dev, dtype=dtype) * 0.3
+    ga = torch.randn(B, T, H, 4, device=dev, dtype=torch.float32) * 0.2
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    ce = s4.slot_compress_kv_v4_eager(ae[1], ae[2], ae[3], ae[4], fo, ro, doc, s_cap_ratio=4.0)
+    pe = s4.l2_pack_pages_v4_eager(ce["K_slot"], ce["V_slot"], ce["M_slot"], ce["slot_docs"], ce["head_offs"], page_size=page_size)
+    _, _, tpi_e = s4.l2_hot_read_v4_eager(ae[0].detach(), ce, pe, doc, ae[5].detach(), ae[6].detach(), top_k2=4)
+    oe, aux_e = s4.l2_twohop_expand_attn_v4_eager(ae[0], ce, pe, tpi_e, doc, ae[5], ae[6], top_k=4, active_mask=amask)
+    loss_e = (oe * go).sum() + (aux_e["top_slot_alpha"] * ga).sum()
+    if loss_e.requires_grad:
+        loss_e.backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (q, k, v, u_b, w_raw, sink, gam)]
+    cn = s4.slot_compress_kv_v4(an[1], an[2], an[3], an[4], fo, ro, doc, s_cap_ratio=4.0)
+    pn = s4.l2_pack_pages_v4(cn["K_slot"], cn["V_slot"], cn["M_slot"], cn["slot_docs"], cn["head_offs"], page_size=page_size)
+    _, _, tpi_n = s4.l2_hot_read_v4(an[0].detach(), cn, pn, doc, an[5].detach(), an[6].detach(), top_k2=4)
+    on, aux_n = s4.l2_twohop_expand_attn_v4(an[0], cn, pn, tpi_n, doc, an[5], an[6], top_k=4, active_mask=amask)
+    ((on * go).sum() + (aux_n["top_slot_alpha"] * ga).sum()).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 2.5e-2
+    assert (on.float() - oe.float()).abs().max().item() < tol
+    assert (on[~amask].float().abs().max().item() if (~amask).any() else 0.0) == 0.0
+    assert (an[0].grad[~amask].float().abs().max().item() if (~amask).any() else 0.0) == 0.0
+
+    for idx_i, (ge, gn) in enumerate(zip(ae, an)):
+        assert gn.grad is not None and torch.isfinite(gn.grad).all().item()
+        if mask_mode == "all_false":
+            assert gn.grad.abs().max().item() == 0.0, f"all_false L2 non-zero grad arg {idx_i}"
+        elif dtype == torch.float32:
+            assert (gn.grad - ge.grad).abs().max().item() < 1e-3, f"L2 active_mask FP32 grad {idx_i}"
+        else:
+            rel = (gn.grad.float() - ge.grad.float()).norm().item() / (ge.grad.float().norm().item() + 1e-4)
+            assert rel < 0.05, f"L2 active_mask BF16 grad {idx_i}: rel={rel:.4f}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mask_mode", ["rand25", "all_false"])
+def test_p0_raw_mqa_v4_active_mask_parity(dtype: torch.dtype, mask_mode: str, monkeypatch):
+    """Verify raw_mqa_micro_attn_v4 NVRTC exact fwd+bwd parity with active_mask (25% random & all-False)."""
+    _require_cuda()
+    import src.slot_mha_v4_nvrtc as s4
+
+    torch.manual_seed(5006 + (1 if dtype == torch.bfloat16 else 0) + (10 if mask_mode == "all_false" else 0))
+    dev = "cuda"
+    B, T, T_q, H, K = 2, 128, 32, 4, 4
+
+    qr = torch.randn(B, T_q, H, 64, device=dev, dtype=dtype)
+    kr = torch.randn(B, T, 64, device=dev, dtype=dtype)
+    vr = torch.randn(B, T, 64, device=dev, dtype=dtype)
+    qp = torch.arange(96, 96 + T_q, device=dev, dtype=torch.int32).unsqueeze(0).expand(B, T_q).contiguous()
+    ts = torch.zeros((B, T_q, H, K), device=dev, dtype=torch.int32)
+    tl = torch.zeros((B, T_q, H, K), device=dev, dtype=torch.int32)
+    for k_i in range(K):
+        ts[..., k_i] = k_i * 16
+        tl[..., k_i] = 16
+    ta = torch.rand(B, T_q, H, K, device=dev, dtype=torch.float32) * 0.2 + 0.05
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    th = torch.randn(H, device=dev, dtype=torch.float32) * 0.1
+    if mask_mode == "rand25":
+        amask = torch.rand(B, T_q, H, device=dev) < 0.25
+        amask[0, 5, 1] = True
+    else:
+        amask = torch.zeros(B, T_q, H, dtype=torch.bool, device=dev)
+
+    go = torch.randn(B, T_q, H, 64, device=dev, dtype=dtype) * 0.3
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (qr, kr, vr, ta, th)]
+    oe, aux_e = s4.raw_mqa_micro_attn_v4_eager(
+        ae[0], ae[1], ae[2], ts, tl, ae[3], qp, doc, ae[4],
+        max_raw_tokens=96, group_size=10, active_mask=amask,
+    )
+    loss_e = (oe * go).sum()
+    if loss_e.requires_grad:
+        loss_e.backward()
+
+    def _forbid_eager(*args, **kwargs):
+        raise AssertionError("raw_mqa_micro_attn_v4 unexpectedly fell back to eager!")
+
+    monkeypatch.setattr(s4, "raw_mqa_micro_attn_eager", _forbid_eager)
+
+    an = [t.clone().detach().requires_grad_(True) for t in (qr, kr, vr, ta, th)]
+    on, aux_n = s4.raw_mqa_micro_attn_v4(
+        an[0], an[1], an[2], ts, tl, an[3], qp, doc, an[4],
+        max_raw_tokens=96, group_size=10, active_mask=amask,
+    )
+    (on * go).sum().backward()
+
+    assert torch.equal(aux_n["raw_token_counts"], aux_e["raw_token_counts"])
+    tol = 1e-4 if dtype == torch.float32 else 2.5e-2
+    assert (on.float() - oe.float()).abs().max().item() < tol
+    assert (on[~amask].float().abs().max().item() if (~amask).any() else 0.0) == 0.0
+    assert (an[0].grad[~amask].float().abs().max().item() if (~amask).any() else 0.0) == 0.0
+    for idx_i, (ge, gn) in enumerate(zip(ae, an)):
+        assert gn.grad is not None and torch.isfinite(gn.grad).all().item()
+        if mask_mode == "all_false":
+            assert gn.grad.abs().max().item() == 0.0, f"all_false raw MQA non-zero grad arg {idx_i}"
+        elif dtype == torch.float32:
+            assert (gn.grad - ge.grad).abs().max().item() < 1e-4, f"raw MQA active_mask FP32 grad {idx_i}"
+        else:
+            rel = (gn.grad.float() - ge.grad.float()).norm().item() / (ge.grad.float().norm().item() + 1e-5)
+            assert rel < 0.03, f"raw MQA active_mask BF16 grad {idx_i}: rel={rel:.4f}"
+
+
+def test_p0_probes_record_stats_guard_l2_fetch_accum_and_deep3_ckpt_parity():
+    """Verify last_probes untouched when record_stats=False, fetch_gate_tanh_saturation_frac emitted,
+    L2 FetchGate accumulates across loops r>=1, and ckpt_mode='deep3' exact fwd/bwd parity vs 'none'."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(5007)
+    dev = torch.device("cuda")
+    B, T = 2, 64
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512, l2_page_size=4, l2_top_pages=4,
+        enable_l2_fetch_gate=True, loop_explore_prob=0.0, slot_rand_open_prob=0.0,
+        bw_explore_prob=0.0, raw_drop_prob=0.0,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
+    model.init_weights()
+    model.train()
+    with torch.no_grad():
+        model.b_loop.fill_(6.0)
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(0.6)
+            sm.b_fetch.fill_(0.2)
+
+    idx = torch.randint(1, 512, (B, T), device=dev)
+    tgt = torch.randint(1, 512, (B, T), device=dev)
+    H = mc.n_head
+
+    # 1. Baseline record_stats=True: check fetch_gate_tanh_saturation_frac emitted + L2 FetchGate accumulates across r=0,1,2
+    l2_sm = model._slot_modules[0]
+    l2_sm._step_fetch_cnt.zero_()
+    l2_sm._step_fetch_hard.zero_()
+    model.zero_grad(set_to_none=True)
+    _, loss_base = model(idx, tgt, loop_steps=3, record_stats=True)
+    loss_base.backward()
+
+    assert "fetch_gate_tanh_saturation_frac" in model.last_probes
+    sat_v = model.last_probes["fetch_gate_tanh_saturation_frac"].item()
+    assert math.isfinite(sat_v) and 0.0 <= sat_v <= 1.0
+    # All B*T tokens ran r=0,1,2 -> L2 FetchGate MUST accumulate 3 * B * T * H (not just r=0!)
+    assert l2_sm._fwd_fetch_cnt.item() == pytest.approx(3.0 * B * T * H)
+    assert l2_sm._step_fetch_cnt.item() == pytest.approx(3.0 * B * T * H)
+
+    # 2. record_stats=False MUST leave last_probes completely untouched (bit-identical)
+    snap_probes = {k: v.detach().clone() for k, v in model.last_probes.items()}
+    idx2 = torch.randint(1, 512, (B, T), device=dev)
+    tgt2 = torch.randint(1, 512, (B, T), device=dev)
+    model.zero_grad(set_to_none=True)
+    _, loss_nr = model(idx2, tgt2, beta_compute=0.2, beta_bw=0.2, loop_steps=1, record_stats=False)
+    loss_nr.backward()
+    assert set(model.last_probes.keys()) == set(snap_probes.keys())
+    for k, prev in snap_probes.items():
+        assert torch.equal(model.last_probes[k], prev), f"record_stats=False overwrote last_probes[{k!r}]"
+
+    # Saturate FetchGate -> fetch_gate_tanh_saturation_frac > 0.99
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_fetch.fill_(10.0)
+    model.zero_grad(set_to_none=True)
+    _, _ = model(idx, tgt, loop_steps=2, record_stats=True)
+    assert model.last_probes["fetch_gate_tanh_saturation_frac"].item() > 0.99
+
+    # 3. ckpt_mode="deep3" vs "none": exact fwd/bwd parity across 4 loops (r=2,3 checkpointed) + zero double-count
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_fetch.fill_(0.2)
+
+    model.set_ckpt_mode("none")
+    l2_sm._step_fetch_cnt.zero_()
+    model.zero_grad(set_to_none=True)
+    _, loss_none = model(idx, tgt, loop_steps=4, record_stats=True)
+    loss_none.backward()
+    grads_none = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+    cnt_none = l2_sm._step_fetch_cnt.item()
+    logits_none, _ = model(idx, None, loop_steps=4, record_stats=False)
+
+    model.set_ckpt_mode("deep3")
+    l2_sm._step_fetch_cnt.zero_()
+    model.zero_grad(set_to_none=True)
+    _, loss_d3 = model(idx, tgt, loop_steps=4, record_stats=True)
+    loss_d3.backward()
+    grads_d3 = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+    cnt_d3 = l2_sm._step_fetch_cnt.item()
+    logits_d3, _ = model(idx, None, loop_steps=4, record_stats=False)
+
+    assert cnt_none == pytest.approx(4.0 * B * T * H)
+    assert cnt_d3 == pytest.approx(4.0 * B * T * H), f"deep3 recompute double-counted L2 FetchGate: {cnt_d3}"
+    assert logits_none is not None and logits_d3 is not None
+    assert (logits_d3 - logits_none).abs().max().item() < 1e-5
+    assert abs(loss_d3.item() - loss_none.item()) < 1e-6
+    assert set(grads_d3.keys()) == set(grads_none.keys())
+    for n, gn in grads_none.items():
+        assert torch.isfinite(grads_d3[n]).all().item(), f"deep3 non-finite grad on {n}"
+        assert (grads_d3[n] - gn).abs().max().item() < 1e-4, f"deep3 grad mismatch on {n}"
+
+
+def test_p0_multimodal_all_skipped_zero_unused_params_ddp_safe():
+    """Verify multimodal all-skipped batch (T_act == 0 and steps_run == 0) leaves 0 unused params with missing .grad."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(5008)
+    dev = torch.device("cuda")
+    B, T = 2, 24
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512, l2_page_size=4, l2_top_pages=4,
+        enable_multimodal=True, enable_l2_fetch_gate=True, enable_raw_expand=True,
+        enable_slot_compression=True, enable_core_skip=True, enable_sleep=False,
+        loop_explore_prob=0.0,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.bfloat16).to(dev)
+    model.init_weights()
+    model.train()
+    with torch.no_grad():
+        # Force every token to skip Core at r=0 (want=False, explore=False -> steps_run == 0, entered_real_0 all-False)
+        model.w_loop.weight.zero_()
+        model.w_loop_meta.zero_()
+        model.b_loop.fill_(-12.0)
+
+    idx = torch.randint(1, 512, (B, T), device=dev)
+    tgt = torch.randint(1, 512, (B, T), device=dev)
+
+    # Case 1: Vision + Audio covering 100% of tokens (0 text tokens -> skip_mm all-True -> T_act == 0 & steps_run == 0)
+    mod_id = torch.ones((B, T), dtype=torch.uint8, device=dev)
+    mod_id[:, T // 2:] = 2
+    frm_id = torch.full((B, T), -1, dtype=torch.int32, device=dev)
+    frm_id[:, :T // 2] = 0
+    hp_m = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    wp_m = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    wp_m[:, :T // 2] = torch.arange(T // 2, device=dev, dtype=torch.int32)
+    vp = torch.randint(0, 256, (B * (T // 2), 3, 16, 16), device=dev, dtype=torch.uint8)
+    am = torch.randn(B * (T // 2), 80, 8, device=dev, dtype=torch.float16)
+    aseg = torch.cat([
+        torch.zeros(T // 2, dtype=torch.int32, device=dev),
+        torch.ones(T // 2, dtype=torch.int32, device=dev),
+    ])
+
+    model.zero_grad(set_to_none=True)
+    _, loss = model(
+        idx, tgt, modality_id=mod_id, frame_id=frm_id, h_pos=hp_m, w_pos=wp_m,
+        vision_patches=vp, audio_mels=am, audio_seg_id=aseg,
+    )
+    assert torch.isfinite(loss).item()
+    assert int(model.last_probes["mm_active_count"].item()) == 0
+    assert int(model.last_probes["mm_skip_count"].item()) == B * T
+    loss.backward()
+
+    missing = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing, f"All-skipped MM (vis+aud) left unused trainable params (DDP unsafe): {missing}"
+    for n, p in model.named_parameters():
+        if p.requires_grad:
+            assert torch.isfinite(p.grad).all().item(), f"Non-finite grad on {n}"
+
+    # Case 2: Vision-only covering 100% of tokens (audio_mels=None -> audio_stem also unused)
+    mod_vis = torch.ones((B, T), dtype=torch.uint8, device=dev)
+    frm_vis = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    wp_vis = torch.arange(T, device=dev, dtype=torch.int32).unsqueeze(0).expand(B, T).contiguous()
+    vp_all = torch.randint(0, 256, (B * T, 3, 16, 16), device=dev, dtype=torch.uint8)
+
+    model.zero_grad(set_to_none=True)
+    _, loss2 = model(
+        idx, tgt, modality_id=mod_vis, frame_id=frm_vis, h_pos=hp_m, w_pos=wp_vis,
+        vision_patches=vp_all, audio_mels=None, audio_seg_id=None,
+    )
+    assert torch.isfinite(loss2).item()
+    loss2.backward()
+    missing2 = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing2, f"All-skipped MM (vis-only) left unused trainable params (DDP unsafe): {missing2}"
+
+
+def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
+    """Verify sleep_update_delta_e emits differentiable sleep_budget_loss wired into phase3_meta_sleep_step."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(5009)
+    dev = torch.device("cuda")
+    mc = _small_v4_model_cfg(
+        seq_len=48, vocab_size=512, l2_page_size=4, l2_top_pages=4,
+        enable_sleep=True, enable_l2_fetch_gate=True, enable_slot_compression=True,
+        enable_core_skip=True,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
+    model.init_weights()
+    model.train()
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(0.8)
+            sm.b_fetch.fill_(0.1)
+
+    x1 = torch.randint(1, 512, (1, 48), device=dev)
+    y1 = torch.randint(1, 512, (1, 48), device=dev)
+    x2 = torch.randint(1, 512, (1, 48), device=dev)
+    y2 = torch.randint(1, 512, (1, 48), device=dev)
+
+    # 1. Direct sleep_update_delta_e emits differentiable sleep_budget_loss with non-zero gate & beta grads
+    model.zero_grad(set_to_none=True)
+    pre = model.forward_waking_prelude(x1, record_stats=False)
+    _, sinfo = model.sleep_update_delta_e(
+        pre["e_anchor"], pre["eta_l1"], beta_sleep=0.2, max_sleep_steps=4, enable_l2_fetch_gate=True,
+    )
+    assert "sleep_budget_loss" in sinfo
+    sbl = sinfo["sleep_budget_loss"]
+    assert isinstance(sbl, torch.Tensor) and sbl.requires_grad and torch.isfinite(sbl).item()
+    sbl.backward()
+    for pname, param in (
+        ("w_loop.weight", model.w_loop.weight),
+        ("b_loop", model.b_loop),
+        ("L2.b_slot", model._slot_modules[0].b_slot),
+        ("L2.w_fetch.weight", model._slot_modules[0].w_fetch.weight),
+        ("L2.b_fetch", model._slot_modules[0].b_fetch),
+        ("raw_w_beta_loop", model.raw_w_beta_loop),
+        ("raw_w_beta_slot", model.raw_w_beta_slot),
+        ("raw_w_beta_bw", model.raw_w_beta_bw),
+    ):
+        assert param.grad is not None, f"sleep_budget_loss missing grad on {pname}"
+        assert torch.isfinite(param.grad).all().item()
+        assert param.grad.abs().sum().item() > 0.0, f"sleep_budget_loss zero grad on {pname}"
+
+    # 2. phase3_meta_sleep_step wires (sleep_budget_loss - sleep_budget_loss.detach()) directly into loss2
+    model.zero_grad(set_to_none=True)
+    res = model.phase3_meta_sleep_step(
+        x1, y1, x2, y2,
+        backward_seg1=True, beta_sleep=0.2, max_sleep_steps=4,
+        enable_l2_fetch_gate=True, record_stats_seg1=False, record_stats_seg2=False,
+    )
+    sbl2 = res["sleep_info"]["sleep_budget_loss"]
+    assert isinstance(sbl2, torch.Tensor) and sbl2.requires_grad
+
+    targets = [model.b_loop, model._slot_modules[0].b_fetch]
+    g_total = torch.autograd.grad(res["loss2"], targets, retain_graph=True)
+    g_sbl = torch.autograd.grad(sbl2, targets, retain_graph=True)
+    g_base = torch.autograd.grad(res["loss2"] - (sbl2 - sbl2.detach()), targets, retain_graph=False)
+    for i, name in enumerate(("b_loop", "L2.b_fetch")):
+        assert g_sbl[i].abs().sum().item() > 1e-6, f"sleep_budget_loss grad vanished on {name}"
+        assert (g_total[i] - (g_base[i] + g_sbl[i])).abs().max().item() < 1e-5, (
+            f"phase3_meta_sleep_step did not wire sleep_budget_loss into loss2 for {name}"
+        )
+
+
+def test_p0_checkpoint_abort_filter_dashboard_health_abort_and_200m_20b_config(tmp_path):
+    """Verify latest_checkpoint ignores *_abort.pt, dashboard maps health_abort cleanly w/ 0 torch, & 200M-20B config."""
+    from src import dashboard
+    from src.checkpoint import latest_checkpoint
+    from src.config import load_config
+
+    # 1. latest_checkpoint strictly ignores step_002000_abort.pt & picks step_002000.pt
+    run_ckpt = tmp_path / "run_ckpt"
+    ckpt_dir = run_ckpt / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    for fname in (
+        "step_001000.pt",
+        "step_002000.pt",
+        "step_002000_abort.pt",
+        "step_009999_abort.pt",
+        "step_005000.pt.tmp",
+    ):
+        (ckpt_dir / fname).write_bytes(b"stub")
+    assert latest_checkpoint(run_ckpt) == ckpt_dir / "step_002000.pt"
+
+    run_abort_only = tmp_path / "run_abort_only"
+    abort_dir = run_abort_only / "checkpoints"
+    abort_dir.mkdir(parents=True)
+    (abort_dir / "step_002000_abort.pt").write_bytes(b"stub")
+    assert latest_checkpoint(run_abort_only) is None
+
+    # 2. dashboard.py imports zero torch (AST + fresh subprocess) and maps health_abort cleanly
+    dash_src = (ROOT / "src" / "dashboard.py").read_text(encoding="utf-8")
+    tree = ast.parse(dash_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] != "torch", "dashboard.py must not import torch"
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                assert node.module.split(".")[0] != "torch", "dashboard.py must not import from torch"
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, src.dashboard; assert 'torch' not in sys.modules"],
+        cwd=str(ROOT), capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, f"dashboard imported torch transitively: {proc.stderr}"
+
+    runs_dir = tmp_path / "runs"
+    abort_run = runs_dir / "v4_health_abort_run"
+    abort_run.mkdir(parents=True)
+    (abort_run / "metrics.jsonl").write_text(
+        json.dumps({"event": "step", "step": 10, "loss": 3.5}) + "\n"
+        + json.dumps({"event": "exit", "reason": "health_abort"}) + "\n",
+        encoding="utf-8",
+    )
+    stats = dashboard.metrics_stats(abort_run)
+    assert dashboard.terminal_status_from_stats(stats) == "health_abort"
+    assert dashboard.classify_status(abort_run, stats) == "health_abort"
+    assert dashboard.queue_run_status(runs_dir, "v4_health_abort_run") == "error"
+    assert dashboard.run_terminal_status(runs_dir, "v4_health_abort_run") == "error"
+
+    # 3. configs/loop-omni-200m-v0.4.0-20b.json loads cleanly with exact production fields
+    cfg_20b = load_config(ROOT / "configs" / "loop-omni-200m-v0.4.0-20b.json")
+    assert cfg_20b.model.arch == "loop_omni_v4"
+    assert cfg_20b.model.loop_omni_v4["ckpt_mode"] == "deep3"
+    assert cfg_20b.model.loop_omni_v4["l2_top_pages"] == 4
+    assert cfg_20b.data.corpus == "data/derived/loop-omni-v0.3.0-50b-mm"
+    assert cfg_20b.train.batch_tokens == 491520
+    assert cfg_20b.train.total_tokens == 19999948800
+    assert cfg_20b.train.num_steps == 19999948800 // 491520
+
+
+# ===========================================================================
+# 5. P1 Regression Tests (Eval Checks, --delta-e CLI, Card-Count Resume,
+#    Safe __init__, Valid-Mask Padding Exclusion, WebUI Sync)
+# ===========================================================================
+
+def test_p1_v4_eval_checks_bpe_tuple_raw_drop_and_beta_sweep():
+    """Verify _run_v4_eval_checks runs raw_drop_eval & beta_sweep cleanly on bpe tuple batches without mutating probes."""
+    import src.train as train_mod
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(6101)
+    mc = _small_v4_model_cfg(
+        seq_len=32, vocab_size=256, l2_page_size=4, l2_top_pages=4,
+        enable_multimodal=False, enable_raw_expand=True, enable_core_skip=True,
+        enable_slot_compression=True, enable_l2_fetch_gate=True,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32)
+    sentinel_probe = {"sentinel": torch.tensor(42.0)}
+    model.last_probes = sentinel_probe
+    model._step_loop_tok_cnt.zero_()
+    for sm in model._slot_modules:
+        sm._step_fetch_cnt.zero_()
+
+    x = torch.randint(1, 256, (2, 32))
+    y = torch.randint(1, 256, (2, 32))
+    checks = train_mod._run_v4_eval_checks(model, (x, y), mc.loop_omni_v4)
+
+    # Raw-Drop eval must run on bpe tuple batches (not only mm_v3 dicts)
+    for k in (
+        "raw_drop_eval_loss_with_raw",
+        "raw_drop_eval_loss_no_raw",
+        "raw_drop_eval_loss_diff",
+        "raw_drop_eval_ppl_diff",
+    ):
+        assert k in checks and math.isfinite(checks[k]), f"Missing/non-finite {k}: {checks}"
+
+    # Beta sweep probe on B=1 row for beta_compute in (2.0, 1.0, 0.5, 0.2)
+    assert checks.get("beta_sweep_finite") is True
+    assert set(checks["beta_sweep_losses"].keys()) == {"2.0", "1.0", "0.5", "0.2"}
+    assert set(checks["beta_sweep_depths"].keys()) == {"2.0", "1.0", "0.5", "0.2"}
+    for bk in ("2.0", "1.0", "0.5", "0.2"):
+        assert math.isfinite(checks["beta_sweep_losses"][bk])
+        assert math.isfinite(checks["beta_sweep_depths"][bk])
+
+    # record_stats=False & probe restoration guard
+    assert model.last_probes is sentinel_probe
+    assert model._step_loop_tok_cnt.sum().item() == 0.0
+    assert all(sm._step_fetch_cnt.item() == 0.0 for sm in model._slot_modules)
+
+
+def test_p1_generate_delta_e_cli_and_stream(tmp_path, capsys):
+    """Verify src.generate --delta-e loads L5 delta_e.pt cleanly for both standard and --stream generation."""
+    import src.generate as generate_mod
+    from src.checkpoint import save_checkpoint
+    from src.config import derive
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+    from src.tokenizer import load_tokenizer
+
+    torch.manual_seed(6102)
+    corpus = tmp_path / "tiny.txt"
+    corpus.write_text("hello loop omni v4 sleep delta test " * 50, encoding="utf-8")
+    intent = {
+        "name": "gen-v4-delta-e",
+        "model": {
+            "arch": "loop_omni_v4",
+            "depth": 8,
+            "sequence_len": 32,
+            "aspect_ratio": 32,
+            "head_dim": 64,
+            "n_kv_heads": None,
+            "loop_omni_v4": {
+                "prelude_layers": 2, "core_layers": 4, "coda_layers": 2,
+                "loop_steps": 2, "kda_rank": 64, "d_raw": 128,
+                "l2_page_size": 4, "l2_top_pages": 4,
+                "moe_shared_dim": 128, "moe_routed_pc": 4, "moe_routed_dim": 128, "moe_pc_topk": 2,
+                "moe_core_shared_dim": 256, "moe_routed_core": 8, "moe_core_routed_dim": 64, "moe_core_topk": 2,
+                "pkm_grid": 16, "pkm_key_dim": 32, "pkm_val_dim": 128, "pkm_topk": 4,
+                "enable_multimodal": False, "enable_sleep": False,
+                "loop_max_steps": 4, "loop_warmup_depth": 3.0, "loop_target_depth": 2.0,
+            },
+        },
+        "data": {"kind": "byte", "corpus": str(corpus), "val_fraction": 0.2},
+        "train": {
+            "total_tokens": 128, "batch_tokens": 64, "micro_batch_size": 1,
+            "lr": 0.003, "warmup_steps": 1, "warmdown_ratio": 0.5, "final_lr_frac": 0.1,
+            "grad_clip": 1.0, "weight_decay": 0.0, "log_every": 1, "seed": 0, "compute": "bf16",
+        },
+        "eval": {"eval_every": 100, "eval_batches": 1, "sample_every": -1, "sample_prompts": ["hi"]},
+        "checkpoint": {"save_every": -1},
+    }
+    run_dir = tmp_path / "run_v4_gen"
+    run_dir.mkdir(parents=True)
+    (run_dir / "intent.json").write_text(json.dumps(intent), encoding="utf-8")
+
+    cfg = derive(intent)
+    tok = load_tokenizer("byte", None)
+    cfg.model.vocab_size = tok.vocab_size
+    model = build_loop_omni_v4_model(cfg.model, compute_dtype=torch.float32)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    save_checkpoint(
+        run_dir / "checkpoints" / "step_000001.pt",
+        step=1, model=model, optimizer=opt,
+        data_state={"kind": "stream-position", "pos": 0, "epoch": 0},
+        cfg=cfg, tokenizer=tok,
+    )
+
+    delta_e = {k: torch.randn_like(v) * 1e-2 for k, v in model.zero_delta_e(device="cpu").items()}
+    delta_path = tmp_path / "delta_e.pt"
+    torch.save(delta_e, delta_path)
+
+    # 1. Standard JSON output with --delta-e
+    capsys.readouterr()
+    generate_mod.main([
+        "--run-dir", str(run_dir), "--device", "cpu",
+        "--prompt", "hello", "--max-new-tokens", "2",
+        "--delta-e", str(delta_path),
+    ])
+    res_std = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert res_std["output_tokens"] == 2
+    assert res_std["step"] == 1
+
+    # 2. Streaming NDJSON output with --delta-e --stream
+    generate_mod.main([
+        "--run-dir", str(run_dir), "--device", "cpu",
+        "--prompt", "hello", "--max-new-tokens", "2",
+        "--delta-e", str(delta_path), "--stream",
+    ])
+    events = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines() if ln.strip()]
+    assert events[0]["event"] == "start"
+    assert events[-1]["event"] == "done" and events[-1]["output_tokens"] == 2
+
+    # 3. Missing key in delta_e.pt raises SystemExit cleanly
+    bad_delta_path = tmp_path / "bad_delta_e.pt"
+    torch.save({"w_gate": delta_e["w_gate"]}, bad_delta_path)
+    with pytest.raises(SystemExit, match="缺少必需键"):
+        generate_mod.main([
+            "--run-dir", str(run_dir), "--device", "cpu",
+            "--prompt", "hello", "--max-new-tokens", "2",
+            "--delta-e", str(bad_delta_path),
+        ])
+
+    # 4. Passing --delta-e to a non-v4 GPT model raises SystemExit clearly
+    from src.model import GPT, GPTConfig
+
+    gpt_m = GPT(GPTConfig(sequence_len=32, vocab_size=257, n_layer=1, n_head=2, n_head_kv=2, n_embd=32, head_dim=16))
+    dummy_args = type("Args", (), {
+        "temperature": 0.8, "top_k": 50, "repetition_penalty": 1.0, "no_repeat_ngram_size": 0,
+        "beta_compute": None, "beta_storage": None, "beta_bw": None,
+        "loop_bias_offset": None, "slot_bias_offset": None, "bw_bias_offset": None,
+        "delta_e": str(delta_path), "stream": False, "run_dir": str(run_dir),
+    })()
+    with pytest.raises(SystemExit, match="--delta-e"):
+        generate_mod._build_generate_kwargs(gpt_m, dummy_args, run_dir=run_dir, device=torch.device("cpu"))
+
+
+def test_p1_card_count_resume_remaining_tokens_and_wsd_schedule(tmp_path, monkeypatch):
+    """Verify card-count change resume remaining-token budget & WSD warmup/cooldown preservation."""
+    import src.train as train_mod
+    from src.checkpoint import load_checkpoint
+    from src.config import TrainConfig
+
+    # 1. Pure step-plan helper: 5->4 card change (491520 -> 524288) on 20B target
+    target_20b = 19_999_948_800
+    old_bt, new_bt = 491_520, 524_288
+    naive_steps = target_20b // new_bt  # 38,146 (ignores tokens_seen under old_bt!)
+
+    # Mid-run switch at step 20,000
+    seen_20k = 20_000 * old_bt
+    rem_20k, tot_20k = train_mod._compute_resume_step_plan(
+        start_step=20_000, tokens_seen=seen_20k,
+        old_batch_tokens=old_bt, new_batch_tokens=new_bt,
+        target_total_tokens=target_20b, cfg_num_steps=naive_steps,
+    )
+    assert rem_20k == math.ceil((target_20b - seen_20k) / new_bt)
+    assert tot_20k == 20_000 + rem_20k == 39_397
+    assert tot_20k > naive_steps
+
+    # Late-run switch at step 39,000 (> naive_steps=38,146!) must NOT falsely finish
+    seen_39k = 39_000 * old_bt
+    rem_39k, tot_39k = train_mod._compute_resume_step_plan(
+        start_step=39_000, tokens_seen=seen_39k,
+        old_batch_tokens=old_bt, new_batch_tokens=new_bt,
+        target_total_tokens=target_20b, cfg_num_steps=naive_steps,
+    )
+    assert rem_39k == math.ceil((target_20b - seen_39k) / new_bt) == 1_585
+    assert tot_39k == 40_585 > 39_000
+
+    # 2. Pure WSD schedule helper: preserve total-run decay_steps & never re-run warmup after warmup_steps
+    base_wsd = TrainConfig(
+        total_tokens=tot_20k * new_bt, batch_tokens=new_bt, micro_batch_size=8,
+        lr=0.008, warmup_steps=1000, warmdown_ratio=0.1, final_lr_frac=0.01,
+        grad_clip=1.0, weight_decay=0.1, log_every=20, seed=0, compute="bf16",
+        num_steps=tot_20k, rows_per_batch=128, grad_accum_steps=16,
+        optimizer="normuon", lr_schedule="wsd", wsd_decay_ratio=0.1,
+    )
+    expected_decay_len = int(round(tot_20k * 0.1))  # 3,940
+
+    # (a) Mid-plateau resume (start_step=20,000 >= warmup_steps=1,000)
+    lr_mid, plat_mid, _ = train_mod._build_lr_schedule(
+        base_wsd, start_step=20_000, plan_diffs=["train.batch_tokens: changed"], saved_num_steps=40_690,
+    )
+    assert lr_mid(20_000) == pytest.approx(1.0)  # NO warmup re-run
+    assert tot_20k - plat_mid == expected_decay_len  # full 3,940-step cooldown preserved (NOT 0.1 * 19,397!)
+    assert lr_mid(plat_mid - 1) == pytest.approx(1.0)
+    assert lr_mid(tot_20k - 1) == pytest.approx(0.01)
+
+    # (b) Near-cooldown resume (start_step=36,000, rem=3,397 < 3,940) -> full remaining steps decay, NO 340-step shrink
+    lr_near, plat_near, _ = train_mod._build_lr_schedule(
+        base_wsd, start_step=36_000, plan_diffs=["train.batch_tokens: changed"], saved_num_steps=40_690,
+    )
+    assert plat_near == 36_000
+    assert lr_near(36_000) == pytest.approx(1.0)
+    assert lr_near(36_000 + 1698) == pytest.approx(0.505, abs=0.01)
+    assert lr_near(tot_20k - 1) == pytest.approx(0.01)
+
+    # (c) Mid-cooldown resume (start_step=38,000 inside old 40,690 cooldown -> start_frac < 1.0): NO warmup & NO jump to 1.0
+    lr_dec, plat_dec, _ = train_mod._build_lr_schedule(
+        base_wsd, start_step=38_000, plan_diffs=["train.batch_tokens: changed"], saved_num_steps=40_690,
+    )
+    assert plat_dec == 38_000
+    first_dec = lr_dec(38_000)
+    assert 0.01 < first_dec < 0.85
+    assert lr_dec(38_500) < first_dec
+    assert lr_dec(tot_20k - 1) == pytest.approx(0.01)
+
+    # (d) Mid-warmup resume (start_step=400 < 1,000): finish remaining 600 steps smoothly, preserve 3,940-step cooldown
+    lr_wu, plat_wu, _ = train_mod._build_lr_schedule(
+        base_wsd, start_step=400, plan_diffs=["train.batch_tokens: changed"], saved_num_steps=40_690,
+    )
+    assert lr_wu(400) == pytest.approx(401 / 1000.0, abs=1e-6)
+    assert lr_wu(999) == pytest.approx(1.0, abs=1e-6)
+    assert tot_20k - plat_wu == expected_decay_len
+
+    # 3. End-to-end mini CPU resume with WSD + batch_tokens change (256 -> 192)
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
+    corpus = tmp_path / "wsd_resume.txt"
+    corpus.write_text("wsd card count change resume test " * 400, encoding="utf-8")
+    intent = {
+        "name": "wsd-card-switch",
+        "model": {"depth": 2, "sequence_len": 32, "aspect_ratio": 64, "head_dim": 64, "n_kv_heads": None},
+        "data": {"kind": "byte", "corpus": str(corpus), "val_fraction": 0.2},
+        "train": {
+            "total_tokens": 1536, "batch_tokens": 256, "micro_batch_size": 2,
+            "lr": 0.004, "warmup_steps": 1, "warmdown_ratio": 0.25, "final_lr_frac": 0.1,
+            "grad_clip": 1.0, "weight_decay": 0.0, "log_every": 1, "seed": 0,
+            "compute": "bf16", "lr_schedule": "wsd", "wsd_decay_ratio": 0.25,
+        },
+        "eval": {"eval_every": 100000, "eval_batches": 1, "sample_every": -1, "sample_prompts": ["hi"]},
+        "checkpoint": {"save_every": -1},
+    }
+    intent_path = tmp_path / "intent_wsd.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+    run_dir = tmp_path / "runs" / "wsd-sw"
+
+    # Run 2 steps at bt=256 (tokens_seen=512, past warmup_steps=1)
+    train_mod.main(["--config", str(intent_path), "--run-dir", str(run_dir), "--device", "cpu", "--max-steps", "2"])
+    ck2 = load_checkpoint(run_dir / "checkpoints" / "step_000002.pt")
+    assert ck2["data_state"]["tokens_seen"] == 512
+
+    # Resume at bt=192 with --allow-batch-change: remaining_tokens=1024 -> ceil(1024/192)=6 -> total_steps=8
+    train_mod.main([
+        "--run-dir", str(run_dir), "--device", "cpu", "--resume",
+        "--batch-tokens", "192", "--allow-batch-change",
+    ])
+    ck8 = load_checkpoint(run_dir / "checkpoints" / "step_000008.pt")
+    assert ck8["step"] == 8
+    assert ck8["data_state"]["tokens_seen"] == 512 + 6 * 192
+    metrics = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    steps = [m for m in metrics if m.get("event") == "step"]
+    assert len(steps) == 8
+    # Step 3 (index 2, first resumed step) stays at plateau 1.0 (no warmup re-run)
+    assert steps[2]["lr"] == pytest.approx(0.004)
+    # Final step reaches final_lr_frac=0.1 -> 0.0004
+    assert steps[-1]["lr"] == pytest.approx(0.0004)
+
+
+def test_p1_loop_omni_v4_init_without_init_weights_finite_and_webui_sync():
+    """Verify LoopOmniV4Model(cfg) without init_weights() has 100% finite params/buffers & forward, plus WebUI sync."""
+    from src.config import DEFAULT_LOOP_OMNI_V4_PARAMS
+    from src.loop_omni_v4 import LoopOmniV4Config, LoopOmniV4Model
+
+    torch.manual_seed(6103)
+    cfg = LoopOmniV4Config(
+        sequence_len=32, vocab_size=256, n_embd=128, n_head=2, head_dim=64,
+        kda_rank=64, d_raw=128, l2_page_size=4, l2_top_pages=4,
+        moe_shared_dim=64, moe_routed_pc=4, moe_routed_dim=64, moe_pc_topk=2,
+        moe_core_shared_dim=128, moe_routed_core=8, moe_core_routed_dim=64, moe_core_topk=2,
+        pkm_grid=16, pkm_key_dim=32, pkm_val_dim=64, pkm_topk=4,
+        enable_multimodal=False, enable_sleep=True,
+        loop_max_steps=4, loop_warmup_depth=3.0, loop_target_depth=2.0,
+    )
+    # Deliberately DO NOT call model.init_weights()!
+    model = LoopOmniV4Model(cfg, compute_dtype=torch.float32)
+    for name, p in model.named_parameters():
+        assert torch.isfinite(p).all().item(), f"Non-finite param without init_weights(): {name}"
+    for name, b in model.named_buffers():
+        if b.is_floating_point():
+            assert torch.isfinite(b).all().item(), f"Non-finite buffer without init_weights(): {name}"
+
+    idx = torch.randint(1, 256, (1, 16))
+    tgt = torch.randint(1, 256, (1, 16))
+    _, loss = model(idx, tgt)
+    assert loss is not None and torch.isfinite(loss).item()
+
+    # Verify WebUI run-detail.js & train-drawer.js support loop_omni_v4 + mm_v3 + sequence_len
+    rd_js = (ROOT / "webui" / "run-detail.js").read_text(encoding="utf-8")
+    assert "m.sequence_len ?? m.seq_len" in rd_js
+    td_js = (ROOT / "webui" / "train-drawer.js").read_text(encoding="utf-8")
+    assert '"loop_omni_v4"' in td_js and '"mm_v3"' in td_js
+    s_idx = td_js.index("const DEFAULT_LOOP_OMNI_V4 = {") + len("const DEFAULT_LOOP_OMNI_V4 = {")
+    e_idx = td_js.index("};", s_idx)
+    js_v4_keys = {
+        ln.split(":", 1)[0].strip()
+        for ln in td_js[s_idx:e_idx].splitlines()
+        if ":" in ln and not ln.strip().startswith("//")
+    }
+    assert js_v4_keys == set(DEFAULT_LOOP_OMNI_V4_PARAMS)
+
+
+def test_p1_t_run_padding_stat_exclusion_moe_and_pkm():
+    """Verify valid_mask in V3IsoExpMoE & V3DynPKM strictly excludes T_run padding tokens from all routing/EMA stats."""
+    from src.loop_omni_v3 import V3DynPKM, V3IsoExpMoE
+
+    torch.manual_seed(6104)
+    B, T, d = 2, 8, 64
+    valid_mask = torch.zeros((B, T), dtype=torch.bool)
+    valid_mask[0, :5] = True
+    valid_mask[1, :4] = True
+    n_valid = int(valid_mask.sum().item())  # 9 valid tokens, 7 padding tokens
+
+    # 1. V3IsoExpMoE valid_mask exclusion
+    moe = V3IsoExpMoE(
+        d, n_shared=1, d_shared=64, n_routed=8, d_routed=32,
+        topk=2, is_core=True, bias_lr=0.002, unnorm_gate=True,
+    )
+    moe.train()
+    x_base = torch.randn(B, T, d, requires_grad=True)
+    dh_base = torch.randn(B, T, d)
+
+    moe._step_counts.zero_()
+    moe._window_counts.zero_()
+    _ = moe(x_base, delta_h_feat=dh_base, record_stats=True, valid_mask=valid_mask)
+    step_c1 = moe._step_counts.clone()
+    win_c1 = moe._window_counts.clone()
+    assert int(step_c1.sum().item()) == n_valid * moe.topk
+    assert int(win_c1.sum().item()) == n_valid * moe.topk
+
+    # Perturb padded tokens heavily -> routing counts MUST remain bit-identical!
+    x_pert = x_base.detach().clone()
+    x_pert[~valid_mask] += 250.0
+    x_pert.requires_grad_(True)
+    moe._step_counts.zero_()
+    moe._window_counts.zero_()
+    _ = moe(x_pert, delta_h_feat=dh_base, record_stats=True, valid_mask=valid_mask)
+    assert torch.equal(moe._step_counts, step_c1)
+    assert torch.equal(moe._window_counts, win_c1)
+
+    # All-False valid_mask -> zero stats accumulated
+    moe._step_counts.zero_()
+    moe._window_counts.zero_()
+    _ = moe(x_pert, delta_h_feat=dh_base, record_stats=True, valid_mask=torch.zeros_like(valid_mask))
+    assert int(moe._step_counts.sum().item()) == 0
+    assert int(moe._window_counts.sum().item()) == 0
+
+    # 2. V3DynPKM valid_mask exclusion
+    pkm = V3DynPKM(d, k_grid=8, key_dim=16, val_dim=64, topk=4, bias_lr=0.005)
+    pkm.train()
+    h_base = torch.randn(B, T, d, requires_grad=True)
+
+    for buf in (
+        pkm._step_q_core_sum, pkm._step_q_core_cnt,
+        pkm._step_k1_counts, pkm._step_k2_counts,
+        pkm._step_slot_counts, pkm._window_slot_counts,
+    ):
+        buf.zero_()
+    _ = pkm(h_base, delta_h_feat=dh_base, stage="core", record_stats=True, valid_mask=valid_mask)
+    qsum_1 = pkm._step_q_core_sum.clone()
+    qcnt_1 = pkm._step_q_core_cnt.clone()
+    k1_1 = pkm._step_k1_counts.clone()
+    k2_1 = pkm._step_k2_counts.clone()
+    slot_1 = pkm._step_slot_counts.clone()
+    win_1 = pkm._window_slot_counts.clone()
+
+    assert qcnt_1.item() == pytest.approx(1.0)
+    assert k1_1.sum().item() == pytest.approx(float(n_valid * pkm.topk))
+    assert k2_1.sum().item() == pytest.approx(float(n_valid * pkm.topk))
+    assert slot_1.sum().item() == pytest.approx(float(n_valid * pkm.topk))
+    assert int(win_1.sum().item()) == n_valid * pkm.topk
+
+    # Perturb padded tokens heavily -> all 6 PKM stat buffers MUST stay bit-identical!
+    h_pert = h_base.detach().clone()
+    h_pert[~valid_mask] += 250.0
+    h_pert.requires_grad_(True)
+    for buf in (
+        pkm._step_q_core_sum, pkm._step_q_core_cnt,
+        pkm._step_k1_counts, pkm._step_k2_counts,
+        pkm._step_slot_counts, pkm._window_slot_counts,
+    ):
+        buf.zero_()
+    _ = pkm(h_pert, delta_h_feat=dh_base, stage="core", record_stats=True, valid_mask=valid_mask)
+    assert torch.allclose(pkm._step_q_core_sum, qsum_1, atol=1e-5, rtol=1e-5)
+    assert torch.equal(pkm._step_q_core_cnt, qcnt_1)
+    assert torch.equal(pkm._step_k1_counts, k1_1)
+    assert torch.equal(pkm._step_k2_counts, k2_1)
+    assert torch.equal(pkm._step_slot_counts, slot_1)
+    assert torch.equal(pkm._window_slot_counts, win_1)
+
+    # All-False valid_mask -> zero stats accumulated
+    for buf in (
+        pkm._step_q_core_sum, pkm._step_q_core_cnt,
+        pkm._step_k1_counts, pkm._step_k2_counts,
+        pkm._step_slot_counts, pkm._window_slot_counts,
+    ):
+        buf.zero_()
+    _ = pkm(h_pert, delta_h_feat=dh_base, stage="core", record_stats=True, valid_mask=torch.zeros_like(valid_mask))
+    assert pkm._step_q_core_cnt.item() == 0.0
+    assert pkm._step_slot_counts.sum().item() == 0.0
+    assert int(pkm._window_slot_counts.sum().item()) == 0
+
+
+

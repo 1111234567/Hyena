@@ -61,6 +61,118 @@ const DEFAULT_LOOP_OMNI = {
 
 const LOOP_OMNI_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI));
 
+// 与 src/config.py DEFAULT_LOOP_OMNI_V4_PARAMS 严格对齐（69 项白名单）
+const DEFAULT_LOOP_OMNI_V4 = {
+  prelude_layers: 2,
+  core_layers: 4,
+  coda_layers: 2,
+  loop_steps: 4,
+  anchor_orth_decay: 0.0,
+  kda_rank: 128,
+  d_raw: 128,
+  m_max: 1000000,
+  raw_local_window: 32,
+  raw_top_slots: 4,
+  max_raw_tokens: 96,
+  raw_group_size: 10,
+  raw_lambda_route: 0.1,
+  l2_page_size: 16,
+  l2_top_pages: 16,
+  moe_shared: 1,
+  moe_shared_dim: 512,
+  moe_routed_pc: 8,
+  moe_routed_dim: 384,
+  moe_pc_topk: 2,
+  moe_core_shared_dim: 1536,
+  moe_routed_core: 64,
+  moe_core_routed_dim: 256,
+  moe_core_topk: 4,
+  moe_core_unnorm_gate: true,
+  pkm_grid: 192,
+  pkm_key_dim: 64,
+  pkm_val_dim: 512,
+  pkm_topk: 8,
+  pkm_bias_lr: 0.005,
+  vision_rope_base: 100.0,
+  sleep_layers: 2,
+  sleep_mlp_mult: 2,
+  sleep_rope_base: 10000.0,
+  sleep_beta: 0.2,
+  sleep_max_steps: 16,
+  tie_embeddings: true,
+  grad_checkpoint: false,
+  ckpt_mode: "none",
+  router_bias_lr: 0.002,
+  core_lr_scale: 0.5,
+  enable_slot_compression: true,
+  enable_core_skip: true,
+  enable_raw_expand: true,
+  enable_l2_fetch_gate: true,
+  enable_multimodal: true,
+  enable_sleep: false,
+  loop_max_steps: 8,
+  loop_target_depth: 2.5,
+  loop_warmup_depth: 4.0,
+  loop_warmup_steps: 1000,
+  loop_explore_prob: 0.05,
+  loop_dual_lr: 0.03,
+  loop_kp: 0.02,
+  slot_target_rate: 0.125,
+  slot_warmup_rate: 0.35,
+  slot_warmup_steps: 1000,
+  slot_rand_open_prob: 0.02,
+  slot_dual_lr: 0.03,
+  slot_kp: 0.01,
+  slot_s_cap_ratio: 4.0,
+  bw_target_rate: 0.15,
+  bw_warmup_rate: 0.35,
+  bw_warmup_steps: 1000,
+  bw_explore_prob: 0.05,
+  bw_dual_lr: 0.03,
+  bw_kp: 0.01,
+  raw_drop_prob: 0.15,
+  fp8_core_moe_and_head: false,
+};
+
+const LOOP_OMNI_V4_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI_V4));
+const LOOP_V4_VALID_CKPT_MODES = new Set(["none", "all", "deep3", "kda+deep3"]);
+const ALLOWED_TRAIN_EXTRA_KEYS = [
+  "lr_schedule",
+  "wsd_decay_steps",
+  "wsd_decay_ratio",
+  "wsd_stable_ratio",
+  "pareto_beta_prob",
+  "pareto_beta_min",
+  "pareto_beta_max",
+  "ddp_bf16_compress",
+];
+
+const LOOP_V4_CORE_NUM_FIELDS = [
+  { key: "prelude_layers", label: "前置层数 (prelude_layers)", type: "int", min: 2 },
+  { key: "core_layers", label: "循环核心层 (core_layers)", type: "int", min: 2 },
+  { key: "coda_layers", label: "后置层数 (coda_layers)", type: "int", min: 2 },
+  { key: "loop_steps", label: "基准循环步数 (loop_steps)", type: "int", min: 1 },
+  { key: "loop_max_steps", label: "最大自适应深度 (loop_max_steps)", type: "int", min: 1 },
+  { key: "loop_target_depth", label: "目标均深 (loop_target_depth)", type: "float", min: 0.01, step: 0.1 },
+  { key: "slot_target_rate", label: "目标槽开率 (slot_target_rate)", type: "float", min: 0.001, max: 1, step: 0.005 },
+  { key: "bw_target_rate", label: "目标回查带宽率 (bw_target_rate)", type: "float", min: 0.001, max: 1, step: 0.01 },
+  { key: "l2_page_size", label: "L2 页大小 (l2_page_size)", type: "int", min: 1 },
+  { key: "l2_top_pages", label: "L2 展开页数 (l2_top_pages)", type: "int", min: 1 },
+  { key: "max_raw_tokens", label: "L0 原文上限 (max_raw_tokens)", type: "int", min: 1 },
+  { key: "core_lr_scale", label: "Core 学习率倍率 (core_lr_scale)", type: "float", min: 0.0001, max: 2, step: 0.1 },
+];
+
+const LOOP_V4_CORE_BOOL_FIELDS = [
+  { key: "tie_embeddings", label: "共享词嵌入 (tie_embeddings)" },
+  { key: "grad_checkpoint", label: "激活重计算 (grad_checkpoint)" },
+  { key: "enable_slot_compression", label: "L1 弹性压槽 (enable_slot_compression)" },
+  { key: "enable_core_skip", label: "逐词自适应循环 (enable_core_skip)" },
+  { key: "enable_raw_expand", label: "L0 原文回查 (enable_raw_expand)" },
+  { key: "enable_l2_fetch_gate", label: "L2 带宽门控 (enable_l2_fetch_gate)" },
+  { key: "enable_multimodal", label: "原生多模态前端 (enable_multimodal)" },
+  { key: "enable_sleep", label: "蝶形睡眠双翼 (enable_sleep)" },
+];
+
 const LOOP_CORE_NUM_FIELDS = [
   { key: "prelude_layers", label: "前置层数 (prelude_layers)", type: "int", min: 1 },
   { key: "core_layers", label: "循环核心层 (core_layers)", type: "int", min: 1 },
@@ -96,6 +208,8 @@ const FIELD_SPECS = [
     options: [
       { value: "gpt", label: "gpt（标准 Transformer）" },
       { value: "loop_omni", label: "loop_omni（Loop-Omni-∞）" },
+      { value: "loop_omni_v3", label: "loop_omni_v3（Loop-Omni v0.3.0）" },
+      { value: "loop_omni_v4", label: "loop_omni_v4（Loop-Omni v0.4.0）" },
     ],
     default: "gpt", section: "模型结构",
   },
@@ -109,6 +223,7 @@ const FIELD_SPECS = [
     options: [
       { value: "byte", label: "byte（字节级）" },
       { value: "bpe", label: "bpe（BPE / SuperBPE）" },
+      { value: "mm_v3", label: "mm_v3（多模态混训分片）" },
     ],
     default: "byte", section: "数据配置",
   },
@@ -249,7 +364,12 @@ async function initLaunchBody(body, ctx) {
   const state = {
     busy: false,
     loopOmni: null,         // 当前编辑中的 loop_omni 对象（arch=gpt 时仍保留在内存以便切回）
-    loopJsonError: null,    // 高级 JSON 编辑器的语法/类型错误
+    loopJsonError: null,    // loop_omni 高级 JSON 编辑器的语法/类型错误
+    loopOmniV3: null,       // 当前编辑中的 loop_omni_v3 对象
+    loopV3JsonError: null,  // loop_omni_v3 JSON 错误
+    loopOmniV4: null,       // 当前编辑中的 loop_omni_v4 对象
+    loopV4JsonError: null,  // loop_omni_v4 JSON 错误
+    trainExtras: {},        // 保留 WSD / Pareto β / DDP 压缩等扩展训练字段，防止克隆丢失
     prevTemplateVal: "",
     syncingLoop: false,
   };
@@ -311,7 +431,7 @@ async function initLaunchBody(body, ctx) {
     }
   });
 
-  // 架构切换（gpt <-> loop_omni）
+  // 架构切换（gpt <-> loop_omni <-> loop_omni_v3 <-> loop_omni_v4）
   const archEl = body.querySelector("#d-f-model-arch");
   archEl.addEventListener("change", () => {
     const arch = archEl.value;
@@ -321,6 +441,18 @@ async function initLaunchBody(body, ctx) {
       }
       populateLoopOmniUI(body, state);
       syncDepthFromLoopOmni(body, state.loopOmni);
+    } else if (arch === "loop_omni_v4") {
+      if (!state.loopOmniV4) {
+        state.loopOmniV4 = { ...DEFAULT_LOOP_OMNI_V4 };
+      }
+      populateLoopOmniV4UI(body, state);
+      syncDepthFromLoopOmni(body, state.loopOmniV4);
+    } else if (arch === "loop_omni_v3") {
+      if (!state.loopOmniV3) {
+        state.loopOmniV3 = { prelude_layers: 2, core_layers: 4, coda_layers: 2, loop_steps: 4 };
+      }
+      populateLoopOmniV3UI(body, state);
+      syncDepthFromLoopOmni(body, state.loopOmniV3);
     }
     syncArchVisibility(body, state);
     clearFormError(body);
@@ -328,10 +460,10 @@ async function initLaunchBody(body, ctx) {
     markDirty(true);
   });
 
-  // 分词方式切换（byte <-> bpe）
+  // 分词方式切换（byte <-> bpe <-> mm_v3）
   const kindEl = body.querySelector("#d-f-data-kind");
   kindEl.addEventListener("change", () => {
-    if (kindEl.value === "bpe") {
+    if (kindEl.value === "bpe" || kindEl.value === "mm_v3") {
       const tokInput = body.querySelector("#d-f-data-tokenizer_dir");
       const tokPick = body.querySelector("#d-tok-pick");
       if (tokInput && !tokInput.value.trim() && tokPick && tokPick.options.length > 1) {
@@ -352,8 +484,8 @@ async function initLaunchBody(body, ctx) {
     corpusPick.addEventListener("change", () => {
       if (!corpusPick.value) return;
       corpusInput.value = corpusPick.value;
-      if (corpusPick.value.startsWith("data/derived/") && kindEl.value !== "bpe") {
-        kindEl.value = "bpe";
+      if (corpusPick.value.startsWith("data/derived/") && kindEl.value === "byte") {
+        kindEl.value = corpusPick.value.endsWith("-mm") ? "mm_v3" : "bpe";
         syncDataKindVisibility(body);
         const tokInput = body.querySelector("#d-f-data-tokenizer_dir");
         const tokPick = body.querySelector("#d-tok-pick");
@@ -386,12 +518,15 @@ async function initLaunchBody(body, ctx) {
     });
   }
 
-  // Loop-Omni 结构化控件 <-> 高级 JSON 双向同步
-  wireLoopOmniEvents(body, state, () => {
+  // Loop-Omni / v3 / v4 结构化控件 <-> 高级 JSON 双向同步
+  const onLoopChanged = () => {
     clearFormError(body);
     updateHintsAndJson(body, state);
     markDirty(true);
-  });
+  };
+  wireLoopOmniEvents(body, state, onLoopChanged);
+  wireLoopOmniV4Events(body, state, onLoopChanged);
+  wireLoopOmniV3Events(body, state, onLoopChanged);
 
   // 通用表单编辑监听
   const formRoot = body.querySelector("#d-form");
@@ -674,9 +809,11 @@ function buildForm(body) {
 
   for (const spec of FIELD_SPECS) {
     if (spec.section !== section) {
-      // 在离开「模型结构」前插入 Loop-Omni 专属区块
+      // 在离开「模型结构」前插入 Loop-Omni / v3 / v4 专属区块
       if (section === "模型结构") {
         form.appendChild(buildLoopOmniSection());
+        form.appendChild(buildLoopOmniV4Section());
+        form.appendChild(buildLoopOmniV3Section());
       }
       section = spec.section;
       const h = document.createElement("h4");
@@ -850,6 +987,139 @@ function buildLoopOmniSection() {
   return wrap;
 }
 
+function buildLoopOmniV4Section() {
+  const wrap = document.createElement("div");
+  wrap.id = "d-loop-omni-v4-section";
+  wrap.hidden = true;
+
+  const h = document.createElement("h4");
+  h.className = "form-section";
+  h.textContent = "Loop-Omni v0.4.0 架构参数";
+  wrap.appendChild(h);
+
+  const rows = document.createElement("div");
+  rows.className = "form-rows";
+  for (const f of LOOP_V4_CORE_NUM_FIELDS) {
+    const label = document.createElement("label");
+    const cap = document.createElement("span");
+    cap.textContent = f.label;
+    const inp = document.createElement("input");
+    inp.type = "number";
+    inp.id = `d-lov4-${f.key}`;
+    inp.dataset.lov4Key = f.key;
+    inp.dataset.lov4Type = f.type;
+    if (f.step != null) inp.step = String(f.step);
+    else if (f.type === "float") inp.step = "any";
+    if (f.min != null) inp.min = String(f.min);
+    if (f.max != null) inp.max = String(f.max);
+    label.append(cap, inp);
+    rows.appendChild(label);
+  }
+
+  // 选择性激活重算模式 ckpt_mode
+  const ckptLbl = document.createElement("label");
+  const ckptCap = document.createElement("span");
+  ckptCap.textContent = "选择性重算模式 (ckpt_mode)";
+  const ckptSel = document.createElement("select");
+  ckptSel.id = "d-lov4-ckpt_mode";
+  ckptSel.dataset.lov4Key = "ckpt_mode";
+  ckptSel.dataset.lov4Type = "str";
+  for (const mode of ["none", "deep3", "kda+deep3", "all"]) {
+    const op = document.createElement("option");
+    op.value = mode;
+    op.textContent = mode;
+    ckptSel.appendChild(op);
+  }
+  ckptLbl.append(ckptCap, ckptSel);
+  rows.appendChild(ckptLbl);
+
+  const syncHint = document.createElement("div");
+  syncHint.id = "d-loop-v4-sync-hint";
+  syncHint.className = "sub tabular span2";
+  rows.appendChild(syncHint);
+
+  for (const bf of LOOP_V4_CORE_BOOL_FIELDS) {
+    const lbl = document.createElement("label");
+    lbl.className = "chk";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.id = `d-lov4-${bf.key}`;
+    cb.dataset.lov4Key = bf.key;
+    cb.dataset.lov4Type = "bool";
+    const txt = document.createElement("span");
+    txt.textContent = bf.label;
+    lbl.append(cb, txt);
+    rows.appendChild(lbl);
+  }
+  wrap.appendChild(rows);
+
+  const adv = document.createElement("details");
+  adv.id = "d-loop-v4-adv";
+  const sum = document.createElement("summary");
+  sum.textContent = "Loop-Omni v0.4.0 完整参数 JSON（69 项白名单）";
+  adv.appendChild(sum);
+
+  const tools = document.createElement("div");
+  tools.className = "row";
+  const fmtBtn = document.createElement("button");
+  fmtBtn.type = "button";
+  fmtBtn.id = "d-loop-v4-fmt";
+  fmtBtn.className = "btn small";
+  fmtBtn.textContent = "格式化 JSON";
+  const resetBtn = document.createElement("button");
+  resetBtn.type = "button";
+  resetBtn.id = "d-loop-v4-reset";
+  resetBtn.className = "btn small";
+  resetBtn.textContent = "恢复默认值";
+  const tip = document.createElement("span");
+  tip.className = "sub";
+  tip.textContent = "与上方核心字段双向同步";
+  tools.append(fmtBtn, resetBtn, tip);
+  adv.appendChild(tools);
+
+  const ta = document.createElement("textarea");
+  ta.id = "d-loop-v4-json";
+  ta.className = "mono";
+  ta.rows = 12;
+  ta.spellcheck = false;
+  adv.appendChild(ta);
+
+  const errEl = document.createElement("div");
+  errEl.id = "d-loop-v4-json-err";
+  errEl.className = "form-error";
+  errEl.hidden = true;
+  adv.appendChild(errEl);
+
+  wrap.appendChild(adv);
+  return wrap;
+}
+
+function buildLoopOmniV3Section() {
+  const wrap = document.createElement("div");
+  wrap.id = "d-loop-omni-v3-section";
+  wrap.hidden = true;
+
+  const h = document.createElement("h4");
+  h.className = "form-section";
+  h.textContent = "Loop-Omni v0.3.0 参数 JSON";
+  wrap.appendChild(h);
+
+  const ta = document.createElement("textarea");
+  ta.id = "d-loop-v3-json";
+  ta.className = "mono";
+  ta.rows = 10;
+  ta.spellcheck = false;
+  wrap.appendChild(ta);
+
+  const errEl = document.createElement("div");
+  errEl.id = "d-loop-v3-json-err";
+  errEl.className = "form-error";
+  errEl.hidden = true;
+  wrap.appendChild(errEl);
+
+  return wrap;
+}
+
 function wireLoopOmniEvents(body, state, onChanged) {
   const sec = body.querySelector("#d-loop-omni-section");
   const jsonTa = body.querySelector("#d-loop-json");
@@ -960,6 +1230,188 @@ function wireLoopOmniEvents(body, state, onChanged) {
   });
 }
 
+function wireLoopOmniV4Events(body, state, onChanged) {
+  const sec = body.querySelector("#d-loop-omni-v4-section");
+  const jsonTa = body.querySelector("#d-loop-v4-json");
+  const jsonErr = body.querySelector("#d-loop-v4-json-err");
+  const fmtBtn = body.querySelector("#d-loop-v4-fmt");
+  const resetBtn = body.querySelector("#d-loop-v4-reset");
+  if (!sec || !jsonTa) return;
+
+  const handleStructuredChange = (e) => {
+    const el = e.target;
+    if (!el || !el.dataset || !el.dataset.lov4Key) return;
+    if (state.syncingLoop) return;
+    const typ = el.dataset.lov4Type;
+    if (e.type === "input" && (typ === "bool" || typ === "str")) return;
+    if (e.type === "change" && typ !== "bool" && typ !== "str") return;
+    if (!state.loopOmniV4) state.loopOmniV4 = { ...DEFAULT_LOOP_OMNI_V4 };
+
+    const key = el.dataset.lov4Key;
+    if (typ === "bool") {
+      state.loopOmniV4[key] = Boolean(el.checked);
+    } else if (typ === "str") {
+      state.loopOmniV4[key] = String(el.value);
+    } else {
+      const raw = el.value.trim();
+      if (raw === "") return;
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return;
+      if (typ === "int" && !Number.isInteger(num)) return;
+      state.loopOmniV4[key] = num;
+    }
+
+    if (key === "prelude_layers" || key === "core_layers" || key === "coda_layers") {
+      syncDepthFromLoopOmni(body, state.loopOmniV4);
+    }
+    state.loopV4JsonError = null;
+    jsonTa.classList.remove("field-invalid");
+    jsonErr.hidden = true;
+    state.syncingLoop = true;
+    jsonTa.value = JSON.stringify(state.loopOmniV4, null, 2);
+    state.syncingLoop = false;
+    onChanged();
+  };
+  sec.addEventListener("input", handleStructuredChange);
+  sec.addEventListener("change", handleStructuredChange);
+
+  jsonTa.addEventListener("input", () => {
+    if (state.syncingLoop) return;
+    const raw = jsonTa.value.trim();
+    if (!raw) {
+      state.loopOmniV4 = { ...DEFAULT_LOOP_OMNI_V4 };
+      state.loopV4JsonError = null;
+      jsonTa.classList.remove("field-invalid");
+      jsonErr.hidden = true;
+      onChanged();
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("loop_omni_v4 必须是 JSON 对象");
+      }
+      const extra = Object.keys(parsed).filter((k) => !LOOP_OMNI_V4_ALLOWED_KEYS.has(k));
+      if (extra.length) {
+        throw new Error(`包含未知字段：${extra.join(", ")}`);
+      }
+      state.loopOmniV4 = { ...DEFAULT_LOOP_OMNI_V4, ...parsed };
+      state.loopV4JsonError = null;
+      jsonTa.classList.remove("field-invalid");
+      jsonErr.hidden = true;
+      populateLoopOmniV4UI(body, state, { skipTextarea: true });
+      syncDepthFromLoopOmni(body, state.loopOmniV4);
+      onChanged();
+    } catch (err) {
+      state.loopV4JsonError = `loop_omni_v4 JSON 无效：${err.message}`;
+      jsonTa.classList.add("field-invalid");
+      jsonErr.textContent = state.loopV4JsonError;
+      jsonErr.hidden = false;
+      onChanged();
+    }
+  });
+
+  fmtBtn.addEventListener("click", () => {
+    try {
+      const raw = jsonTa.value.trim();
+      const parsed = raw ? JSON.parse(raw) : (state.loopOmniV4 || DEFAULT_LOOP_OMNI_V4);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("必须是 JSON 对象");
+      }
+      jsonTa.value = JSON.stringify(parsed, null, 2);
+      state.loopV4JsonError = null;
+      jsonTa.classList.remove("field-invalid");
+      jsonErr.hidden = true;
+    } catch (err) {
+      jsonErr.textContent = `无法格式化：${err.message}`;
+      jsonErr.hidden = false;
+      jsonTa.classList.add("field-invalid");
+    }
+  });
+
+  resetBtn.addEventListener("click", () => {
+    state.loopOmniV4 = { ...DEFAULT_LOOP_OMNI_V4 };
+    state.loopV4JsonError = null;
+    jsonTa.classList.remove("field-invalid");
+    jsonErr.hidden = true;
+    populateLoopOmniV4UI(body, state);
+    syncDepthFromLoopOmni(body, state.loopOmniV4);
+    onChanged();
+  });
+}
+
+function wireLoopOmniV3Events(body, state, onChanged) {
+  const jsonTa = body.querySelector("#d-loop-v3-json");
+  const jsonErr = body.querySelector("#d-loop-v3-json-err");
+  if (!jsonTa) return;
+  jsonTa.addEventListener("input", () => {
+    if (state.syncingLoop) return;
+    const raw = jsonTa.value.trim();
+    if (!raw) {
+      state.loopOmniV3 = {};
+      state.loopV3JsonError = null;
+      jsonTa.classList.remove("field-invalid");
+      if (jsonErr) jsonErr.hidden = true;
+      onChanged();
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("loop_omni_v3 必须是 JSON 对象");
+      }
+      state.loopOmniV3 = { ...parsed };
+      state.loopV3JsonError = null;
+      jsonTa.classList.remove("field-invalid");
+      if (jsonErr) jsonErr.hidden = true;
+      syncDepthFromLoopOmni(body, state.loopOmniV3);
+      onChanged();
+    } catch (err) {
+      state.loopV3JsonError = `loop_omni_v3 JSON 无效：${err.message}`;
+      jsonTa.classList.add("field-invalid");
+      if (jsonErr) {
+        jsonErr.textContent = state.loopV3JsonError;
+        jsonErr.hidden = false;
+      }
+      onChanged();
+    }
+  });
+}
+
+function populateLoopOmniV4UI(body, state, { skipTextarea = false } = {}) {
+  const obj = state.loopOmniV4 || DEFAULT_LOOP_OMNI_V4;
+  state.syncingLoop = true;
+  try {
+    for (const f of LOOP_V4_CORE_NUM_FIELDS) {
+      const el = body.querySelector(`#d-lov4-${f.key}`);
+      if (el && obj[f.key] !== undefined) el.value = String(obj[f.key]);
+    }
+    const ckptEl = body.querySelector("#d-lov4-ckpt_mode");
+    if (ckptEl && obj.ckpt_mode !== undefined) ckptEl.value = String(obj.ckpt_mode);
+    for (const bf of LOOP_V4_CORE_BOOL_FIELDS) {
+      const el = body.querySelector(`#d-lov4-${bf.key}`);
+      if (el) el.checked = Boolean(obj[bf.key]);
+    }
+    if (!skipTextarea) {
+      const ta = body.querySelector("#d-loop-v4-json");
+      if (ta) ta.value = JSON.stringify(obj, null, 2);
+    }
+  } finally {
+    state.syncingLoop = false;
+  }
+}
+
+function populateLoopOmniV3UI(body, state) {
+  const obj = state.loopOmniV3 || {};
+  state.syncingLoop = true;
+  try {
+    const ta = body.querySelector("#d-loop-v3-json");
+    if (ta) ta.value = JSON.stringify(obj, null, 2);
+  } finally {
+    state.syncingLoop = false;
+  }
+}
+
 function populateLoopOmniUI(body, state, { skipTextarea = false } = {}) {
   const obj = state.loopOmni || DEFAULT_LOOP_OMNI;
   state.syncingLoop = true;
@@ -995,15 +1447,33 @@ function syncDepthFromLoopOmni(body, lo) {
 function syncArchVisibility(body, state) {
   const archEl = body.querySelector("#d-f-model-arch");
   const sec = body.querySelector("#d-loop-omni-section");
+  const secV4 = body.querySelector("#d-loop-omni-v4-section");
+  const secV3 = body.querySelector("#d-loop-omni-v3-section");
   const jsonErr = body.querySelector("#d-loop-json-err");
   const jsonTa = body.querySelector("#d-loop-json");
-  if (!archEl || !sec) return;
-  const isLoop = archEl.value === "loop_omni";
-  sec.hidden = !isLoop;
-  if (!isLoop) {
+  const v4Err = body.querySelector("#d-loop-v4-json-err");
+  const v4Ta = body.querySelector("#d-loop-v4-json");
+  const v3Err = body.querySelector("#d-loop-v3-json-err");
+  const v3Ta = body.querySelector("#d-loop-v3-json");
+  if (!archEl) return;
+  const arch = archEl.value;
+  if (sec) sec.hidden = arch !== "loop_omni";
+  if (secV4) secV4.hidden = arch !== "loop_omni_v4";
+  if (secV3) secV3.hidden = arch !== "loop_omni_v3";
+  if (arch !== "loop_omni") {
     state.loopJsonError = null;
     if (jsonErr) jsonErr.hidden = true;
     if (jsonTa) jsonTa.classList.remove("field-invalid");
+  }
+  if (arch !== "loop_omni_v4") {
+    state.loopV4JsonError = null;
+    if (v4Err) v4Err.hidden = true;
+    if (v4Ta) v4Ta.classList.remove("field-invalid");
+  }
+  if (arch !== "loop_omni_v3") {
+    state.loopV3JsonError = null;
+    if (v3Err) v3Err.hidden = true;
+    if (v3Ta) v3Ta.classList.remove("field-invalid");
   }
 }
 
@@ -1025,8 +1495,18 @@ function fillForm(body, state, intent) {
     else el.value = String(v);
   }
 
+  // 保留 train 中 WSD / Pareto β / DDP 压缩等可选字段，克隆 v0.3/v0.4 run 时不丢失
+  const trainExtras = {};
+  const rawTrain = intent && typeof intent.train === "object" && intent.train !== null ? intent.train : {};
+  for (const k of ALLOWED_TRAIN_EXTRA_KEYS) {
+    if (rawTrain[k] !== undefined) trainExtras[k] = rawTrain[k];
+  }
+  state.trainExtras = trainExtras;
+
   const arch = getPath(intent, "model.arch") || "gpt";
   const lo = getPath(intent, "model.loop_omni");
+  const loV3 = getPath(intent, "model.loop_omni_v3");
+  const loV4 = getPath(intent, "model.loop_omni_v4");
   if (arch === "loop_omni") {
     const picked = {};
     if (lo && typeof lo === "object") {
@@ -1035,11 +1515,41 @@ function fillForm(body, state, intent) {
       }
     }
     state.loopOmni = { ...DEFAULT_LOOP_OMNI, ...picked };
+    state.loopOmniV3 = null;
+    state.loopOmniV4 = null;
     state.loopJsonError = null;
+    state.loopV3JsonError = null;
+    state.loopV4JsonError = null;
     populateLoopOmniUI(body, state);
+  } else if (arch === "loop_omni_v4") {
+    const picked = {};
+    if (loV4 && typeof loV4 === "object") {
+      for (const k of Object.keys(loV4)) {
+        if (LOOP_OMNI_V4_ALLOWED_KEYS.has(k)) picked[k] = loV4[k];
+      }
+    }
+    state.loopOmni = null;
+    state.loopOmniV3 = null;
+    state.loopOmniV4 = { ...DEFAULT_LOOP_OMNI_V4, ...picked };
+    state.loopJsonError = null;
+    state.loopV3JsonError = null;
+    state.loopV4JsonError = null;
+    populateLoopOmniV4UI(body, state);
+  } else if (arch === "loop_omni_v3") {
+    state.loopOmni = null;
+    state.loopOmniV4 = null;
+    state.loopOmniV3 = (loV3 && typeof loV3 === "object") ? { ...loV3 } : {};
+    state.loopJsonError = null;
+    state.loopV3JsonError = null;
+    state.loopV4JsonError = null;
+    populateLoopOmniV3UI(body, state);
   } else {
     state.loopOmni = null;
+    state.loopOmniV3 = null;
+    state.loopOmniV4 = null;
     state.loopJsonError = null;
+    state.loopV3JsonError = null;
+    state.loopV4JsonError = null;
   }
 
   syncArchVisibility(body, state);
@@ -1090,16 +1600,23 @@ function readForm(body, state) {
       if (raw === "") throw makeFieldErr(`${spec.label} 不能为空`, el);
       v = Number(raw);
       if (!Number.isFinite(v)) throw makeFieldErr(`${spec.label} 必须是数字`, el);
-      if (spec.min != null && (spec.exclusiveMin ? v <= spec.min : v < spec.min)) {
-        throw makeFieldErr(`${spec.label} 必须 ${spec.exclusiveMin ? ">" : ">="} ${spec.min}`, el);
+      const allowZeroWarmdown = (
+        spec.path === "train.warmdown_ratio"
+        && state.trainExtras
+        && state.trainExtras.lr_schedule
+        && state.trainExtras.lr_schedule !== "linear"
+      );
+      const exclMin = Boolean(spec.exclusiveMin) && !allowZeroWarmdown;
+      if (spec.min != null && (exclMin ? v <= spec.min : v < spec.min)) {
+        throw makeFieldErr(`${spec.label} 必须 ${exclMin ? ">" : ">="} ${spec.min}`, el);
       }
       if (spec.max != null && (spec.exclusiveMax ? v >= spec.max : v > spec.max)) {
         throw makeFieldErr(`${spec.label} 必须 ${spec.exclusiveMax ? "<" : "<="} ${spec.max}`, el);
       }
     } else if (spec.type === "text-or-null") {
       v = raw === "" ? null : raw;
-      if (spec.path === "data.tokenizer_dir" && dataKind === "bpe" && !v) {
-        throw makeFieldErr("分词方式为 bpe 时必须填写或选择词表目录 (tokenizer_dir)", el);
+      if (spec.path === "data.tokenizer_dir" && (dataKind === "bpe" || dataKind === "mm_v3") && !v) {
+        throw makeFieldErr(`分词方式为 ${dataKind} 时必须填写或选择词表目录 (tokenizer_dir)`, el);
       }
     } else if (spec.type === "lines") {
       v = el.value.split("\n").map((s) => s.trim()).filter(Boolean);
@@ -1236,6 +1753,77 @@ function readForm(body, state) {
       throw makeFieldErr("pkm_bias_lr 必须 >= 0", body.querySelector("#d-lo-pkm_bias_lr"));
     }
     intent.model.loop_omni = lo;
+  } else if (arch === "loop_omni_v4") {
+    if (state.loopV4JsonError) {
+      throw makeFieldErr(state.loopV4JsonError, body.querySelector("#d-loop-v4-json"));
+    }
+    const lo4 = { ...DEFAULT_LOOP_OMNI_V4, ...(state.loopOmniV4 || {}) };
+    for (const f of LOOP_V4_CORE_NUM_FIELDS) {
+      const el = body.querySelector(`#d-lov4-${f.key}`);
+      const raw = el ? el.value.trim() : "";
+      const v = Number(raw);
+      if (raw === "" || !Number.isFinite(v)) {
+        throw makeFieldErr(`${f.label} 不能为空`, el);
+      }
+      if (f.type === "int" && !Number.isInteger(v)) {
+        throw makeFieldErr(`${f.label} 必须是整数`, el);
+      }
+      if (f.min != null && v < f.min) {
+        throw makeFieldErr(`${f.label} 必须 >= ${f.min}`, el);
+      }
+      if (f.max != null && v > f.max) {
+        throw makeFieldErr(`${f.label} 必须 <= ${f.max}`, el);
+      }
+      lo4[f.key] = v;
+    }
+    const ckptEl = body.querySelector("#d-lov4-ckpt_mode");
+    if (ckptEl) lo4.ckpt_mode = String(ckptEl.value);
+    for (const bf of LOOP_V4_CORE_BOOL_FIELDS) {
+      const el = body.querySelector(`#d-lov4-${bf.key}`);
+      if (el) lo4[bf.key] = Boolean(el.checked);
+    }
+    const sumLayers = lo4.prelude_layers + lo4.core_layers + lo4.coda_layers;
+    if (sumLayers !== intent.model.depth) {
+      throw makeFieldErr(
+        `prelude_layers (${lo4.prelude_layers}) + core_layers (${lo4.core_layers}) + coda_layers (${lo4.coda_layers}) = ${sumLayers}，必须等于 model.depth (${intent.model.depth})`,
+        body.querySelector("#d-f-model-depth"),
+      );
+    }
+    if (!LOOP_V4_VALID_CKPT_MODES.has(lo4.ckpt_mode)) {
+      throw makeFieldErr(
+        `ckpt_mode 仅支持 none / deep3 / kda+deep3 / all，得到 ${lo4.ckpt_mode}`,
+        ckptEl || body.querySelector("#d-loop-v4-json"),
+      );
+    }
+    if (lo4.anchor_orth_decay !== 0) {
+      throw makeFieldErr("loop_omni_v4 要求 anchor_orth_decay 锁定为 0.0", body.querySelector("#d-loop-v4-json"));
+    }
+    if (lo4.d_raw !== 2 * intent.model.head_dim) {
+      throw makeFieldErr(
+        `loop_omni_v4 要求 d_raw (${lo4.d_raw}) 等于 2 * head_dim (${2 * intent.model.head_dim})`,
+        body.querySelector("#d-loop-v4-json"),
+      );
+    }
+    if (lo4.loop_target_depth <= 0 || lo4.loop_target_depth > lo4.loop_max_steps) {
+      throw makeFieldErr(
+        `loop_target_depth (${lo4.loop_target_depth}) 必须在 (0, loop_max_steps=${lo4.loop_max_steps}] 范围内`,
+        body.querySelector("#d-lov4-loop_target_depth"),
+      );
+    }
+    intent.model.loop_omni_v4 = lo4;
+  } else if (arch === "loop_omni_v3") {
+    if (state.loopV3JsonError) {
+      throw makeFieldErr(state.loopV3JsonError, body.querySelector("#d-loop-v3-json"));
+    }
+    intent.model.loop_omni_v3 = { ...(state.loopOmniV3 || {}) };
+  }
+
+  if (state.trainExtras && typeof state.trainExtras === "object") {
+    for (const k of ALLOWED_TRAIN_EXTRA_KEYS) {
+      if (state.trainExtras[k] !== undefined && intent.train[k] === undefined) {
+        intent.train[k] = state.trainExtras[k];
+      }
+    }
   }
 
   return intent;
@@ -1264,8 +1852,9 @@ function updateHintsAndJson(body, state) {
       const base = depth * ratio;
       const nEmbd = Math.ceil(base / hd) * hd;
       const nHead = Math.floor(nEmbd / hd);
-      const warn = arch === "loop_omni" && (nEmbd % 16 !== 0 || hd % 16 !== 0)
-        ? "（⚠ Loop-Omni 要求 n_embd 与 head_dim 均为 16 的倍数）"
+      const isLoopFamily = arch === "loop_omni" || arch === "loop_omni_v3" || arch === "loop_omni_v4";
+      const warn = isLoopFamily && (nEmbd % 16 !== 0 || hd % 16 !== 0)
+        ? `（⚠ ${arch} 要求 n_embd 与 head_dim 均为 16 的倍数）`
         : "";
       mHint.textContent = `推导宽度：n_embd = ${nEmbd} · n_head = ${nHead}${warn}`;
     } else {
@@ -1309,6 +1898,24 @@ function updateHintsAndJson(body, state) {
       loHint.textContent = `拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 等效展开 ${eff} 层${randNote}`;
     } else {
       loHint.textContent = "";
+    }
+  }
+
+  // Loop-Omni v0.4.0 层数同步摘要
+  const lo4Hint = body.querySelector("#d-loop-v4-sync-hint");
+  if (lo4Hint && state.loopOmniV4) {
+    const p = Number(body.querySelector("#d-lov4-prelude_layers")?.value);
+    const c = Number(body.querySelector("#d-lov4-core_layers")?.value);
+    const d = Number(body.querySelector("#d-lov4-coda_layers")?.value);
+    const maxR = Number(body.querySelector("#d-lov4-loop_max_steps")?.value);
+    const tgtD = Number(body.querySelector("#d-lov4-loop_target_depth")?.value);
+    const depth = Number(body.querySelector("#d-f-model-depth")?.value);
+    if (Number.isInteger(p) && Number.isInteger(c) && Number.isInteger(d)) {
+      const sum = p + c + d;
+      const match = sum === depth ? `已同步 model.depth=${depth}` : `⚠ 与 model.depth=${depth} 不一致`;
+      lo4Hint.textContent = `v0.4.0 拓扑 P(${p}) + C(${c}) + D(${d}) = ${sum}（${match}）· 自适应深度 R∈[0, ${maxR}]（target=${tgtD}）`;
+    } else {
+      lo4Hint.textContent = "";
     }
   }
 
@@ -1397,7 +2004,21 @@ function highlightFieldError(body, msg) {
       if (el) found.push(el);
     }
   }
-  if (msg.includes("loop_omni")) {
+  if (msg.includes("loop_omni_v4")) {
+    for (const f of LOOP_V4_CORE_NUM_FIELDS) {
+      if (msg.includes(f.key)) {
+        const el = body.querySelector(`#d-lov4-${f.key}`);
+        if (el) found.push(el);
+      }
+    }
+    if (!found.length) {
+      const ta = body.querySelector("#d-loop-v4-json");
+      if (ta) found.push(ta);
+    }
+  } else if (msg.includes("loop_omni_v3")) {
+    const ta = body.querySelector("#d-loop-v3-json");
+    if (ta) found.push(ta);
+  } else if (msg.includes("loop_omni")) {
     for (const f of LOOP_CORE_NUM_FIELDS) {
       if (msg.includes(f.key)) {
         const el = body.querySelector(`#d-lo-${f.key}`);

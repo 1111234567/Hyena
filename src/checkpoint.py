@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 from pathlib import Path
 
 import numpy as np
@@ -125,13 +126,27 @@ def load_checkpoint(path: str | Path, *, device: str | torch.device = "cpu") -> 
     return payload
 
 
+_STEP_CKPT_RE = re.compile(r"^step_(\d+)\.pt$")
+
+
 def latest_checkpoint(run_dir: str | Path) -> Path | None:
-    """run_dir/checkpoints 下步数最大的检查点路径；不存在时返回 None。"""
+    """run_dir/checkpoints 下步数最大的正式检查点路径（仅匹配 step_<数字>.pt，排除 *_abort.pt 等）；不存在时返回 None。"""
     ckpt_dir = Path(run_dir) / "checkpoints"
     if not ckpt_dir.is_dir():
         return None
-    candidates = sorted(ckpt_dir.glob("step_*.pt"))
-    return candidates[-1] if candidates else None
+    best_step = -1
+    best_path: Path | None = None
+    for p in ckpt_dir.glob("step_*.pt"):
+        if not p.is_file():
+            continue
+        m = _STEP_CKPT_RE.match(p.name)
+        if m is None:
+            continue
+        step_no = int(m.group(1))
+        if step_no > best_step or (step_no == best_step and (best_path is None or p.name > best_path.name)):
+            best_step = step_no
+            best_path = p
+    return best_path
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +157,7 @@ def latest_checkpoint(run_dir: str | Path) -> Path | None:
 # 等于该默认值（compute 引入前即 bf16；arch/optimizer 引入前即 gpt/adamw）。比较前
 # 在内存中补齐，不改文件、不掩盖真差异。
 _CONFIG_DEFAULTS = {
-    "model": {"arch": "gpt", "loop_omni": None, "loop_omni_v3": None},
+    "model": {"arch": "gpt", "loop_omni": None, "loop_omni_v3": None, "loop_omni_v4": None},
     "train": {
         "compute": "bf16",
         "optimizer": "adamw",
@@ -150,6 +165,10 @@ _CONFIG_DEFAULTS = {
         "wsd_decay_steps": None,
         "wsd_decay_ratio": None,
         "wsd_stable_ratio": None,
+        "pareto_beta_prob": 0.20,
+        "pareto_beta_min": 0.2,
+        "pareto_beta_max": 2.0,
+        "ddp_bf16_compress": False,
     },
 }
 _LOOP_OMNI_ADDED_DEFAULTS = {
@@ -169,6 +188,11 @@ _LOOP_OMNI_ADDED_DEFAULTS = {
 }
 
 
+_LOOP_OMNI_V4_ADDED_DEFAULTS = {
+    "ckpt_mode": "none",
+}
+
+
 def _filled_saved_config(saved: dict) -> dict:
     """为旧检查点的配置快照补齐已知新增字段的默认值（仅内存）。"""
     out = dict(saved)
@@ -178,6 +202,8 @@ def _filled_saved_config(saved: dict) -> dict:
             out[section] = {**defaults, **sec}
     if isinstance(out.get("model"), dict) and isinstance(out["model"].get("loop_omni"), dict):
         out["model"]["loop_omni"] = {**_LOOP_OMNI_ADDED_DEFAULTS, **out["model"]["loop_omni"]}
+    if isinstance(out.get("model"), dict) and isinstance(out["model"].get("loop_omni_v4"), dict):
+        out["model"]["loop_omni_v4"] = {**_LOOP_OMNI_V4_ADDED_DEFAULTS, **out["model"]["loop_omni_v4"]}
     return out
 
 
@@ -216,6 +242,8 @@ _EXEC_EQUIV_FIELDS = {
     "model.loop_omni.grad_checkpoint",
     "model.loop_omni.ckpt_mode",
     "model.loop_omni_v3.grad_checkpoint",
+    "model.loop_omni_v4.grad_checkpoint",
+    "model.loop_omni_v4.ckpt_mode",
 }
 _EXEC_EQUIV_LOCK_FIELDS = (
     "train.batch_tokens",

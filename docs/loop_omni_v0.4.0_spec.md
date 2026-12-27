@@ -28,7 +28,7 @@
 | **视觉 2D 几何** | 主干 `L1` 滑窗内 3D 交错 MRoPE 帧内双向 | **`VisionConvStem` 末尾单帧双向 `2D Axial RoPE` 注意力（`base=100`，去冗余 SwiGLU）**，不碰文本/音频，`L2/L6` 守纯 NoPE 纯因果 |
 | **硬件三维报价与冷回查** | 仅双预算（无冷回查门控，每词硬拉 `L0`） | **三正交物理报价 `(λ_compute, λ_storage, λ_bw)`（临界阻尼 PI-on-Output）+ 懒拉冷存 `FetchGate`（对称梯形探针 STE, 仅 `+8k` 参）+ `+3` 标量自校准 `w_β` 帕累托前沿训练**（普通词纯走热显存 `0` PCIe，统一适配任意硬件与睡眠） |
 | **睡眠进化（蝶形双翼）** | 无 | **对称双翼 `Sleep Prelude (2L 双向 1D-RoPE)` → 共享 `Core`（三项 `β_sleep=0.2` 自校准折价自然停机）→ `Sleep Coda (2L 双向 1D-RoPE)` → 产出 `(k, v, η)` 以零超参自归一纯梯度更新 `L5` `64×256` 专家增量 `δ_e`（清醒 `0` 算力）** |
-| **流式状态与提速** | 无增量解码缓存；任意 `T_run` 碎片 | **完备 `LoopOmniV4State`**（`3+3·R_max` 份 `KDA+` 态 + `DWConv` 尾缓冲 + 每圈 `last_active` 指针 + 增量金字塔 + `δ_e`）+ **`T_run` 256 对齐压实核** |
+| **流式状态与提速** | 无增量解码缓存；任意 `T_run` 碎片 | **完备 `LoopOmniV4State`**（`3+3·R_max` 份 `KDA+` 态 + `DWConv` 尾缓冲 + 每圈 `last_active` 指针 + 增量金字塔 + `δ_e`）+ **`T_run` 256 对齐压实 + `FetchGate` 每头冷拉取跳过 + `ckpt_mode = "deep3"`** |
 
 ```mermaid
 flowchart LR
@@ -150,7 +150,7 @@ flowchart LR
    - **100% 严格质量守恒**：$M_p^{(2)} = \sum_{s \in p} m_s^{(1)}$，$\bar{k}_p^{(2)} = \frac{1}{M_p^{(2)}}\sum m_s^{(1)}\bar{k}_s^{(1)}$，$\bar{v}_p^{(2)} = \frac{1}{M_p^{(2)}}\sum m_s^{(1)}\bar{v}_s^{(1)}$；
    - **零参数严格上界路由（`[k_min, k_max]` 包围盒）**：每页同步记录逐维极值 $k_{\min,p} = \min_{s\in p}\bar{k}_s^{(1)}$、$k_{\max,p} = \max_{s\in p}\bar{k}_s^{(1)}$，第一跳路由得分 $\text{Score}_{\text{bbox}}(q, p) = \sum_{i=1}^{d_h}\max(q_i k_{\min,p,i},\; q_i k_{\max,p,i}) \ge \max_{s\in p}(q^\top \bar{k}_s^{(1)})$ 为数学严格上界，绝不漏同页反号双针（在 1,000 个真实相关段落页模拟中将 Recall@16 从均值 `1%–7.5%` 提至 `78.5%–92.0%`；Phase 1 在真实 `L1` 键分布上同步对照 `2-centroid` 选优）。
 4. **单 Softmax 精确合并两跳 + 纯 token 计数 `SSMax`（全模态 100% 精确、零温度漂移）**：
-   - 选出 `top-K_2 = 16` 历史 `L2` 页后，在**同一个 Softmax** 内将这 `16` 页的粗槽项直接替换为其精确展开的 `≤ 256` 个 `L1` 子槽（再拼上当前未闭合 `L2` 页的 `L1` 细槽与开放尾槽）——因 $M_p^{(2)} = \sum m_s^{(1)}$ 严格守恒，零重复计权、零额外融合门；同时从展开的 `L1` 细槽按单位词密度 `ExpandScore`（含 `alpha / len`）选出 `top-K_1 = 4..8` 进入 `L0` 微注意；
+   - 选出 `top-K_2` 历史 `L2` 页（`4k` 预训练设 `l2_top_pages = 4` 以激活真实 `L2` 稀疏路由并提速 4×，`1M–10M` 长程推理零参数调升至 `16`）后，在**同一个 Softmax** 内将这 `top-K_2` 页的粗槽项直接替换为其精确展开的 `≤ 16·K_2` 个 `L1` 子槽（再拼上当前未闭合 `L2` 页的 `L1` 细槽与开放尾槽）——因 $M_p^{(2)} = \sum m_s^{(1)}$ 严格守恒，零重复计权、零额外融合门；同时从展开的 `L1` 细槽按单位词密度 `ExpandScore`（含 `alpha / len`）选出 `top-K_1 = 4..8` 进入 `L0` 微注意；
    - **纯计数 `SSMax`**：因 `L2/L6` 全程纯因果，对数项直接取当前文档内因果可见总 token 计数 $N_{\text{vis}}(t) = t - \text{doc\_start} + 1$（1 次整数减法），对文本、音频、图像全模态严格精确，且与开槽率、睡眠高预算、`1:1` 无损模式**100% 无关**：
      $$\text{scale}^{\text{ss}}_{t,h} = \frac{1 + \gamma_h^{\text{ss}}\,\log\!\big(\max(1,\, N_{\text{vis}}(t))\big)}{\sqrt{d_h}}$$
 5. **热显存优先的懒拉冷存门控 `FetchGate`（跨层带宽 `λ_bw`，每层仅 `4,112` 参）**：
@@ -235,12 +235,12 @@ flowchart LR
 
 ## 四、零外依 NVRTC 内核流水线与热路径提速
 
-严格守 `ctypes` 调 `nvrtc` + `nvcuda`、`local_spill_bytes == 0`、`c_void_p` 加载 `.cubin` 与严格 eager 对拍红线，并在 `v0.4.0` 一次性落地此前审计出的 **5 项热路径提速（预估 5×5090 训练吞吐再提 `+20%–35%`）**：
-1. **NVRTC 前缀和压实核 + `T_run` 256 对齐（`+8%–15%`）**：消除 Core 每圈 `counts.tolist()`（`30 次/步` 同步）与 `29.8 GiB` 显存碎片；
-2. **消碎片后收窄整轮重算（`+6%–12%`）**；
-3. **DDP 通信瘦身**：`bf16_compress_hook` + 合并 `post_step()` ~35 次标量 `all_reduce` 为 1 次融合归约 + 去阻塞 `broadcast_int`；
-4. **Coda `L6/L7` 真压实跳过 `skip_mm`（`+3%–5%`）**；
-5. **极简三级 `SlotMHA` 核流水线**：因彻底砍掉 `M_1`（`age % m_max` 跨块扫描与溢出回退）、砍掉 `frame_id` 帧内双向分支、且 `L2` 为零参数定长 16 槽打包 + `[k_min, k_max]`，`L1` 退化为纯教科书式单遍分段前缀和，仅需加 1 个极轻的 `L2` 16 槽归约核与两跳合并读核，省掉上万行嵌套二级 STE 与 `age` 分支代码；`δ_e` 自归一纯梯度更新全为标准大矩阵 BF16 GEMM，零异构小核。
+严格守 `ctypes` 调 `nvrtc` + `nvcuda`、`local_spill_bytes == 0`、`c_void_p` 加载 `.cubin` 与严格 eager 对拍红线，并在 `v0.4.0` 落地以下 **5 项现网实装热路径优化**：
+1. **`T_run` 256 对齐压实 + `FetchGate` 每头 `active_mask` L2/L0 冷拉取跳过**：Core 每圈按 `256` 向上对齐有效活跃槽宽（`T_run`）以大幅削减变长张量分配器碎片，配合 `FetchGate` 按头 `active_mask` 在冷路径直接跳过未触发头的 `L2→L1` 两跳展开与 `L0` 历史原文拉取（注：每圈活跃计数读回同步与纯 GPU 侧 NVRTC 前缀和压实核列为后续优化项，现网不宣称零主机同步）；
+2. **分层选择性激活重算 `ckpt_mode = "deep3"`（32GB RTX 5090 20B 预训默认）**：保持前两圈 `r = 0, 1` 全速无重算，仅对深圈 `r >= 2` 启用激活重算，在 `20%` 帕累托采样命中 `β_compute = 0.2` 深思批次时仍将 5090 32GB 峰值显存稳控于 `~16 GiB` 以内；
+3. **DDP 通信瘦身与零通信确定性帕累托采样**：启用 `bf16_compress_hook` 压缩梯度通信，将 `post_step()` 中三轴对偶与 MoE/DynPKM 缓冲归约合并为 **1 次融合 `all_reduce`**；帕累托报价 `β` 采样改为基于 `(seed, step, mb_idx)` 的确定性全卡一致 RNG（零通信开销，长训于前 `min(500, max(1, warmup_steps // 2))` 步冷启门控后启用；步边界停机检查的 `broadcast_int` 仍按需保留）；
+4. **Coda `L6/L7` 真压实跳过 `skip_mm`**；
+5. **极简三级 `SlotMHA` 核流水线（SMEM-tiled `l2_twohop_bwd_kv` + 训练/推理分级 `l2_top_pages`）**：因彻底砍掉 `M_1`（`age % m_max` 跨块扫描与溢出回退）、砍掉 `frame_id` 帧内双向分支、且 `L2` 为零参数定长 16 槽打包 + `[k_min, k_max]`，`L1` 退化为纯教科书式单遍分段前缀和，仅需加 `L2` 16 槽归约核与 SMEM 分块（SMEM-tiled）的 `l2_twohop_bwd_kv` 两跳合并读/反传核；`4k` 预训练设 `l2_top_pages = 4`（激活真实 `L2` 稀疏路由并使两跳提速 4×），`1M–10M` 长程推理零参数调升至 `l2_top_pages = 16`；`δ_e` 自归一纯梯度更新全为标准大矩阵 BF16 GEMM，零异构小核。
 6. **Phase 0 实证核级暗病根治（FP32 + BF16 严格 eager 对拍全通）**：
    - **BF16 `slot_attn_bwd_kv_bf16_tc_kernel` `qsub` 循环 Bug 修复**：旧版 BF16 Tensor Core 反向核将 `TC_KV_BQ`（`dh=64` 为 `64` 行、`dh=128` 为 `48` 行）查询载入共享内存 `sh_Q / sh_dO` 后，仅执行了首块 `q = 0..15` 单次 `16`-行 MMA，静默丢弃了其余 **`75%`（`dh=64`）/ `66.7%`（`dh=128`）** 闭合槽 `dK/dV` 梯度；补齐 `for (int qsub = 0; qsub < q_cnt; qsub += 16)` 子块遍历后，闭合槽 BF16 反向对拍误差**收窄 `200×–925×`**（同步回填 `src/slot_mha_nvrtc.py`，前向 `0` 改动、100% 兼容 `v0.3.0` 权重）；
    - **`raw_mqa_micro_attn` `MAX_RAW_CAP = 96` 调度守卫修复**：匹配无滑窗 `L0` 固定 `32` 近距 + `64` 历史展开上限，将内核宏 `MAX_RAW_CAP` 扩至 `96`（`group_size = 10`，`10×96 = 960 ≤ 1024` 位图安全），并同步修复 Python 侧 `cap_tok = min(96, ...)` 与 `1 <= max_raw_tokens <= 96` 调度守卫，杜绝 `> 64` 静默截断或回退 eager；

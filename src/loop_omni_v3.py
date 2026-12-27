@@ -2371,12 +2371,14 @@ class V3IsoExpMoE(nn.Module):
         record_stats: bool = True,
         dw_accum: dict[str, Any] | None = None,
         shared_dw_accum: dict[str, Any] | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T, d = x.shape
         N = B * T
         x_flat = x.reshape(N, d)
         delta_flat = delta_h_feat.reshape(N, d) if (self.is_core and delta_h_feat is not None) else None
         do_stats = bool(record_stats and self.training and torch.is_grad_enabled())
+        use_masked_stats = bool(do_stats and valid_mask is not None)
         shared_kwargs: dict[str, Any] = (
             {"dw_accum": shared_dw_accum}
             if (_SHARED_HAS_DW_ACCUM and shared_dw_accum is not None)
@@ -2405,11 +2407,26 @@ class V3IsoExpMoE(nn.Module):
                 w_gate_bf16=getattr(self, "_w_gate_bf16", None),
                 w_up_bf16=getattr(self, "_w_up_bf16", None),
                 w_down_bf16=getattr(self, "_w_down_bf16", None),
-                step_counts=self._step_counts,
-                window_counts=self._window_counts,
-                record_stats=do_stats,
+                step_counts=(None if use_masked_stats else self._step_counts),
+                window_counts=(None if use_masked_stats else self._window_counts),
+                record_stats=(False if use_masked_stats else do_stats),
                 dw_accum=dw_accum,
             )
+            if use_masked_stats and N > 0:
+                with torch.no_grad():
+                    assert valid_mask is not None
+                    vm_exp = (
+                        valid_mask.detach()
+                        .to(device=x.device, dtype=torch.bool)
+                        .reshape(N, 1)
+                        .expand(N, self.topk)
+                        .reshape(-1)
+                        .to(dtype=torch.long)
+                    )
+                    m_counts = torch.zeros(self.n_routed, dtype=torch.long, device=x.device)
+                    m_counts.scatter_add_(0, topk_idx.detach().reshape(-1).to(dtype=torch.long), vm_exp)
+                    self._step_counts.add_(m_counts)
+                    self._window_counts.add_(m_counts)
             return y_out.view(B, T, d)
 
         # 选择性 FP8 路径：仅 64×256 路由专家走 FP8（按 16 补齐），共享 FFN 保持 BF16
@@ -2430,8 +2447,23 @@ class V3IsoExpMoE(nn.Module):
         tok_idx = torch.arange(N, device=x.device).repeat_interleave(self.topk)
         counts, _ = expert_counts_and_offsets(flat_idx, self.n_routed)
         if do_stats:
-            self._step_counts.add_(counts)
-            self._window_counts.add_(counts)
+            if valid_mask is None:
+                self._step_counts.add_(counts)
+                self._window_counts.add_(counts)
+            elif N > 0:
+                with torch.no_grad():
+                    vm_exp = (
+                        valid_mask.detach()
+                        .to(device=x.device, dtype=torch.bool)
+                        .reshape(N, 1)
+                        .expand(N, self.topk)
+                        .reshape(-1)
+                        .to(dtype=torch.long)
+                    )
+                    m_counts = torch.zeros(self.n_routed, dtype=torch.long, device=x.device)
+                    m_counts.scatter_add_(0, flat_idx.detach().to(dtype=torch.long), vm_exp)
+                    self._step_counts.add_(m_counts)
+                    self._window_counts.add_(m_counts)
 
         order = torch.argsort(flat_idx, stable=True)
         tok_ord = tok_idx[order]
@@ -2551,6 +2583,7 @@ class V3DynPKM(DynPKM):
         diag_out: dict[str, Any] | None = None,
         record_stats: bool = True,
         dw_accums: dict[str, dict[str, Any]] | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T, d = h.shape
         N = B * T
@@ -2558,6 +2591,8 @@ class V3DynPKM(DynPKM):
         h_flat = h.reshape(N, d)
         dh_flat = None if delta_h_feat is None else delta_h_feat.reshape(N, d)
         do_stats = bool(record_stats and self.training and torch.is_grad_enabled())
+        use_masked_stats = bool(do_stats and valid_mask is not None)
+        kernel_record_stats = bool(do_stats and valid_mask is None)
 
         # 1. 融合 RMSNorm(h) + 独立 h_norm（免 SliceBackward0）+ r_in[N, 2*d] + FP32 read_gate sigmoid
         if _PKM_PREP_HAS_RETURN_H_NORM:
@@ -2587,11 +2622,20 @@ class V3DynPKM(DynPKM):
         q1, q2 = pkm_center_l2norm_nvrtc(
             q_raw,
             q_mean,
-            step_q_sum=step_q_sum,
-            step_q_cnt=step_q_cnt,
-            record_stats=do_stats,
+            step_q_sum=(None if use_masked_stats else step_q_sum),
+            step_q_cnt=(None if use_masked_stats else step_q_cnt),
+            record_stats=kernel_record_stats,
             eps=1e-6,
         )
+        if use_masked_stats and N > 0:
+            with torch.no_grad():
+                assert valid_mask is not None
+                vm_b = valid_mask.detach().to(device=h.device, dtype=torch.bool).reshape(N)
+                n_val = vm_b.float().sum()
+                q_f = q_raw.detach().float().reshape(N, H, 2, self.key_dim)
+                q_masked = torch.where(vm_b.view(N, 1, 1, 1), q_f, q_f.new_zeros(()))
+                step_q_sum.add_(q_masked.sum(dim=0) / n_val.clamp_min(1.0))
+                step_q_cnt.add_((n_val > 0.5).float())
 
         # 3. 融合 BF16 TC 两级无辅损均衡路由 + 稀疏反向（Stage-1 回退至 bmm + pkm_route_2level_nvrtc）
         if pkm_score_route_2level_nvrtc is not None:
@@ -2606,11 +2650,11 @@ class V3DynPKM(DynPKM):
                 self.slot_bias,
                 cand_m=self.cand_m,
                 k_per_head=self.k_per_head,
-                step_k1_counts=self._step_k1_counts,
-                step_k2_counts=self._step_k2_counts,
-                step_slot_counts=self._step_slot_counts,
-                window_slot_counts=self._window_slot_counts,
-                record_stats=do_stats,
+                step_k1_counts=(None if use_masked_stats else self._step_k1_counts),
+                step_k2_counts=(None if use_masked_stats else self._step_k2_counts),
+                step_slot_counts=(None if use_masked_stats else self._step_slot_counts),
+                window_slot_counts=(None if use_masked_stats else self._window_slot_counts),
+                record_stats=kernel_record_stats,
                 force_eager=False,
             )
         else:
@@ -2625,15 +2669,35 @@ class V3DynPKM(DynPKM):
                 self.bias1,
                 self.bias2,
                 self.slot_bias,
-                step_k1=self._step_k1_counts,
-                step_k2=self._step_k2_counts,
-                step_slot=self._step_slot_counts,
-                win_slot=self._window_slot_counts,
-                record_stats=do_stats,
+                step_k1=(None if use_masked_stats else self._step_k1_counts),
+                step_k2=(None if use_masked_stats else self._step_k2_counts),
+                step_slot=(None if use_masked_stats else self._step_slot_counts),
+                win_slot=(None if use_masked_stats else self._window_slot_counts),
+                record_stats=kernel_record_stats,
                 cand_m=self.cand_m,
                 topk=self.topk,
                 eps=1e-6,
             )
+
+        if use_masked_stats and N > 0:
+            with torch.no_grad():
+                assert valid_mask is not None
+                vm_b = valid_mask.detach().to(device=h.device, dtype=torch.bool).reshape(N)
+                vm_tok = vm_b.unsqueeze(1).expand(N, self.topk).reshape(-1)
+                vm_f = vm_tok.to(dtype=torch.float32)
+                vm_l = vm_tok.to(dtype=torch.long)
+                top_idx_d = top_idx.detach()
+                flat_slot = top_idx_d.reshape(-1)
+                top_idx_h = top_idx_d.view(N, H, self.k_per_head)
+                K = self.k_grid
+                top_k1 = torch.div(top_idx_h, K, rounding_mode="floor")
+                top_k2 = top_idx_h - top_k1 * K
+                flat_k1 = (top_k1 + self._head_off).reshape(-1)
+                flat_k2 = (top_k2 + self._head_off).reshape(-1)
+                self._step_k1_counts.scatter_add_(0, flat_k1, vm_f)
+                self._step_k2_counts.scatter_add_(0, flat_k2, vm_f)
+                self._step_slot_counts.scatter_add_(0, flat_slot, vm_f)
+                self._window_slot_counts.scatter_add_(0, flat_slot, vm_l)
 
         if (not do_stats) and diag_out is not None:
             flat_slot = top_idx.reshape(-1)
@@ -2641,7 +2705,18 @@ class V3DynPKM(DynPKM):
             if sc is None:
                 sc = torch.zeros(self.n_slots, dtype=torch.long, device=h.device)
                 diag_out["pkm_eval_slot_counts"] = sc
-            sc.scatter_add_(0, flat_slot.detach(), torch.ones_like(flat_slot, dtype=torch.long))
+            if valid_mask is None:
+                sc.scatter_add_(0, flat_slot.detach(), torch.ones_like(flat_slot, dtype=torch.long))
+            elif N > 0:
+                vm_l = (
+                    valid_mask.detach()
+                    .to(device=h.device, dtype=torch.bool)
+                    .reshape(N, 1)
+                    .expand(N, self.topk)
+                    .reshape(-1)
+                    .to(dtype=torch.long)
+                )
+                sc.scatter_add_(0, flat_slot.detach(), vm_l)
 
         # 4. BF16 影子 v_gate + L2 常驻加权 Gather + SwiGLU
         vg = self._shadow_linear(

@@ -1267,7 +1267,7 @@ function summarizeConfig(cfg) {
   const parts = [];
   if (m.arch) parts.push(m.arch);
   if (m.depth != null) parts.push(`d${m.depth}`);
-  const seq = m.seq_len ?? t.seq_len;
+  const seq = m.sequence_len ?? m.seq_len ?? t.seq_len;
   if (seq != null) parts.push(`seq ${seq}`);
   if (t.batch_tokens != null) parts.push(`batch ${fmtCount(t.batch_tokens)}`);
   const lr = o.lr ?? t.lr ?? o.matrix_lr;

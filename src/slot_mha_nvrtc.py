@@ -6854,6 +6854,8 @@ extern "C" __global__ __launch_bounds__(64, 1) void slot_attn_bwd_kv_bf16_tc_ker
         }
         __syncthreads();
 
+        // BF16 KV-Outer 反向：遍历 TC_KV_BQ 瓦片内全部 16-query 子块（修复 dh=64/128 遗漏闭槽梯度）
+        for (int qsub = 0; qsub < q_cnt; qsub += 16) {
         // S = K_warp [16, D] @ Q^T [D, 16], dA = V_warp [16, D] @ dO^T [D, 16]
         float s0=0,s1=0,s2=0,s3=0, s4=0,s5=0,s6=0,s7=0;
         float a0=0,a1=0,a2=0,a3=0, a4=0,a5=0,a6=0,a7=0;
@@ -6861,18 +6863,18 @@ extern "C" __global__ __launch_bounds__(64, 1) void slot_attn_bwd_kv_bf16_tc_ker
         for (int k = 0; k < HEAD_DIM; k += 16) {
             unsigned int ka0, ka1, ka2, ka3, qb0, qb1, qb2, qb3;
             ldmatrix_x4(ka0, ka1, ka2, ka3, smem_u32(&sh_K[swz_d_off(sw_base + r_a, k + c_a)]));
-            ldmatrix_x4(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_b, k + c_b)]));
+            ldmatrix_x4(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_b, k + c_b)]));
             mma_m16n8k16_bf16(s0,s1,s2,s3, ka0,ka1,ka2,ka3, qb0,qb1, s0,s1,s2,s3);
             mma_m16n8k16_bf16(s4,s5,s6,s7, ka0,ka1,ka2,ka3, qb2,qb3, s4,s5,s6,s7);
 
             unsigned int va0, va1, va2, va3, dob0, dob1, dob2, dob3;
             ldmatrix_x4(va0, va1, va2, va3, smem_u32(&sh_V[swz_d_off(sw_base + r_a, k + c_a)]));
-            ldmatrix_x4(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_b, k + c_b)]));
+            ldmatrix_x4(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_b, k + c_b)]));
             mma_m16n8k16_bf16(a0,a1,a2,a3, va0,va1,va2,va3, dob0,dob1, a0,a1,a2,a3);
             mma_m16n8k16_bf16(a4,a5,a6,a7, va0,va1,va2,va3, dob2,dob3, a4,a5,a6,a7);
         }
 
-        const int q0 = 2 * t4, q1 = 2 * t4 + 1, q2 = 8 + 2 * t4, q3 = 8 + 2 * t4 + 1;
+        const int q0 = qsub + 2 * t4, q1 = qsub + 2 * t4 + 1, q2 = qsub + 8 + 2 * t4, q3 = qsub + 8 + 2 * t4 + 1;
         auto eval_kv_elem = [&](bool vs, int st_s, int ln_s, int end_s, int dc_s, int fr_s, float log_ms,
                                 int ql, float dot_v, float da_v, float& dm_acc, float& out_alpha) -> float {
             if (!vs || ql >= q_cnt) { out_alpha = 0.0f; return 0.0f; }
@@ -6922,63 +6924,64 @@ extern "C" __global__ __launch_bounds__(64, 1) void slot_attn_bwd_kv_bf16_tc_ker
 
         {
             unsigned int dob0, dob1, dob2, dob3, qb0, qb1, qb2, qb3;
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 0 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 0 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 0 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 0 + blk_v)]));
             mma_m16n8k16_bf16(dv0,dv1,dv2,dv3, pp0,pp1,pp2,pp3, dob0,dob1, dv0,dv1,dv2,dv3);
             mma_m16n8k16_bf16(dv4,dv5,dv6,dv7, pp0,pp1,pp2,pp3, dob2,dob3, dv4,dv5,dv6,dv7);
             mma_m16n8k16_bf16(dk0,dk1,dk2,dk3, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk0,dk1,dk2,dk3);
             mma_m16n8k16_bf16(dk4,dk5,dk6,dk7, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk4,dk5,dk6,dk7);
 
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 16 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 16 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 16 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 16 + blk_v)]));
             mma_m16n8k16_bf16(dv8,dv9,dv10,dv11, pp0,pp1,pp2,pp3, dob0,dob1, dv8,dv9,dv10,dv11);
             mma_m16n8k16_bf16(dv12,dv13,dv14,dv15, pp0,pp1,pp2,pp3, dob2,dob3, dv12,dv13,dv14,dv15);
             mma_m16n8k16_bf16(dk8,dk9,dk10,dk11, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk8,dk9,dk10,dk11);
             mma_m16n8k16_bf16(dk12,dk13,dk14,dk15, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk12,dk13,dk14,dk15);
 
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 32 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 32 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 32 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 32 + blk_v)]));
             mma_m16n8k16_bf16(dv16,dv17,dv18,dv19, pp0,pp1,pp2,pp3, dob0,dob1, dv16,dv17,dv18,dv19);
             mma_m16n8k16_bf16(dv20,dv21,dv22,dv23, pp0,pp1,pp2,pp3, dob2,dob3, dv20,dv21,dv22,dv23);
             mma_m16n8k16_bf16(dk16,dk17,dk18,dk19, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk16,dk17,dk18,dk19);
             mma_m16n8k16_bf16(dk20,dk21,dk22,dk23, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk20,dk21,dk22,dk23);
 
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 48 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 48 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 48 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 48 + blk_v)]));
             mma_m16n8k16_bf16(dv24,dv25,dv26,dv27, pp0,pp1,pp2,pp3, dob0,dob1, dv24,dv25,dv26,dv27);
             mma_m16n8k16_bf16(dv28,dv29,dv30,dv31, pp0,pp1,pp2,pp3, dob2,dob3, dv28,dv29,dv30,dv31);
             mma_m16n8k16_bf16(dk24,dk25,dk26,dk27, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk24,dk25,dk26,dk27);
             mma_m16n8k16_bf16(dk28,dk29,dk30,dk31, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk28,dk29,dk30,dk31);
 #if HEAD_DIM == 128
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 64 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 64 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 64 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 64 + blk_v)]));
             mma_m16n8k16_bf16(dv32,dv33,dv34,dv35, pp0,pp1,pp2,pp3, dob0,dob1, dv32,dv33,dv34,dv35);
             mma_m16n8k16_bf16(dv36,dv37,dv38,dv39, pp0,pp1,pp2,pp3, dob2,dob3, dv36,dv37,dv38,dv39);
             mma_m16n8k16_bf16(dk32,dk33,dk34,dk35, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk32,dk33,dk34,dk35);
             mma_m16n8k16_bf16(dk36,dk37,dk38,dk39, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk36,dk37,dk38,dk39);
 
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 80 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 80 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 80 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 80 + blk_v)]));
             mma_m16n8k16_bf16(dv40,dv41,dv42,dv43, pp0,pp1,pp2,pp3, dob0,dob1, dv40,dv41,dv42,dv43);
             mma_m16n8k16_bf16(dv44,dv45,dv46,dv47, pp0,pp1,pp2,pp3, dob2,dob3, dv44,dv45,dv46,dv47);
             mma_m16n8k16_bf16(dk40,dk41,dk42,dk43, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk40,dk41,dk42,dk43);
             mma_m16n8k16_bf16(dk44,dk45,dk46,dk47, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk44,dk45,dk46,dk47);
 
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 96 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 96 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 96 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 96 + blk_v)]));
             mma_m16n8k16_bf16(dv48,dv49,dv50,dv51, pp0,pp1,pp2,pp3, dob0,dob1, dv48,dv49,dv50,dv51);
             mma_m16n8k16_bf16(dv52,dv53,dv54,dv55, pp0,pp1,pp2,pp3, dob2,dob3, dv52,dv53,dv54,dv55);
             mma_m16n8k16_bf16(dk48,dk49,dk50,dk51, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk48,dk49,dk50,dk51);
             mma_m16n8k16_bf16(dk52,dk53,dk54,dk55, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk52,dk53,dk54,dk55);
 
-            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(r_v, 112 + blk_v)]));
-            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(r_v, 112 + blk_v)]));
+            ldmatrix_x4_trans(dob0, dob1, dob2, dob3, smem_u32(&sh_dO[swz_d_off(qsub + r_v, 112 + blk_v)]));
+            ldmatrix_x4_trans(qb0, qb1, qb2, qb3, smem_u32(&sh_Q[swz_d_off(qsub + r_v, 112 + blk_v)]));
             mma_m16n8k16_bf16(dv56,dv57,dv58,dv59, pp0,pp1,pp2,pp3, dob0,dob1, dv56,dv57,dv58,dv59);
             mma_m16n8k16_bf16(dv60,dv61,dv62,dv63, pp0,pp1,pp2,pp3, dob2,dob3, dv60,dv61,dv62,dv63);
             mma_m16n8k16_bf16(dk56,dk57,dk58,dk59, dsp0,dsp1,dsp2,dsp3, qb0,qb1, dk56,dk57,dk58,dk59);
             mma_m16n8k16_bf16(dk60,dk61,dk62,dk63, dsp0,dsp1,dsp2,dsp3, qb2,qb3, dk60,dk61,dk62,dk63);
 #endif
         }
+        } // end qsub loop
         __syncthreads();
     }
 
