@@ -83,16 +83,16 @@ def test_v040_spec_cleanliness_and_ledger():
             row_nums.append(val)
 
     assert len(row_nums) == 10, f"Expected 10 ledger rows, got {len(row_nums)}: {row_nums}"
-    assert sum(row_nums) == 212_416_770
-    assert total_row_num == 212_416_770
+    assert sum(row_nums) == 212_161_294
+    assert total_row_num == 212_161_294
     assert row_nums[0] == 33_554_432  # tied wte/lm_head
-    assert row_nums[8] == 12_071_938  # sleep dual-wing
-    assert total_row_num - row_nums[0] == 178_862_338  # non-emb
-    assert total_row_num - row_nums[8] == 200_344_832  # waking
-    assert "212,416,770" in sec21
-    assert "178,862,338" in sec21
+    assert row_nums[8] == 11_816_462  # sleep dual-wing (Phase 3A 6-group teacher heads)
+    assert total_row_num - row_nums[0] == 178_606_862  # non-emb
+    assert total_row_num - row_nums[8] == 200_344_832  # waking (unchanged!)
+    assert "212,161,294" in sec21
+    assert "178,606,862" in sec21
     assert "200,344,832" in sec21
-    assert "12,071,938" in sec21
+    assert "11,816,462" in sec21
 
 
 # ===========================================================================
@@ -879,13 +879,13 @@ def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
     model = build_loop_omni_v4_model(cfg.model, compute_dtype=torch.float32)
 
     ledger = model.param_ledger()
-    assert model.num_params() == 212_416_770
-    assert model.num_scaling_params() == 178_862_338
+    assert model.num_params() == 212_161_294
+    assert model.num_scaling_params() == 178_606_862
     assert ledger == {
-        "total": 212_416_770,
-        "non_emb": 178_862_338,
+        "total": 212_161_294,
+        "non_emb": 178_606_862,
         "waking": 200_344_832,
-        "sleep": 12_071_938,
+        "sleep": 11_816_462,
         "emb": 33_554_432,
         "vision": 2_416_424,
         "audio": 980_224,
@@ -1178,64 +1178,151 @@ def test_vision_2d_axial_rope_invariance_isolation_and_hp1_ocr():
 
 
 def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
-    """Verify Butterfly Dual-Wing Sleep freeze/unfreeze, step-0 identity, delta_e properties, & Phase 3 E2E grads."""
+    """Verify Phase 3A 6-group Full-Model Sleep-Teacher: freeze/unfreeze, matrix-only exclusion,
+    exact step-0 KL==0, Hidden-Space Clairaut-JVP FD check, Phase 3 E2E grads & zero stats pollution."""
     _require_cuda()
     from src.loop_omni_v4 import build_loop_omni_v4_model
+    from src.sleep_v4 import (
+        SLEEP_FUNC_GROUPS,
+        chunked_kl_scalar,
+        evaluate_sleep_head,
+        forward_waking_hidden_v4,
+        run_sleep_wings_hidden,
+        sleep_waking_group_map,
+    )
 
     torch.manual_seed(2026)
     dev = torch.device("cuda")
-    mc = _small_v4_model_cfg(seq_len=48, vocab_size=512, enable_sleep=False, enable_l2_fetch_gate=False)
-    model = build_loop_omni_v4_model(mc, compute_dtype=torch.bfloat16).to(dev)
+    mc = _small_v4_model_cfg(seq_len=48, vocab_size=128, enable_sleep=False, enable_l2_fetch_gate=True)
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
     model.init_weights()
 
     sleep_named = [
         ("sleep_prelude", model.sleep_prelude),
         ("sleep_coda", model.sleep_coda),
         ("norm_sleep", model.norm_sleep),
-        ("sleep_w_k", model.sleep_w_k),
-        ("sleep_w_v", model.sleep_w_v),
-        ("sleep_w_eta", model.sleep_w_eta),
+        ("sleep_w_teach", model.sleep_w_teach),
+        ("sleep_w_obs", model.sleep_w_obs),
+        ("sleep_w_distill", model.sleep_w_distill),
+        ("sleep_w_plast", model.sleep_w_plast),
+        ("sleep_w_decay", model.sleep_w_decay),
     ]
-    # 1. enable_sleep=False freezes ALL sleep wing params
+    # 1. enable_sleep=False freezes ALL sleep wing & head params
     for sname, smod in sleep_named:
         for pn, p in smod.named_parameters():
             assert p.requires_grad is False, f"{sname}.{pn} should be frozen when enable_sleep=False"
-    assert model.sleep_gamma_logit.requires_grad is False
 
-    # 2. Step-0 SleepPrelude exact identity (zero-init residual scaling)
+    # 2. Matrix-only 6-group partition strictly excludes 1D scalars (ssmax_gamma), depthwise convs, & STE gates
+    gmap = sleep_waking_group_map(model)
+    assert set(gmap.values()) == set(SLEEP_FUNC_GROUPS)
+    for name in gmap:
+        p = model.get_parameter(name)
+        assert p.ndim >= 2, f"1D scalar/norm leaked into sleep delta: {name} {tuple(p.shape)}"
+        assert not (p.ndim == 3 and p.shape[1] == 1), f"Depthwise 1D conv leaked into sleep delta: {name}"
+        for forbidden in ("ssmax_gamma", "w_loop", "b_loop", "w_b.", "b_slot", "w_fetch", "b_fetch", "raw_w_beta", "sleep_"):
+            assert forbidden not in name, f"Protected param leaked into sleep delta: {name}"
+
+    # 3. Step-0 SleepPrelude exact identity & exact step-0 KL(q_teach || p_wake) == 0.0 (W_teach == 0, temp == 1.0)
+    model.eval()
+    x1 = torch.randint(1, 128, (1, 48), device=dev)
+    y1 = torch.randint(1, 128, (1, 48), device=dev)
+    x2 = torch.randint(1, 128, (1, 48), device=dev)
+    y2 = torch.randint(1, 128, (1, 48), device=dev)
+    x_anc = torch.randint(1, 128, (1, 48), device=dev)
     with torch.no_grad():
-        e_probe = torch.randn(1, 16, mc.n_embd, device=dev, dtype=torch.bfloat16)
+        e_probe = torch.randn(1, 16, mc.n_embd, device=dev, dtype=torch.float32)
         h_p = e_probe
         for sblk in model.sleep_prelude:
             h_p = sblk(h_p)
         assert (h_p - e_probe).abs().max().item() == 0.0
 
-    # 3. Flip enable_sleep=True -> unfreezes all sleep wing params
+        h_ref, _ = forward_waking_hidden_v4(model, x1)
+        h_sl = run_sleep_wings_hidden(model, x1, beta_sleep=0.2, max_sleep_steps=4)
+        assert isinstance(h_sl, torch.Tensor)
+        t0 = evaluate_sleep_head(model, h_sl, h_ref)
+        kl0 = chunked_kl_scalar(h_ref, t0["h_teach"], model.wte.weight, model.wte.weight, ce_chunk=32)
+        assert kl0 == 0.0, f"Expected exact step-0 KL == 0.0, got {kl0}"
+
+    # 4. Flip enable_sleep=True -> unfreezes all sleep wing & head params
     model.set_stage_flags(enable_sleep=True)
     for sname, smod in sleep_named:
         for pn, p in smod.named_parameters():
             assert p.requires_grad is True, f"{sname}.{pn} should be trainable when enable_sleep=True"
-    assert model.sleep_gamma_logit.requires_grad is True
 
-    # 4. Phase 3 E2E meta-update with grad_checkpoint(WakingPrelude) & non-zero prior delta_e
+    # 5. Frozen-mask Hidden-Space Clairaut-Swap JVP finite-difference gradient verification on real NVRTC model
+    with torch.no_grad():
+        for blk in model.sleep_prelude:
+            blk.post_attn_norm.weight.fill_(0.15)
+            blk.post_mlp_norm.weight.fill_(0.15)
+        torch.nn.init.normal_(model.sleep_w_teach.weight, std=0.05)
+    model.eval()
+    model.refresh_bf16_shadows()
+
+    delta0 = {k: torch.randn_like(v, dtype=torch.float32) * 0.01 for k, v in model.zero_sleep_delta(device=dev, dtype=torch.float32).items()}
+    nd, _, cache = model.sleep_consolidate_step(
+        x1, y1, delta0, x_anchor=x_anc, beta_sleep=0.2, max_sleep_steps=4,
+        n_inner_steps=1, anchor_weight=0.5, ce_chunk=32, record_jvp_masks=True,
+    )
+    x2_masks: dict[str, Any] = {}
+    waking_names = cache["waking_names"]
+    waking_params = [model.get_parameter(n) for n in waking_names]
+    with model.apply_sleep_delta(nd, scale=1.0):
+        h2_b, _ = forward_waking_hidden_v4(model, x2, record_masks=x2_masks)
+        l2 = F.cross_entropy((h2_b.float() @ model.wte.weight.float().T).reshape(-1, 128), y2.reshape(-1))
+        u_tup = torch.autograd.grad(l2, waking_params, allow_unused=True)
+        u_map = {
+            n: (torch.zeros_like(p, dtype=torch.float32) if g is None else g.detach().float())
+            for n, p, g in zip(waking_names, waking_params, u_tup)
+        }
+    model.zero_grad(set_to_none=True)
+    model.sleep_meta_backward(
+        x1, y1, u_map, cache, beta_sleep=0.2, max_sleep_steps=4,
+        jvp_eps=1e-3, include_sleep_budget=False,
+    )
+
+    def _eval_outer() -> float:
+        d_new, _, _ = model.sleep_consolidate_step(
+            x1, y1, delta0, x_anchor=x_anc, beta_sleep=0.2, max_sleep_steps=4,
+            n_inner_steps=1, anchor_weight=0.5, ce_chunk=32, record_jvp_masks=False,
+        )
+        with torch.no_grad(), model.apply_sleep_delta(d_new, scale=1.0):
+            h2e, _ = forward_waking_hidden_v4(model, x2, frozen_masks=x2_masks)
+            z64 = (h2e.double() @ model.wte.weight.double().T).reshape(-1, 128)
+            return float(F.cross_entropy(z64, y2.reshape(-1)).item())
+
+    fd_groups = [
+        ("sleep_w_teach", list(model.sleep_w_teach.parameters()), 1e-3, 0.20),
+        ("sleep_w_obs", list(model.sleep_w_obs.parameters()), 2e-4, 0.15),
+        ("sleep_w_distill", list(model.sleep_w_distill.parameters()), 2e-4, 0.15),
+        ("sleep_w_plast", list(model.sleep_w_plast.parameters()), 2e-4, 0.20),
+        ("sleep_w_decay", list(model.sleep_w_decay.parameters()), 2e-4, 0.15),
+        ("sleep_coda", list(model.sleep_coda.parameters()), 2e-4, 0.15),
+    ]
+    saved_gv = {gn: [p.grad.detach().clone() for p in ps] for gn, ps, _, _ in fd_groups}
+    for gn, ps, h_fd, max_rel in fd_groups:
+        gv = saved_gv[gn]
+        gnorm = math.sqrt(sum(float(g.pow(2).sum().item()) for g in gv))
+        assert gnorm > 1e-6, f"Zero JVP grad on {gn}"
+        dirs = [g / gnorm for g in gv]
+        with torch.no_grad():
+            for p, dp in zip(ps, dirs):
+                p.data.add_(dp, alpha=h_fd)
+        lp = _eval_outer()
+        with torch.no_grad():
+            for p, dp in zip(ps, dirs):
+                p.data.add_(dp, alpha=-2.0 * h_fd)
+        lm = _eval_outer()
+        with torch.no_grad():
+            for p, dp in zip(ps, dirs):
+                p.data.add_(dp, alpha=h_fd)
+        fd = (lp - lm) / (2.0 * h_fd)
+        rel = abs(gnorm - fd) / max(abs(gnorm), abs(fd), 1e-9)
+        assert gnorm * fd > 0, f"Hidden-JVP sign mismatch on {gn}: JVP={gnorm} vs FD={fd}"
+        assert rel < max_rel, f"Hidden-JVP rel_err too high on {gn}: {rel:.4f} (JVP={gnorm}, FD={fd})"
+
+    # 6. Phase 3A E2E step: preserves prior waking grads, zero waking stats pollution, non-zero grads on ALL sleep heads!
     model.train()
-    x1 = torch.randint(1, 512, (1, 48), device=dev)
-    y1 = torch.randint(1, 512, (1, 48), device=dev)
-    x2 = torch.randint(1, 512, (1, 48), device=dev)
-    y2 = torch.randint(1, 512, (1, 48), device=dev)
-
-    # Start with small non-zero prior delta_e so sleep_gamma_logit actively contributes to new_delta_e!
-    prior_delta_e = {
-        k: torch.randn_like(v) * 1e-3 for k, v in model.zero_delta_e(device=dev).items()
-    }
-    phi0_before = {
-        "w_gate": model.core[-1].moe.w_gate.detach().clone(),
-        "w_up": model.core[-1].moe.w_up.detach().clone(),
-        "w_down": model.core[-1].moe.w_down.detach().clone(),
-    }
-
-    # Snapshot waking stats BEFORE Phase 3 (record_stats_seg1=False, record_stats_seg2=False)
-    # to confirm zero waking stats pollution during sleep + seg2!
+    phi0_snap = {n: model.get_parameter(n).detach().clone() for n in waking_names[:6]}
     lam_before = (model.lambda_loop.clone(), model.lambda_slot.clone(), model.lambda_bw.clone())
     step_cnt_before = (
         model._step_loop_tok_cnt.clone(),
@@ -1246,8 +1333,10 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
     model.zero_grad(set_to_none=True)
     res = model.phase3_meta_sleep_step(
         x1, y1, x2, y2,
-        delta_e=prior_delta_e,
+        sleep_delta=delta0,
+        x_anchor=x_anc,
         backward_seg1=True,
+        backward_seg2_waking=True,
         beta_sleep=0.2,
         max_sleep_steps=4,
         record_stats_seg1=False,
@@ -1256,14 +1345,9 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
     assert torch.isfinite(res["loss1"]).item()
     assert torch.isfinite(res["loss2"]).item()
 
-    # Zero ALL grads after seg1 backward so loss2.backward() ALONE proves end-to-end gradient flow
-    # through grad_checkpoint(WakingPrelude) -> SleepPrelude -> Core -> SleepCoda -> delta_e -> seg2!
-    model.zero_grad(set_to_none=True)
-    res["loss2"].backward()
-
-    # Verify phi_0 weights themselves were NOT mutated in-place by sleep_update_delta_e
-    for k, v0 in phi0_before.items():
-        assert torch.equal(getattr(model.core[-1].moe, k).detach(), v0)
+    # Verify phi_0 weights themselves were restored cleanly (within FP32 add/sub ULP)
+    for n, v0 in phi0_snap.items():
+        assert (model.get_parameter(n).detach() - v0).abs().max().item() < 1e-6
 
     # Verify zero waking stats pollution
     assert torch.equal(model.lambda_loop, lam_before[0])
@@ -1275,38 +1359,58 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
     for p, prev in zip(model._pkm_modules, step_cnt_before[2]):
         assert torch.equal(p._step_slot_counts, prev)
 
-    # Verify finite non-zero gradients into ALL required modules/parameters from loss2 alone!
-    grad_targets = {
-        "WakingPrelude.L0": model.prelude[0].attn.wq.weight,
-        "WakingPrelude.L1": model.prelude[1].attn.wq.weight,
-        "SleepPrelude.0": model.sleep_prelude[0].post_attn_norm.weight,
-        "SleepPrelude.1": model.sleep_prelude[1].post_attn_norm.weight,
-        "SleepCoda.0": model.sleep_coda[0].wq.weight,
-        "SleepCoda.1": model.sleep_coda[1].wq.weight,
-        "norm_sleep": model.norm_sleep.weight,
-        "sleep_w_k": model.sleep_w_k.weight,
-        "sleep_w_v": model.sleep_w_v.weight,
-        "sleep_w_eta.weight": model.sleep_w_eta.weight,
-        "sleep_w_eta.bias": model.sleep_w_eta.bias,
-        "sleep_gamma_logit": model.sleep_gamma_logit,
-        "L5.phi_0.w_gate": model.core[-1].moe.w_gate,
-        "L5.phi_0.w_up": model.core[-1].moe.w_up,
-        "L5.phi_0.w_down": model.core[-1].moe.w_down,
-    }
-    for name, p in grad_targets.items():
-        assert p.grad is not None, f"Missing Phase 3 E2E grad on {name}"
-        assert torch.isfinite(p.grad).all().item(), f"Non-finite Phase 3 grad on {name}"
-        assert p.grad.abs().sum().item() > 0.0, f"Zero Phase 3 grad on {name}"
+    for gname, param in (
+        ("sleep_prelude.0", model.sleep_prelude[0].post_attn_norm.weight),
+        ("sleep_coda.0", model.sleep_coda[0].wq.weight),
+        ("norm_sleep", model.norm_sleep.weight),
+        ("sleep_w_teach", model.sleep_w_teach.weight),
+        ("sleep_w_obs.weight", model.sleep_w_obs.weight),
+        ("sleep_w_distill.weight", model.sleep_w_distill.weight),
+        ("sleep_w_plast.weight", model.sleep_w_plast.weight),
+        ("sleep_w_decay.weight", model.sleep_w_decay.weight),
+        ("wte.weight", model.wte.weight),
+    ):
+        assert param.grad is not None, f"Missing Phase 3A grad on {gname}"
+        assert torch.isfinite(param.grad).all().item(), f"Non-finite Phase 3A grad on {gname}"
+        assert param.grad.abs().sum().item() > 0.0, f"Zero Phase 3A grad on {gname}"
 
-    # 5. merge_delta_e_into_l5_shadows matches live delta_e in eval mode
+    # 7. apply_sleep_delta context matches permanent merge_sleep_delta_ in eval mode and restores exact phi_0
     model.eval()
     with torch.no_grad():
-        det_delta = {k: v.detach() for k, v in res["delta_e"].items()}
-        logits_live, _ = model(x2, delta_e=det_delta, loop_steps=2)
-        model.merge_delta_e_into_l5_shadows(det_delta)
-        logits_merged, _ = model(x2, delta_e=None, loop_steps=2)
-        assert (logits_live.float() - logits_merged.float()).abs().max().item() < 5e-2
-        model.merge_delta_e_into_l5_shadows(None)  # restore clean shadows
+        det_delta = {k: v.detach().clone() for k, v in res["sleep_delta"].items()}
+        logits_ctx, _ = model(x2, sleep_delta=det_delta, loop_steps=2)
+        model.merge_sleep_delta_(det_delta, scale=1.0)
+        logits_merged, _ = model(x2, sleep_delta=None, loop_steps=2)
+        assert (logits_ctx.float() - logits_merged.float()).abs().max().item() < 1e-4
+        model.merge_sleep_delta_(det_delta, scale=-1.0)  # restore clean weights
+        for n, v0 in phi0_snap.items():
+            assert (model.get_parameter(n).detach() - v0).abs().max().item() < 1e-6
+
+    # 8. BF16 training safety: phase3_meta_sleep_step with non-zero sleep_delta & waking backward inside context
+    model.compute_dtype = torch.bfloat16
+    model.refresh_bf16_shadows()
+    model.train()
+    bf16_delta = {k: v.detach().to(torch.bfloat16) for k, v in det_delta.items()}
+    model.zero_grad(set_to_none=True)
+    res_bf16 = model.phase3_meta_sleep_step(
+        x1, y1, x2, y2,
+        sleep_delta=bf16_delta,
+        x_anchor=x_anc,
+        backward_seg1=True,
+        backward_seg2_waking=True,
+        beta_sleep=0.2,
+        max_sleep_steps=4,
+        record_stats_seg1=False,
+        record_stats_seg2=False,
+    )
+    assert torch.isfinite(res_bf16["loss1"]).item() and torch.isfinite(res_bf16["loss2"]).item()
+    with pytest.raises(RuntimeError, match="apply_sleep_delta"):
+        model(x1, y1, sleep_delta=bf16_delta)
+    model.zero_grad(set_to_none=True)
+    with model.apply_sleep_delta(bf16_delta, scale=1.0):
+        _, l_ctx = model(x1, y1, record_stats=False)
+        l_ctx.backward()
+    assert torch.isfinite(l_ctx).item()
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -1437,7 +1541,7 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
     model = build_loop_omni_v4_model(c200_20b.model, compute_dtype=torch.float32)
     name_by_id = {id(p): n for n, p in model.named_parameters()}
 
-    for sleep_flag, expected_trainable in ((False, 200_344_832), (True, 212_416_770)):
+    for sleep_flag, expected_trainable in ((False, 200_344_832), (True, 212_161_294)):
         model.set_stage_flags(enable_sleep=sleep_flag)
         opt = build_optimizer(model, c200_20b.train)
         rows = optimizer_group_ledger(opt)
@@ -1481,13 +1585,24 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
         assert any("b_slot" in n for n in nodcy_names)
 
         if sleep_flag:
-            assert "sleep_w_k.weight" in muon_names
-            assert "sleep_w_v.weight" in muon_names
             assert any(n.startswith("sleep_prelude.") for n in muon_names)
             assert any(n.startswith("sleep_coda.") for n in muon_names)
-            assert "sleep_w_eta.weight" in ctrl_names
-            assert "sleep_w_eta.bias" in nodcy_names
-            assert "sleep_gamma_logit" in nodcy_names
+            for req_ctrl in (
+                "sleep_w_teach.weight",
+                "sleep_w_obs.weight",
+                "sleep_w_distill.weight",
+                "sleep_w_plast.weight",
+                "sleep_w_decay.weight",
+            ):
+                assert req_ctrl in ctrl_names, f"{req_ctrl} must be in adamw_ctrl (not NorMuon)"
+                assert req_ctrl not in muon_names
+            for req_nodcy in (
+                "sleep_w_obs.bias",
+                "sleep_w_distill.bias",
+                "sleep_w_plast.bias",
+                "sleep_w_decay.bias",
+            ):
+                assert req_nodcy in nodcy_names, f"{req_nodcy} must be in adamw_nodcy"
         else:
             assert not any("sleep" in n for n in muon_names)
             assert not any("sleep" in n for n in ctrl_names)
@@ -2345,14 +2460,15 @@ def test_p0_multimodal_all_skipped_zero_unused_params_ddp_safe():
 
 
 def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
-    """Verify sleep_update_delta_e emits differentiable sleep_budget_loss wired into phase3_meta_sleep_step."""
+    """Verify Phase 3A run_sleep_wings_hidden & phase3_meta_sleep_step wire sleep_budget_loss into STE gates."""
     _require_cuda()
     from src.loop_omni_v4 import build_loop_omni_v4_model
+    from src.sleep_v4 import run_sleep_wings_hidden
 
     torch.manual_seed(5009)
     dev = torch.device("cuda")
     mc = _small_v4_model_cfg(
-        seq_len=48, vocab_size=512, l2_page_size=4, l2_top_pages=4,
+        seq_len=48, vocab_size=128, l2_page_size=4, l2_top_pages=4,
         enable_sleep=True, enable_l2_fetch_gate=True, enable_slot_compression=True,
         enable_core_skip=True,
     )
@@ -2364,19 +2480,19 @@ def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
             sm.b_slot.fill_(0.8)
             sm.b_fetch.fill_(0.1)
 
-    x1 = torch.randint(1, 512, (1, 48), device=dev)
-    y1 = torch.randint(1, 512, (1, 48), device=dev)
-    x2 = torch.randint(1, 512, (1, 48), device=dev)
-    y2 = torch.randint(1, 512, (1, 48), device=dev)
+    x1 = torch.randint(1, 128, (1, 48), device=dev)
+    y1 = torch.randint(1, 128, (1, 48), device=dev)
+    x2 = torch.randint(1, 128, (1, 48), device=dev)
+    y2 = torch.randint(1, 128, (1, 48), device=dev)
 
-    # 1. Direct sleep_update_delta_e emits differentiable sleep_budget_loss with non-zero gate & beta grads
+    # 1. Direct run_sleep_wings_hidden emits differentiable sleep_budget_loss with non-zero gate & beta grads
     model.zero_grad(set_to_none=True)
-    pre = model.forward_waking_prelude(x1, record_stats=False)
-    _, sinfo = model.sleep_update_delta_e(
-        pre["e_anchor"], pre["eta_l1"], beta_sleep=0.2, max_sleep_steps=4, enable_l2_fetch_gate=True,
+    _, extra = run_sleep_wings_hidden(
+        model, x1, beta_sleep=0.2, max_sleep_steps=4, enable_l2_fetch_gate=True,
+        return_budget_and_stats=True,
     )
-    assert "sleep_budget_loss" in sinfo
-    sbl = sinfo["sleep_budget_loss"]
+    assert "sleep_budget_loss" in extra
+    sbl = extra["sleep_budget_loss"]
     assert isinstance(sbl, torch.Tensor) and sbl.requires_grad and torch.isfinite(sbl).item()
     sbl.backward()
     for pname, param in (
@@ -2393,24 +2509,24 @@ def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
         assert torch.isfinite(param.grad).all().item()
         assert param.grad.abs().sum().item() > 0.0, f"sleep_budget_loss zero grad on {pname}"
 
-    # 2. phase3_meta_sleep_step wires (sleep_budget_loss - sleep_budget_loss.detach()) directly into loss2
+    # 2. phase3_meta_sleep_step propagates sleep_budget_loss cleanly to STE budget gates even with backward_seg1=False
     model.zero_grad(set_to_none=True)
     res = model.phase3_meta_sleep_step(
         x1, y1, x2, y2,
-        backward_seg1=True, beta_sleep=0.2, max_sleep_steps=4,
+        backward_seg1=False, backward_seg2_waking=False,
+        beta_sleep=0.2, max_sleep_steps=4,
+        include_sleep_budget=True,
         enable_l2_fetch_gate=True, record_stats_seg1=False, record_stats_seg2=False,
     )
-    sbl2 = res["sleep_info"]["sleep_budget_loss"]
-    assert isinstance(sbl2, torch.Tensor) and sbl2.requires_grad
-
-    targets = [model.b_loop, model._slot_modules[0].b_fetch]
-    g_total = torch.autograd.grad(res["loss2"], targets, retain_graph=True)
-    g_sbl = torch.autograd.grad(sbl2, targets, retain_graph=True)
-    g_base = torch.autograd.grad(res["loss2"] - (sbl2 - sbl2.detach()), targets, retain_graph=False)
-    for i, name in enumerate(("b_loop", "L2.b_fetch")):
-        assert g_sbl[i].abs().sum().item() > 1e-6, f"sleep_budget_loss grad vanished on {name}"
-        assert (g_total[i] - (g_base[i] + g_sbl[i])).abs().max().item() < 1e-5, (
-            f"phase3_meta_sleep_step did not wire sleep_budget_loss into loss2 for {name}"
+    assert math.isfinite(res["sleep_info"]["sleep_budget_loss"])
+    for pname, param in (
+        ("b_loop", model.b_loop),
+        ("L2.b_slot", model._slot_modules[0].b_slot),
+        ("L2.b_fetch", model._slot_modules[0].b_fetch),
+        ("raw_w_beta_loop", model.raw_w_beta_loop),
+    ):
+        assert param.grad is not None and param.grad.abs().sum().item() > 0.0, (
+            f"phase3_meta_sleep_step did not propagate sleep_budget_loss to {pname}"
         )
 
 
@@ -2587,22 +2703,22 @@ def test_p1_generate_delta_e_cli_and_stream(tmp_path, capsys):
         cfg=cfg, tokenizer=tok,
     )
 
-    delta_e = {k: torch.randn_like(v) * 1e-2 for k, v in model.zero_delta_e(device="cpu").items()}
-    delta_path = tmp_path / "delta_e.pt"
-    torch.save(delta_e, delta_path)
+    sleep_delta = {k: torch.randn_like(v) * 1e-3 for k, v in model.zero_sleep_delta(device="cpu", dtype=torch.float32).items()}
+    delta_path = tmp_path / "sleep_delta.pt"
+    torch.save(sleep_delta, delta_path)
 
-    # 1. Standard JSON output with --delta-e
+    # 1. Standard JSON output with --sleep-delta
     capsys.readouterr()
     generate_mod.main([
         "--run-dir", str(run_dir), "--device", "cpu",
         "--prompt", "hello", "--max-new-tokens", "2",
-        "--delta-e", str(delta_path),
+        "--sleep-delta", str(delta_path),
     ])
     res_std = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert res_std["output_tokens"] == 2
     assert res_std["step"] == 1
 
-    # 2. Streaming NDJSON output with --delta-e --stream
+    # 2. Streaming NDJSON output with legacy --delta-e alias + --stream
     generate_mod.main([
         "--run-dir", str(run_dir), "--device", "cpu",
         "--prompt", "hello", "--max-new-tokens", "2",
@@ -2612,17 +2728,17 @@ def test_p1_generate_delta_e_cli_and_stream(tmp_path, capsys):
     assert events[0]["event"] == "start"
     assert events[-1]["event"] == "done" and events[-1]["output_tokens"] == 2
 
-    # 3. Missing key in delta_e.pt raises SystemExit cleanly
-    bad_delta_path = tmp_path / "bad_delta_e.pt"
-    torch.save({"w_gate": delta_e["w_gate"]}, bad_delta_path)
-    with pytest.raises(SystemExit, match="缺少必需键"):
+    # 3. Protected 1D scalar / STE gate key in sleep_delta.pt raises SystemExit cleanly
+    bad_delta_path = tmp_path / "bad_sleep_delta.pt"
+    torch.save({"b_loop": torch.zeros(1)}, bad_delta_path)
+    with pytest.raises(SystemExit, match="非法或受保护"):
         generate_mod.main([
             "--run-dir", str(run_dir), "--device", "cpu",
             "--prompt", "hello", "--max-new-tokens", "2",
-            "--delta-e", str(bad_delta_path),
+            "--sleep-delta", str(bad_delta_path),
         ])
 
-    # 4. Passing --delta-e to a non-v4 GPT model raises SystemExit clearly
+    # 4. Passing --sleep-delta to a non-v4 GPT model raises SystemExit clearly
     from src.model import GPT, GPTConfig
 
     gpt_m = GPT(GPTConfig(sequence_len=32, vocab_size=257, n_layer=1, n_head=2, n_head_kv=2, n_embd=32, head_dim=16))
@@ -2630,9 +2746,9 @@ def test_p1_generate_delta_e_cli_and_stream(tmp_path, capsys):
         "temperature": 0.8, "top_k": 50, "repetition_penalty": 1.0, "no_repeat_ngram_size": 0,
         "beta_compute": None, "beta_storage": None, "beta_bw": None,
         "loop_bias_offset": None, "slot_bias_offset": None, "bw_bias_offset": None,
-        "delta_e": str(delta_path), "stream": False, "run_dir": str(run_dir),
+        "sleep_delta": str(delta_path), "stream": False, "run_dir": str(run_dir),
     })()
-    with pytest.raises(SystemExit, match="--delta-e"):
+    with pytest.raises(SystemExit, match="--sleep-delta"):
         generate_mod._build_generate_kwargs(gpt_m, dummy_args, run_dir=run_dir, device=torch.device("cpu"))
 
 

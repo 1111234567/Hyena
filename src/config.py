@@ -150,6 +150,10 @@ DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "sleep_rope_base": 10000.0,
     "sleep_beta": 0.2,
     "sleep_max_steps": 16,
+    "sleep_alpha_max": 20.0,
+    "sleep_anchor_weight": 0.7,
+    "sleep_ce_chunk": 512,
+    "sleep_jvp_eps": 1e-3,
     "tie_embeddings": True,
     "grad_checkpoint": False,
     "ckpt_mode": "none",
@@ -634,6 +638,10 @@ def _derive_loop_omni_v4(raw: object, depth: int, n_embd: int, head_dim: int) ->
     _check(merged["sleep_rope_base"] > 0.0, "sleep_rope_base 必须 > 0", "model.loop_omni_v4")
     _check(merged["sleep_beta"] > 0.0, "sleep_beta 必须 > 0", "model.loop_omni_v4")
     _check(merged["sleep_max_steps"] >= 1, "sleep_max_steps 必须 >= 1", "model.loop_omni_v4")
+    _check(merged["sleep_alpha_max"] > 0.0, "sleep_alpha_max 必须 > 0", "model.loop_omni_v4")
+    _check(merged["sleep_anchor_weight"] >= 0.0, "sleep_anchor_weight 必须 >= 0", "model.loop_omni_v4")
+    _check(merged["sleep_ce_chunk"] >= 1, "sleep_ce_chunk 必须 >= 1", "model.loop_omni_v4")
+    _check(merged["sleep_jvp_eps"] > 0.0, "sleep_jvp_eps 必须 > 0", "model.loop_omni_v4")
     _check(merged["pkm_bias_lr"] >= 0.0 and merged["router_bias_lr"] >= 0.0, "bias_lr 必须 >= 0", "model.loop_omni_v4")
     _check(0.0 < merged["core_lr_scale"] <= 2.0, "core_lr_scale 必须在 (0, 2] 范围内", "model.loop_omni_v4")
     _check(merged["loop_max_steps"] >= 1, "loop_max_steps 必须 >= 1", "model.loop_omni_v4")

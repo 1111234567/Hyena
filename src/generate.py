@@ -71,8 +71,8 @@ def main(argv=None) -> None:
                         help="SlotGate 手动偏置偏移（非 None 时覆写 β_storage 衍生偏置）")
     parser.add_argument("--bw-bias-offset", type=float, default=None,
                         help="FetchGate 手动偏置偏移（非 None 时覆写 β_bw 衍生偏置）")
-    parser.add_argument("--delta-e", default=None,
-                        help="Loop-Omni v0.4.0 L5 睡眠增量权重路径（.pt，含 w_gate/w_up/w_down 张量字典）")
+    parser.add_argument("--sleep-delta", "--delta-e", dest="sleep_delta", default=None,
+                        help="Loop-Omni v0.4.0 全网 6 功能组睡眠增量权重路径（.pt，含参数名->Tensor 字典）")
     args = parser.parse_args(argv)
 
     if not 1 <= args.max_new_tokens <= 2000:
@@ -168,62 +168,58 @@ def main(argv=None) -> None:
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
 
-_DELTA_E_REQUIRED_KEYS = ("w_gate", "w_up", "w_down")
-
-
-def _load_delta_e(
-    delta_e_arg: str,
+def _load_sleep_delta(
+    sleep_delta_arg: str,
     *,
     run_dir: Path,
     device: torch.device,
     model=None,
 ) -> dict[str, torch.Tensor]:
-    """加载并校验 Loop-Omni v0.4.0 L5 睡眠增量权重（w_gate / w_up / w_down）。"""
-    p = Path(delta_e_arg)
+    """加载并校验 Loop-Omni v0.4.0 Phase 3A 全网 6 功能组睡眠增量权重（仅限合法 >=2D 清醒矩阵）。"""
+    from .sleep_v4 import sleep_waking_group_map
+
+    p = Path(sleep_delta_arg)
     if not p.is_file() and not p.is_absolute():
         cand = run_dir / p
         if cand.is_file():
             p = cand
     if not p.is_file():
-        raise SystemExit(f"delta-e 文件不存在: {p}")
+        raise SystemExit(f"sleep-delta 文件不存在: {p}")
     try:
         raw = torch.load(p, map_location="cpu", weights_only=True)
     except Exception as exc:
-        raise SystemExit(f"无法加载 delta-e 文件 ({p}): {exc}") from exc
-    if (
-        isinstance(raw, dict)
-        and "delta_e" in raw
-        and isinstance(raw["delta_e"], dict)
-        and not all(k in raw for k in _DELTA_E_REQUIRED_KEYS)
-    ):
-        raw = raw["delta_e"]
-    if not isinstance(raw, dict):
-        raise SystemExit(f"delta-e 文件内容必须为 dict[str, Tensor]，得到 {type(raw).__name__}")
-    missing = [k for k in _DELTA_E_REQUIRED_KEYS if k not in raw]
-    if missing:
-        raise SystemExit(
-            f"delta-e 缺少必需键: {', '.join(missing)}（需要 {', '.join(_DELTA_E_REQUIRED_KEYS)}）"
-        )
-    delta_e: dict[str, torch.Tensor] = {}
-    for k in _DELTA_E_REQUIRED_KEYS:
-        val = raw[k]
-        if not torch.is_tensor(val):
-            raise SystemExit(f"delta-e[{k!r}] 必须为 torch.Tensor，得到 {type(val).__name__}")
-        if not torch.isfinite(val).all().item():
-            raise SystemExit(f"delta-e[{k!r}] 包含非有限值 (NaN/Inf)")
-        delta_e[k] = val.detach().to(device=device)
+        raise SystemExit(f"无法加载 sleep-delta 文件 ({p}): {exc}") from exc
+    if isinstance(raw, dict):
+        for wrapper_key in ("sleep_delta", "delta"):
+            if (
+                wrapper_key in raw
+                and isinstance(raw[wrapper_key], dict)
+                and not any(torch.is_tensor(v) for v in raw.values())
+            ):
+                raw = raw[wrapper_key]
+                break
+    if not isinstance(raw, dict) or len(raw) == 0:
+        raise SystemExit(f"sleep-delta 文件内容必须为非空 dict[str, Tensor]，得到 {type(raw).__name__}")
 
-    core = getattr(model, "core", None)
-    if core is not None and len(core) > 0:
-        l5_moe = getattr(core[-1], "moe", None)
-        if l5_moe is not None:
-            for k in _DELTA_E_REQUIRED_KEYS:
-                ref = getattr(l5_moe, k, None)
-                if torch.is_tensor(ref) and tuple(delta_e[k].shape) != tuple(ref.shape):
-                    raise SystemExit(
-                        f"delta-e[{k!r}] 形状 {tuple(delta_e[k].shape)} 与模型 L5 权重 {tuple(ref.shape)} 不匹配"
-                    )
-    return delta_e
+    allowed = sleep_waking_group_map(model) if model is not None else None
+    sleep_delta: dict[str, torch.Tensor] = {}
+    for k, val in raw.items():
+        if not isinstance(k, str):
+            raise SystemExit(f"sleep-delta 键必须为参数名字符串，得到 {type(k).__name__}")
+        if allowed is not None and k not in allowed:
+            raise SystemExit(f"sleep-delta 包含非法或受保护参数键: {k!r}（严禁修改 1D 标量/STE 门控/非矩阵参数）")
+        if not torch.is_tensor(val):
+            raise SystemExit(f"sleep-delta[{k!r}] 必须为 torch.Tensor，得到 {type(val).__name__}")
+        if not torch.isfinite(val).all().item():
+            raise SystemExit(f"sleep-delta[{k!r}] 包含非有限值 (NaN/Inf)")
+        if model is not None:
+            ref = model.get_parameter(k)
+            if tuple(val.shape) != tuple(ref.shape):
+                raise SystemExit(
+                    f"sleep-delta[{k!r}] 形状 {tuple(val.shape)} 与模型参数 {tuple(ref.shape)} 不匹配"
+                )
+        sleep_delta[k] = val.detach().to(device=device)
+    return sleep_delta
 
 
 def _build_generate_kwargs(
@@ -233,7 +229,7 @@ def _build_generate_kwargs(
     run_dir: Path | None = None,
     device: torch.device | None = None,
 ) -> dict:
-    """构造 generate / generate_iter 参数，并按模型签名透传 Loop-Omni v0.3/v0.4 推理控制旋钮与 L5 delta_e。"""
+    """构造 generate / generate_iter 参数，并按模型签名透传 Loop-Omni v0.3/v0.4 推理控制旋钮与全网 sleep_delta。"""
     kwargs: dict = {
         "temperature": args.temperature,
         "top_k": args.top_k,
@@ -260,22 +256,24 @@ def _build_generate_kwargs(
                 kwargs[key] = float(val)
             else:
                 unsupported.append(f"--{key.replace('_', '-')}")
-    delta_e_arg = getattr(args, "delta_e", None)
-    if delta_e_arg is not None and "delta_e" not in sig_params:
-        unsupported.append("--delta-e")
+    sd_arg = getattr(args, "sleep_delta", None)
+    if sd_arg is None:
+        sd_arg = getattr(args, "delta_e", None)
+    if sd_arg is not None and "sleep_delta" not in sig_params:
+        unsupported.append("--sleep-delta")
     if unsupported:
         raise SystemExit(
             f"当前模型 ({type(model).__name__}) 不支持推理控制参数: {', '.join(unsupported)}"
         )
-    if delta_e_arg is not None:
+    if sd_arg is not None:
         eff_run_dir = run_dir if run_dir is not None else Path(args.run_dir)
         if device is not None:
             eff_dev = device
         else:
             first_p = next(model.parameters(), None)
             eff_dev = first_p.device if first_p is not None else torch.device("cpu")
-        kwargs["delta_e"] = _load_delta_e(
-            delta_e_arg, run_dir=eff_run_dir, device=eff_dev, model=model,
+        kwargs["sleep_delta"] = _load_sleep_delta(
+            sd_arg, run_dir=eff_run_dir, device=eff_dev, model=model,
         )
     return kwargs
 

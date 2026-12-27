@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-r"""Loop-Omni v0.4.0（纯残差自适应循环 · 无滑窗三级记忆 · 蝶形双翼稀疏睡眠）主模型实现。
+r"""Loop-Omni v0.4.0（纯残差自适应循环 · 无滑窗三级记忆 · 6 组全网睡眠教师）主模型实现。
 
-严格对齐 `docs/loop_omni_v0.4.0_spec.md` 与 `212,416,770` 精确唯一参数账本：
-- 总唯一参数：`212,416,770`（非嵌入 `178,862,338` + 绑定词表 `wte/lm_head` `33,554,432`）
+严格对齐 `docs/loop_omni_v0.4.0_spec.md` 与 `212,161,294` 精确唯一参数账本：
+- 总唯一参数：`212,161,294`（非嵌入 `178,606,862` + 绑定词表 `wte/lm_head` `33,554,432`）
 - 清醒路径：`200,344,832`（`VisionFrontendV4` `2,416,424` + `AudioConvStem` `980,224` +
   `6L KDA+` `7,956,720` + `2L SlotMHA+FetchGate+W_raw` `3,305,952` + `4L PC MoE` `22,036,480` +
   `4L Core MoE` `110,362,624` + `DynPKM` `19,711,490` + `Norms+LoopGate+3 w_beta` `20,486` + `wte`）
-- 睡眠双翼：`12,071,938`（`SleepPrelude 2L` `5,773,312` + `SleepCoda 2L + norm_sleep + W_k/W_v/w_eta/b_eta/gamma_logit` `6,298,626`），清醒期 **0 FLOPs**。
+- 睡眠双翼：`11,816,462`（`SleepPrelude 2L` `5,773,312` + `SleepCoda 2L` `5,773,312` + `norm_sleep` `512` +
+  5 个全网睡眠教师控制头 `sleep_w_teach/obs/distill/plast/decay` `269,326`），清醒期 **0 FLOPs**。
 
 核心设计锁定：
 1. **纯 Pre-Norm 残差（`anchor_orth_decay = 0.0` 锁定）**：
@@ -19,14 +20,16 @@ r"""Loop-Omni v0.4.0（纯残差自适应循环 · 无滑窗三级记忆 · 蝶�
    - 3 个单调正自校准灵敏度标量 `w_beta = softplus(raw_w_beta_*) > 0`（`u = 6*tanh(s/6) - w_beta * log(beta)`）。
 3. **“先查后想”纯因果清醒主干（`6 KDA+ v4 : 2 三级 SlotMHA v4`）**：
    - `Waking Prelude`: `L0 (KDA+ v4 + MoE)` → `DynPKM #1 (pre)` → `L1 (KDA+ v4 + MoE)` → `prelude_norm` → `e_t` + `W_raw_mqa`；
-   - `Core (4L × R_t)`: `L2 (SlotMHA v4 + FetchGate + MoE)`（`e_t, eta_l1` 单次压槽）→ `DynPKM #2 (core)` → `L3–L5 (KDA+ v4 + Core MoE，L5 路由专家支持实时可微 phi_0 + delta_e)`；
+   - `Core (4L × R_t)`: `L2 (SlotMHA v4 + FetchGate + MoE)`（`e_t, eta_l1` 单次压槽）→ `DynPKM #2 (core)` → `L3–L5 (KDA+ v4 + Core MoE)`；
    - `Waking Coda`: `L6 (SlotMHA v4 + FetchGate + MoE)` → `L7 (KDA+ v4 + MoE，skip_mm 压实跳过)` → `norm_f` → tied `lm_head`。
 4. **视觉前端 `VisionFrontendV4`**：
    `VisionConvStem` + 2D 归一化坐标 MLP (`4→64→d`，`H_p=1` 安全) + `1L` 单帧双向 `2D Axial RoPE (base=100.0)` MHA（无 SwiGLU）。
-5. **蝶形双翼睡眠 + 零超参自归一稀疏增量 `δ_e`**：
-   `SleepPrelude (2L 双向 1D-RoPE，残差零初始化恒等起步)` → 共享 `Core (doc_id=0, record_stats=False, beta=0.2)` → `SleepCoda (2L)` → `norm_sleep` → `(k_t, v_t, eta_t)` → `L5` 稀疏路由闭式 SwiGLU 纯梯度更新 `δ_e`，支持 `phase3_meta_sleep_step`（`grad_checkpoint(WakingPrelude)` 端到端反传）。
+5. **Phase 3A 蝶形双翼 6 组全网睡眠教师（`src/sleep_v4.py`）**：
+   `SleepPrelude (2L 双向 1D-RoPE)` → 共享 `Core (doc_id=0, record_stats=False, beta=0.2)` → `SleepCoda (2L)` → `norm_sleep`
+   → 5 头产出 `(h_teach, eta_obs, eta_distill, alpha_m[6], gamma_m[6])`；仅对 6 组 `>=2D` 清醒权重矩阵（严拒 1D 标量/温度与 STE 门控）
+   做 `C=512` 分块解析 Softmax + `uint16` 锚定 KL + 路由加权稀疏命中质量 `M_u/(1+M_u)` + `1/fan_in` μP 更新，并以冻结掩码隐态 Clairaut-JVP 端到端反传。
 6. **完备流式状态 `LoopOmniV4State`**：
-   `prefill` + `step_decode`（`3 + 3·R_max` 份 `KDA+` 态与 `DWConv` 尾缓冲 + 每圈 `last_active` 指针 + 增量三级金字塔 + `δ_e`）与整段前向严格数值等价。
+   `prefill` + `step_decode`（`3 + 3·R_max` 份 `KDA+` 态与 `DWConv` 尾缓冲 + 每圈 `last_active` 指针 + 增量三级金字塔）与整段前向严格数值等价。
 """
 from __future__ import annotations
 
@@ -82,7 +85,7 @@ from .moe_nvrtc import ensure_moe_bf16_shadows, fused_shared_swiglu_nvrtc
 
 LOOP_OMNI_V4_VERSION = "0.4.0"
 
-# 默认 200M 参考档参数字典（总唯一参数严格 = 212,416,770）
+# 默认 200M 参考档参数字典（总唯一参数严格 = 212,161,294；清醒 200,344,832 + 睡眠双翼 11,816,462）
 DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "prelude_layers": 2,
     "core_layers": 4,
@@ -120,6 +123,10 @@ DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "sleep_rope_base": 10000.0,
     "sleep_beta": 0.2,
     "sleep_max_steps": 16,
+    "sleep_alpha_max": 20.0,
+    "sleep_anchor_weight": 0.7,
+    "sleep_ce_chunk": 512,
+    "sleep_jvp_eps": 1e-3,
     "tie_embeddings": True,
     "grad_checkpoint": False,
     "ckpt_mode": "none",
@@ -204,6 +211,10 @@ class LoopOmniV4Config:
     sleep_rope_base: float = 10000.0
     sleep_beta: float = 0.2
     sleep_max_steps: int = 16
+    sleep_alpha_max: float = 20.0
+    sleep_anchor_weight: float = 0.7
+    sleep_ce_chunk: int = 512
+    sleep_jvp_eps: float = 1e-3
     tie_embeddings: bool = True
     grad_checkpoint: bool = False
     ckpt_mode: str = "none"
@@ -2098,98 +2109,8 @@ class SlotPyramidAttentionV4(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 4. 实时可微 δ_e Core MoE 执行与 Transformer 混合块
+# 4. Transformer 混合块
 # ---------------------------------------------------------------------------
-
-def _run_moe_live_delta_e(
-    moe: V3IsoExpMoE,
-    x: torch.Tensor,
-    delta_e: dict[str, torch.Tensor],
-    *,
-    delta_h_feat: torch.Tensor | None = None,
-    record_stats: bool = False,
-    valid_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """在 L5 路由专家上绕过静态 BF16 影子，直读可微 `phi_0 + delta_e`（100% 穿透 Phase 3 元梯度）。"""
-    B, T, d = x.shape
-    N = B * T
-    dt = x.dtype
-    x_flat = x.reshape(N, d)
-    if moe.is_core:
-        df = torch.zeros_like(x_flat) if delta_h_feat is None else delta_h_feat.reshape(N, d)
-        r_in = torch.cat([x_flat, df], dim=-1).float()
-    else:
-        r_in = x_flat.float()
-
-    logits = F.linear(r_in, moe.router.weight.float())
-    raw_scores = torch.sigmoid(logits)
-    sel_scores = raw_scores + moe.expert_bias.unsqueeze(0)
-    _, topk_idx = sel_scores.topk(moe.topk, dim=-1)
-    raw_sig = raw_scores.gather(-1, topk_idx)
-    weights = raw_sig if moe.unnorm_gate else raw_sig / (raw_sig.sum(dim=-1, keepdim=True) + 1e-6)
-
-    if record_stats and moe.training and torch.is_grad_enabled():
-        with torch.no_grad():
-            if valid_mask is None:
-                cnts = torch.bincount(topk_idx.reshape(-1), minlength=moe.n_routed)
-            else:
-                cnts = torch.zeros(moe.n_routed, dtype=torch.long, device=x.device)
-                if N > 0:
-                    vm_exp = (
-                        valid_mask.detach()
-                        .to(device=x.device, dtype=torch.bool)
-                        .reshape(N, 1)
-                        .expand(N, moe.topk)
-                        .reshape(-1)
-                        .to(dtype=torch.long)
-                    )
-                    cnts.scatter_add_(0, topk_idx.detach().reshape(-1).to(dtype=torch.long), vm_exp)
-            moe._step_counts.add_(cnts)
-            moe._window_counts.add_(cnts)
-
-    flat_idx = topk_idx.reshape(-1)
-    flat_w = weights.reshape(-1)
-    tok_idx = torch.arange(N, device=x.device).repeat_interleave(moe.topk)
-    order = torch.argsort(flat_idx, stable=True)
-    e_ord = flat_idx[order]
-    tok_ord = tok_idx[order]
-    w_ord = flat_w[order]
-    xe = x_flat[tok_ord]
-
-    dg = delta_e["w_gate"]
-    du = delta_e["w_up"]
-    dd = delta_e["w_down"]
-
-    counts = torch.bincount(e_ord, minlength=moe.n_routed).tolist()
-    outs: list[torch.Tensor] = []
-    off = 0
-    for e, c in enumerate(counts):
-        if c == 0:
-            continue
-        xs = xe[off:off + c]
-        off += c
-        wg_e = (moe.w_gate[e] + dg[e]).to(dtype=dt)
-        wu_e = (moe.w_up[e] + du[e]).to(dtype=dt)
-        wd_e = (moe.w_down[e] + dd[e]).to(dtype=dt)
-        h_e = F.silu(F.linear(xs, wg_e)) * F.linear(xs, wu_e)
-        outs.append(F.linear(h_e, wd_e))
-
-    out_ord = torch.cat(outs, dim=0) if outs else xe.new_empty((0, d))
-    out_w = (out_ord.float() * w_ord.float().unsqueeze(-1)).to(dtype=dt)
-    y_routed = torch.zeros_like(x_flat)
-    if N > 0:
-        y_routed = y_routed.index_add(0, tok_ord, out_w)
-
-    if moe.d_shared > 0:
-        if x_flat.is_cuda and x_flat.dtype == torch.bfloat16:
-            ensure_moe_bf16_shadows(moe)
-        y_shared = fused_shared_swiglu_nvrtc(
-            x_flat, moe.w_s_gate.weight, moe.w_s_up.weight, moe.w_s_down.weight,
-            w_gu_bf16=getattr(moe, "_w_s_gu_bf16", None),
-            w_down_bf16=getattr(moe, "_w_s_down_bf16", None),
-        )
-        return (y_shared + y_routed).view(B, T, d)
-    return y_routed.view(B, T, d)
 
 
 class LoopOmniV4Block(nn.Module):
@@ -2331,7 +2252,6 @@ class LoopOmniV4State:
     - `last_active_pos / last_active_t_phys / last_active_doc_id`: 长度 `R_max`，各 `[B]`，记录每圈上次真活跃词元数据
     - `pyramid`: 长度 2（`pyramid[0]=L2`, `pyramid[1]=L6`）的增量 `SlotPyramidState`
     - `k_raw_pool / v_raw_pool / doc_id_pool`: 共享 L0 原文池 `[B, T_so_far, dh]` 与文档 ID 历史
-    - `delta_e`: 可选 L5 64×256 稀疏睡眠增量字典
     """
     batch_size: int
     r_max: int
@@ -2348,7 +2268,6 @@ class LoopOmniV4State:
     last_doc_id: torch.Tensor               # [B] int32
     last_t_phys: torch.Tensor               # [B] fp32
     doc_start_pos: torch.Tensor             # [B] int64
-    delta_e: dict[str, torch.Tensor] | None = None
 
     @classmethod
     def empty(
@@ -2358,7 +2277,6 @@ class LoopOmniV4State:
         *,
         device: torch.device,
         dtype: torch.dtype,
-        delta_e: dict[str, torch.Tensor] | None = None,
     ) -> "LoopOmniV4State":
         B = int(batch_size)
         R_max = int(cfg.loop_max_steps)
@@ -2383,7 +2301,6 @@ class LoopOmniV4State:
             last_doc_id=torch.full((B,), -1, dtype=torch.int32, device=device),
             last_t_phys=torch.zeros((B,), dtype=torch.float32, device=device),
             doc_start_pos=torch.zeros((B,), dtype=torch.int64, device=device),
-            delta_e=delta_e,
         )
 
 
@@ -2392,7 +2309,7 @@ class LoopOmniV4State:
 # ---------------------------------------------------------------------------
 
 class LoopOmniV4Model(nn.Module):
-    """Loop-Omni v0.4.0 完整主模型（212,416,770 唯一参数 @ 200M 参考档）。"""
+    """Loop-Omni v0.4.0 完整主模型（212,161,294 唯一参数 @ 200M 参考档；清醒 200.34M + 睡眠双翼 11.82M）。"""
 
     _is_loop_omni_v4: bool = True
 
@@ -2540,10 +2457,12 @@ class LoopOmniV4Model(nn.Module):
             for _ in range(cfg.sleep_layers)
         ])
         self.norm_sleep = AnchorRMSNorm(d, init_scale=1.0)
-        self.sleep_w_k = BF16Linear(d, d, bias=False)
-        self.sleep_w_v = BF16Linear(d, d, bias=False)
-        self.sleep_w_eta = BF16Linear(d, 1, bias=True)
-        self.sleep_gamma_logit = nn.Parameter(torch.full((), -3.0, dtype=torch.float32))
+        # Phase 3A 6 功能组全网睡眠教师控制头（269,326 参 @ d=512，比旧 L5 头再省 255k 参）
+        self.sleep_w_teach = nn.Linear(d, d, bias=False)
+        self.sleep_w_obs = nn.Linear(d, 1, bias=True)
+        self.sleep_w_distill = nn.Linear(d, 1, bias=True)
+        self.sleep_w_plast = nn.Linear(d, 6, bias=True)
+        self.sleep_w_decay = nn.Linear(d, 6, bias=True)
 
         self.register_buffer("_opt_step", torch.zeros((), dtype=torch.long))
         self.last_probes: dict[str, torch.Tensor] = {}
@@ -2653,10 +2572,18 @@ class LoopOmniV4Model(nn.Module):
             sm.b_fetch.requires_grad_(bw_on)
 
         sleep_on = bool(self.cfg.enable_sleep)
-        for mod in (self.sleep_prelude, self.sleep_coda, self.norm_sleep, self.sleep_w_k, self.sleep_w_v, self.sleep_w_eta):
+        for mod in (
+            self.sleep_prelude,
+            self.sleep_coda,
+            self.norm_sleep,
+            self.sleep_w_teach,
+            self.sleep_w_obs,
+            self.sleep_w_distill,
+            self.sleep_w_plast,
+            self.sleep_w_decay,
+        ):
             for p in mod.parameters():
                 p.requires_grad_(sleep_on)
-        self.sleep_gamma_logit.requires_grad_(sleep_on)
 
     def set_stage_flags(
         self,
@@ -2751,11 +2678,21 @@ class LoopOmniV4Model(nn.Module):
                 sm.b_fetch.fill_(-0.5)
                 sm.w_ent.zero_()
 
-            # Sleep control heads: b_eta = -2.0 温和起步，gamma_logit = -3.0 (~0.047)
-            nn.init.normal_(self.sleep_w_eta.weight, mean=0.0, std=0.02)
-            assert self.sleep_w_eta.bias is not None
-            self.sleep_w_eta.bias.fill_(-2.0)
-            self.sleep_gamma_logit.fill_(-3.0)
+            # Phase 3A 6 组全网睡眠教师头初始化：
+            # sleep_w_teach 严格零初始化 -> step 0 时 h_teach == h_wake 且 KL(q_teach || p_wake) == 0.0
+            nn.init.zeros_(self.sleep_w_teach.weight)
+            nn.init.normal_(self.sleep_w_obs.weight, mean=0.0, std=0.02)
+            assert self.sleep_w_obs.bias is not None
+            self.sleep_w_obs.bias.fill_(0.5)
+            nn.init.normal_(self.sleep_w_distill.weight, mean=0.0, std=0.02)
+            assert self.sleep_w_distill.bias is not None
+            self.sleep_w_distill.bias.fill_(-0.3)
+            nn.init.normal_(self.sleep_w_plast.weight, mean=0.0, std=0.02)
+            assert self.sleep_w_plast.bias is not None
+            self.sleep_w_plast.bias.fill_(-0.8)
+            nn.init.normal_(self.sleep_w_decay.weight, mean=0.0, std=0.02)
+            assert self.sleep_w_decay.bias is not None
+            self.sleep_w_decay.bias.fill_(-2.5)
 
         if self.dyn_pkm is not None:
             with torch.no_grad():
@@ -2774,7 +2711,7 @@ class LoopOmniV4Model(nn.Module):
         return sum(p.numel() for n, p in self.named_parameters() if n != "wte.weight")
 
     def param_ledger(self) -> dict[str, int]:
-        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 212,416,770）。"""
+        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 212,161,294）。"""
         seen: set[int] = set()
 
         def _cnt(*mods_or_params: nn.Module | nn.Parameter | None) -> int:
@@ -2802,8 +2739,14 @@ class LoopOmniV4Model(nn.Module):
         core_moe = _cnt(*(b.moe for b in self.core))
         pkm = _cnt(self.dyn_pkm)
         sleep = _cnt(
-            self.sleep_prelude, self.sleep_coda, self.norm_sleep,
-            self.sleep_w_k, self.sleep_w_v, self.sleep_w_eta, self.sleep_gamma_logit,
+            self.sleep_prelude,
+            self.sleep_coda,
+            self.norm_sleep,
+            self.sleep_w_teach,
+            self.sleep_w_obs,
+            self.sleep_w_distill,
+            self.sleep_w_plast,
+            self.sleep_w_decay,
         )
         norms_and_loop = _cnt(
             *(b.pre_attn_norm for b in (*self.prelude, *self.core, *self.coda)),
@@ -3121,7 +3064,6 @@ class LoopOmniV4Model(nn.Module):
         x: torch.Tensor,
         *,
         delta_h_feat: torch.Tensor | None = None,
-        delta_e: dict[str, torch.Tensor] | None = None,
         core_step_idx: int | None = None,
         dw_accum: dict[str, Any] | None = None,
         shared_dw_accum: dict[str, Any] | None = None,
@@ -3130,13 +3072,6 @@ class LoopOmniV4Model(nn.Module):
         valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         mn = blk.pre_mlp_norm(x)
-        if delta_e is not None:
-            out = _run_moe_live_delta_e(
-                blk.moe, mn, delta_e, delta_h_feat=delta_h_feat, record_stats=record_stats, valid_mask=valid_mask,
-            )
-            pm = blk.post_mlp_norm
-            return fused_residual_anchor_rmsnorm(x, out, pm.weight, eps=pm.eps, init_scale=pm.init_scale)
-
         can_ckpt = self.training and torch.is_grad_enabled()
         mode = self.ckpt_mode if (allow_ckpt and can_ckpt) else "none"
         is_deep = core_step_idx is not None and core_step_idx >= 2
@@ -3342,7 +3277,6 @@ class LoopOmniV4Model(nn.Module):
         sb_tensor: torch.Tensor,
         bb_tensor: torch.Tensor,
         record_stats: bool,
-        delta_e: dict[str, torch.Tensor] | None,
         capture_state_dict: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         B, T, d = e_anchor.shape
@@ -3372,8 +3306,8 @@ class LoopOmniV4Model(nn.Module):
             kv_grad_scale_ref=kv_scale_ref,
         )
 
-        # Core R 轮原地 dW 累加器（delta_e 启用时禁用 L5 MoE 累加器走直连图）
-        use_core_accum = bool(R_max > 1 and in_train_grad and delta_e is None)
+        # Core R 轮原地 dW 累加器
+        use_core_accum = bool(R_max > 1 and in_train_grad)
         core_moe_accums = [
             {"remaining": (0 if use_core_skip else R_max), "g": None, "u": None, "d": None} if use_core_accum else None
             for _ in self.core
@@ -3566,11 +3500,8 @@ class LoopOmniV4Model(nn.Module):
             # 纯 Pre-Norm 残差输入 h_in = h_run（anchor_orth_decay == 0.0 锁定！）
             valid_run_mask: torch.Tensor | None = None if is_full else run_valid
             do_whole_ckpt = (
-                delta_e is None
-                and (
-                    (ckpt_mode_cur == "all" and r >= 1)
-                    or (ckpt_mode_cur in ("deep3", "kda+deep3") and r >= 2)
-                )
+                (ckpt_mode_cur == "all" and r >= 1)
+                or (ckpt_mode_cur in ("deep3", "kda+deep3") and r >= 2)
             )
             eta_last_r: torch.Tensor | None = None
             p_fetch_r: torch.Tensor | None = None
@@ -3768,10 +3699,9 @@ class LoopOmniV4Model(nn.Module):
                     z = self._run_moe(
                         blk, z,
                         delta_h_feat=dh_feat,
-                        delta_e=(delta_e if li == l5_idx else None),
                         core_step_idx=r,
-                        dw_accum=(None if (li == l5_idx and delta_e is not None) else core_moe_accums[li]),
-                        shared_dw_accum=(None if (li == l5_idx and delta_e is not None) else core_shared_accums[li]),
+                        dw_accum=core_moe_accums[li],
+                        shared_dw_accum=core_shared_accums[li],
                         record_stats=record_stats,
                         valid_mask=valid_run_mask,
                     )
@@ -3937,9 +3867,50 @@ class LoopOmniV4Model(nn.Module):
         slot_bias_offset: float | None = None,
         bw_bias_offset: float | None = None,
         record_stats: bool = True,
-        delta_e: dict[str, torch.Tensor] | None = None,
+        sleep_delta: dict[str, torch.Tensor] | None = None,
         mm_batch: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if sleep_delta is not None:
+            if torch.is_grad_enabled():
+                raise RuntimeError(
+                    "训练/求导态施加 sleep_delta 时请将 forward() 与 backward() 一同包在 "
+                    "`with model.apply_sleep_delta(sleep_delta):` 上下文中（推理/no_grad 态可直接传 sleep_delta=...）。"
+                )
+            with self.apply_sleep_delta(sleep_delta, scale=1.0):
+                return self.forward(
+                    idx,
+                    targets=targets,
+                    grad_scale=grad_scale,
+                    modality_id=modality_id,
+                    doc_id=doc_id,
+                    reset_mask=reset_mask,
+                    frame_id=frame_id,
+                    t_phys=t_phys,
+                    h_pos=h_pos,
+                    w_pos=w_pos,
+                    vision_patches=vision_patches,
+                    vision_grid_hw=vision_grid_hw,
+                    audio_mels=audio_mels,
+                    audio_seg_id=audio_seg_id,
+                    loop_steps=loop_steps,
+                    last_token_only=last_token_only,
+                    query_last_idx=query_last_idx,
+                    raw_group_size=raw_group_size,
+                    enable_slot_compression=enable_slot_compression,
+                    enable_core_skip=enable_core_skip,
+                    enable_raw_expand=enable_raw_expand,
+                    enable_l2_fetch_gate=enable_l2_fetch_gate,
+                    enable_multimodal=enable_multimodal,
+                    beta_compute=beta_compute,
+                    beta_storage=beta_storage,
+                    beta_bw=beta_bw,
+                    loop_bias_offset=loop_bias_offset,
+                    slot_bias_offset=slot_bias_offset,
+                    bw_bias_offset=bw_bias_offset,
+                    record_stats=record_stats,
+                    sleep_delta=None,
+                    mm_batch=mm_batch,
+                )
         if isinstance(idx, dict):
             mm_batch = idx
             idx = mm_batch["tokens"]
@@ -4066,7 +4037,6 @@ class LoopOmniV4Model(nn.Module):
             beta_compute=beta_compute, beta_storage=beta_storage, beta_bw=beta_bw,
             lb_tensor=lb_tensor, sb_tensor=sb_tensor, bb_tensor=bb_tensor,
             record_stats=record_stats,
-            delta_e=delta_e,
         )
         h_post_core = core_out["h_post_core"] + ddp_zero
         eta_l5_last = core_out["eta_l5_last"]
@@ -4390,229 +4360,93 @@ class LoopOmniV4Model(nn.Module):
             logits = self.lm_head(out_h)
         return logits, None
 
-    # ----- 蝶形双翼睡眠 + 零超参自归一 δ_e 更新与 Phase 3 端到端元训练 -----
+    # ----- Phase 3A：6 功能组全网睡眠教师与零 OOM 隐态 JVP 元训练（委托 src/sleep_v4.py） -----
 
-    def zero_delta_e(
+    def zero_sleep_delta(
         self,
         *,
         device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
+        dtype: torch.dtype = torch.bfloat16,
     ) -> dict[str, torch.Tensor]:
-        """构造全零 L5 64×256 稀疏睡眠增量态 `delta_e`（启动时 delta_e = 0）。"""
-        l5_moe = self.core[-1].moe
-        dev = l5_moe.w_gate.device if device is None else device
-        dt = l5_moe.w_gate.dtype if dtype is None else dtype
-        return {
-            "w_gate": torch.zeros_like(l5_moe.w_gate, device=dev, dtype=dt),
-            "w_up": torch.zeros_like(l5_moe.w_up, device=dev, dtype=dt),
-            "w_down": torch.zeros_like(l5_moe.w_down, device=dev, dtype=dt),
-        }
+        """构造全零 6 功能组全网睡眠增量字典 `sleep_delta`（仅含 >=2D 矩阵，不含 1D 标量与 STE 门控）。"""
+        from .sleep_v4 import zero_sleep_delta as _zero_sd
+        return _zero_sd(self, device=device, dtype=dtype)
+
+    def apply_sleep_delta(
+        self,
+        sleep_delta: dict[str, torch.Tensor] | None,
+        *,
+        scale: float = 1.0,
+    ):
+        """原位可逆施加 `phi_0 + scale * sleep_delta` 的上下文管理器（零整网备份拷贝）。"""
+        from .sleep_v4 import apply_sleep_delta_inplace as _apply_sd
+        return _apply_sd(self, sleep_delta, scale=scale)
 
     @torch.no_grad()
-    def merge_delta_e_into_l5_shadows(self, delta_e: dict[str, torch.Tensor] | None) -> None:
-        """部署态睡醒后将 `phi_0 + delta_e` 刷入 L5 BF16 影子缓冲（清醒期零额外推理开销）。"""
-        l5_moe = self.core[-1].moe
-        ensure_moe_bf16_shadows(l5_moe)
-        if delta_e is None:
-            _refresh_all_bf16_shadows_v4(self, dtype=self.compute_dtype)
-            return
-        for k_attr, s_attr in (("w_gate", "_w_gate_bf16"), ("w_up", "_w_up_bf16"), ("w_down", "_w_down_bf16")):
-            sh = getattr(l5_moe, s_attr, None)
-            if isinstance(sh, torch.Tensor):
-                sh.copy_((getattr(l5_moe, k_attr) + delta_e[k_attr]).to(dtype=sh.dtype))
-
-    def sleep_update_delta_e(
+    def merge_sleep_delta_(
         self,
-        e_t: torch.Tensor,
-        eta_l1: torch.Tensor,
+        sleep_delta: dict[str, torch.Tensor] | None,
         *,
-        delta_e: dict[str, torch.Tensor] | None = None,
+        scale: float = 1.0,
+    ) -> None:
+        """部署态睡醒后将全网睡眠增量原位合并进权重并刷新 BF16 影子（清醒期零额外推理开销）。"""
+        from .sleep_v4 import merge_sleep_delta_into_weights_ as _merge_sd
+        _merge_sd(self, sleep_delta, scale=scale)
+
+    def sleep_consolidate_step(
+        self,
+        x1: torch.Tensor,
+        y1: torch.Tensor,
+        sleep_delta: dict[str, torch.Tensor] | None = None,
+        *,
+        x_anchor: torch.Tensor | None = None,
         beta_sleep: float | None = None,
         max_sleep_steps: int | None = None,
-        enable_l2_fetch_gate: bool | None = None,
-    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-        """蝶形双翼睡眠：SleepPrelude(2L) → Core(doc_id=0, record_stats=False, beta_sleep) → SleepCoda(2L) → 自归一纯梯度更新 δ_e。
-
-        全程 100% 可微（贯通 e_t、SleepPrelude、Core、SleepCoda、W_k/W_v/w_eta/b_eta/gamma_logit 与 L5 phi_0），
-        且强制 `record_stats = False` 零污染清醒态所有对偶累加器与探针。
-        """
-        B, T, d = e_t.shape
-        dev = e_t.device
-        beta_s = float(self.cfg.sleep_beta if beta_sleep is None else beta_sleep)
-        R_sleep = int(self.cfg.sleep_max_steps if max_sleep_steps is None else max_sleep_steps)
-        use_l2_fetch = self.cfg.enable_l2_fetch_gate if enable_l2_fetch_gate is None else bool(enable_l2_fetch_gate)
-
-        # 1. 左翼 SleepPrelude (2L 双向 1D-RoPE，残差零初始化恒等起步)
-        e_sleep = e_t
-        for sblk in self.sleep_prelude:
-            e_sleep = sblk(e_sleep)
-
-        # 睡眠流当场投影 L0 原文表（与双向睡眠流对齐）
-        if self.cfg.enable_raw_expand:
-            raw_kv = _run_bf16_linear(self.w_raw_mqa, e_sleep)
-            d_half = self.cfg.d_raw // 2
-            k_raw_s = self.k_raw_norm(raw_kv[..., :d_half])
-            v_raw_s = raw_kv[..., d_half:]
-        else:
-            k_raw_s, v_raw_s = None, None
-
-        # 2. 共享 Core（统一单 doc_id=0、record_stats=False、三轴统一 beta_sleep=0.2 自然停机）
-        doc_zero = torch.zeros((B, T), dtype=torch.int32, device=dev)
-        reset_zero = torch.zeros((B, T), dtype=torch.bool, device=dev)
-        if T > 0:
-            reset_zero[:, 0] = True
-        mod_zero = torch.zeros((B, T), dtype=torch.uint8, device=dev)
-        t_zero = torch.zeros((B, T), dtype=torch.float32, device=dev)
-
-        log_bs = math.log(max(beta_s, 1e-6))
-        lb_s = -self.w_beta_loop() * log_bs
-        sb_s = -self.w_beta_slot() * log_bs
-        bb_s = -self.w_beta_bw() * log_bs
-
-        core_res = self._run_core(
-            e_sleep, eta_l1,
-            k_raw=k_raw_s, v_raw=v_raw_s,
-            doc_id=doc_zero, reset_mask=reset_zero, modality_id=mod_zero,
-            t_phys=t_zero, dt_full=t_zero,
-            use_slot_comp=self.cfg.enable_slot_compression,
-            use_core_skip=self.cfg.enable_core_skip,
-            use_raw_exp=self.cfg.enable_raw_expand,
-            use_l2_fetch=use_l2_fetch,
-            raw_group_size=self.raw_group_size,
-            R_max=R_sleep,
-            beta_compute=beta_s, beta_storage=beta_s, beta_bw=beta_s,
-            lb_tensor=lb_s, sb_tensor=sb_s, bb_tensor=bb_s,
-            record_stats=False,
-            delta_e=delta_e,
+        n_inner_steps: int = 1,
+        anchor_weight: float | None = None,
+        ce_chunk: int | None = None,
+        record_jvp_masks: bool = False,
+        x1_full_for_teacher: torch.Tensor | None = None,
+        delta_dtype: torch.dtype | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
+        """零 OOM 6 功能组全网睡眠巩固一步（分块 C=512 解析 Softmax + 锚定 KL + 路由加权命中质量）。"""
+        from .sleep_v4 import sleep_consolidate_step as _consolidate
+        return _consolidate(
+            self, x1, y1, sleep_delta,
+            x_anchor=x_anchor,
+            beta_sleep=beta_sleep,
+            max_sleep_steps=max_sleep_steps,
+            n_inner_steps=n_inner_steps,
+            anchor_weight=anchor_weight,
+            ce_chunk=ce_chunk,
+            record_jvp_masks=record_jvp_masks,
+            x1_full_for_teacher=x1_full_for_teacher,
+            delta_dtype=delta_dtype,
         )
 
-        # 睡眠期三轴预算损失（at beta_sleep，供 Phase 3 元训练反传约束睡眠门控成本）
-        in_train_grad = bool(self.training and torch.is_grad_enabled())
-        sleep_budget_loss = e_t.new_zeros((), dtype=torch.float32)
-        if in_train_grad:
-            if self.cfg.enable_core_skip:
-                sleep_budget_loss = sleep_budget_loss + core_res["loop_budget_acc"] / float(max(1, B * T))
-            if self.cfg.enable_slot_compression:
-                sc_sleep = core_res["core_slot_cache"]
-                if sc_sleep is not None:
-                    eff_lam_s = float(beta_s) * self.lambda_slot_eff.clamp_min(0.0) + self.lambda_slot_eff.clamp_max(0.0)
-                    nf = (~sc_sleep["forced_open"]).float()
-                    p_b = torch.sigmoid(sc_sleep["u_b"].float())
-                    sleep_budget_loss = sleep_budget_loss + (eff_lam_s * p_b * nf).sum() / nf.sum().clamp_min(1.0)
-            if use_l2_fetch:
-                sleep_budget_loss = sleep_budget_loss + core_res["bw_budget_acc"] / core_res["bw_budget_den"].clamp_min(1.0)
-
-        # 3. 右翼 SleepCoda (2L 双向 1D-RoPE) -> norm_sleep -> (k_t, v_t, eta_t)
-        h_s = core_res["h_post_core"]
-        for sblk in self.sleep_coda:
-            h_s = sblk(h_s)
-        h_sleep = self.norm_sleep(h_s)
-
-        l5_blk = self.core[-1]
-        l5_moe = l5_blk.moe
-        k_t = l5_blk.pre_mlp_norm(_run_bf16_linear(self.sleep_w_k, h_sleep))
-        v_t = _run_bf16_linear(self.sleep_w_v, h_sleep)
-        eta_t = F.softplus(_run_bf16_linear(self.sleep_w_eta, h_sleep).float()).squeeze(-1)  # [B, T] >= 0
-
-        # 4. L5 Router 稀疏路由 [k_t; 0]（record_stats=False 绝不污染清醒 expert_bias）
-        N = B * T
-        k_flat = k_t.reshape(N, d)
-        v_flat = v_t.reshape(N, d)
-        eta_flat = eta_t.reshape(N)
-
-        r_in = torch.cat([k_flat, torch.zeros_like(k_flat)], dim=-1).float()
-        raw_scores = torch.sigmoid(F.linear(r_in, l5_moe.router.weight.float()))
-        sel_scores = raw_scores + l5_moe.expert_bias.unsqueeze(0)
-        _, top_i = sel_scores.topk(l5_moe.topk, dim=-1)  # [N, topk]
-        raw_sig = raw_scores.gather(-1, top_i)
-        top_g = raw_sig if l5_moe.unnorm_gate else raw_sig / (raw_sig.sum(dim=-1, keepdim=True) + 1e-6)
-
-        if delta_e is None:
-            dg0 = torch.zeros_like(l5_moe.w_gate)
-            du0 = torch.zeros_like(l5_moe.w_up)
-            dd0 = torch.zeros_like(l5_moe.w_down)
-        else:
-            dg0, du0, dd0 = delta_e["w_gate"], delta_e["w_up"], delta_e["w_down"]
-
-        # 5. 计算当前脑中预测 v_hat = sum_{e in topk} g_{t,e} E_{phi_0 + delta_0}(k_t)
-        v_hat = torch.zeros((N, d), dtype=torch.float32, device=dev)
-        hit_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-
-        for e in range(l5_moe.n_routed):
-            mask = (top_i == e)
-            if not mask.any():
-                continue
-            t_idx, k_idx = mask.nonzero(as_tuple=True)
-            K_e = k_flat[t_idx].float()
-            Wg_e = l5_moe.w_gate[e].float() + dg0[e].float()
-            Wu_e = l5_moe.w_up[e].float() + du0[e].float()
-            Wd_e = l5_moe.w_down[e].float() + dd0[e].float()
-            G_e = K_e @ Wg_e.T
-            U_e = K_e @ Wu_e.T
-            A_e = F.silu(G_e)
-            H_e = A_e * U_e
-            Y_e = H_e @ Wd_e.T
-            v_hat = v_hat.index_add(0, t_idx, top_g[t_idx, k_idx].unsqueeze(-1) * Y_e)
-            hit_cache[e] = (t_idx, k_idx, K_e, G_e, U_e, A_e, H_e, Wd_e)
-
-        # 6. 零超参自归一闭式 SwiGLU 纯梯度更新 delta_e（未命中专家逐位不动，基座 phi_0 零衰减）
-        gamma = torch.sigmoid(self.sleep_gamma_logit.float())
-        dg_list: list[torch.Tensor] = []
-        du_list: list[torch.Tensor] = []
-        dd_list: list[torch.Tensor] = []
-        for e in range(l5_moe.n_routed):
-            cached = hit_cache.get(e)
-            if cached is None:
-                dg_list.append(dg0[e])
-                du_list.append(du0[e])
-                dd_list.append(dd0[e])
-                continue
-            t_idx, k_idx, K_e, G_e, U_e, A_e, H_e, Wd_e = cached
-            g_e = top_g[t_idx, k_idx]
-            eta_e = eta_flat[t_idx]
-            ge_eta = g_e * eta_e
-            w_e = ge_eta / (1.0 + ge_eta.sum())
-            E_e = (w_e.unsqueeze(-1) / float(d)) * (v_hat[t_idx] - v_flat[t_idx].float())
-            dWd_e = E_e.T @ H_e
-            dH_e = E_e @ Wd_e
-            dWu_e = (dH_e * A_e).T @ K_e
-            sig_g = torch.sigmoid(G_e)
-            silu_p = sig_g * (1.0 + G_e * (1.0 - sig_g))
-            dWg_e = (dH_e * U_e * silu_p).T @ K_e
-            alpha_e = 1.0 - gamma * w_e.sum()
-            dg_list.append((alpha_e * dg0[e].float() - dWg_e).to(dtype=dg0.dtype))
-            du_list.append((alpha_e * du0[e].float() - dWu_e).to(dtype=du0.dtype))
-            dd_list.append((alpha_e * dd0[e].float() - dWd_e).to(dtype=dd0.dtype))
-
-        new_delta_e = {
-            "w_gate": torch.stack(dg_list, dim=0),
-            "w_up": torch.stack(du_list, dim=0),
-            "w_down": torch.stack(dd_list, dim=0),
-        }
-
-        with torch.no_grad():
-            phi_norm = (
-                l5_moe.w_gate.detach().float().norm()
-                + l5_moe.w_up.detach().float().norm()
-                + l5_moe.w_down.detach().float().norm()
-            ).clamp_min(1e-6)
-            delta_norm = (
-                new_delta_e["w_gate"].detach().float().norm()
-                + new_delta_e["w_up"].detach().float().norm()
-                + new_delta_e["w_down"].detach().float().norm()
-            )
-            sleep_info = {
-                "sleep_depth_mean": core_res["token_depth_policy"].detach().mean(),
-                "sleep_steps_run": core_res["steps_run"],
-                "sleep_eta_mean": eta_t.detach().mean(),
-                "sleep_eta_std": eta_t.detach().std(unbiased=False) if eta_t.numel() > 1 else eta_t.new_zeros(()),
-                "sleep_active_experts": len(hit_cache),
-                "sleep_active_expert_frac": float(len(hit_cache)) / float(max(1, l5_moe.n_routed)),
-                "sleep_delta_rel_norm": delta_norm / phi_norm,
-                "sleep_gamma": gamma.detach().clone(),
-            }
-        sleep_info["sleep_budget_loss"] = sleep_budget_loss
-        return new_delta_e, sleep_info
+    def sleep_meta_backward(
+        self,
+        x1: torch.Tensor,
+        y1: torch.Tensor,
+        u_map: dict[str, torch.Tensor],
+        cache: dict[str, Any],
+        *,
+        beta_sleep: float | None = None,
+        max_sleep_steps: int | None = None,
+        jvp_eps: float | None = None,
+        include_sleep_budget: bool = True,
+        budget_grad_scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """零 OOM 冻结掩码隐态 Clairaut-Swap JVP 元反向（精确写入睡眠双翼与 5 头 + 可选睡眠预算损失）。"""
+        from .sleep_v4 import sleep_meta_backward as _meta_bwd
+        return _meta_bwd(
+            self, x1, y1, u_map, cache,
+            beta_sleep=beta_sleep,
+            max_sleep_steps=max_sleep_steps,
+            jvp_eps=jvp_eps,
+            include_sleep_budget=include_sleep_budget,
+            budget_grad_scale=budget_grad_scale,
+        )
 
     def phase3_meta_sleep_step(
         self,
@@ -4621,75 +4455,50 @@ class LoopOmniV4Model(nn.Module):
         x2: torch.Tensor,
         y2: torch.Tensor,
         *,
-        delta_e: dict[str, torch.Tensor] | None = None,
+        sleep_delta: dict[str, torch.Tensor] | None = None,
+        x_anchor: torch.Tensor | None = None,
+        x_old: torch.Tensor | None = None,
+        y_old: torch.Tensor | None = None,
+        old_weight: float = 0.8,
         backward_seg1: bool = True,
+        backward_seg2_waking: bool = True,
         grad_scale: float | None = None,
         beta_sleep: float | None = None,
         max_sleep_steps: int | None = None,
+        n_inner_steps: int = 1,
+        anchor_weight: float | None = None,
+        ce_chunk: int | None = None,
+        jvp_eps: float | None = None,
+        include_sleep_budget: bool = True,
         record_stats_seg1: bool = True,
         record_stats_seg2: bool = False,
+        x1_full_for_teacher: torch.Tensor | None = None,
         **fwd_kwargs: Any,
     ) -> dict[str, Any]:
-        """Phase 3 零截断真端到端外层睡眠元训练一步。
-
-        流程（省 ~45% 峰值显存且 100% 穿透 WakingPrelude/SleepWings/Core/L5 phi_0）：
-          1. 段 1 清醒前向得 `loss1`；若 `backward_seg1=True` 立刻 `loss1.backward()` 释放段 1 Core/Coda 激活；
-          2. 仅凭 `x1` 执行 `grad_checkpoint(WakingPrelude)(x1)` 重算薄 2 层 `e_1` 送入 `sleep_update_delta_e` 得 `new_delta_e`；
-          3. 清空段 1 工作金字塔与 `KDA+` 态，在全新状态上用实时可微 `phi_0 + new_delta_e` 预测段 2 得 `loss2`。
-        """
-        # 1. 段 1 清醒前向
-        _, loss1 = self(
-            x1, y1,
-            delta_e=delta_e,
+        """Phase 3A 零 OOM 全网睡眠端到端元训练一步（不清空、不破坏梯度累积与 DDP 梯度）。"""
+        from .sleep_v4 import phase3_meta_sleep_step as _p3_step
+        return _p3_step(
+            self, x1, y1, x2, y2,
+            sleep_delta=sleep_delta,
+            x_anchor=x_anchor,
+            x_old=x_old,
+            y_old=y_old,
+            old_weight=old_weight,
+            backward_seg1=backward_seg1,
+            backward_seg2_waking=backward_seg2_waking,
             grad_scale=grad_scale,
-            record_stats=record_stats_seg1,
-            **fwd_kwargs,
-        )
-        assert loss1 is not None
-        if backward_seg1 and loss1.requires_grad:
-            loss1.backward()
-
-        # 2. grad_checkpoint(WakingPrelude)(x1) -> 蝶形双翼睡眠更新 delta_e
-        def _prelude_ckpt_fn(tok_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            out_p = self.forward_waking_prelude(tok_in, record_stats=False)
-            return out_p["e_anchor"], out_p["eta_l1"]
-
-        if torch.is_grad_enabled():
-            e1_s, eta1_s = grad_ckpt(_prelude_ckpt_fn, x1, use_reentrant=False)
-        else:
-            e1_s, eta1_s = _prelude_ckpt_fn(x1)
-
-        new_delta_e, sleep_info = self.sleep_update_delta_e(
-            e1_s, eta1_s,
-            delta_e=delta_e,
             beta_sleep=beta_sleep,
             max_sleep_steps=max_sleep_steps,
-            enable_l2_fetch_gate=fwd_kwargs.get("enable_l2_fetch_gate"),
-        )
-
-        # 3. 段 2 清醒前向（严格清空段 1 金字塔与 KDA+ 态，仅凭实时可微 phi_0 + new_delta_e 预测）
-        _, loss2 = self(
-            x2, y2,
-            delta_e=new_delta_e,
-            grad_scale=grad_scale,
-            record_stats=record_stats_seg2,
+            n_inner_steps=n_inner_steps,
+            anchor_weight=anchor_weight,
+            ce_chunk=ce_chunk,
+            jvp_eps=jvp_eps,
+            include_sleep_budget=include_sleep_budget,
+            record_stats_seg1=record_stats_seg1,
+            record_stats_seg2=record_stats_seg2,
+            x1_full_for_teacher=x1_full_for_teacher,
             **fwd_kwargs,
         )
-        assert loss2 is not None
-        sleep_budget_loss = sleep_info.get("sleep_budget_loss")
-        if (
-            loss2.requires_grad
-            and isinstance(sleep_budget_loss, torch.Tensor)
-            and sleep_budget_loss.requires_grad
-        ):
-            b_scale = 1.0 if grad_scale is None else float(grad_scale)
-            loss2 = loss2 + b_scale * (sleep_budget_loss - sleep_budget_loss.detach())
-        return {
-            "loss1": loss1.detach() if backward_seg1 else loss1,
-            "loss2": loss2,
-            "delta_e": new_delta_e,
-            "sleep_info": sleep_info,
-        }
 
     # ----- 完备流式推理：prefill + step_decode + generate / generate_iter / generate_batch -----
 
@@ -4712,9 +4521,29 @@ class LoopOmniV4Model(nn.Module):
         enable_core_skip: bool | None = None,
         enable_raw_expand: bool | None = None,
         enable_l2_fetch_gate: bool | None = None,
-        delta_e: dict[str, torch.Tensor] | None = None,
+        sleep_delta: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, LoopOmniV4State]:
         """流式预填充：整段运行前向并构建与后续 `step_decode` 严格数值等价的 `LoopOmniV4State`。"""
+        if sleep_delta is not None:
+            with self.apply_sleep_delta(sleep_delta, scale=1.0):
+                return self.prefill(
+                    idx,
+                    doc_id=doc_id,
+                    modality_id=modality_id,
+                    t_phys=t_phys,
+                    loop_steps=loop_steps,
+                    beta_compute=beta_compute,
+                    beta_storage=beta_storage,
+                    beta_bw=beta_bw,
+                    loop_bias_offset=loop_bias_offset,
+                    slot_bias_offset=slot_bias_offset,
+                    bw_bias_offset=bw_bias_offset,
+                    enable_slot_compression=enable_slot_compression,
+                    enable_core_skip=enable_core_skip,
+                    enable_raw_expand=enable_raw_expand,
+                    enable_l2_fetch_gate=enable_l2_fetch_gate,
+                    sleep_delta=None,
+                )
         B, T = idx.shape
         dev = idx.device
         d = self.cfg.n_embd
@@ -4741,7 +4570,7 @@ class LoopOmniV4Model(nn.Module):
             else (self.cfg.loop_steps if loop_steps is None else int(loop_steps))
         )
 
-        state = LoopOmniV4State.empty(self.cfg, B, device=dev, dtype=self.compute_dtype, delta_e=delta_e)
+        state = LoopOmniV4State.empty(self.cfg, B, device=dev, dtype=self.compute_dtype)
         if R_max > state.r_max:
             # 动态扩展 r_max 状态槽以支持任意显式 loop_steps
             for _ in range(R_max - state.r_max):
@@ -4812,7 +4641,6 @@ class LoopOmniV4Model(nn.Module):
             beta_compute=beta_compute, beta_storage=beta_storage, beta_bw=beta_bw,
             lb_tensor=lb_t, sb_tensor=sb_t, bb_tensor=bb_t,
             record_stats=False,
-            delta_e=delta_e,
             capture_state_dict=cap_dict,
         )
         for r in range(R_max):
@@ -5127,7 +4955,6 @@ class LoopOmniV4Model(nn.Module):
                 z = self._run_moe(
                     blk, z,
                     delta_h_feat=dh_feat,
-                    delta_e=(state.delta_e if li == l5_idx else None),
                     record_stats=False,
                 )
                 if li == l5_idx:
@@ -5212,7 +5039,7 @@ class LoopOmniV4Model(nn.Module):
         slot_bias_offset: float | None = None,
         bw_bias_offset: float | None = None,
         use_streaming: bool = True,
-        delta_e: dict[str, torch.Tensor] | None = None,
+        sleep_delta: dict[str, torch.Tensor] | None = None,
     ):
         if idx.ndim != 2 or idx.size(0) != 1:
             raise ValueError(
@@ -5225,7 +5052,7 @@ class LoopOmniV4Model(nn.Module):
         if max_new_tokens <= 0:
             return
 
-        with self.eval_bf16_cache():
+        with self.apply_sleep_delta(sleep_delta, scale=1.0), self.eval_bf16_cache():
             if use_streaming:
                 logits_pre, state = self.prefill(
                     idx[:, -self.cfg.sequence_len:],
@@ -5236,7 +5063,6 @@ class LoopOmniV4Model(nn.Module):
                     loop_bias_offset=loop_bias_offset,
                     slot_bias_offset=slot_bias_offset,
                     bw_bias_offset=bw_bias_offset,
-                    delta_e=delta_e,
                 )
                 logits = logits_pre[:, -1, :].float()
                 for step_i in range(max_new_tokens):
@@ -5279,7 +5105,6 @@ class LoopOmniV4Model(nn.Module):
                     slot_bias_offset=slot_bias_offset,
                     bw_bias_offset=bw_bias_offset,
                     record_stats=False,
-                    delta_e=delta_e,
                 )
                 assert logits is not None
                 logits = logits[:, -1, :].float()
@@ -5314,7 +5139,7 @@ class LoopOmniV4Model(nn.Module):
         slot_bias_offset: float | None = None,
         bw_bias_offset: float | None = None,
         use_streaming: bool = True,
-        delta_e: dict[str, torch.Tensor] | None = None,
+        sleep_delta: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if idx.ndim != 2 or idx.size(0) != 1:
             raise ValueError(
@@ -5335,7 +5160,7 @@ class LoopOmniV4Model(nn.Module):
             slot_bias_offset=slot_bias_offset,
             bw_bias_offset=bw_bias_offset,
             use_streaming=use_streaming,
-            delta_e=delta_e,
+            sleep_delta=sleep_delta,
         ))
         if not new_ids:
             return idx
@@ -5359,7 +5184,7 @@ class LoopOmniV4Model(nn.Module):
         loop_bias_offset: float | None = None,
         slot_bias_offset: float | None = None,
         bw_bias_offset: float | None = None,
-        delta_e: dict[str, torch.Tensor] | None = None,
+        sleep_delta: dict[str, torch.Tensor] | None = None,
     ) -> list[list[int]]:
         """右填充锁步批量解码（兼容任意不同长度提示词）。"""
         if repetition_penalty < 1.0:
@@ -5386,7 +5211,7 @@ class LoopOmniV4Model(nn.Module):
             buf[i, :len(s)] = torch.tensor(s, dtype=torch.long, device=dev)
             doc_buf[i, :len(s)] = 0
 
-        with self.eval_bf16_cache():
+        with self.apply_sleep_delta(sleep_delta, scale=1.0), self.eval_bf16_cache():
             for _ in range(max_new_tokens):
                 for i in range(B):
                     if cur_lens[i] >= seq_cap:
@@ -5415,7 +5240,6 @@ class LoopOmniV4Model(nn.Module):
                     slot_bias_offset=slot_bias_offset,
                     bw_bias_offset=bw_bias_offset,
                     record_stats=False,
-                    delta_e=delta_e,
                 )
                 assert logits is not None
                 logits_f = logits[:, -1, :].float()

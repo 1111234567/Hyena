@@ -53,14 +53,16 @@ _V3_CTRL_EXACT_SEGMENTS: frozenset[str] = _CTRL_EXACT_SEGMENTS | frozenset({
 })
 
 # Loop-Omni v0.4.0 兼容扩展白/黑名单（严格隔离，绝不影响 v0.2.1 / v0.3.0 现有硬断言）
-V4_MUON_ALLOWED_LEAVES: frozenset[str] = V3_MUON_ALLOWED_LEAVES | frozenset({
-    "sleep_w_k.weight",
-    "sleep_w_v.weight",
-})
+# 说明：sleep_prelude / sleep_coda 2D Transformer 矩阵按既有 MUON_ALLOWED_LEAVES 进 muon_pc；
+# 5 个睡眠教师控制头（含零初始化 sleep_w_teach，防 NorMuon 首步正交跳变）一律入 adamw_ctrl / adamw_nodcy。
+V4_MUON_ALLOWED_LEAVES: frozenset[str] = V3_MUON_ALLOWED_LEAVES
 _V4_CTRL_EXACT_SEGMENTS: frozenset[str] = _V3_CTRL_EXACT_SEGMENTS | frozenset({
     "w_fetch",
-    "sleep_w_eta",
-    "w_eta",
+    "sleep_w_teach",
+    "sleep_w_obs",
+    "sleep_w_distill",
+    "sleep_w_plast",
+    "sleep_w_decay",
     "coord_mlp",
 })
 _V4_FORBIDDEN_MUON_SEGMENTS: frozenset[str] = frozenset({
@@ -71,9 +73,6 @@ _V4_FORBIDDEN_MUON_SEGMENTS: frozenset[str] = frozenset({
     "b_slot",
     "b_fetch",
     "w_ent",
-    "b_eta",
-    "sleep_gamma_logit",
-    "gamma_logit",
     "w_loop_meta",
 })
 

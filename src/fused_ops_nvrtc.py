@@ -405,6 +405,10 @@ def _load_module(
     mod = ctypes.c_void_p()
     bin_buf = (ctypes.c_ubyte * len(raw_bin)).from_buffer_copy(raw_bin)
     rc = cu.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(bin_buf, ctypes.c_void_p))
+    if rc == 201:
+        # PyTorch C++ autograd worker 线程首次触发 backward 内核加载时，驱动上下文可能尚未绑定至当前线程
+        _ = torch.zeros(1, device=torch.device("cuda", torch.cuda.current_device()))
+        rc = cu.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(bin_buf, ctypes.c_void_p))
     if rc != 0:
         raise RuntimeError(f"cuModuleLoadData ({tag}/{bin_kind}) 失败：{rc}")
 

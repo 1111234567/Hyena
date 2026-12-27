@@ -27,8 +27,8 @@
 | **`SSMax` 与 `w_eff`** | `log(n_slots)` + `w_eff = b + (1-b)w` | **纯因果 token 计数 `log(N_vis)` + 独立纯 `w_eff = σ(...)`**（去 `0.05` 地板，睡眠调高开槽率零温度/权重漂移） |
 | **视觉 2D 几何** | 主干 `L1` 滑窗内 3D 交错 MRoPE 帧内双向 | **`VisionConvStem` 末尾单帧双向 `2D Axial RoPE` 注意力（`base=100`，去冗余 SwiGLU）**，不碰文本/音频，`L2/L6` 守纯 NoPE 纯因果 |
 | **硬件三维报价与冷回查** | 仅双预算（无冷回查门控，每词硬拉 `L0`） | **三正交物理报价 `(λ_compute, λ_storage, λ_bw)`（临界阻尼 PI-on-Output）+ 懒拉冷存 `FetchGate`（对称梯形探针 STE, 仅 `+8k` 参）+ `+3` 标量自校准 `w_β` 帕累托前沿训练**（普通词纯走热显存 `0` PCIe，统一适配任意硬件与睡眠） |
-| **睡眠进化（蝶形双翼）** | 无 | **对称双翼 `Sleep Prelude (2L 双向 1D-RoPE)` → 共享 `Core`（三项 `β_sleep=0.2` 自校准折价自然停机）→ `Sleep Coda (2L 双向 1D-RoPE)` → 产出 `(k, v, η)` 以零超参自归一纯梯度更新 `L5` `64×256` 专家增量 `δ_e`（清醒 `0` 算力）** |
-| **流式状态与提速** | 无增量解码缓存；任意 `T_run` 碎片 | **完备 `LoopOmniV4State`**（`3+3·R_max` 份 `KDA+` 态 + `DWConv` 尾缓冲 + 每圈 `last_active` 指针 + 增量金字塔 + `δ_e`）+ **`T_run` 256 对齐压实 + `FetchGate` 每头冷拉取跳过 + `ckpt_mode = "deep3"`** |
+| **睡眠进化（蝶形双翼全网教师）** | 无 | **对称双翼 `Sleep Prelude (2L 双向 1D-RoPE)` → 共享 `Core`（三项 `β_sleep=0.2` 自校准折价自然停机）→ `Sleep Coda (2L 双向 1D-RoPE)` → 5 头产出 `(h_teach, η_obs, η_distill, α_m[6], γ_m[6])`，经 `C=512` 分块解析 Softmax + `uint16` 锚定 KL + 路由加权稀疏命中质量与 `1/fan_in` μP 更新 6 组 `>=2D` 清醒矩阵增量 `δ`（严剔 1D 标量/温度与 STE 门控，清醒 `0` 算力）** |
+| **流式状态与提速** | 无增量解码缓存；任意 `T_run` 碎片 | **完备 `LoopOmniV4State`**（`3+3·R_max` 份 `KDA+` 态 + `DWConv` 尾缓冲 + 每圈 `last_active` 指针 + 增量金字塔；睡醒后 `merge_sleep_delta_` 原位刷新 BF16 影子零推理开销）+ **`T_run` 256 对齐压实 + `FetchGate` 每头冷拉取跳过 + `ckpt_mode = "deep3"`** |
 
 ```mermaid
 flowchart LR
@@ -45,22 +45,22 @@ flowchart LR
 
     subgraph CORE["共享核心 Core (4L x R_t, 纯二元 {0,1} 残差 LoopGate, 先查后想)"]
         C_MIX["L2: 三级 SlotMHA (热L2+32近距优先, FetchGate按需拉冷L1/L0) -> DynPKM -> L3-L5: 3L KDA+"]
-        C_FFN["Core 64x256 MoE (L5 末层路由专家承载稀疏塑料增量 phi_0 + delta_e)"]
+        C_FFN["Core 64x256 MoE (6组 >=2D 清醒矩阵原生承载全网睡眠增量 phi_0 + delta)"]
     end
 
     subgraph W_OUT["清醒输出 (2L 纯因果)"]
         W_CODA["Waking Coda (L6: 三级 SlotMHA -> L7: KDA+ 收口润色) -> norm_f -> 文本输出"]
     end
 
-    subgraph S_OUT["睡眠输出 (清醒 0 算力, 双向消歧与反查)"]
-        S_CODA["Sleep Coda (2L 双向 1D-RoPE) -> norm_sleep -> (k_t, v_t, eta_t)"]
-        S_UPD["L5 Router 稀疏路由 -> 零超参自归一纯梯度更新 delta_e -> 清热金字塔"]
+    subgraph S_OUT["睡眠输出 (清醒 0 算力, 双向消歧与隐态教师)"]
+        S_CODA["Sleep Coda (2L 双向 1D-RoPE) -> norm_sleep -> (h_teach, eta_obs, eta_dis, alpha_m[6], gamma_m[6])"]
+        S_UPD["C=512分块Softmax + uint16锚定KL + 路由加权命中质量 -> 更新6组 >=2D 矩阵增量 delta -> 清热金字塔"]
     end
 
     W_PRE --> CORE --> W_CODA
     W_PRE -.->|"缓存 e_t (FP8)"| S_RAW
     S_PRE --> CORE --> S_CODA --> S_UPD
-    S_UPD -.->|"直接演化 L5 64x256 非线性专家增量 delta_e"| C_FFN
+    S_UPD -.->|"零 OOM 隐态 Clairaut-JVP 元学习演化全网 6 组 >=2D 矩阵"| C_FFN
 ```
 
 ---
@@ -68,33 +68,33 @@ flowchart LR
 ## 二、200M 参考账本：精确参数与 1M–10M 清醒存储账
 
 ### 2.1 200M 参考档精确参数总账（按现网代码口径核算至个位）
-沿用 64/16 对齐维度：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json)，`tie_embeddings = True`）、`d = 512`、`H = 8`、`d_h = 64`、`kda_rank = 128`、`d_raw = 128`。**总唯一参数 `212,416,770`（`212.42M`），非嵌入 `178,862,338`（`178.86M`）**；其中清醒路径占 **`200,344,832`（`200.34M`）**，睡眠双翼（`12,071,938` / `12.07M`）清醒期 **0 FLOPs、0 延迟**：
+沿用 64/16 对齐维度：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json)，`tie_embeddings = True`）、`d = 512`、`H = 8`、`d_h = 64`、`kda_rank = 128`、`d_raw = 128`。**总唯一参数 `212,161,294`（`212.16M`），非嵌入 `178,606,862`（`178.61M`）**；其中清醒路径占 **`200,344,832`（`200.34M`）**（保持零变化），睡眠双翼（`11,816,462` / `11.82M`，较旧 L5 方案再省 `255k` 参）清醒期 **0 FLOPs、0 延迟**：
 
 | 模块分区 | 详细构成 | 总参数量 | 占比 |
 | :--- | :--- | ---: | ---: |
-| **绑定词表 `wte/lm_head`** | `[65536, 512]` | `33,554,432` | `15.80%` |
+| **绑定词表 `wte/lm_head`** | `[65536, 512]` | `33,554,432` | `15.82%` |
 | **视觉前端（仅图触发）** | `ConvStem (1,070,048)` + `2D坐标 MLP (33,600)` + `1L 单帧双向 2D-RoPE 注意力 (1,312,776)`（已砍冗余 SwiGLU） | `2,416,424` | `1.14%` |
 | **音频前端（仅音触发）** | `12.5 Hz` 2 层因果 `1D Conv` | `980,224` | `0.46%` |
 | **`KDA+`（6 层）** | `L0, L1, L3, L4, L5, L7`（每层 `1,326,120`；取代原 `L1` 滑窗并承接 `L7` 末尾收口） | `7,956,720` | `3.75%` |
 | **三级 `SlotMHA`（2 层）+ 共享 `L0`** | `L2, L6`（每层 `1,616,064 + FetchGate 4,112 = 1,620,176`，**`L2` 章页零额外可学参数**）+ 全局 `W_raw_mqa (65,600)` | `3,305,952` | `1.56%` |
-| **Prelude/Coda MoE（4 层）** | `1×512 共享 + 8×384 Top-2`（每层 `5,509,120`） | `22,036,480` | `10.37%` |
-| **Core MoE（4 层）** | `1×1536 宽共享 + 64×256 Top-4`（每层 `27,590,656`；`L5` 末层路由专家原生承载稀疏睡眠增量 `δ_e`） | `110,362,624` | `51.96%` |
-| **静态事实表 `DynPKM`** | `2×192² = 36,864 槽, val=512, topk=8`（全局共享 1 份，前置挂载于 **`L0` 后与 `L2` 后**） | `19,711,490` | `9.28%` |
-| **睡眠蝶形双翼（清醒 0 FLOPs）** | `Sleep Prelude`（`2L` 双向 1D-RoPE 块 `5,773,312`）+ `Sleep Coda`（`2L` 双向 1D-RoPE 块 `5,773,312` + `norm_sleep 512` + `W_k, W_v, w_η, b_η, γ_logit 524,802` = `6,298,626`） | `12,071,938` | `5.68%` |
+| **Prelude/Coda MoE（4 层）** | `1×512 共享 + 8×384 Top-2`（每层 `5,509,120`） | `22,036,480` | `10.39%` |
+| **Core MoE（4 层）** | `1×1536 宽共享 + 64×256 Top-4`（每层 `27,590,656`） | `110,362,624` | `52.02%` |
+| **静态事实表 `DynPKM`** | `2×192² = 36,864 槽, val=512, topk=8`（全局共享 1 份，前置挂载于 **`L0` 后与 `L2` 后**） | `19,711,490` | `9.29%` |
+| **睡眠蝶形双翼（清醒 0 FLOPs）** | `Sleep Prelude`（`2L` 双向 1D-RoPE 块 `5,773,312`）+ `Sleep Coda`（`2L` 双向 1D-RoPE 块 `5,773,312` + `norm_sleep 512` + 5 睡眠教师控制头 `W_teach 262,144 + w_obs 513 + w_distill 513 + w_plast 3,078 + w_decay 3,078 = 269,326` = `6,043,150`） | `11,816,462` | `5.57%` |
 | **块 Norm、纯二元 `LoopGate` 与 `w_β`** | `8×4` 块 Norm（`16,384`）+ 顶层 6 Norm（`3,072`）+ `w_loop (1,024)` + `w_loop_meta[2]` + `b_loop (1)` + 三轴单调自校准 `β` 标量 `raw_w_beta_{loop,slot,bw} (3)`（**已删 `InfiLoop`**） | `20,486` | `0.01%` |
-| **★ 唯一总参数** | **非嵌入 `178,862,338` (`178.86M`) + 词表 `33,554,432`（清醒侧 `200,344,832` / `200.34M`，睡眠侧 `12,071,938` / `12.07M`）** | **`212,416,770`** | **`100.00%`** |
+| **★ 唯一总参数** | **非嵌入 `178,606,862` (`178.61M`) + 词表 `33,554,432`（清醒侧 `200,344,832` / `200.34M`，睡眠侧 `11,816,462` / `11.82M`）** | **`212,161,294`** | **`100.00%`** |
 
 *(单 token 清醒活跃非嵌入算力：`R=0` 多模态跳过 `9.89M`；`R=0` 文本 `14.95M`；`R=1` `36.89M`；`R=4` FLOPs 等效 `102.69M` —— **与 `v0.3.0` 几乎零额外清醒推理开销**。未来跨越小模型容量墙按同构放大至 `500M–1B (d=768–1024)` 或 `8.3B-A1.3B (d=2048)`。)*
 
 ### 2.2 1M / 5M / 10M 清醒工作记忆与运行态硬件账
-设 `L1` 压缩比 $\rho_1 = 1/8$、`L2` 固定每 `G_2 = 16` 个闭合 `L1` 槽打成 1 页（综合 `1/128`），每页 `L2` 存 `(k_mean, v_mean, k_min, k_max)` 加 `16 B` 元数据（BF16 `528 B` / FP8 `272 B`）；`KDA+` 按 `3 + 3·R_max`（`27` 份）计 `3.38 MiB`（加 `0.24 MiB` `DWConv` 尾缓冲）；`L5` `64×256` 稀疏睡眠增量 `δ_e` 全 64 专家状态合计 BF16 `48.0 MiB`（FP8 `24.0 MiB`）：
+设 `L1` 压缩比 $\rho_1 = 1/8$、`L2` 固定每 `G_2 = 16` 个闭合 `L1` 槽打成 1 页（综合 `1/128`），每页 `L2` 存 `(k_mean, v_mean, k_min, k_max)` 加 `16 B` 元数据（BF16 `528 B` / FP8 `272 B`）；`KDA+` 按 `3 + 3·R_max`（`27` 份）计 `3.38 MiB`（加 `0.24 MiB` `DWConv` 尾缓冲）；6 功能组全网睡眠增量 `δ` 在睡醒后经 `merge_sleep_delta_` 直接原位合并进清醒权重并刷新 BF16 影子（清醒期 `0 MiB` 额外推理显存，离线落盘快照约 `~375 MiB` BF16 / `~188 MiB` FP8）：
 
-| 规模与清醒长度 | `KDA+` & `DWConv` + `δ_e` 态 (VRAM) | **`L2` 章页常驻 VRAM (`1/128`, BF16/FP8)** | `L1` 细槽池 (RAM, BF16/FP8) | `L0` 共享原文池 (RAM, BF16/FP8) |
+| 规模与清醒长度 | `KDA+` & `DWConv` 态 (VRAM，睡眠 `δ` 已合并零开销) | **`L2` 章页常驻 VRAM (`1/128`, BF16/FP8)** | `L1` 细槽池 (RAM, BF16/FP8) | `L0` 共享原文池 (RAM, BF16/FP8) |
 | :--- | :---: | :---: | :---: | :---: |
-| **200M · `1M` tok** | `3.62 + 48.0 MiB` | **`62.9 / 32.4 MiB`** | `0.50 / 0.26 GiB` | `0.24 / 0.12 GiB` |
-| **200M · `5M` tok** | `3.62 + 48.0 MiB` | **`314.7 / 162.1 MiB`** | `2.50 / 1.30 GiB` | `1.19 / 0.60 GiB` |
-| **200M · `10M` tok** | `3.62 + 48.0 MiB` | **`629.4 / 324.2 MiB`** | `4.99 / 2.61 GiB` | `2.38 / 1.19 GiB` |
-| **8.3B · `10M` tok** *(3 Slot×16头, `1/256`)* | `~38 + 384 MiB` | **`1.82 GiB / 944 MiB`** | `7.49 GiB` *(FP8)* | `2.38 GiB` *(FP8)* |
+| **200M · `1M` tok** | `3.62 MiB` | **`62.9 / 32.4 MiB`** | `0.50 / 0.26 GiB` | `0.24 / 0.12 GiB` |
+| **200M · `5M` tok** | `3.62 MiB` | **`314.7 / 162.1 MiB`** | `2.50 / 1.30 GiB` | `1.19 / 0.60 GiB` |
+| **200M · `10M` tok** | `3.62 MiB` | **`629.4 / 324.2 MiB`** | `4.99 / 2.61 GiB` | `2.38 / 1.19 GiB` |
+| **8.3B · `10M` tok** *(3 Slot×16头, `1/256`)* | `~38 MiB` | **`1.82 GiB / 944 MiB`** | `7.49 GiB` *(FP8)* | `2.38 GiB` *(FP8)* |
 
 *(诚实带宽说明：在 RTX 4060 Ti 8GB 上，短/中程全显存常驻时 `T=1` 增量解码可达 **`80–150+ tok/s`**；在 `10M` 极限长度下，配合 §3.4.5 `FetchGate (λ_bw)` 让 `80%–90%` 普通词纯走热显存、**零 PCIe 冷拉取**，可将冷 `L1/L0` 跨 PCIe 流量压减 `5×–10×`，仅常驻显存扫 `L2` 构成主带宽下界。)*
 
@@ -164,40 +164,35 @@ flowchart LR
        $$o_{t,h}^{\text{coarse}} = o_{t,h}^{\text{hot}} + m_{t,h}^{\text{fetch}}\,\big(o_{t,h}^{\text{full}} - o_{t,h}^{\text{hot}}\big), \qquad o_{t,h}^{\text{raw}} = o_{t,h}^{\text{local32}} + m_{t,h}^{\text{fetch}}\,\big(o_{t,h}^{\text{raw\_full}} - o_{t,h}^{\text{local32}}\big)$$
      - 推理期 `80%–90%` 普通词 `m_fetch^fwd = 0` 直接跳过冷拉取（**0 PCIe 往返**）；因 $M_p^{(2)} = \sum m_s^{(1)}$ 严格质量守恒，`o_hot` 与 `o_full` 同温度、同流形，切换零震荡。
 
-### 3.5 原生高预算蝶形双翼稀疏自更新睡眠（无额外 Core FFN、无 `Ortho`、无手工上限）
+### 3.5 Phase 3A：蝶形双翼 6 功能组全网睡眠教师与零 OOM 隐态 Clairaut-JVP（实现：`src/sleep_v4.py`）
 
-彻底删除独立稠密 `M_φ` 块、删除 5 步 `Ortho` 噪音放大与向 0 衰减的 `α·W`、删除多余的 `η_max / τ / ‖ΔW‖_F` 手工超参补丁，也拒绝外挂 15 条手工持续学习规则——**围绕共享 `Core` 对称装配 `Sleep Prelude (2L 双向 1D-RoPE)` 与 `Sleep Coda (2L 双向 1D-RoPE)` 双翼，直接将睡眠可塑残差增量 `δ_e` 挂载到 `Core` 末层（`L5`）现有的 `64×256` 稀疏路由专家上**（$W_{\bullet,e} = \phi_{0,\bullet,e} + \delta_{\bullet,e}$，启动时 $\delta_e \equiv 0$）：
+单靠冻结主干仅改 `L5` 单层专家，在严格零漏题反事实考卷上自由度不足（实测 `0.0%`）；而朴素全网 NTP 统一学习率会在 1D 温度标量（如 `ssmax_gamma`）或混合层上剧烈震荡遗忘。因此 `v0.4.0` 正式采用**经本机 4 项零漏题 GPU 实测过关的 Phase 3A 6 功能组全网睡眠教师方案**（Phase 3B 主动 REM 造梦与 Outcome-RL 延至 200M+ 20B 预训跨过 `Pass@K > 0` 门槛后再独立验证启用）：
 
-1. **清醒态读写与影子权重隔离（零睡眠开销、天然稀疏非线性电路）**：
-   - 清醒期间 `Sleep Prelude` 与 `Sleep Coda` **彻底不运行（0 FLOPs、0 延迟、0 未来泄密）**；
-   - `L5` MoE 每位专家仍是标准 SwiGLU（$E_{\phi_{0,e} + \delta_e}(x)$），清醒每圈循环直接运行经 `δ_e` 演化后的 `64` 个稀疏非线性电路；每个词仅激活 `4/64 (6.25%)` 专家，天然规避稠密串扰，且 `φ_{0,e}` 预训练基座**永不参与遗忘衰减**；
-   - **静态影子隔离**：Phase 3 启用 `δ_e` 跨段元训练时，`L5` 路由专家必须**绕过步末静态 BF16 影子缓冲、直读可微的 `φ_{0,e} + δ_e`**（严防 `段 2` 截断反向计算图）；部署态睡醒后再将 `φ_{0,e} + δ_e` 合并刷入 BF16 影子，实现全天零额外推理开销。
+1. **拓扑无关 6 功能组矩阵分区与三类严格禁区（`classify_sleep_param_6grp`）**：
+   - 将清醒主干可塑权重划为 6 个与层数无关的功能组：`routed_moe`、`dyn_pkm`、`mixers`、`shared_ffn`、`routers`、`embed`（`50M → 200M → 8.3B` 零改动扩展），增量统一表示为 $W = \phi_0 + \delta$（启动时 $\delta \equiv 0$，预训练基座 $\phi_0$ 永不衰减）；
+   - **严禁进入 $\delta$ 的三类参数**：① **全部 1D 标量/温度/Norm/偏置**（`p.ndim < 2`，根除 `ssmax_gamma` 等 72× 梯度幅值引爆注意力）；② **全部 1D 深度卷积核**（`p.ndim == 3 and p.shape[1] == 1`，如 `q_conv/k_conv/v_conv`）；③ **全部 STE 硬件预算控制器**（`LoopGate / SlotGate / FetchGate / raw_w_beta_*`）及睡眠双翼与多模态前端；
+   - **清醒期零开销**：睡眠双翼（`11.82M`）清醒期 **0 FLOPs**；睡醒后经 `merge_sleep_delta_` 原位合并进清醒权重并刷新 BF16 影子（或经 `apply_sleep_delta` 上下文无拷贝可逆挂载），全天 100% 走原生 NVRTC 融合核。
 
-2. **睡眠输入与第一幕（`Sleep Prelude 2L → Core 折价自然停机 → Sleep Coda 2L`）**：
-   - **单一分布、免存原像素的统一睡眠输入**：训练期直接复用 `段 1` 走完 `Waking Prelude` 已在显存中的 `e_t [C, 512]`（文本、2D-RoPE 图像、12.5Hz 音频已统一为同构 `512d` 语义流，零重算）；部署期单日千万 token 按 `L2` 聚簇成 `4k–16k` 高价值块，纯文本从极轻 `uint16`（10M 仅 `20 MB`）重算 `e_t`，多模态直接读 FP8 量化缓存 `e_t`（`512 B/tok`，`1M` 多模态 token 仅 `~500 MB` 内存）——彻底免存原始 RGB/波形且**无 `L0_to_sleep_proj` 脱节模块，训练与部署 100% 同分布**。
-   - **左翼 `Sleep Prelude`（`2L` 双向 1D-RoPE Transformer，`H=8, SwiGLU 1×1024`，`4k` 块 `< 1 ms`）**：从 `e_t` 做标准 Pre-Norm 残差（输出缩放零初始化起步，确保第 0 步进 `Core` 与清醒 `e_t` 100% 同分布）。睡眠发生在整段经历结束之后无未来泄密，**双向注意 + 1D RoPE** 在进 `Core` 之前就标清上午/晚间先后时间序、打通前后纠错，让最强的 **`110M Core` 真正“睁开双眼”狠狠深思**（同时完全不污染主干 `SlotMHA` 的纯 NoPE）。
-   - **跨段 `doc_id`、睡眠 `k_raw/v_raw` 与对偶控制器隔离**：
-     - 跨段聚簇（如上午+晚间拼接）进 `Core` 时**统一置单 `doc_id = 0`**（防止 `L2 SlotMHA` 与 `L3–L5 KDA+` 在文档边界硬截断跨段纠错；时间序已由 `Sleep Prelude` 1D-RoPE 标明）；
-     - 睡眠期 `L2 SlotMHA` 直接对双向增强后的 `e_t^{sleep}`（配 `eta_l1`）单次压槽，其 `L0` 微注意所需 `k_raw, v_raw` 直接由 `W_raw_mqa(e_t^{sleep})` 当场计算（1 次 `512→128` 线性投影，与双向睡眠流对齐）；
-     - 睡眠前向全程强制 **`record_stats = False`**（涵盖 `LoopGate / SlotMHA / MoE / DynPKM`，严防高预算睡眠与单主题聚集污染清醒态 `lambda_loop / lambda_slot / expert_bias / q_mean_core`）；
-     - **折价影子价自然停机**：撤销 `R <= 8` 紧上限（仅留防随机初始化死循环/OOM 的宽松工程熔断），训练期睡眠直接接入 §3.6 三维硬件报价的统一睡眠折价（`β_sleep = 0.2`，即三项预算统一按 `0.2·max(λ_eff, 0)` 计价并同步注入自校准偏置 `-w_{β,•}·log(0.2)`）——简单词照样在 `r = 0..3` 自然早停至 **`T_alive == 0`**，极少数 `1%–5%` 最硬核瓶颈词享有 `~5×` 思考、存储与冷回查预算自由深思（依托 §3.4 纯计数 `SSMax` 与纯 `w_eff` 零温度漂移）；离线整段前向无须维护固定 `R_max` 份 `T=1` 增量 `KDA+` 态。
-   - **右翼 `Sleep Coda`（接在 `Core` 出口 `h_post_core`，与 `Waking Coda` 对称的 `2L` 双向 1D-RoPE Transformer）**：绕开面向词表塌缩的 `Waking Coda`，直接在纯粹的概念态 `h_post_core` 上做 2 层双向消歧与反查，经末尾 `norm_sleep` 输出自带单位 RMS 的睡眠终态 $h_t^{\text{sleep}}$（**无需额外堆叠 Norm**）。双向视野天然根治因果盲区与反转诅咒——上午过时错词看见晚间纠错自动把 $\eta \to 0$ 掐死，而**提问位置**直接向前拉取后文已验证答案，在原提问空间 `k` 上写入答案修正量 `v`！
+2. **第一幕：双向蝶形双翼产出隐态残差教师与 6 组塑性控制量**：
+   - 沿用统一睡眠流 `Sleep Prelude (2L 双向 1D-RoPE，零残差恒等起步) → 共享 Core (doc_id=0, record_stats=False, β_sleep=0.2 自然停机) → Sleep Coda (2L 双向 1D-RoPE) → norm_sleep`，得双向终态 $h_t^{\text{sleep}} \in \mathbb{R}^d$；
+   - 由 5 个轻量 FP32 控制头（总计仅 `269,326` 参，`sleep_w_teach` **严格零初始化**，优化器归入 `adamw_ctrl/adamw_nodcy` 防 NorMuon 首步跳变）产出逐词门控、组级塑性/衰减与隐态残差教师：
+     $$\eta_t^{\text{obs}} = \operatorname{ReLU}(w_{\text{obs}}^\top h_t^{\text{sleep}} + b_{\text{obs}}) \ge 0,\qquad \eta_t^{\text{dis}} = \operatorname{softplus}_2(w_{\text{dis}}^\top h_t^{\text{sleep}} + b_{\text{dis}}) > 0$$
+     $$\alpha_m = \alpha_{\max}\,\sigma\!\big((W_{\text{plast}}\,\bar{h}^{\text{sleep}} + b_{\text{plast}})_m\big),\qquad \gamma_m = \sigma\!\big((W_{\text{decay}}\,\bar{h}^{\text{sleep}} + b_{\text{decay}})_m\big),\qquad h_t^{\text{teach}} = \operatorname{sg}(h_t^{\text{wake}}) + W_{\text{teach}}\,h_t^{\text{sleep}}$$
+   - **冷启与防死区双重保障**：① 教师分布 $q_t = \operatorname{softmax}(h_t^{\text{teach}} W_{\text{lm}}^\top)$ 与清醒学生 $p_t = \operatorname{softmax}(h_t^{\text{wake}} W_{\text{lm}}^\top)$ 采用**完全一致的温度 $T = 1.0$**，故第 0 步 $W_{\text{teach}} = 0 \implies q_t \equiv p_t,\; \mathrm{KL}(q_t \| p_t) \equiv 0.0$（零模糊损伤）；② $\eta_t^{\text{obs}}$ 用硬 ReLU 对废话词精确归零（防长序列废话稀释），$\eta_t^{\text{dis}}$ 用 `softplus(beta=2.0)` 彻底根治第 0 步 dead-ReLU 假死。
 
-3. **睡眠期第二幕：从 `Sleep Coda` 产出 `(k, v, η)`，零手工上限自归一纯梯度更新 `δ_e`**：
-   - 从 $h_t^{\text{sleep}} = \operatorname{norm\_sleep}(\text{SleepCoda}_{2\text{L}}(h_{\text{post\_core}}))$ 产出键、值与无硬封顶步长，其中**键直接复用现成 `L5.pre_mlp_norm`（`0` 新增参数，严对齐清醒态 `L5` MoE 输入流形并从根源封死 SwiGLU 四次方爆炸）**：
-     $$k_t = \operatorname{L5.pre\_mlp\_norm}(W_k h_t^{\text{sleep}}) \in \mathbb{R}^d,\qquad v_t = W_v h_t^{\text{sleep}} \in \mathbb{R}^d,\qquad \eta_t = \operatorname{softplus}(w_\eta^\top h_t^{\text{sleep}} + b_\eta) \ge 0$$
-   - 将 $[k_t;\; \mathbf{0}] \in \mathbb{R}^{2d}$ 送入现有 `L5` MoE 路由器（严格匹配 Core MoE `2d` 路由输入与 `r=0` 零差分口径）选出 `top-4` 专家与权重 $g_{t,e}$；记实时全量权重 $W_{\bullet,e} = \phi_{0,\bullet,e} + \delta_{\bullet,e}$（$\bullet \in \{d, g, u\}$），算当前脑中预测 $\hat{v}_t = \sum_{e \in \text{top4}} g_{t,e}\,E_{W_e}(k_t)$；
-   - 对每组被命中的专家 $e$（词集 $\mathcal{I}_e$，对应隐态 $G_e = K_e W_{g,e}^\top,\; U_e = K_e W_{u,e}^\top,\; A_e = \operatorname{SiLU}(G_e),\; H_e = A_e \odot U_e$），先算**专家内自归一写入权与维度均方残差**（一个权重同时管写入与遗忘，彻底消除 `η_max / τ / ‖ΔW‖_F` 与废话稀释）：
-     $$w_{t,e} = \frac{g_{t,e}\,\eta_t}{1 + \sum_{j \in \mathcal{I}_e} g_{j,e}\,\eta_j},\qquad E_{t,e} = \frac{w_{t,e}}{d}\,(\hat{v}_t - v_t)$$
-   - 闭合式 SwiGLU 梯度（普通 BF16 GEMM）与**一行零超参纯梯度更新**：
-     $$\Delta W_{d,e} = E_{:,e}^\top H_e,\qquad \Delta H_e = E_{:,e} W_{d,e},\qquad \Delta W_{u,e} = (\Delta H_e \odot A_e)^\top K_e,\qquad \Delta W_{g,e} = \big(\Delta H_e \odot U_e \odot \operatorname{SiLU}'(G_e)\big)^\top K_e$$
-     $$\delta_{\bullet, e} \leftarrow \Big(1 - \sigma(\gamma_{\text{logit}})\sum_{t \in \mathcal{I}_e} w_{t,e}\Big)\,\delta_{\bullet, e} - \Delta W_{\bullet, e},\qquad \bullet \in \{d, g, u\}$$
-   - **五条经 20B 真权重压测验证的极简稳态性质**：① **零废话稀释**：`5` 个新知识词（$\eta=1$）混在 `995` 个废话词（$\eta=0$）中，$w_{t,e}$ 与遗忘项严格零受影响；② **未命中逐位不动**：$\sum w_{t,e} = 0 \implies \delta_e$ 丝毫不衰减、零扰动；③ **无 $\eta^2$ 死区、无噪音放大**：小 $\eta$ 呈线性 $O(\eta)$，已学旧知 $\hat{v}_t \approx v_t \implies E_{t,e} \to 0$；④ **天然有界且跨规模尺度不变**：无论块长或 $\eta_t$ 多大，$\sum_{t \in \mathcal{I}_e} w_{t,e} \in [0, 1)$ 数学严格有界，实测 `50M → 200M (20B真权重) → 1B → 8.3B` 单步 MSE 降幅全部稳在 `18%–20%`、连睡 `100` 晚增量范数稳居基座 `2%–6%`；⑤ **基座永不衰减**：只衰减增量 $\delta_e$，预训练 $\phi_{0,e}$ 完好无损。
+3. **第二幕：零 `[B,T,V]` 爆显存巩固（`C=512` 分块解析 Softmax + `uint16` 锚定 KL + 路由加权稀疏命中质量）**：
+   - 令 $w_t^{\text{obs}} = \frac{\eta_t^{\text{obs}}}{1 + \sum_j \eta_j^{\text{obs}}}$、$w_t^{\text{dis}} = \frac{\eta_t^{\text{dis}}}{1 + \sum_j \eta_j^{\text{dis}}}$、$\eta_t^{\text{tot}} = \eta_t^{\text{obs}} + \eta_t^{\text{dis}}$、$s_{\text{chunk}} = \frac{\sum_j \eta_j^{\text{tot}}}{1 + \sum_j \eta_j^{\text{tot}}}$，内层巩固损失：
+     $$\mathcal{L}_{\text{con}}(\theta) = \sum_{t=1}^{T} w_t^{\text{obs}}\,\mathrm{CE}(z_t(\theta), y_t) + \sum_{t=1}^{T} w_t^{\text{dis}}\,H(q_t,\, p_t(\theta)) + \lambda_{\text{anc}}\,s_{\text{chunk}}\,\mathrm{KL}_{\text{anc}}(\theta)$$
+   - **恒定 `O(1)` 显存计算**：全程通过 `forward_waking_hidden_v4` 截获 $h_{\text{final}} \in \mathbb{R}^{B\times T\times d}$ **永不分配 `[B, T, 65536]` 全词表 logit 张量**；以 `C = 512` 分块解析计算 $\partial \mathcal{L}_{\text{con}}/\partial z_c = (w^{\text{obs}}+w^{\text{dis}})p_c - w^{\text{dis}} q_c - w^{\text{obs}} e_y$ 与 $\nabla_{W_{\text{lm}}}$，锚定池仅存 `uint16/long` 词 ID 按需重算 $h_{\text{base}}^{\text{anc}}$（`212.4M / V=65,536` 在 8GB 4060 Ti 上峰值仅 `5.18 GiB`，`T=4096` 分块显存恒定 `384 MiB`）；
+   - **路由加权稀疏命中质量与 `1/fan_in` μP 更新**：对 MoE 路由专家算 $M_e = \sum_{t \in \mathcal{I}_e} g_{t,e}\,\eta_t^{\text{tot}}$、DynPKM 槽算 $M_s = \sum_t w_{t,s}\,\eta_t^{\text{tot}}$、输入词表行算 $M_v = \sum_{x_t=v} \eta_t^{\text{tot}}$，对应单元有效写入质量 $s_u = \frac{M_u}{1+M_u}$（稠密矩阵取 $s_{\text{chunk}}$）；结合精确 μP 缩放 $c_{\text{fan}}(W) = 1 / d_{\text{in}}$（$m(W) \in \{0..5\}$）：
+     $$\delta_W \leftarrow \big(1 - \gamma_{m(W)}\,s_u\big)\,\delta_W - \alpha_{m(W)}\,\frac{1}{d_{\text{in}}(W)}\,\nabla_W \mathcal{L}_{\text{con}}(\phi_0 + \delta)$$
+     未命中专家/槽/词表行严格 $s_u = 0$ 零衰减，且全程用 `torch.autograd.grad` 绝不清空清醒主干 `.grad`（100% 兼容梯度累积与 DDP）。
 
-4. **端到端外层元学习、DDP 隔离与 `δ_e` 生命周期**：
-   - **零截断真端到端外层元学习（不 `detach(e_t)`、显存照省 ~45%）**：在长书 / 跨文件代码 / 带反馈多轮流（`段 1 → 段 2`）上做外层训练：`段 1` 清醒前向结束后**当场 `Loss_1.backward()`**，立刻释放占 `~85%` 显存的 `段 1` `Core + Waking Coda` 激活；随后仅凭原始输入 `x_1`，以 `grad_checkpoint(WakingPrelude)(x_1)` 重算最前薄 `2` 层 `Waking Prelude`（`< 0.5 ms`）送入 `Sleep Prelude (2L) → Core (折价预算自然停机, record_stats=False, doc_id=0) → Sleep Coda (2L)` 产出 `(k, v, η)` 更新 `δ_e` → **同时清空 `段 1` 的工作金字塔与 `kda_states`（严防 `KDA+` 偷带上下文抢信号！）** → 用可微的 `φ_0 + δ_e` 严格因果预测 `段 2` + 随机抽样早期旧段并反传 `Loss_2`；峰值显存省近一半的同时，外层梯度 **100% 穿透更新式贯通睡眠双翼、控制头、`φ_0` 直至 `Waking Prelude` 与视听前端**（`段 2` 严格在 `段 1` 之后，双向睡眠零未来泄漏）；
-   - **冷启与 DDP/优化器分组**：Phase 0–2 未启用睡眠时冻结睡眠双翼（`requires_grad = False`）防 DDP 报未使用参数；Phase 3 开启后 `b_η` 负偏置温和起步（如 `-2.0`）、`γ_logit` 初始 `-3.0`（$\gamma \approx 0.047$），单层 `L5` 稀疏活跃切片更新（`B = 1..2` 长流拼接）；优化器上双翼 2D 权重进 `NorMuon`、`w_η` 进控制头组、`b_η / γ_logit` 设 `wd = 0.0`；验收必须设**“同书跨段 vs 跨书乱序/反事实纠错”双对照**，杜绝模型仅靠写入常量体裁偏置刷假分；
-   - **`δ_e` 生命周期与睡醒清理**：Phase 3 训练期跨独立书籍自动重置 `δ_e = 0`；部署期 `δ_e` 作为独立 `48 MiB`（BF16）/ `24 MiB`（FP8）终身记忆文件单独落盘与快照回滚（与基座权重解耦）。睡醒清空当日热 `L0/L1/L2` 金字塔（留极薄热尾页衔接当前任务）；当日闭合 `L2` 章页（`10M` 词 FP8 仅 `324 MiB`，一年约 `118 GB`）无需任何外挂筛选规则，按需直接整包原样冷落盘至 NVMe 备查或直接丢弃。
+4. **第三幕：零 OOM 冻结掩码隐态 Clairaut-Swap JVP 元反向与实测签收**：
+   - 外层段 2（+ 可选旧数据防遗忘）产出清醒参数梯度 $u = \nabla_\theta \mathcal{L}_2(\phi_0 + \delta_{\text{new}})$，令方向 $v_W = \alpha_{m(W)} d_{\text{in}}^{-1} u_W$；
+   - **冻结全部离散掩码**（MoE top-k、DynPKM top-k、SlotGate `b_flags`、L2 `top_pages`、STE）在原位 $\phi_0 + \delta_{\text{prev}} \pm h v$ 跑 2 遍 FP32 `no_grad` 隐态探针得 $dh = \frac{h_+ - h_-}{2h} \in \mathbb{R}^{B\times T\times d}$（`T=4096` 仅 `16 MiB`）与锚定标量导数 $c_{\text{anc}} = \frac{\mathrm{KL}_+ - \mathrm{KL}_-}{2h}$；
+   - 由精确乘积法则 $dz_c = dh_c W_{\text{lm}}^\top + h_{\text{mid},c} V_{\text{lm}}^\top$ 分块合成 Clairaut 交换标量目标（叠加精确锚定项 $-\lambda_{\text{anc}} s_{\text{chunk}} c_{\text{anc}}$），一次性把二阶元梯度写入睡眠双翼与 5 个控制头，并同步反传 `sleep_budget_loss` 至 STE 预算控制器；
+   - **本机 RTX 4060 Ti 4 项零漏题实测签收**：① **真 NVRTC 隐态 JVP 验梯**：7/7 睡眠参数组符号全对，核心头相对有限差分误差 `0.89%–4.70%`；② **212.4M/65k 显存压测**：`T=1024` 仅 `1.67s / 5.18 GiB`、step-0 `KL = 0.00e+00`；③ **严格单次出现零漏题反事实考卷（Bench 3A）**：准确度 **`40.6%`**（`p_right = 2.1× p_wrong`，晚间纠错权重为上午错题 `3.0×`，旧题保持 `93.8%`），而 `No-Sleep / 旧 L5-Only / Naive NTP / Anchored Naive` 全部为 **`0.0%`**；④ **真实 65k BPE 长文档 + 固定 8 篇旧文 20 晚（Bench 4）**：文档专属净记忆增益 **`+0.5019 nats`**、单晚旧文漂移 **`-0.2310`**、20 晚 `rel_norm` 稳控于 **`1.03%`**。
 
 ### 3.6 三维硬件报价、临界阻尼对偶控制与 `+3` 标量自校准帕累托前沿训练
 把模型全部可微控制门控严格对齐到真实硬件的三条**正交物理瓶颈**（不拆死锁假维度、算力/带宽双门控统一采用对称梯形探针 STE 原语）：
@@ -227,7 +222,7 @@ flowchart LR
 - `kda_states[3 + 3·R_max]` + `dwconv_buf[3 + 3·R_max, 3, 3d]`：`L0, L1, L7` 各 `1` 份 + Core `L3–L5` 每圈 `r = 0..R_max-1` 各自独立 `1` 份 FP32 矩阵态（200M `27` 份 = `3.38 MiB`）与 `k=4 DWConv` 尾缓冲（`0.24 MiB`）；
 - `last_active_{pos, t_phys, doc_id}[R_max]`：按圈记录上次真活跃词的全局位置、时间戳与文档 ID，确保跨步停机时的精确 $\Delta n_{\text{skip}}$ 与跨文档强制重置（彻底杜绝文档切换在浅圈停机导致深圈混入旧文档脏态）；
 - `pyramid[2]`：`L2/L6` 增量 `L0/L1/L2` 池、`L1` 开放尾槽与 `eta_prev / k_prev`（及音频 `Conv1d` 尾缓冲）；
-- `delta_e`：`L5` `64×256` 稀疏睡眠增量态（200M 全 64 专家 BF16 `48.0 MiB` / FP8 `24.0 MiB`，与基座权重解耦、可独立落盘回滚）。
+- 全网 6 组睡眠增量 `sleep_delta` 与流式状态解耦，睡醒后经 `merge_sleep_delta_` 原位合并进权重并刷新 BF16 影子（或推理期通过 `apply_sleep_delta` / `--sleep-delta` 上下文可逆挂载），清醒期零额外推理开销。
 
 长书语料弹药备选已核验合规的 Harvard IDI `Institutional Books 1.0`（`242B` tok）或 Common Corpus 抽样 `10%–15%` 混训。
 
@@ -290,5 +285,5 @@ flowchart LR
 16. **禁在睡眠期关门控强迫全员无脑硬跑固定超大 `R`**：放开睡眠循环次数必须依托 `LoopGate` 逐词自然停机至 `T_alive == 0`（简单词早停、极少数难题词自由深思，仅配宽松工程防死循环熔断，并在睡眠元训练中端到端覆盖深圈），严禁无门控把所有词硬推离流形；
 17. **禁把 `SSMax` 绑在随开槽率漂移的 `n_slots` / `M_vis` 上，或把 `w_eff` 绑死 `b`**：前者致睡眠高预算温度跳变，后者致水词开槽瞬间权重暴涨 20 倍；
 18. **禁在 `L1` 保留人工单槽切分上限 `M_1`（`age >= m_max`）或在 `L2/L6` `SlotMHA` 保留 `frame_id` 帧内双向分支，禁在 `L2` 章页堆叠第二套可学习门控/二级 STE 核或单向量路由，禁在 `KDA+` 用 `bw/(be+1e-6)` 截断 `explore` 写梯度或未掩码污染 `DWConv`**：`L1` 自由语义切分、`L2/L6` 100% 纯因果、`L2` 章页固定 16 槽打包保质量守恒，`KDA+` 直算 `rhs = bw·v - be·v_init` 并掩码 `DWConv`；
-19. **禁在睡眠更新中使用 5 步 `Ortho(ΔW)` 放大零误差噪音、向 `0` 衰减清零基座 `φ_0`、或堆叠 `η_max / τ / ‖ΔW‖_F` 与外挂手工多层持续学习阈值规则**：睡眠采用 `φ_0 + δ_e` 稀疏残差增量、复用 `L5.pre_mlp_norm` 对齐键空间与零手工上限的自归一均方纯梯度更新，经外层端到端元学习原生习得；
+19. **禁在睡眠更新中混入 1D 标量/温度或 STE 门控、禁物化全词表 `[B,T,V]` FP32 logit 或使用 5 步 `Ortho(ΔW)` 与外挂手工规则**：睡眠 `delta` 严格限于 6 组 `>=2D` 清醒权重矩阵（`p.ndim >= 2`，剔除 `ssmax_gamma` 等 1D 标量、1D 深度卷积与全部 STE 门控），统一 `T=1.0` 零初始化 `W_teach`、`ReLU η_obs` + 无死区 `softplus(beta=2.0) η_distill`、`C=512` 分块解析 Softmax、`uint16` 锚定 KL 与冻结掩码隐态 Clairaut-JVP 元学习；
 20. **禁回退单侧朴素 STE、无阻尼纯积分对偶环或写死 `w_β = 1.0`**：`LoopGate` 与 `FetchGate` 必须统一采用对称梯形探针 STE（含 `probe_skip` 与 `explore_1`）及 Horvitz-Thompson 修正，三轴影子价必须采用慢速乘性基价（初值 `0.001`）+ 10 步 EMA 比例阻尼的 PI-on-Output，三轴帕累托偏移必须经正标量 `w_β = softplus(raw_w_β)` 单调自校准。
