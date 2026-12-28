@@ -3,8 +3,8 @@
 > **本文件规定** ｜ 用途：描述本项目此刻的设计与现状
 > 写：现状 + 设计 ｜ 不写：历史变更（→ `CHANGELOG.md`）
 > 维护：随实现推进更新 ｜ 真源：设计与现状的唯一真源
-> **当前模型标签**：`Loop-Omni v0.2.1`（模型版本统一采用 `0.x.x`，定义于 `src/loop_omni.py::LOOP_OMNI_VERSION`；训练平台版本由 `pyproject.toml` 独立维护）
-> **下一代规划（设计定稿，待落地）**：[`docs/loop_omni_v0.3.0_spec.md`](docs/loop_omni_v0.3.0_spec.md)（`198.98M` 全原生全模态 + `R_t=0` 真连续跳核 + `L1` 滑窗 3D 交错 MRoPE + `L5/L7` 纯 NoPE 每头弹性压槽全 `MHA-8` + 共享 MQA 原文缓存 + Core `64×256 top-4` MoE）
+> **当前模型标签**：`Loop-Omni v0.4.0`（模型版本统一采用 `0.x.x`；训练平台版本由 `pyproject.toml` 独立维护）
+> **现行架构规格书**：[`docs/loop_omni_v0.4.0_spec.md`](docs/loop_omni_v0.4.0_spec.md)（`212.16M` = 清醒 `200.34M` + 睡眠双翼 `11.82M`：纯残差自适应循环 + 梯形 STE + 临界阻尼 PI + 单调 `w_β` 三维帕累托报价 + 无滑窗三级 `SlotMHA` + SMEM-tiled L2 NVRTC 核 + Phase 3A 6 功能组全网睡眠教师与隐态 Clairaut-JVP）；前代 20B 完训基线见 [`docs/loop_omni_v0.3.0_spec.md`](docs/loop_omni_v0.3.0_spec.md)
 
 ---
 
@@ -56,7 +56,15 @@ python -m src.train --config configs/<配置名>.json
 | `src/tokenizer.py` | 分词器加载工厂（byte / bpe 两种实现） | `load_tokenizer(kind, dir)` |
 | `src/bpe.py` | 自实现 byte-level BPE & 两阶段 SuperBPE（训练 / 编码含 Dropout / 存储 / 独立单数字切分） | `BPETokenizer.train()` / `.load()` |
 | `src/_bpe_native.py` / `.cpp` | MSVC C++17 BPE 合并与 Stage-2 展开原生加速（可选，失败自动回退纯 Python） | `train_stage()` / `train_stage2_from_chunks()` |
-| `src/corpus_io.py` | 统一语料发现与流式读取（`.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC） | `iter_corpus_files()` / `iter_texts_from_file()` |
+| `src/corpus_io.py` | 统一语料发现与流式读取（`.jsonl` / `.jsonl.gz` / `.parquet` + MNBVC；Parquet 启用 `use_threads=False` + 8 MB 自适应批与 Arrow 内存池回收） | `iter_corpus_files()` / `iter_texts_from_file()` |
+| `scripts/prepare_v030_50b_corpus.py` | 全原生多模态 `v2` 独立三模态紧凑分片管线（`--mix-profile v030` 20 桶 / `v040-books` 27 桶含 18% 长书与现代教材、`--resume-text` 无损复用、五道门禁） | `build_mm_corpus()` / `MIX_PROFILES` |
+| `scripts/prepare_v040_sleep_books.py` | Phase 3A 整本无截断长书二进制包构建（书级去重 + 严格 `95/5` 零泄漏切分） | `build_sleep_books_corpus()` |
+| `src/mm_dataloader.py` | `v1/v2` 多模态只读 mmap DataLoader + 异步预取 + 1–8 卡 DDP 游标重分片 | `MMShardedDataset` / `MMBatchPrefetcher` |
+| `src/sleep_books.py` | Phase 3A 整本长书只读 mmap 跨章配对采样器（DDP 分书无重叠，产出 `x1/y1/x2/y2/x_anchor/x_old/y_old`） | `SleepBookPairSampler` |
+| `src/ddp_utils.py` | 多卡 DDP 环境初始化、梯度压缩钩子与单次融合 `all_reduce` 工具 | `init_ddp()` / `bf16_compress_hook` |
+| `src/loop_omni_v3.py` / `src/loop_omni_v4.py` | Loop-Omni `v0.3.0`（`198.98M` 20B 完训基线）与现行 `v0.4.0`（`212.16M` 纯残差 + 无滑窗三级记忆 + 三维报价 + 睡眠双翼） | `LoopOmniV4Model` / `LoopOmniV4State` |
+| `src/sleep_v4.py` | Phase 3A 6 功能组全网睡眠教师与零 OOM 隐态 Clairaut-JVP 元学习引擎 | `sleep_consolidate_step()` / `phase3_meta_sleep_step()` |
+| `src/kda_plus_v4_nvrtc.py` / `src/slot_mha_v4_nvrtc.py` | `v0.4.0` 零外依 NVRTC `KDA+` 与三级 `SlotMHA` 内核（SMEM-tiled `l2_twohop_bwd_kv` `0B` spill，L2 提速 `3.24×`） | `kda_plus_v4_nvrtc()` / `slot_mha_v4_nvrtc()` |
 | `src/tok_encode.py` | BPE 批量编码入口（`.jsonl` / `.jsonl.gz` / `.parquet` → npy，多进程并行） | `python -m src.tok_encode` |
 | `src/tok_train.py` | BPE / SuperBPE 词表训练入口（多域语料均衡抽样 + 实时 `progress.json`） | `python -m src.tok_train` |
 | `scripts/prepare_50m_mix.py` | 50M / 1.60B 四域均衡 SuperBPE-64k 语料打包（Schema 预检 / 去污 / 自然切块 / 256 槽蓄水池交错 / 五道 `mix_manifest.json` 门禁） | `build_mix()` / `split_long_doc_natural()` |
@@ -236,6 +244,8 @@ python -m src.train --config configs/<配置名>.json
 | `50M v0.2.0` (`runs/loop-omni-50m-extrap-20261216-225721`) | Loop-Omni v0.2.0 (Arm 7b)<br>`51,478,244` (34.70M 非词表) | 50M 混合 `superbpe-64k`<br>0.21B / 6,400 步 | `3.24h` / `17,961 tok/s`<br>`1.756–2.168 GiB` | `1.3489` (旧 50M) | 峰值=1 `R∈[1,8]`; `R=8: 1.3494` (外推稳 74×) / `R=24: 1.3616`；`91%` 增益在 `R1→2`、`R≥3` 怠速；附独立 VoI 校准 |
 | `50M v0.2.1 @ 0.21B` (`runs/loop-omni-50m-v21-20261217-045010`〔原目录名〕) | Loop-Omni v0.2.1 (32 键)<br>**`47,886,822`** (`31,109,606` 非词表) | 50M 混合 `superbpe-64k`<br>0.21B / 6,400 步 | `3.62h` / `16,775 tok/s`<br>`1.178–1.445 GiB` | `1.3529` (旧 50M) | `R=1: 1.3649 / R=4: 1.3529 / R=5: 1.3529 / R=8: 1.3534 / R=16: 1.3559 / R=24: 1.3591` (`R1→4: +0.0120`，`R=24` 优于 v0.2.0)；`DynPKM` 100% 槽活，0 告警 |
 | **`50M v0.2.1 @ 1.5B`** (`runs/loop-omni-50m-v21-1.5b-20261217-095801`〔原目录名〕) | **Loop-Omni v0.2.1 (32 键)**<br>**`47,886,822`** (`31,109,606` 非词表) | **1.60B 混合 `superbpe-64k`**<br>**1.507B / 46,000 步 (epoch 0)** | **`18.71h`** / 加速段 **`24,567 tok/s` (`1.69×`)**<br>`vram <= 2.750 GiB` | **旧 50M `1.2071` (`R=5: 1.2069`)<br>1.5B `1.2278`** | 旧 50M 同口径 **`-0.1458 bpb`**，`R1→4 = +0.0302` 翻 **2.5 倍**，`R=24: 1.2326` 严胜 `R=1: 1.2373`；1.5B 退火 36k→46k 降 `-0.1439 bpb`；`zero_DynPKM` 消融恶化 **`+0.0155/+0.0163/+0.0169 bpb`** (`R=1/4/8`)；46 次探针 0 告警 |
+| **`200M v0.3.0 @ 20B`** (`runs/loop-omni-200m-v0.3.0-20b`) | **Loop-Omni v0.3.0**<br>**`198.98M`** (`~36M` 单遍激活) | **全原生三模态 `superbpe-64k`**<br>**20.0B / 40,690 步** | **`18.33h`** / 5×RTX 5090 DDP | **`0.8921` (全模态)** | `R=1→4` 净降 **`-0.29 bpb`**；双预算按难度分工；定位 `c_r=2p-1` 耦合步长与滑窗拐杖，驱动 `v0.4.0` 重构 |
+| **`200M v0.4.0` (现行主线)** | **Loop-Omni v0.4.0 + Phase 3A**<br>**`212,161,294`** (`200.34M` 清醒 + `11.82M` 睡眠) | **27 桶长书多模态 + 2.0B 整本睡眠书包** | **1–8 卡 DDP 自由续训**<br>`ckpt_mode=deep3` | **Phase 0 5/5 + Phase 3A 4/4 全绿** | 纯残差 + 梯形 STE + 阻尼 PI + `w_β`；SMEM-tiled L2 提速 `3.24×`；Phase 3A 零漏题反事实 **`40.6%`** vs 基线 `0.0%`，可直上 20B/50B 预训 |
 
 - **诚实容量边界与下一阶段结论**：`50M v0.2.1 @ 1.5B` 在常规温度下英文已可成段、中文显著改善，`DynPKM` 纯净 32K 窗达 `16,251/16,384 (99.19%)` 槽活跃且门控 `g_core` 随循环单调升至 `0.3954`（`gamma_r(R=8)=[1.0, 0.7523, 0.3977, 0.1987, 0.1246, 0.0993, 0.0893, 0.0852]`），但低温度下 31M 非词表 / `d=256` 容量墙已清晰暴露（易复读、世界事实与复杂代码逻辑不足），且 `DynPKM` 极少数单槽出现 `107.52×` 轻度热点（`p50=0.65x, p99=5.65x`），待放大版微调 `slot_bias`。50M 架构探针已圆满完成验证使命，下一步应直接放大主干宽度（`300M–1B`, `d=768–1024`）。
 - **性能与内存状态**：4 模块零外依 NVRTC v2 内核（`pkm_nvrtc` 14 核 / `moe_nvrtc` 29 核 / `kda_nvrtc` 8 核 `19,200 B` SMEM 5 blks/SM / `fused_ops_nvrtc` 30 核〔BF16/FP32 14 模块 60 实例化〕，共 81 个 `__global__` 核定义且全核 `0B` spill）、6 组 `NorMuon`（`baddbmm` + 合桶 + 融合 CWD + 折叠 `grad_scale`）、4 缓冲 `AsyncCudaPrefetcher`、WDDM 共享池 `CUDAGraph` 与 `--ckpt-mode` 选择性重算已全面落地；RTX 4060 Ti 8GB 冠军档 `micro=8 + --ckpt-mode kda+deep3` 达稳态 `1,287.5 ms/步`（`1.47×`）/ 38,686 步真实墙钟 **`1.334 s/步`（`24,567 tok/s`，端到端提速 `1.69×`）**，`vram_res <= 2.750 GiB`；融合 CE 评估由 `16.44s → 1.92s` 提速 **`8.5×`**；`src.dashboard` 彻底去 `torch` 化使 Windows 提交内存降至 `642.4 MB`（`WorkingSet 43.2 MB`）。

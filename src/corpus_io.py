@@ -119,6 +119,7 @@ def iter_texts_from_file(path: Path, *, text_field: str | None = None,
     low = path.name.lower()
     if low.endswith(".parquet"):
         try:
+            import pyarrow as pa
             import pyarrow.parquet as pq
         except ImportError as exc:
             raise RuntimeError(
@@ -126,8 +127,20 @@ def iter_texts_from_file(path: Path, *, text_field: str | None = None,
             ) from exc
         pf = pq.ParquetFile(path)
         col = _pick_parquet_column(list(pf.schema_arrow.names), text_field, path)
-        for batch in pf.iter_batches(batch_size=parquet_batch_size, columns=[col]):
-            for val in batch.column(0).to_pylist():
+        eff_batch = max(1, int(parquet_batch_size))
+        try:
+            if pf.num_row_groups > 0:
+                rg0 = pf.metadata.row_group(0)
+                if rg0.num_rows > 0 and rg0.total_byte_size > 0:
+                    avg_row_bytes = rg0.total_byte_size / float(rg0.num_rows)
+                    eff_batch = max(8, min(eff_batch, int((8 * 1024 * 1024) // max(1.0, avg_row_bytes))))
+        except Exception:
+            pass
+        for batch in pf.iter_batches(batch_size=eff_batch, columns=[col], use_threads=False):
+            vals = batch.column(0).to_pylist()
+            del batch
+            pa.default_memory_pool().release_unused()
+            for val in vals:
                 if isinstance(val, str) and val:
                     yield val[:doc_cap] if doc_cap else val
         return

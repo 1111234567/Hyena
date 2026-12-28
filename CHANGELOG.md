@@ -2,6 +2,22 @@
 
 > 版本历程（倒序、只追加）。
 
+## 2026-12-19 ~ 2026-12-28 · Loop-Omni v0.3.0 20B 完训收官、Loop-Omni v0.4.0 全栈 + Phase 3A 全网睡眠引擎与 27 桶长书语料管线
+
+- **`Loop-Omni v0.3.0`（`198.98M` / 激活 `~36M`）全原生多模态 20B 完训收官（`225be10`）**：
+  - 落地原生三模态统一架构（[`src/loop_omni_v3.py`](src/loop_omni_v3.py)）、`KDA+` / `SlotMHA` NVRTC BF16 核（[`src/kda_plus_nvrtc.py`](src/kda_plus_nvrtc.py)、[`src/slot_mha_nvrtc.py`](src/slot_mha_nvrtc.py)，提速 `3.1×`）、`v2` 独立三模态紧凑分片（[`scripts/prepare_v030_50b_corpus.py`](scripts/prepare_v030_50b_corpus.py)、[`src/mm_dataloader.py`](src/mm_dataloader.py)）与 `1–8` 卡自由切换续训/游标重分片（[`src/ddp_utils.py`](src/ddp_utils.py)）。
+  - 5×RTX 5090 纯 BF16 DDP 完成 `20.0B`（`step 40,690`）正式预训练（`18.33h`，全模态 `val_bpb=0.8921`，`R=1→4` 净降 `-0.29 bpb`），实证定位 `c_r=2p_r-1` 耦合步长外推问题、`l1_window` 滑窗拐杖及 `slot_mha_nvrtc.py` BF16 反向 `qsub` 漏 75% 梯度 Bug（已同步回填修复）。
+- **`Loop-Omni v0.4.0` 主干架构、SMEM-tiled L2 内核与 Phase 0 根治验收（`f1dec83` → `af9fd31`）**：
+  - 规格定稿 [`docs/loop_omni_v0.4.0_spec.md`](docs/loop_omni_v0.4.0_spec.md)，实码落地 [`src/loop_omni_v4.py`](src/loop_omni_v4.py)（总唯一参 `212,161,294` = 清醒 `200,344,832` + 睡眠双翼 `11,816,462`）、[`src/kda_plus_v4_nvrtc.py`](src/kda_plus_v4_nvrtc.py) 与 [`src/slot_mha_v4_nvrtc.py`](src/slot_mha_v4_nvrtc.py)：确立 `L2/L6` 先查后想对称骨干（零独立滑窗）、`anchor_orth_decay=0.0` 纯残差、对称梯形探针 STE、临界阻尼 PI 对偶 `λ_eff`、单调可学习三维报价弹性 `w_β` + 20% 帕累托采样、零参数 `L2` 16 槽章页两跳路由 + `FetchGate` 与单帧 `2D Axial RoPE (base=100)`。
+  - `slot_mha_v4_nvrtc.py` 补齐逐头 `active_mask` 并将 `l2_twohop_bwd_kv_kernel` 升级为 1 CTA/page + SMEM 分块（`sm_89` `0B` spill，L2 提速 `3.24×`）；齐备 `--ckpt-mode deep3`、DDP 确定性同步 `β`、过滤 `*_abort.pt`、`T_run` 256 对齐屏蔽与 WebUI v0.4.0 表单同步。
+- **Phase 3A 6 功能组全网睡眠教师与零 OOM 隐态 Clairaut-JVP 引擎（`5e17ed2`）**：
+  - 新增 [`src/sleep_v4.py`](src/sleep_v4.py)，将清醒网 141 张 `>=2D` 矩阵分为 6 个拓扑无关功能组按 `1/fan_in` μP 尺度不变更新（严剔 1D 标量/Norm/Conv 与 STE 预算控制器），采用零初始化隐态残差教师头（`T=1.0`，step-0 `KL=0.00`）、分块 `C=512` 解析 Softmax + `uint16` 按需重算锚定池（212M / `V=65,536` `T=1024` 峰值 `5.18 GiB`）及 2 遍 FP32 冻结掩码隐态 JVP 反传；零漏题单次出现反事实准确率由 `3.1%` 飙升至 **`40.6%`**（No-Sleep / 旧 L5-Only / Naive NTP 均 `0.0%`），真实 65k BPE 长文档单晚净记忆增益 `+0.5019 nats`。
+  - 升级 [`src/generate.py`](src/generate.py) 支持 `--sleep-delta` 可逆挂载，修复 [`src/fused_ops_nvrtc.py`](src/fused_ops_nvrtc.py) autograd worker 线程首次加载 `rc=201` 边界与 BF16 `apply_sleep_delta` 反向版本守卫。
+- **27 桶长书多模态配比、Phase 3A 跨章睡眠书包与 PyArrow 内存根治（2026-12-28）**：
+  - [`scripts/prepare_v030_50b_corpus.py`](scripts/prepare_v030_50b_corpus.py) 新增 `--mix-profile v040-books`（27 桶：维持 `58%` 文本 / `27%` 视觉 / `15%` 音频，单列 7 桶新长书/现代教材为 `books` 域占文本池 `18%` / 全局 `10.44%`，长书放宽至单本 32 段不断头）、`--resume-text` 已完文本分片无损校验复用及异常 fail-fast 并发池取消。
+  - 新增 [`scripts/prepare_v040_sleep_books.py`](scripts/prepare_v040_sleep_books.py)、[`src/sleep_books.py`](src/sleep_books.py) 与 [`test/test_v040_books_corpus.py`](test/test_v040_books_corpus.py)，实产 `2.00B` token 整本无截断长书睡眠包（`23,646` 本，`p50=31.3k` / `p90=253.4k` tok，`3.73 GiB`，严格整书 `95/5` 零泄漏）。
+  - [`src/corpus_io.py`](src/corpus_io.py) 改用 `use_threads=False` + 8 MB 自适应 `batch_size` + 批后释放 Arrow 内存池，根治大行组 Parquet 并发 OOM（峰值 Arrow 分配直降 `10×`）。
+
 ## 2026-12-17 ~ 2026-12-18 · Loop-Omni v0.2.1（DynPKM + 非对称 MoE）、4 模块 NVRTC v2 全栈加速与 50M 0.21B/1.5B 双阶段完训归档
 
 - **模型版本标签规范化与 Hyena 发布**：将 Loop-Omni 模型版本标签统一为 `0.x.x`（当前 `v0.2.1`，独立于训练平台 `pyproject.toml` 版本），完成控制台排队记录清理与隐私路径脱敏、合并 MIT `LICENSE` 并发布至 GitHub `1111234567/Hyena`。

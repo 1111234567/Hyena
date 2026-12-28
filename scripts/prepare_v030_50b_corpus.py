@@ -123,6 +123,62 @@ MM_DOMAIN_SPEC: dict[str, dict[str, object]] = {
     },
 }
 
+# v0.4.0 七域 27 桶长书强化配比：保持 58% 文本（35:20:18:16:11）+ 27% 视觉/视频 + 15% 音频
+# 新增长书/现代开放教材/论文域 books 占总训练 10.44%（占文本池 18%），激活 L2 16 槽章页与 FetchGate
+MM_DOMAIN_SPEC_V040_BOOKS: dict[str, dict[str, object]] = {
+    "zh": {
+        "ratio": 0.2030,
+        "buckets": dict(pm.DOMAIN_SPEC["zh"]["buckets"]),  # type: ignore[arg-type]
+    },
+    "en": {
+        "ratio": 0.1160,
+        "buckets": dict(pm.DOMAIN_SPEC["en"]["buckets"]),  # type: ignore[arg-type]
+    },
+    "books": {
+        "ratio": 0.1044,
+        "buckets": {
+            "books_harvard_en": 0.400,
+            "books_modern_pes2o": 0.250,
+            "books_modern_loc": 0.150,
+            "books_modern_doab": 0.130,
+            "books_modern_pressbooks": 0.043,
+            "books_modern_libretexts": 0.025,
+            "books_modern_oercommons": 0.002,
+        },
+    },
+    "code": {
+        "ratio": 0.0928,
+        "buckets": dict(pm.DOMAIN_SPEC["code"]["buckets"]),  # type: ignore[arg-type]
+    },
+    "math": {
+        "ratio": 0.0638,
+        "buckets": dict(pm.DOMAIN_SPEC["math"]["buckets"]),  # type: ignore[arg-type]
+    },
+    "vision": {
+        "ratio": 0.2700,
+        "buckets": {
+            "vision_finevision_ocr": 0.60,
+            "video_finevideo": 0.40,
+        },
+    },
+    "audio": {
+        "ratio": 0.1500,
+        "buckets": {
+            "audio_emilia_en": 0.50,
+            "audio_emilia_zh": 0.50,
+        },
+    },
+}
+
+MIX_PROFILES: dict[str, dict[str, dict[str, object]]] = {
+    "v030": MM_DOMAIN_SPEC,
+    "v040-books": MM_DOMAIN_SPEC_V040_BOOKS,
+}
+
+
+def _text_domain_names(domain_spec: dict[str, dict[str, object]]) -> list[str]:
+    return [d for d in domain_spec if d not in ("vision", "audio")]
+
 DEFAULT_MAX_PIXELS = 512 * 512          # 262,144 (全量 50B 护栏)
 DEFAULT_MAX_VIDEO_PIXELS = 320 * 320    # 102,400
 DEFAULT_VIDEO_CLIP_SECONDS = 12.0
@@ -1188,8 +1244,9 @@ def prefilter_mm_bucket_files(
         domain_spec = MM_DOMAIN_SPEC
     raw_root = Path(raw_root)
 
+    text_doms = set(_text_domain_names(domain_spec))
     text_spec = {
-        d: spec for d, spec in domain_spec.items() if d in ("zh", "en", "code", "math")
+        d: spec for d, spec in domain_spec.items() if d in text_doms
     }
     bucket_files, skipped = (
         pm.prefilter_bucket_files(raw_root, domain_spec=text_spec, max_workers=max_workers)
@@ -1744,6 +1801,7 @@ def _build_one_mm_shard(
     pool_num_shards: int | None = None,
     shard_dir_name: str | None = None,
     global_dom_to_id: dict[str, int] | None = None,
+    resume_text: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     out_dir = Path(out_dir_str)
@@ -1754,10 +1812,64 @@ def _build_one_mm_shard(
     assign_n = int(pool_num_shards) if pool_num_shards is not None else int(num_shards)
     encode_blobs = (int(format_version) == MM_FORMAT_VERSION)
 
-    if final_dir.is_dir() and overwrite:
-        shutil.rmtree(final_dir)
     if tmp_dir.is_dir():
         shutil.rmtree(tmp_dir)
+
+    if (
+        resume_text
+        and int(format_version) == MM_FORMAT_VERSION
+        and shard_mod_group == MOD_GROUP_TEXT
+        and final_dir.is_dir()
+        and (final_dir / "tokens.bin").is_file()
+        and (final_dir / "doc_index.bin").is_file()
+    ):
+        tb = (final_dir / "tokens.bin").stat().st_size
+        db = (final_dir / "doc_index.bin").stat().st_size
+        n_tok = tb // 2
+        n_docs = db // DOC_INDEX_DTYPE.itemsize
+        if tb == n_tok * 2 and db == n_docs * DOC_INDEX_DTYPE.itemsize and n_tok >= int(0.95 * shard_tokens):
+            didx = np.fromfile(final_dir / "doc_index.bin", dtype=DOC_INDEX_DTYPE)
+            if int(didx["tok_len"].sum()) == n_tok and bool(np.all(didx["mod_group"] == MOD_GROUP_TEXT)):
+                dom_names = list(domain_spec.keys())
+                dom_to_id = (
+                    dict(global_dom_to_id)
+                    if global_dom_to_id is not None
+                    else {d: i for i, d in enumerate(dom_names)}
+                )
+                doc_lens_arr = didx["tok_len"].astype(np.int32)
+                doc_doms_arr = didx["domain_id"].astype(np.uint8)
+                by_dom = {
+                    d: int(doc_lens_arr[doc_doms_arr == dom_to_id[d]].sum())
+                    for d in dom_names
+                }
+                disk_bytes = sum(p.stat().st_size for p in final_dir.rglob("*") if p.is_file())
+                files_manifest = _shard_file_manifest_v2(
+                    shard_name, MOD_GROUP_TEXT, n_tok, 0, 0, n_docs, 0, 0
+                )
+                return {
+                    "shard": shard_id,
+                    "dir": shard_name,
+                    "format_version": int(format_version),
+                    "mod_group": MOD_GROUP_NAMES[MOD_GROUP_TEXT],
+                    "skipped": False,
+                    "resumed": True,
+                    "tokens": int(n_tok),
+                    "docs": int(n_docs),
+                    "vis_patches": 0,
+                    "aud_mels": 0,
+                    "disk_bytes": int(disk_bytes),
+                    "modality_tokens": {"text": int(n_tok), "vis": 0, "aud": 0},
+                    "files": files_manifest,
+                    "by_domain": by_dom,
+                    "by_bucket": {},
+                    "filtered_by_reason": {},
+                    "doc_lens": doc_lens_arr,
+                    "doc_doms": doc_doms_arr,
+                    "dt_s": time.perf_counter() - t0,
+                }
+
+    if final_dir.is_dir() and overwrite:
+        shutil.rmtree(final_dir)
     if final_dir.is_dir() and not overwrite:
         didx_path = final_dir / "doc_index.bin"
         n_docs = didx_path.stat().st_size // DOC_INDEX_DTYPE.itemsize
@@ -1854,13 +1966,14 @@ def _build_one_mm_shard(
                 )
                 cap = mm_reservoir_size
             else:
+                bkt_max_chunks = max(int(max_chunks_per_doc), 32) if b.startswith("books_") else int(max_chunks_per_doc)
                 it = pm._iter_bucket_chunks_for_shard(
                     bucket_files[b],
                     shard_id=assign_idx,
                     num_shards=assign_n,
                     domain=dom,
                     max_doc_chars=max_doc_chars,
-                    max_chunks_per_doc=max_chunks_per_doc,
+                    max_chunks_per_doc=bkt_max_chunks,
                     filter_counts=filter_counts,
                 )
                 cap = reservoir_size
@@ -2150,7 +2263,8 @@ def _resolve_v2_pool_targets(
     domain_spec: dict[str, dict[str, object]],
 ) -> dict[str, int]:
     """解析 v2 三模态独立池目标 token 数（支持 --preset 50b-compact 与独立覆写）。"""
-    has_text = any(d in domain_spec for d in ("zh", "en", "code", "math"))
+    text_doms = _text_domain_names(domain_spec)
+    has_text = bool(text_doms)
     has_vis = "vision" in domain_spec
     has_aud = "audio" in domain_spec
 
@@ -2191,7 +2305,7 @@ def _resolve_v2_pool_targets(
 
     # 小规模调试/单测默认按 domain_spec 比例分配各独立池，保持足够训练与验证文档数
     tot = max(1, int(total_tokens))
-    text_dom_ratio = sum(float(domain_spec[d]["ratio"]) for d in ("zh", "en", "code", "math") if d in domain_spec)
+    text_dom_ratio = sum(float(domain_spec[d]["ratio"]) for d in text_doms)
     vis_dom_ratio = float(domain_spec["vision"]["ratio"]) if has_vis else 0.0
     aud_dom_ratio = float(domain_spec["audio"]["ratio"]) if has_aud else 0.0
     r_sum = max(1e-9, text_dom_ratio + vis_dom_ratio + aud_dom_ratio)
@@ -2317,7 +2431,7 @@ def _audit_v2_independent_pools(
     dom_names = list(domain_spec.keys())
     ratio_sum = sum(float(domain_spec[d]["ratio"]) for d in dom_names)
     target_ratios = {d: float(domain_spec[d]["ratio"]) / ratio_sum for d in dom_names}
-    text_doms = [d for d in ("zh", "en", "code", "math") if d in domain_spec]
+    text_doms = _text_domain_names(domain_spec)
 
     pool_val_cuts: dict[str, dict[str, Any]] = {}
     pool_audit: dict[str, dict[str, Any]] = {}
@@ -2611,6 +2725,7 @@ def build_mm_corpus(
     text_tokens: int | None = None,
     vis_tokens: int | None = None,
     aud_tokens: int | None = None,
+    resume_text: bool = False,
 ) -> dict[str, Any]:
     """执行全链路多模态语料预处理：20 桶预检 → 多进程二进制编码 → 五道门禁审计（默认 v2 紧凑格式）。"""
     if domain_spec is None:
@@ -2678,8 +2793,9 @@ def build_mm_corpus(
             })
     else:
         pool_shard_counts = _allocate_v2_pool_shards(pool_targets, num_shards, is_small)
+        text_doms_set = set(_text_domain_names(domain_spec))
         pool_specs = {
-            "text": {d: domain_spec[d] for d in ("zh", "en", "code", "math") if d in domain_spec},
+            "text": {d: domain_spec[d] for d in domain_spec if d in text_doms_set},
             "vision": {"vision": domain_spec["vision"]} if "vision" in domain_spec else {},
             "audio": {"audio": domain_spec["audio"]} if "audio" in domain_spec else {},
         }
@@ -2712,8 +2828,9 @@ def build_mm_corpus(
     bucket_files, skipped_metadata_files = prefilter_mm_bucket_files(
         raw_root, domain_spec=domain_spec, max_workers=max(1, eff_workers)
     )
+    n_buckets_total = sum(len(dict(s["buckets"])) for s in domain_spec.values())
     print(
-        f"[mm-prep] Schema 预检完成 (format=v{fv})：20 桶扫描就绪，跳过纯元数据分片 {len(skipped_metadata_files)} 个",
+        f"[mm-prep] Schema 预检完成 (format=v{fv})：{n_buckets_total} 桶扫描就绪，跳过纯元数据分片 {len(skipped_metadata_files)} 个",
         flush=True,
     )
     if fv == MM_FORMAT_VERSION:
@@ -2760,6 +2877,7 @@ def build_mm_corpus(
                 pool_num_shards=job["pool_num_shards"],
                 shard_dir_name=job["shard_dir_name"],
                 global_dom_to_id=global_dom_to_id,
+                resume_text=bool(resume_text),
             )
             results.append(res)
             print(
@@ -2769,7 +2887,8 @@ def build_mm_corpus(
                 flush=True,
             )
     else:
-        with ProcessPoolExecutor(max_workers=eff_workers) as ex:
+        ex = ProcessPoolExecutor(max_workers=eff_workers)
+        try:
             futs = {
                 ex.submit(
                     _build_one_mm_shard,
@@ -2799,6 +2918,7 @@ def build_mm_corpus(
                     pool_num_shards=job["pool_num_shards"],
                     shard_dir_name=job["shard_dir_name"],
                     global_dom_to_id=global_dom_to_id,
+                    resume_text=bool(resume_text),
                 ): job["shard_id"]
                 for job in shard_jobs
             }
@@ -2811,6 +2931,11 @@ def build_mm_corpus(
                     f"{res['disk_bytes'] / (1024 * 1024):.2f} MB | {res['dt_s']:.1f}s",
                     flush=True,
                 )
+        except BaseException:
+            ex.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            ex.shutdown(wait=True)
 
     results.sort(key=lambda r: int(r["shard"]))
     if any(r["skipped"] for r in results):
@@ -3030,6 +3155,12 @@ def main(argv=None) -> None:
         "--out",
         default=str(PROJECT_ROOT / "data" / "derived" / "loop-omni-v0.3.0-50b-mm"),
     )
+    parser.add_argument(
+        "--mix-profile",
+        default="v030",
+        choices=sorted(MIX_PROFILES.keys()),
+        help="语料配比方案：v030 (经典20桶) 或 v040-books (27桶，含18%%文本/10.44%%全局长书与现代教材)",
+    )
     parser.add_argument("--format-version", type=int, default=MM_FORMAT_VERSION, choices=[1, 2])
     parser.add_argument("--preset", default=None, choices=["50b-compact"])
     parser.add_argument("--text-tokens", type=int, default=None)
@@ -3055,6 +3186,11 @@ def main(argv=None) -> None:
     parser.add_argument("--video-clip-seconds", type=float, default=None)
     parser.add_argument("--max-clips-per-video", type=int, default=None)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--resume-text",
+        action="store_true",
+        help="v2 模式下校验并无损复用已落盘的完整 shard_text_*（仅重编缺失片与视听片）",
+    )
     args = parser.parse_args(argv)
 
     tok_dir: Path | None = None
@@ -3078,6 +3214,7 @@ def main(argv=None) -> None:
         num_shards=args.shards,
         workers=args.workers,
         overwrite=args.overwrite,
+        domain_spec=MIX_PROFILES[args.mix_profile],
         seed=args.seed,
         max_doc_chars=args.max_doc_chars,
         max_chunk_tokens=args.max_chunk_tokens,
@@ -3098,6 +3235,7 @@ def main(argv=None) -> None:
         text_tokens=args.text_tokens,
         vis_tokens=args.vis_tokens,
         aud_tokens=args.aud_tokens,
+        resume_text=args.resume_text,
     )
 
     if not manifest["gate_passed"]:
