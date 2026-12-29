@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 r"""Loop-Omni v0.4.0（纯残差自适应循环 · 无滑窗三级记忆 · 6 组全网睡眠教师）主模型实现。
 
-严格对齐 `docs/loop_omni_v0.4.0_spec.md` 与 `212,161,294` 精确唯一参数账本：
-- 总唯一参数：`212,161,294`（非嵌入 `178,606,862` + 绑定词表 `wte/lm_head` `33,554,432`）
-- 清醒路径：`200,344,832`（`VisionFrontendV4` `2,416,424` + `AudioConvStem` `980,224` +
-  `6L KDA+` `7,956,720` + `2L SlotMHA+FetchGate+W_raw` `3,305,952` + `4L PC MoE` `22,036,480` +
+严格对齐 `docs/loop_omni_v0.4.0_spec.md` 与 `212,136,718` 精确唯一参数账本：
+- 总唯一参数：`212,136,718`（非嵌入 `178,582,286` + 绑定词表 `wte/lm_head` `33,554,432`）
+- 清醒路径：`200,320,256`（`VisionFrontendV4` `2,416,424` + `AudioConvStem` `980,224` +
+  `6L KDA+` `7,932,144` + `2L SlotMHA+FetchGate+W_raw` `3,305,952` + `4L PC MoE` `22,036,480` +
   `4L Core MoE` `110,362,624` + `DynPKM` `19,711,490` + `Norms+LoopGate+3 w_beta` `20,486` + `wte`）
 - 睡眠双翼：`11,816,462`（`SleepPrelude 2L` `5,773,312` + `SleepCoda 2L` `5,773,312` + `norm_sleep` `512` +
   5 个全网睡眠教师控制头 `sleep_w_teach/obs/distill/plast/decay` `269,326`），清醒期 **0 FLOPs**。
@@ -50,7 +50,7 @@ from .fused_ops_nvrtc import (
     fused_anchor_rmsnorm,
     fused_cross_entropy_linear,
     fused_head_anchor_rmsnorm,
-    fused_kda_gate_prep,
+    fused_kda_gate_prep_v4,
     fused_residual_anchor_rmsnorm,
     fused_soft_floor_norm_nvrtc,
 )
@@ -85,7 +85,7 @@ from .moe_nvrtc import ensure_moe_bf16_shadows, fused_shared_swiglu_nvrtc
 
 LOOP_OMNI_V4_VERSION = "0.4.0"
 
-# 默认 200M 参考档参数字典（总唯一参数严格 = 212,161,294；清醒 200,344,832 + 睡眠双翼 11,816,462）
+# 默认 200M 参考档参数字典（总唯一参数严格 = 212,136,718；清醒 200,320,256 + 睡眠双翼 11,816,462）
 DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "prelude_layers": 2,
     "core_layers": 4,
@@ -807,11 +807,191 @@ class VisionFrontendV4(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 2. 序列混合器 1：KDAPlusAttentionV4（1,326,120 参/层 × 6 层）
+# 2. 序列混合器 1：KDAPlusAttentionV4（1,322,024 参/层 × 6 层，对齐正版 Kimi Linear KDA）
 # ---------------------------------------------------------------------------
 
+def _kda_v4_init_a_log(n_head: int, *, dtype: torch.dtype = torch.float32, device: torch.device | None = None) -> torch.Tensor:
+    """正版 Kimi Linear KDA 的 head 级时间尺度倍乘因子 a_log：exp(a_log) 均匀覆盖 [1, 16]。"""
+    return torch.linspace(0.0, math.log(16.0), int(n_head), dtype=dtype, device=device)
+
+
+def _kda_v4_init_dt_bias(
+    n_head: int,
+    head_dim: int,
+    *,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """正版 Kimi Linear KDA / FLA 的通道 dt_bias：inv_softplus(LogSpace(0.001, 0.1, dh))。
+
+    与 exp(a_log) ∈ [1, 16] 组合后第 0 步半衰期平滑覆盖 0.43 ~ 693 词，且无跨度硬上限。
+    """
+    dt = torch.exp(torch.linspace(math.log(0.001), math.log(0.1), int(head_dim), dtype=torch.float32, device=device))
+    inv_sp = dt + torch.log(-torch.expm1(-dt))
+    return inv_sp.repeat(int(n_head)).to(dtype=dtype)
+
+
+class _FusedKDAInProjV4Fn(torch.autograd.Function):
+    """KDA+ v4 零拷贝输入投影：qkv (3d 连续) + gate (w_a1, w_beta, wg1 -> 2*r_g + H)。"""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_qkv_bf16: torch.Tensor,
+        w_gate_bf16: torch.Tensor,
+        b_beta_bf16: torch.Tensor | None,
+        r_g: int,
+        H: int,
+        d: int,
+        dw_accum: dict[str, Any] | None,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        w_a1: torch.Tensor,
+        w_beta: torch.Tensor,
+        wg1: torch.Tensor,
+        b_beta: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        qkv_2d = F.linear(x_2d, w_qkv_bf16)
+        g_2d = F.linear(x_2d, w_gate_bf16)
+        if b_beta_bf16 is not None:
+            g_2d[:, r_g:r_g + H].add_(b_beta_bf16)
+        ctx.save_for_backward(x_2d, w_qkv_bf16, w_gate_bf16)
+        ctx.meta = (
+            orig_shape, int(r_g), int(H), int(d),
+            tuple(t.dtype for t in (wq, wk, wv, w_a1, w_beta, wg1)),
+            (None if b_beta is None else b_beta.dtype),
+        )
+        ctx.dw_accum = dw_accum
+        qkv = qkv_2d.view(*orig_shape[:-1], 3 * d)
+        a1, beta_l, g1 = g_2d.view(*orig_shape[:-1], g_2d.size(1)).split((r_g, H, r_g), dim=-1)
+        return qkv, a1, beta_l, g1
+
+    @staticmethod
+    def backward(ctx, dqkv, da1, dbeta, dg1):
+        x_2d, w_qkv_bf16, w_gate_bf16 = ctx.saved_tensors
+        orig_shape, r_g, H, d, w_dtypes, b_beta_dt = ctx.meta
+        dw_accum = ctx.dw_accum
+        N = x_2d.size(0)
+        g_out = 2 * r_g + H
+        g_splits = (r_g, H, r_g)
+        g_grads = (da1, dbeta, dg1)
+
+        if dqkv is None and all(g is None for g in g_grads):
+            return (None,) * 15
+
+        dqkv_2d = None if dqkv is None else dqkv.reshape(N, 3 * d)
+        has_g = any(g is not None for g in g_grads)
+        if not has_g:
+            dg_2d = None
+        elif N == 0:
+            dg_2d = x_2d.new_empty((0, g_out))
+        elif all((g is not None and g.dtype == x_2d.dtype) for g in g_grads):
+            dg_2d = torch.cat([g.reshape(N, w) for g, w in zip(g_grads, g_splits)], dim=-1)
+        else:
+            dg_2d = torch.empty((N, g_out), dtype=x_2d.dtype, device=x_2d.device)
+            off = 0
+            for gi, w_sz in zip(g_grads, g_splits):
+                if gi is None:
+                    dg_2d[:, off:off + w_sz].zero_()
+                else:
+                    dg_2d[:, off:off + w_sz].copy_(gi.reshape(N, w_sz))
+                off += w_sz
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            if dqkv_2d is not None and dg_2d is not None:
+                if N == 0:
+                    dx = x_2d.new_empty(orig_shape)
+                else:
+                    dx_2d = dqkv_2d @ w_qkv_bf16
+                    dx_2d.addmm_(dg_2d, w_gate_bf16)
+                    dx = dx_2d.view(*orig_shape)
+            elif dqkv_2d is not None:
+                dx = (dqkv_2d @ w_qkv_bf16).view(*orig_shape)
+            elif dg_2d is not None:
+                dx = (dg_2d @ w_gate_bf16).view(*orig_shape)
+
+        w_needs = ctx.needs_input_grad[8:14]
+        need_any_qkv = any(w_needs[:3]) and dqkv_2d is not None
+        need_any_gate = any(w_needs[3:]) and dg_2d is not None
+        need_all_w = all(w_needs)
+        need_bb = (b_beta_dt is not None and ctx.needs_input_grad[14] and dg_2d is not None)
+
+        use_accum = (dw_accum is not None and need_all_w and dqkv_2d is not None and dg_2d is not None)
+        if use_accum:
+            rem = int(dw_accum.get("remaining", 1)) - 1
+            dw_accum["remaining"] = rem
+            dw_q_bf = dqkv_2d.t() @ x_2d
+            dw_g_bf = dg_2d.t() @ x_2d
+            if dw_accum.get("dw_qkv") is None:
+                dw_q_f32 = dw_q_bf.float()
+                dw_g_f32 = dw_g_bf.float()
+            else:
+                dw_q_f32 = dw_accum["dw_qkv"]
+                dw_g_f32 = dw_accum["dw_gate"]
+                dw_q_f32.add_(dw_q_bf)
+                dw_g_f32.add_(dw_g_bf)
+            db_b = dw_accum.get("db_beta")
+            if need_bb:
+                bi = dg_2d[:, r_g:r_g + H].float().sum(dim=0)
+                if db_b is None:
+                    db_b = bi
+                else:
+                    db_b.add_(bi)
+            if rem > 0:
+                dw_accum["dw_qkv"] = dw_q_f32
+                dw_accum["dw_gate"] = dw_g_f32
+                dw_accum["db_beta"] = db_b
+                return (dx, *([None] * 14))
+            dw_accum["dw_qkv"] = None
+            dw_accum["dw_gate"] = None
+            dw_accum["db_beta"] = None
+            dw_accum["dw"] = None
+            g_q = [dw_q_f32[i * d:(i + 1) * d] for i in range(3)]
+            g_g = [dw_g_f32[:r_g], dw_g_f32[r_g:r_g + H], dw_g_f32[r_g + H:]]
+            all_gw = [
+                (gw if gw.dtype == dt else gw.to(dtype=dt))
+                for gw, dt in zip(g_q + g_g, w_dtypes)
+            ]
+            g_bb = (db_b if db_b.dtype == b_beta_dt else db_b.to(dtype=b_beta_dt)) if (need_bb and db_b is not None) else None
+            return (dx, None, None, None, None, None, None, None, *all_gw, g_bb)
+
+        g_q_out: list[torch.Tensor | None] = [None, None, None]
+        if need_any_qkv:
+            dw_q = dqkv_2d.t() @ x_2d
+            for i in range(3):
+                if w_needs[i]:
+                    sl = dw_q[i * d:(i + 1) * d]
+                    g_q_out[i] = sl if sl.dtype == w_dtypes[i] else sl.to(dtype=w_dtypes[i])
+
+        g_g_out: list[torch.Tensor | None] = [None, None, None]
+        if need_any_gate:
+            dw_g = dg_2d.t() @ x_2d
+            offs = ((0, r_g), (r_g, r_g + H), (r_g + H, 2 * r_g + H))
+            for i, (s0, s1) in enumerate(offs):
+                if w_needs[3 + i]:
+                    sl = dw_g[s0:s1]
+                    g_g_out[i] = sl if sl.dtype == w_dtypes[3 + i] else sl.to(dtype=w_dtypes[3 + i])
+
+        g_bb = None
+        if need_bb:
+            db_b = dg_2d[:, r_g:r_g + H].float().sum(dim=0)
+            g_bb = db_b if db_b.dtype == b_beta_dt else db_b.to(dtype=b_beta_dt)
+
+        return (dx, None, None, None, None, None, None, None, *g_q_out, *g_g_out, g_bb)
+
+
 class KDAPlusAttentionV4(nn.Module):
-    """KDA+ v0.4.0：直接 rhs=bw*v-be*v_init + explore 隔离 k=4 DWConv + 流式 T=1 步进。"""
+    """KDA+ v0.4.0（对齐正版 Kimi Linear KDA）：
+    - 正版 `-exp(a_log) * softplus(w_a2(w_a1 x) + a_bias)` 衰减门控（无中间 SiLU，无跨度上限）；
+    - `dn_extra = (dn_skip - 1).clamp_min(0)` 仅在 Core 跳核真跳步时扣额外衰减（连续词 строго 0 扣血）；
+    - `c_t` 全门控隔离 `explore_0 / probe_skip` 幽灵探针词，保证 `c_t == 0 => S_t == S_{t-1}`；
+    - 耦合 `beta = sigmoid(w_beta(x)) ∈ (0, 1)` 保持 Delta-Rule 不动点 `(1-β)v_hat + βv = v`。
+    """
 
     def __init__(self, cfg: LoopOmniV4Config):
         super().__init__()
@@ -832,13 +1012,13 @@ class KDAPlusAttentionV4(nn.Module):
 
         self.w_a1 = BF16Linear(d, r_g, bias=False)
         self.w_a2 = BF16Linear(r_g, d, bias=False)
-        self.a_bias = nn.Parameter(torch.linspace(1.0, 5.0, dh, dtype=torch.float32).repeat(H))
+        self.a_log = nn.Parameter(_kda_v4_init_a_log(H, dtype=torch.float32))
+        self.a_bias = nn.Parameter(_kda_v4_init_dt_bias(H, dh, dtype=torch.float32))
 
         self.wg1 = BF16Linear(d, r_g, bias=False)
         self.wg2 = BF16Linear(r_g, d, bias=False)
 
-        self.w_beta_e = BF16Linear(d, H, bias=True)
-        self.w_beta_w = BF16Linear(d, H, bias=True)
+        self.w_beta = BF16Linear(d, H, bias=True)
 
         self.q_conv = nn.Parameter(torch.zeros(d, 1, 4, dtype=torch.float32))
         self.k_conv = nn.Parameter(torch.zeros(d, 1, 4, dtype=torch.float32))
@@ -858,8 +1038,8 @@ class KDAPlusAttentionV4(nn.Module):
         self.register_buffer("_last_state_norm_max", torch.zeros((), dtype=torch.float32), persistent=False)
 
         self._stk_qkv_linears = (self.wq, self.wk, self.wv)
-        self._stk_gate_linears = (self.w_a1, self.w_beta_e, self.w_beta_w, self.wg1)
-        self._stk_in_linears = (self.wq, self.wk, self.wv, self.w_a1, self.w_beta_e, self.w_beta_w, self.wg1)
+        self._stk_gate_linears = (self.w_a1, self.w_beta, self.wg1)
+        self._stk_in_linears = (self.wq, self.wk, self.wv, self.w_a1, self.w_beta, self.wg1)
         self._stacked_linear_specs = (
             ("_stk_in_bf16", self._stk_qkv_linears),
             ("_stk_gate_bf16", self._stk_gate_linears),
@@ -869,24 +1049,17 @@ class KDAPlusAttentionV4(nn.Module):
         self,
         x: torch.Tensor,
         stk_dw_accum: dict[str, Any] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         d, H, r_g = self.d_model, self.n_head, self.kda_rank
         if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
             w_qkv = _sync_stacked_bf16_shadow(self, "_stk_in_bf16", self._stk_qkv_linears, x.dtype, only_if_stale=True)
             w_gate = _sync_stacked_bf16_shadow(self, "_stk_gate_bf16", self._stk_gate_linears, x.dtype, only_if_stale=True)
             if w_qkv is not None and w_gate is not None:
-                b_be = (
-                    self.w_beta_e.bias
-                    if (self.w_beta_e.bias is None or self.w_beta_e.bias.dtype == x.dtype)
+                b_beta = (
+                    self.w_beta.bias
+                    if (self.w_beta.bias is None or self.w_beta.bias.dtype == x.dtype)
                     else _sync_bf16_tensor_shadow(
-                        self.w_beta_e, "_b_bf16_shadow", "_b_bf16_ver", self.w_beta_e.bias, x.dtype, only_if_stale=True
-                    )
-                )
-                b_bw = (
-                    self.w_beta_w.bias
-                    if (self.w_beta_w.bias is None or self.w_beta_w.bias.dtype == x.dtype)
-                    else _sync_bf16_tensor_shadow(
-                        self.w_beta_w, "_b_bf16_shadow", "_b_bf16_ver", self.w_beta_w.bias, x.dtype, only_if_stale=True
+                        self.w_beta, "_b_bf16_shadow", "_b_bf16_ver", self.w_beta.bias, x.dtype, only_if_stale=True
                     )
                 )
                 if not torch.is_grad_enabled():
@@ -894,22 +1067,20 @@ class KDAPlusAttentionV4(nn.Module):
                     x_2d = x.reshape(-1, orig_shape[-1])
                     qkv_proj = F.linear(x_2d, w_qkv).view(*orig_shape[:-1], 3 * d)
                     g_2d = F.linear(x_2d, w_gate)
-                    if b_be is not None:
-                        g_2d[:, r_g:r_g + H].add_(b_be)
-                    if b_bw is not None:
-                        g_2d[:, r_g + H:r_g + 2 * H].add_(b_bw)
-                    a1_out, be_logits, bw_logits, g1_out = g_2d.view(*orig_shape[:-1], g_2d.size(1)).split(
-                        (r_g, H, H, r_g), dim=-1
+                    if b_beta is not None:
+                        g_2d[:, r_g:r_g + H].add_(b_beta)
+                    a1_out, beta_logits, g1_out = g_2d.view(*orig_shape[:-1], g_2d.size(1)).split(
+                        (r_g, H, r_g), dim=-1
                     )
-                    return qkv_proj, a1_out, be_logits, bw_logits, g1_out
-                return _FusedKDAInProjFn.apply(
-                    x, w_qkv, w_gate, b_be, b_bw, r_g, H, d, stk_dw_accum,
+                    return qkv_proj, a1_out, beta_logits, g1_out
+                return _FusedKDAInProjV4Fn.apply(
+                    x, w_qkv, w_gate, b_beta, r_g, H, d, stk_dw_accum,
                     self.wq.weight, self.wk.weight, self.wv.weight,
-                    self.w_a1.weight, self.w_beta_e.weight, self.w_beta_w.weight, self.wg1.weight,
-                    self.w_beta_e.bias, self.w_beta_w.bias,
+                    self.w_a1.weight, self.w_beta.weight, self.wg1.weight,
+                    self.w_beta.bias,
                 )
         return _run_stacked_linear_split(
-            self, "_stk_in_bf16_fb", self._stk_in_linears, x, (3 * d, r_g, H, H, r_g), dw_accum=stk_dw_accum
+            self, "_stk_in_bf16_fb", self._stk_in_linears, x, (3 * d, r_g, H, r_g), dw_accum=stk_dw_accum
         )
 
     def forward(
@@ -934,7 +1105,7 @@ class KDAPlusAttentionV4(nn.Module):
         B, T, _ = x.shape
         H, dh = self.n_head, self.head_dim
 
-        qkv_proj, a1_out, be_logits, bw_logits, g1_out = self._in_proj(x, stk_dw_accum=stk_dw_accum)
+        qkv_proj, a1_out, beta_logits, g1_out = self._in_proj(x, stk_dw_accum=stk_dw_accum)
         dw_res = _run_kda_v4_dwconv_l2norm(
             qkv_proj, self.q_conv, self.k_conv, self.v_conv, reset_mask,
             q_zero_mask=q_zero_mask,
@@ -950,13 +1121,14 @@ class KDAPlusAttentionV4(nn.Module):
             q_normed, k_normed, v_4d = dw_res
             final_conv_state = None
 
+        # 正版 Kimi Linear KDA：纯线性低秩投影 w_a2(w_a1(x))（无中间 SiLU）
         a_logits = _run_bf16_linear(
-            self.w_a2, F.silu(a1_out),
+            self.w_a2, a1_out,
             dw_accum=(None if lin_dw_accums is None else lin_dw_accums.get("w_a2")),
         )
-        log_alpha, beta_e, beta_w = fused_kda_gate_prep(
-            a_logits, be_logits, bw_logits,
-            self.a_bias, self.w_dt, self.dt_scale, self.w_n,
+        log_alpha, beta = fused_kda_gate_prep_v4(
+            a_logits, beta_logits,
+            self.a_log, self.a_bias, self.w_dt, self.dt_scale, self.w_n,
             dt_phys, dn_skip, c_t, H, dh,
         )
 
@@ -975,10 +1147,9 @@ class KDAPlusAttentionV4(nn.Module):
             qf = q_normed[:, 0].float()
             kf = k_normed[:, 0].float()
             vf = v_4d[:, 0].float()
-            bef = beta_e[:, 0].float()
-            bwf = beta_w[:, 0].float()
+            bf = beta[:, 0].float()
             v_hat = torch.einsum("bhd,bhdf->bhf", kf, S_dec)
-            u = bwf.unsqueeze(-1) * vf - bef.unsqueeze(-1) * v_hat
+            u = bf.unsqueeze(-1) * (vf - v_hat)
             S_new = S_dec + torch.einsum("bhd,bhf->bhdf", kf, u)
             y0 = torch.einsum("bhd,bhdf->bhf", qf, S_new)
             rec_out = y0.unsqueeze(1).to(dtype=v_4d.dtype)
@@ -989,7 +1160,7 @@ class KDAPlusAttentionV4(nn.Module):
         else:
             rec_out, eta_tilde, final_state = _run_kda_v4_wy(
                 q_normed, k_normed, v_4d,
-                log_alpha, beta_e, beta_w,
+                log_alpha, beta, beta,
                 reset_mask,
                 initial_state=initial_state,
                 return_final_state=return_final_state,
@@ -999,11 +1170,11 @@ class KDAPlusAttentionV4(nn.Module):
         if record_stats:
             with torch.no_grad():
                 self._last_beta_e_max.copy_(
-                    beta_e.detach().amax() if beta_e.numel() > 0 else self._last_beta_e_max.new_zeros(())
+                    beta.detach().amax() if beta.numel() > 0 else self._last_beta_e_max.new_zeros(())
                 )
                 self._last_beta_e_gt1_frac.copy_(
-                    (beta_e.detach() > 1.0).float().mean()
-                    if beta_e.numel() > 0
+                    (beta.detach() > 1.0).float().mean()
+                    if beta.numel() > 0
                     else self._last_beta_e_gt1_frac.new_zeros(())
                 )
                 if final_state is not None and final_state.numel() > 0:
@@ -2309,7 +2480,7 @@ class LoopOmniV4State:
 # ---------------------------------------------------------------------------
 
 class LoopOmniV4Model(nn.Module):
-    """Loop-Omni v0.4.0 完整主模型（212,161,294 唯一参数 @ 200M 参考档；清醒 200.34M + 睡眠双翼 11.82M）。"""
+    """Loop-Omni v0.4.0 完整主模型（212,136,718 唯一参数 @ 200M 参考档；清醒 200.32M + 睡眠双翼 11.82M）。"""
 
     _is_loop_omni_v4: bool = True
 
@@ -2623,12 +2794,12 @@ class LoopOmniV4Model(nn.Module):
                 nn.init.zeros_(p)
             elif "q_conv" in name or "k_conv" in name or "v_conv" in name:
                 continue
+            elif name.endswith(".a_log"):
+                with torch.no_grad():
+                    p.copy_(_kda_v4_init_a_log(self.cfg.n_head, dtype=p.dtype, device=p.device))
             elif name.endswith(".a_bias"):
                 with torch.no_grad():
-                    init_a = torch.linspace(
-                        1.0, 5.0, self.cfg.head_dim, dtype=p.dtype, device=p.device
-                    ).repeat(self.cfg.n_head)
-                    p.copy_(init_a)
+                    p.copy_(_kda_v4_init_dt_bias(self.cfg.n_head, self.cfg.head_dim, dtype=p.dtype, device=p.device))
             elif name.endswith(".w_dt") or name.endswith(".w_n"):
                 nn.init.constant_(p, -3.0)
             elif name.endswith(".dt_scale") or name.endswith(".w_s") or name.endswith(".ssmax_gamma") or name.endswith(".w_ent"):
@@ -2711,7 +2882,7 @@ class LoopOmniV4Model(nn.Module):
         return sum(p.numel() for n, p in self.named_parameters() if n != "wte.weight")
 
     def param_ledger(self) -> dict[str, int]:
-        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 212,161,294）。"""
+        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 212,136,718）。"""
         seen: set[int] = set()
 
         def _cnt(*mods_or_params: nn.Module | nn.Parameter | None) -> int:
@@ -3321,7 +3492,7 @@ class LoopOmniV4Model(nn.Module):
         core_kda_accums = [
             (
                 {
-                    "stk": {"remaining": (0 if use_core_skip else R_max), "dw_qkv": None, "dw_gate": None, "db_ew": None},
+                    "stk": {"remaining": (0 if use_core_skip else R_max), "dw_qkv": None, "dw_gate": None, "db_beta": None},
                     "w_a2": {"remaining": (0 if use_core_skip else R_max), "dw": None, "db": None},
                     "wg2": {"remaining": (0 if use_core_skip else R_max), "dw": None, "db": None},
                     "wo": {"remaining": (0 if use_core_skip else R_max), "dw": None, "db": None},
@@ -3470,31 +3641,47 @@ class LoopOmniV4Model(nn.Module):
                 m_run, m_fwd_run = m_r, m_fwd
                 is_full = alive_is_full
 
-            if is_full:
+            if is_full and not (in_train_grad and use_core_skip):
                 run_idx_d: torch.Tensor | None = None
                 reset_run = reset_mask
                 dn_skip_run: torch.Tensor | None = None
                 dt_run = dt_full
                 qidx_run: torch.Tensor | None = None
             else:
-                run_idx_d = run_orig_pos.unsqueeze(-1).expand(B, T_run, d)
-                reset_run = torch.cat([
-                    torch.ones((B, 1), dtype=torch.bool, device=dev),
-                    doc_run[:, 1:] != doc_run[:, :-1],
-                ], dim=1) | (~run_valid)
-                dn_skip_run = torch.cat([
-                    torch.ones((B, 1), dtype=torch.int64, device=dev),
-                    (run_orig_pos[:, 1:] - run_orig_pos[:, :-1]).clamp_min(1),
-                ], dim=1)
-                dt_run = torch.cat([
-                    torch.zeros((B, 1), dtype=torch.float32, device=dev),
-                    (t_phys_run[:, 1:] - t_phys_run[:, :-1]).clamp_min(0.0),
-                ], dim=1)
-                dt_run = torch.where(reset_run, torch.zeros_like(dt_run), dt_run)
-                qidx_run = torch.where(
-                    run_valid,
-                    run_orig_pos.to(torch.int32),
-                    run_orig_pos.new_full((), -1, dtype=torch.int32),
+                run_idx_d = None if is_full else run_orig_pos.unsqueeze(-1).expand(B, T_run, d)
+                # 相对上一个同文档真活跃词 (m_fwd > 0.5) 算跳过间隔与重置，防 c_t=0 幽灵探针割裂真实间隔或冲清文档态
+                real_tok = (m_fwd_run > 0.5) & run_valid
+                t_arange = torch.arange(T_run, device=dev, dtype=torch.int64).unsqueeze(0).expand(B, T_run)
+                real_idx_cur = torch.where(real_tok, t_arange, torch.full_like(t_arange, -1))
+                latest_real = torch.cummax(real_idx_cur, dim=1).values
+                prev_real_idx = torch.cat(
+                    [torch.full((B, 1), -1, dtype=torch.int64, device=dev), latest_real[:, :-1]], dim=1
+                )
+                has_prev_real = prev_real_idx >= 0
+                prev_idx_safe = prev_real_idx.clamp_min(0)
+                prev_doc = doc_run.gather(1, prev_idx_safe)
+                prev_pos = run_orig_pos.gather(1, prev_idx_safe)
+                prev_tp = t_phys_run.gather(1, prev_idx_safe)
+                same_doc_real = has_prev_real & (doc_run == prev_doc) & run_valid
+                reset_run = (~same_doc_real)
+                dn_skip_run = torch.where(
+                    same_doc_real,
+                    (run_orig_pos - prev_pos).clamp_min(1),
+                    torch.ones_like(run_orig_pos),
+                )
+                dt_run = torch.where(
+                    same_doc_real,
+                    (t_phys_run - prev_tp).clamp_min(0.0),
+                    torch.zeros_like(t_phys_run),
+                )
+                qidx_run = (
+                    None
+                    if is_full
+                    else torch.where(
+                        run_valid,
+                        run_orig_pos.to(torch.int32),
+                        run_orig_pos.new_full((), -1, dtype=torch.int32),
+                    )
                 )
 
             # 纯 Pre-Norm 残差输入 h_in = h_run（anchor_orth_decay == 0.0 锁定！）

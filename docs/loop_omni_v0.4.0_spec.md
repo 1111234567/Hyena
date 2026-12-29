@@ -68,21 +68,21 @@ flowchart LR
 ## 二、200M 参考账本：精确参数与 1M–10M 清醒存储账
 
 ### 2.1 200M 参考档精确参数总账（按现网代码口径核算至个位）
-沿用 64/16 对齐维度：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json)，`tie_embeddings = True`）、`d = 512`、`H = 8`、`d_h = 64`、`kda_rank = 128`、`d_raw = 128`。**总唯一参数 `212,161,294`（`212.16M`），非嵌入 `178,606,862`（`178.61M`）**；其中清醒路径占 **`200,344,832`（`200.34M`）**（保持零变化），睡眠双翼（`11,816,462` / `11.82M`，较旧 L5 方案再省 `255k` 参）清醒期 **0 FLOPs、0 延迟**：
+沿用 64/16 对齐维度：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json)，`tie_embeddings = True`）、`d = 512`、`H = 8`、`d_h = 64`、`kda_rank = 128`、`d_raw = 128`。**总唯一参数 `212,136,718`（`212.14M`），非嵌入 `178,582,286`（`178.58M`）**；其中清醒路径占 **`200,320,256`（`200.32M`）**（正版 KDA 耦合单 `β` + `a_log` 较旧解耦双 `β` 省 `24,576` 参），睡眠双翼（`11,816,462` / `11.82M`，较旧 L5 方案再省 `255k` 参）清醒期 **0 FLOPs、0 延迟**：
 
 | 模块分区 | 详细构成 | 总参数量 | 占比 |
 | :--- | :--- | ---: | ---: |
 | **绑定词表 `wte/lm_head`** | `[65536, 512]` | `33,554,432` | `15.82%` |
 | **视觉前端（仅图触发）** | `ConvStem (1,070,048)` + `2D坐标 MLP (33,600)` + `1L 单帧双向 2D-RoPE 注意力 (1,312,776)`（已砍冗余 SwiGLU） | `2,416,424` | `1.14%` |
 | **音频前端（仅音触发）** | `12.5 Hz` 2 层因果 `1D Conv` | `980,224` | `0.46%` |
-| **`KDA+`（6 层）** | `L0, L1, L3, L4, L5, L7`（每层 `1,326,120`；取代原 `L1` 滑窗并承接 `L7` 末尾收口） | `7,956,720` | `3.75%` |
+| **`KDA+`（6 层）** | `L0, L1, L3, L4, L5, L7`（每层 `1,322,024`；正版 Kimi Linear 耦合 `β` + `a_log`，取代原 `L1` 滑窗并承接 `L7` 末尾收口） | `7,932,144` | `3.74%` |
 | **三级 `SlotMHA`（2 层）+ 共享 `L0`** | `L2, L6`（每层 `1,616,064 + FetchGate 4,112 = 1,620,176`，**`L2` 章页零额外可学参数**）+ 全局 `W_raw_mqa (65,600)` | `3,305,952` | `1.56%` |
 | **Prelude/Coda MoE（4 层）** | `1×512 共享 + 8×384 Top-2`（每层 `5,509,120`） | `22,036,480` | `10.39%` |
 | **Core MoE（4 层）** | `1×1536 宽共享 + 64×256 Top-4`（每层 `27,590,656`） | `110,362,624` | `52.02%` |
 | **静态事实表 `DynPKM`** | `2×192² = 36,864 槽, val=512, topk=8`（全局共享 1 份，前置挂载于 **`L0` 后与 `L2` 后**） | `19,711,490` | `9.29%` |
 | **睡眠蝶形双翼（清醒 0 FLOPs）** | `Sleep Prelude`（`2L` 双向 1D-RoPE 块 `5,773,312`）+ `Sleep Coda`（`2L` 双向 1D-RoPE 块 `5,773,312` + `norm_sleep 512` + 5 睡眠教师控制头 `W_teach 262,144 + w_obs 513 + w_distill 513 + w_plast 3,078 + w_decay 3,078 = 269,326` = `6,043,150`） | `11,816,462` | `5.57%` |
 | **块 Norm、纯二元 `LoopGate` 与 `w_β`** | `8×4` 块 Norm（`16,384`）+ 顶层 6 Norm（`3,072`）+ `w_loop (1,024)` + `w_loop_meta[2]` + `b_loop (1)` + 三轴单调自校准 `β` 标量 `raw_w_beta_{loop,slot,bw} (3)`（**已删 `InfiLoop`**） | `20,486` | `0.01%` |
-| **★ 唯一总参数** | **非嵌入 `178,606,862` (`178.61M`) + 词表 `33,554,432`（清醒侧 `200,344,832` / `200.34M`，睡眠侧 `11,816,462` / `11.82M`）** | **`212,161,294`** | **`100.00%`** |
+| **★ 唯一总参数** | **非嵌入 `178,582,286` (`178.58M`) + 词表 `33,554,432`（清醒侧 `200,320,256` / `200.32M`，睡眠侧 `11,816,462` / `11.82M`）** | **`212,136,718`** | **`100.00%`** |
 
 *(单 token 清醒活跃非嵌入算力：`R=0` 多模态跳过 `9.89M`；`R=0` 文本 `14.95M`；`R=1` `36.89M`；`R=4` FLOPs 等效 `102.69M` —— **与 `v0.3.0` 几乎零额外清醒推理开销**。未来跨越小模型容量墙按同构放大至 `500M–1B (d=768–1024)` 或 `8.3B-A1.3B (d=2048)`。)*
 
@@ -130,10 +130,15 @@ flowchart LR
    - `keep_normal` 前向恒有 $m^{\text{fwd}} \equiv 1$（即 $h^{(r+1)} = z^{(r)}$），推理调节 $\beta_{\text{compute}}$ 或 `loop_bias_offset` 只改临界位 `0↔1`、绝不扭曲已激活步幅度，且与固定 `R` 共享同一流形；
    - 主干已由 Phase 0 5090 千步 `live-Core` 消融**实证锁定 `anchor_orth_decay = 0.0` 纯残差**（Core 输入直接为 $h_{\text{in}} = h^{(r)}$，彻底删去 `v0.3.0` 回退 `0.5*(h + e)` 的隐式锚点拉回，并规避 `anchor = 0.25` 强收缩不动点导致的能力损失）；梯度与 §3.6 临界阻尼 PI-on-Output 单标量影子价 $\lambda_{\text{loop,eff}}$（基价初值 `0.001`，目标 `1000` 步由 `4.0 → 2.5`；**彻底砍掉 `mu_loop_mod[3]` 人为保底补贴**）直接竞争；小模型 4 步收益耗尽属正常边界，不人为强迫深循环。
 
-### 3.3 全主干 `6` 层 `KDA+`（`L0, L1, L3–L5, L7` — 顺手修两处现网代码 Bug）
-`Prelude L1` 由滑窗替换为 `KDA+`，配合 `SlotMHA` 前移至 `L2 / L6`，全网形成严格对称的 `3:1` 布局（Core 内循环 `L3–L5 → L2` 与 Core 出到 Coda `L3–L5 → L6` 均严隔 3 层 `KDA+`，`L7` 负责输出前序列润色与抄写游标整合；`skip_mm` 跳核词在 `L7 KDA+` 仅走 `q_zero_mask` 更新状态、免跑 `L7` Query 与 MoE）。在沿用 `v0.3.0` 升级版 `KDA+`（L2-norm `q, k`、$\beta^e \in [0, 2),\; \beta^w \in [0, 1)$、FP32 三角求逆、$\Delta t_{\text{phys}}/\Delta n_{\text{skip}}$ 衰减、有界惊喜度 $\tilde{\eta}_{t,h} \in [0, 1]$）基础上，根治两处经代码核查实锤的 Bug：
-1. **修 `explore` 写梯度归零 Bug**：WY 块右端改为直接构造 **`rhs = β_w · v - β_e · v_init`**（替代旧版先除 `be + 1e-6` 算 `v'` 再乘 `be`），使探索位（`m_fwd = 0`）在反向同时完整获得擦除与写入双项 STE 梯度，代码还更短；
-2. **修 `k=4 DWConv` 探索位前向泄污 Bug**：Core `L3–L5` 在进 `k=4` 因果深度卷积前，将 `explore` 位的卷积输入乘 `m_fwd` 置零隔离（防止 `explore` 污染紧随其后 3 个真实活跃词的 `q, k, v`）。
+### 3.3 全主干 `6` 层正版 `KDA+`（`L0, L1, L3–L5, L7` — 严格对齐 Kimi Linear KDA 原论文 arXiv:2510.26692）
+`Prelude L1` 由滑窗替换为 `KDA+`，配合 `SlotMHA` 前移至 `L2 / L6`，全网形成严格对称的 `3:1` 布局（Core 内循环 `L3–L5 → L2` 与 Core 出到 Coda `L3–L5 → L6` 均严隔 3 层 `KDA+`，`L7` 负责输出前序列润色与抄写游标整合；`skip_mm` 跳核词在 `L7 KDA+` 仅走 `q_zero_mask` 更新状态、免跑 `L7` Query 与 MoE）。在保留 `k=4` 因果 `DWConv + SiLU`、post-conv FP32 L2-norm `q, k`、FP32 三角 WY 求逆、Sigmoid 输出门与有界惊喜度 $\tilde{\eta}_{t,h} \in [0, 1]$ 基础上，完整修复 4 处偏离正版 KDA 论文的根因 Bug 及 2 处 `v0.4.0` 探索位 Bug：
+1. **正版无跨度上限衰减门控（Mamba2/KDA 参数化）**：砍掉旧版 `logsigmoid(w_a2(silu(w_a1 x)) + a_bias)` 的 `103` 词初始半衰期硬顶与反向梯度消失（`2k` 词跨度梯度萎缩至 `3.35e-4`），回归正版 Kimi Linear KDA 衰减公式（`w_a2(w_a1 x)` 无中间 `SiLU`）：
+   $$\log\alpha_{t,h,i}^{\text{base}} = -\exp\!\big(\operatorname{clamp}(a_{\log,h},\, -6,\, 6)\big)\cdot \operatorname{softplus}\!\big((W_{a2} W_{a1} x_t)_{h,i} + a_{\text{bias},h,i}\big)$$
+   其中 $a_{\log,h} \in [0, \ln 16]$（线性分布覆盖 $1\times$–$16\times$ 时间尺度），$a_{\text{bias},h,i} = \operatorname{softplus}^{-1}(\operatorname{LogSpace}(0.001, 0.1))$，第 0 步半衰期平滑覆盖 **`0.43–693` 词**且无跨度上限、`a_log` 具备尺度不变梯度（`a_log` 与 `a_bias` 归入 `adamw_nodcy (wd=0)`）；
+2. **连续词零额外扣血（修 `dn_skip=1` 锁死 `14.3` 词半衰期 Bug）**：将跳核额外衰减改为严格按多跳步数计费 $\Delta n_{\text{extra}} = \max(\Delta n_{\text{skip}} - 1,\, 0)$，常规连续文本（$\Delta n_{\text{skip}} = 1$）对 $w_n$ 严格产生 **`0.0`** 衰减与 `0.0` 梯度，仅 Core 真实跳核时才按跳步数额外衰减；
+3. **耦合正版 Delta-Rule `β ∈ (0, 1)`（修解耦 `β_e=1.0, β_w=0.5` 破不动点 Bug）**：砍掉解耦的 `w_beta_e / w_beta_w`，回归单一耦合 $\beta_{t,h} = c_t\,\sigma((W_\beta x_t + b_\beta)_h) \in [0, 1)$（`b_beta = 0` 初值 `0.5`），严格保持 Delta-Rule 恒等不动点 $(1-\beta)\hat{v} + \beta v = v$，同时每层再省 `4,096` 参；
+4. **`c_t=0` 幽灵探针词完全状态不变性**：令 $\log\alpha_{t,h,i} = \mathbb{I}[c_t \ge 0]\cdot c_t\cdot(\log\alpha^{\text{base}}_{t,h,i} - \operatorname{softplus}(w_t)\Delta t_{\text{phys}} - \operatorname{softplus}(w_n)\Delta n_{\text{extra}})$（同步在 Core 中通过 `cummax` 按前一个真活跃词 `m_fwd > 0.5` 计算 `prev_real_idx`、`dt_phys`、`dn_skip` 与 `reset_mask`），使 `explore_0 / probe_skip` 幽灵词既不衰减 $S$、不触发伪文档重置、不劈裂真实词间距，又保留 `c_t=0+` 处精确右导数 STE 梯度；
+5. **保留 `explore` 双项写梯度与 `DWConv` 防泄污**：WY 块右端直算 **`rhs = β_w · v - β_e · v_init`** 保留 `explore` 位完整 STE 梯度；Core `L3–L5` 在进 `k=4` 因果深度卷积前将 `explore` 位输入乘 `m_fwd` 置零隔离。
 
 ### 3.4 无滑窗三级 `SlotMHA` 金字塔（`L2 / L6`：纯因果 · 统一 `e_t` 压槽 · 去 `M_1` · 零参数 `L2` 页 + 纯计数 `SSMax`）
 两层 `SlotMHA` 前移至 **`L2`（Core 首层）与 `L6`（Coda 首层）**：① **`L2` 进 Core 第一步先检索**，单圈 `r=0` 即可把情景记忆交给 `DynPKM #2` 和 `L3–L5` 整整 3 层深推，且压槽前全序列 100% 处于同一套纯净 `e_t` 空间并带有完整 `eta_l1`（彻底消灭旧版 `L5` 把跳核多模态 `e_anchor` 与深层 `z` 混拼 `scatter_add` 的特征错配）；② **`L6` 紧贴 Core 出口直吃 `h_post_core`**（`eta` 取活跃位 `eta_l5` / 跳核位 `eta_l1`，零绕路体操），留 `L7 (KDA+ + MoE)` 润色输出。全三层保持**纯 NoPE 且 100% 纯因果**（**彻底删掉 `v0.3.0` 的 `frame_id` 帧内双向分支**——单帧 2D 双向交互已全收口在视觉前端 `2D Axial RoPE`，整个清醒主干 `L0–L7` 全线纯因果），彻底取消独立滑窗层，并落地四项根治简化（砍掉 `age % m_max` 与嵌套二级 STE 核，根治温度/边界 Bug）：

@@ -83,15 +83,15 @@ def test_v040_spec_cleanliness_and_ledger():
             row_nums.append(val)
 
     assert len(row_nums) == 10, f"Expected 10 ledger rows, got {len(row_nums)}: {row_nums}"
-    assert sum(row_nums) == 212_161_294
-    assert total_row_num == 212_161_294
+    assert sum(row_nums) == 212_136_718
+    assert total_row_num == 212_136_718
     assert row_nums[0] == 33_554_432  # tied wte/lm_head
     assert row_nums[8] == 11_816_462  # sleep dual-wing (Phase 3A 6-group teacher heads)
-    assert total_row_num - row_nums[0] == 178_606_862  # non-emb
-    assert total_row_num - row_nums[8] == 200_344_832  # waking (unchanged!)
-    assert "212,161,294" in sec21
-    assert "178,606,862" in sec21
-    assert "200,344,832" in sec21
+    assert total_row_num - row_nums[0] == 178_582_286  # non-emb
+    assert total_row_num - row_nums[8] == 200_320_256  # waking (coupled KDA beta + a_log)
+    assert "212,136,718" in sec21
+    assert "178,582,286" in sec21
+    assert "200,320,256" in sec21
     assert "11,816,462" in sec21
 
 
@@ -879,17 +879,17 @@ def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
     model = build_loop_omni_v4_model(cfg.model, compute_dtype=torch.float32)
 
     ledger = model.param_ledger()
-    assert model.num_params() == 212_161_294
-    assert model.num_scaling_params() == 178_606_862
+    assert model.num_params() == 212_136_718
+    assert model.num_scaling_params() == 178_582_286
     assert ledger == {
-        "total": 212_161_294,
-        "non_emb": 178_606_862,
-        "waking": 200_344_832,
+        "total": 212_136_718,
+        "non_emb": 178_582_286,
+        "waking": 200_320_256,
         "sleep": 11_816_462,
         "emb": 33_554_432,
         "vision": 2_416_424,
         "audio": 980_224,
-        "kda": 7_956_720,
+        "kda": 7_932_144,
         "slot_and_raw": 3_305_952,
         "pc_moe": 22_036_480,
         "core_moe": 110_362_624,
@@ -1541,7 +1541,7 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
     model = build_loop_omni_v4_model(c200_20b.model, compute_dtype=torch.float32)
     name_by_id = {id(p): n for n, p in model.named_parameters()}
 
-    for sleep_flag, expected_trainable in ((False, 200_344_832), (True, 212_161_294)):
+    for sleep_flag, expected_trainable in ((False, 200_320_256), (True, 212_136_718)):
         model.set_stage_flags(enable_sleep=sleep_flag)
         opt = build_optimizer(model, c200_20b.train)
         rows = optimizer_group_ledger(opt)
@@ -1576,10 +1576,14 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
         # Control params explicitly in adamw_ctrl
         assert "w_loop.weight" in ctrl_names
         assert any("w_fetch.weight" in n for n in ctrl_names)
+        assert any("w_beta.weight" in n for n in ctrl_names)
         assert any("coord_mlp.fc1.weight" in n for n in ctrl_names)
         # 0D/1D control scalars explicitly in adamw_nodcy (wd=0)
         for req_nodcy in ("raw_w_beta_loop", "raw_w_beta_slot", "raw_w_beta_bw", "b_loop", "w_loop_meta"):
             assert req_nodcy in nodcy_names, f"{req_nodcy} missing from adamw_nodcy"
+        assert any("a_log" in n for n in nodcy_names)
+        assert any("a_bias" in n for n in nodcy_names)
+        assert any("w_beta.bias" in n for n in nodcy_names)
         assert any("b_fetch" in n for n in nodcy_names)
         assert any("w_ent" in n for n in nodcy_names)
         assert any("b_slot" in n for n in nodcy_names)
@@ -3015,6 +3019,124 @@ def test_p1_t_run_padding_stat_exclusion_moe_and_pkm():
     assert pkm._step_q_core_cnt.item() == 0.0
     assert pkm._step_slot_counts.sum().item() == 0.0
     assert int(pkm._window_slot_counts.sum().item()) == 0
+
+
+@pytest.mark.parametrize("dh", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_v040_kda_original_paper_gate_prep_parity_zero_spill_and_invariants(dh: int, dtype: torch.dtype):
+    """Verify all 4 original Kimi Linear KDA root fixes in fused_kda_gate_prep_v4 & KDAPlusAttentionV4:
+    1) Mamba2/KDA -exp(a_log)*softplus(a_raw + a_bias) with step-0 half-life up to ~693 tok & zero span cap;
+    2) dn_extra = max(dn_skip - 1, 0) -> strict 0.0 w_n grad on consecutive tokens;
+    3) Coupled beta = c_t * sigmoid(beta_logits) in (0, 1) -> Delta-Rule fixed point;
+    4) Full c_t ghost-token isolation (c_t==0 -> log_alpha==0, beta==0, exact right-hand STE grad on c_t, state unchanged).
+    """
+    _require_cuda()
+    import src.fused_ops_nvrtc as fops
+    from src.loop_omni_v4 import KDAPlusAttentionV4, LoopOmniV4Config
+
+    dev = "cuda"
+    B, T, H = 2, 24, 4
+    D = H * dh
+
+    # 1. Zero-spill native .cubin check
+    mod = fops._get_kda_gate_prep_v4_module(dtype, torch.device(dev))
+    assert mod["bin_kind"] == "cubin"
+    for kname, km in mod["meta"].items():
+        assert km["local_spill_bytes"] == 0, f"fused_kda_gate_prep_v4 {kname} spilled: {km}"
+
+    # 2. Exact NVRTC vs eager forward + backward parity (including c_t == 0 & dn_skip == 1)
+    torch.manual_seed(7040 + dh + (1 if dtype == torch.bfloat16 else 0))
+    a_raw = torch.randn(B, T, D, device=dev, dtype=dtype) * 0.5
+    beta_logits = torch.randn(B, T, H, device=dev, dtype=dtype) * 0.5
+    a_log = torch.linspace(0.0, math.log(16.0), H, device=dev, dtype=torch.float32)
+    a_bias = torch.randn(D, device=dev, dtype=torch.float32) * 0.5 - 2.0
+    w_dt = torch.full((H,), -3.0, device=dev, dtype=torch.float32)
+    dt_scale = torch.zeros((H,), device=dev, dtype=torch.float32)
+    w_n = torch.full((H,), -3.0, device=dev, dtype=torch.float32)
+    dt_phys = torch.rand(B, T, device=dev, dtype=torch.float32) * 3.0
+    dn_skip = torch.ones(B, T, device=dev, dtype=torch.float32)
+    dn_skip[0, 7] = 5.0  # real Core skip
+    dn_skip[1, 14] = 9.0  # ghost token with huge dn_skip -> must still produce 0 decay!
+    c_t = torch.ones(B, T, device=dev, dtype=torch.float32)
+    c_t[0, [3, 11, 19]] = 0.0  # ghost probe tokens!
+    c_t[1, [0, 14]] = 0.0
+
+    ae = [t.clone().detach().requires_grad_(True) for t in (a_raw, beta_logits, a_log, a_bias, w_dt, dt_scale, w_n, c_t)]
+    la_e, b_e = fops._kda_gate_prep_v4_eager(
+        ae[0], ae[1], ae[2], ae[3], ae[4], ae[5], ae[6], dt_phys, dn_skip, ae[7], H, dh,
+    )
+    gla = torch.randn_like(la_e) * 0.3
+    gb = torch.randn_like(b_e) * 0.3
+    ((la_e * gla).sum() + (b_e * gb).sum()).backward()
+
+    an = [t.clone().detach().requires_grad_(True) for t in (a_raw, beta_logits, a_log, a_bias, w_dt, dt_scale, w_n, c_t)]
+    la_n, b_n = fops.fused_kda_gate_prep_v4(
+        an[0], an[1], an[2], an[3], an[4], an[5], an[6], dt_phys, dn_skip, an[7], H, dh,
+    )
+    ((la_n * gla).sum() + (b_n * gb).sum()).backward()
+
+    tol = 1e-5 if dtype == torch.float32 else 2e-2
+    assert (la_n - la_e).abs().max().item() < tol
+    assert (b_n - b_e).abs().max().item() < tol
+    for idx_i, (te, tn) in enumerate(zip(ae, an)):
+        assert torch.isfinite(tn.grad).all()
+        assert (tn.grad.float() - te.grad.float()).abs().max().item() < tol, f"grad mismatch arg {idx_i}"
+
+    # 3. Ghost tokens (c_t==0) MUST have exact 0 log_alpha, exact 0 beta, AND live non-zero STE grad on c_t
+    assert la_n[0, 3].abs().max().item() == 0.0
+    assert b_n[0, 3].abs().max().item() == 0.0
+    assert la_n[1, 14].abs().max().item() == 0.0  # even with dn_skip=9 and large dt_phys!
+    assert an[7].grad[0, 3].abs().item() > 1e-5, "Ghost c_t==0 lost right-hand STE gradient!"
+
+    # 4. Consecutive tokens (all dn_skip == 1) MUST produce exact 0.0 gradient on w_n
+    dn_ones = torch.ones(B, T, device=dev, dtype=torch.float32)
+    w_n_test = w_n.clone().detach().requires_grad_(True)
+    la_1, _ = fops.fused_kda_gate_prep_v4(
+        a_raw.detach(), beta_logits.detach(), a_log.detach(), a_bias.detach(),
+        w_dt.detach(), dt_scale.detach(), w_n_test,
+        torch.zeros_like(dt_phys), dn_ones, torch.ones_like(c_t), H, dh,
+    )
+    la_1.sum().backward()
+    assert w_n_test.grad.abs().max().item() == 0.0
+
+    # 5. End-to-end KDAPlusAttentionV4 step-0 half-life spectrum (> 600 tok) & ghost-token state invariance
+    if dh == 64 and dtype == torch.float32:
+        cfg = LoopOmniV4Config(
+            sequence_len=32, vocab_size=256, n_embd=H * dh, n_head=H, head_dim=dh,
+            kda_rank=64, d_raw=2 * dh, l2_page_size=4, l2_top_pages=4,
+            moe_shared_dim=64, moe_routed_pc=4, moe_routed_dim=64, moe_pc_topk=2,
+            moe_core_shared_dim=128, moe_routed_core=8, moe_core_routed_dim=64, moe_core_topk=2,
+            pkm_grid=16, pkm_key_dim=32, pkm_val_dim=64, pkm_topk=4,
+            enable_multimodal=False, enable_sleep=False,
+        )
+        kda = KDAPlusAttentionV4(cfg).to(dev)
+        kda.eval()
+        # Step-0 half-life at x=0 covers ~0.43 .. ~693 tok (no 14.3-tok dn_skip ceiling!)
+        log_a0 = -torch.exp(kda.a_log.clamp(-6.0, 6.0)).view(H, 1) * F.softplus(kda.a_bias.view(H, dh))
+        hl0 = -math.log(2.0) / log_a0.clamp_max(-1e-8)
+        assert hl0.max().item() > 600.0, f"Step-0 max half-life too small: {hl0.max().item()}"
+        assert hl0.min().item() < 2.0, f"Step-0 min half-life too large: {hl0.min().item()}"
+
+        # Inserting a ghost token (c_t=0, m_fwd=0) with huge dt_phys & dn_skip must leave subsequent outputs & S invariant
+        x_clean = torch.randn(1, 5, D, device=dev)
+        rm_clean = torch.zeros(1, 5, dtype=torch.bool, device=dev)
+        rm_clean[:, 0] = True
+        out_clean, _, st_clean = kda(x_clean, reset_mask=rm_clean, return_final_state=True)
+
+        x_ghost = torch.cat([x_clean[:, :3], torch.randn(1, 1, D, device=dev) * 5.0, x_clean[:, 3:]], dim=1)
+        rm_ghost = torch.zeros(1, 6, dtype=torch.bool, device=dev)
+        rm_ghost[:, 0] = True
+        c_g = torch.tensor([[1.0, 1.0, 1.0, 0.0, 1.0, 1.0]], device=dev)
+        mf_g = torch.tensor([[1.0, 1.0, 1.0, 0.0, 1.0, 1.0]], device=dev)
+        dt_g = torch.tensor([[0.0, 0.0, 0.0, 10.0, 0.0, 0.0]], device=dev)
+        dn_g = torch.tensor([[1.0, 1.0, 1.0, 12.0, 1.0, 1.0]], device=dev)
+        out_ghost, _, st_ghost = kda(
+            x_ghost, reset_mask=rm_ghost, c_t=c_g, m_fwd_mask=mf_g, dt_phys=dt_g, dn_skip=dn_g, return_final_state=True,
+        )
+        out_ghost_real = torch.cat([out_ghost[:, :3], out_ghost[:, 4:]], dim=1)
+        assert (out_ghost_real - out_clean).abs().max().item() < 1e-4
+        assert (st_ghost - st_clean).abs().max().item() < 1e-4
+
 
 
 

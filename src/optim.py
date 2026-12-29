@@ -57,6 +57,7 @@ _V3_CTRL_EXACT_SEGMENTS: frozenset[str] = _CTRL_EXACT_SEGMENTS | frozenset({
 # 5 个睡眠教师控制头（含零初始化 sleep_w_teach，防 NorMuon 首步正交跳变）一律入 adamw_ctrl / adamw_nodcy。
 V4_MUON_ALLOWED_LEAVES: frozenset[str] = V3_MUON_ALLOWED_LEAVES
 _V4_CTRL_EXACT_SEGMENTS: frozenset[str] = _V3_CTRL_EXACT_SEGMENTS | frozenset({
+    "w_beta",
     "w_fetch",
     "sleep_w_teach",
     "sleep_w_obs",
