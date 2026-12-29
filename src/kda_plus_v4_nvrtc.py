@@ -7137,7 +7137,7 @@ extern "C" __global__ __launch_bounds__(KDA_DH) void kda_v4_qkv_dwconv_l2norm_fw
     }
 }
 
-extern "C" __global__ __launch_bounds__(KDA_DH) void kda_v4_qkv_dwconv_l2norm_bwd_kernel(
+extern "C" __global__ __launch_bounds__(KDA_DH, 4) void kda_v4_qkv_dwconv_l2norm_bwd_kernel(
     const scalar_t* __restrict__ qkv,
     const float* __restrict__ qw,
     const float* __restrict__ kw,
