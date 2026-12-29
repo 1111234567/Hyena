@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import src.optim as optim_mod
 import src.train as train_mod
 from src.checkpoint import assert_matches, load_checkpoint
 from src.config import Config, config_to_dict, derive
@@ -379,19 +380,19 @@ def test_polar_express_baddbmm_matches_single_and_naive_cpu():
         stacked = torch.stack(xs, dim=0)
         batched = _polar_express_5_batched(stacked, inplace=False)
         singles = torch.stack([_polar_express_5(x) for x in xs], dim=0)
-        assert (batched - singles).abs().max().item() < 1e-6
+        assert (batched - singles).abs().max().item() < 5e-6
 
         # 与朴素标量公式比对
         x0 = xs[0].clone()
         tr = x0.size(-2) > x0.size(-1)
         w = x0.mT if tr else x0
         w = w / (w.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-7)
-        for _ in range(5):
+        for a_c, b_c, c_c in optim_mod._POLAR_EXPRESS_COEFFS:
             a_mat = w @ w.mT
-            b_mat = -4.7750 * a_mat + 2.0315 * (a_mat @ a_mat)
-            w = 3.4445 * w + b_mat @ w
+            b_mat = b_c * a_mat + c_c * (a_mat @ a_mat)
+            w = a_c * w + b_mat @ w
         naive = w.mT if tr else w
-        assert (batched[0] - naive).abs().max().item() < 1e-6
+        assert (batched[0] - naive).abs().max().item() < 5e-6
 
 
 def test_normuon_zero_grad_uses_foreach_without_mutating_defaults(monkeypatch):

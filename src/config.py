@@ -252,6 +252,8 @@ class TrainConfig:
     pareto_beta_min: float = 0.2
     pareto_beta_max: float = 2.0
     ddp_bf16_compress: bool = False
+    init_vocab_stat_prior: bool = False
+    init_copy_prior: bool = False
 
 
 @dataclass
@@ -747,7 +749,8 @@ def derive(intent: dict) -> Config:
                   "optimizer", "lr_schedule", "wsd_decay_steps",
                   "wsd_decay_ratio", "wsd_stable_ratio",
                   "pareto_beta_prob", "pareto_beta_min", "pareto_beta_max",
-                  "ddp_bf16_compress"}, "train")
+                  "ddp_bf16_compress",
+                  "init_vocab_stat_prior", "init_copy_prior"}, "train")
     total_tokens = _get(t, "total_tokens", int, "train")
     batch_tokens = _get(t, "batch_tokens", int, "train")
     micro_batch_size = _get(t, "micro_batch_size", int, "train")
@@ -816,6 +819,14 @@ def derive(intent: dict) -> Config:
     ddp_bf16_compress = t.get("ddp_bf16_compress", False)
     if not isinstance(ddp_bf16_compress, bool):
         raise ConfigError("train: 字段 ddp_bf16_compress 类型不正确（期望 bool）")
+    init_vocab_stat_prior = t.get("init_vocab_stat_prior", False)
+    if not isinstance(init_vocab_stat_prior, bool):
+        raise ConfigError("train: 字段 init_vocab_stat_prior 类型不正确（期望 bool）")
+    init_copy_prior = t.get("init_copy_prior", False)
+    if not isinstance(init_copy_prior, bool):
+        raise ConfigError("train: 字段 init_copy_prior 类型不正确（期望 bool）")
+    if init_copy_prior:
+        _check(arch == "loop_omni_v4", "train.init_copy_prior 仅支持 model.arch=loop_omni_v4", "train")
     _check(lr > 0.0, "lr 必须 > 0", "train")
     if lr_schedule == "linear":
         _check(0.0 < warmdown_ratio <= 1.0, "warmdown_ratio 必须在 (0, 1] 范围内", "train")
@@ -882,6 +893,8 @@ def derive(intent: dict) -> Config:
             pareto_beta_min=pareto_beta_min,
             pareto_beta_max=pareto_beta_max,
             ddp_bf16_compress=ddp_bf16_compress,
+            init_vocab_stat_prior=init_vocab_stat_prior,
+            init_copy_prior=init_copy_prior,
         ),
         eval=EvalConfig(
             eval_every=eval_every, eval_batches=eval_batches,

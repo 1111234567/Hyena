@@ -169,6 +169,8 @@ _CONFIG_DEFAULTS = {
         "pareto_beta_min": 0.2,
         "pareto_beta_max": 2.0,
         "ddp_bf16_compress": False,
+        "init_vocab_stat_prior": False,
+        "init_copy_prior": False,
     },
 }
 _LOOP_OMNI_ADDED_DEFAULTS = {

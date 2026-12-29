@@ -2114,6 +2114,46 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             raw_model.enable_fp8()
         else:
             enable_matmul_fp8(raw_model)
+
+    # ---- 冷启动手写先验初始化（仅 not resume；DDP 下 rank 0 计算并广播至全卡）----
+    if not resume:
+        prior_logs: dict[str, Any] = {}
+        if bool(getattr(cfg.train, "init_vocab_stat_prior", False)):
+            from .init_priors import apply_vocab_stat_prior
+
+            stat_info = apply_vocab_stat_prior(
+                raw_model,
+                data,
+                device=device,
+                dist_ctx=dist_ctx,
+            )
+            prior_logs["vocab_stat"] = stat_info
+            if dist_ctx.is_main:
+                run.log_line(
+                    f"[init-prior] A0_stat applied={stat_info.get('applied')} | "
+                    f"sampled={stat_info.get('sampled_tokens', 0):,} tok | "
+                    f"dims={stat_info.get('stat_dims', 0)} | "
+                    f"active_vocab={stat_info.get('active_vocab', 0)} "
+                    f"(protected={stat_info.get('protected_control_slots', 0)}) | "
+                    f"wte_std={stat_info.get('wte_active_std', 'n/a')}"
+                )
+        if bool(getattr(cfg.train, "init_copy_prior", False)):
+            from .init_priors import apply_copy_induction_prior
+
+            copy_info = apply_copy_induction_prior(
+                raw_model,
+                dist_ctx=dist_ctx,
+            )
+            prior_logs["copy_induction"] = copy_info
+            if dist_ctx.is_main:
+                run.log_line(
+                    f"[init-prior] A0_copy kda={copy_info.get('kda_induction_layers')} | "
+                    f"slot_chain={copy_info.get('slot_induction_chain')} | "
+                    f"lag1_conv={copy_info.get('lag1_conv_kernel')}"
+                )
+        if prior_logs and dist_ctx.is_main:
+            _merge_env_json(run.run_dir / "env.json", {"init_priors": prior_logs})
+
     optimizer = build_optimizer(raw_model, cfg.train)
 
     # ---- KDA / KDA+ / Slot-MHA NVRTC 核自检（零溢出门禁）----

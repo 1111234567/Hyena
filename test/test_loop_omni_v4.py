@@ -3138,5 +3138,149 @@ def test_v040_kda_original_paper_gate_prep_parity_zero_spill_and_invariants(dh: 
         assert (st_ghost - st_clean).abs().max().item() < 1e-4
 
 
+def test_v040_init_priors_a0_stat_a0_copy_and_polar_express(tmp_path):
+    """Verify A0_stat (zero val leakage, 256 control-slot protection, mm_v3+npy),
+    A0_copy (lag-1 [0,0,0.99,0.05] zero step-1 spike, exact 200M ledger),
+    and A1_polar_only (true 5-step minimax Polar Express coefficients) + config/checkpoint/WebUI sync.
+    """
+    import numpy as np
+    import src.optim as optim_mod
+    from src.checkpoint import _filled_saved_config
+    from src.config import ConfigError, derive, load_config
+    from src.init_priors import (
+        DEFAULT_CONTROL_TOKEN_START,
+        apply_copy_induction_prior,
+        apply_vocab_stat_prior,
+        sample_train_tokens_for_stat_prior,
+    )
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+    from src.mm_dataloader import DOC_INDEX_DTYPE
+
+    # 1. True 5-step Polar Express coefficients (5 distinct triples, sharper orthogonalization)
+    coeffs = optim_mod._POLAR_EXPRESS_COEFFS
+    assert len(coeffs) == 5
+    assert len(set(coeffs)) == 5
+    assert coeffs[0][0] != pytest.approx(3.4445)
+    torch.manual_seed(11)
+    g = torch.randn(64, 64)
+    u = optim_mod._polar_express_5(g).float()
+    orth_err = (u.T @ u - torch.eye(64)).norm().item() / 8.0
+    assert orth_err < 0.25, f"Polar Express orthogonalization too loose: {orth_err}"
+
+    # 2. A0_stat zero val leakage on .npy & mm_v3 shards
+    npy_path = tmp_path / "shard_000.npy"
+    arr = np.concatenate([
+        np.random.default_rng(0).integers(0, 100, size=2000, dtype=np.int64),
+        np.full(500, 999, dtype=np.int64),  # val-only sentinel token!
+    ])
+    np.save(npy_path, arr)
+    toks_npy = sample_train_tokens_for_stat_prior(
+        {"kind": "encoded", "files": [npy_path], "val_start": (0, 2000)},
+        sample_tokens=10_000,
+    )
+    assert toks_npy.size == 2000
+    assert 999 not in toks_npy
+
+    # Synthetic mm_v3 shard with val_start_doc_local=2 (3rd doc is val-only sentinel!)
+    mm_dir = tmp_path / "mm_test"
+    s0_dir = mm_dir / "shard_text_000"
+    s0_dir.mkdir(parents=True)
+    mm_toks = np.concatenate([
+        np.random.default_rng(1).integers(0, 120, size=600, dtype=np.uint16),
+        np.full(300, 777, dtype=np.uint16),  # doc 2 = val-only!
+    ])
+    mm_toks.tofile(s0_dir / "tokens.bin")
+    di = np.zeros(3, dtype=DOC_INDEX_DTYPE)
+    di[0]["tok_start"], di[0]["tok_len"] = 0, 300
+    di[1]["tok_start"], di[1]["tok_len"] = 300, 300
+    di[2]["tok_start"], di[2]["tok_len"] = 600, 300
+    di.tofile(s0_dir / "doc_index.bin")
+    (mm_dir / "shards.json").write_text(json.dumps({
+        "version": 2,
+        "vocab_size": 65536,
+        "shards": [{
+            "shard": 0,
+            "dir": "shard_text_000",
+            "mod_group": "text",
+            "tokens": 900,
+            "docs": 3,
+            "vis_patches": 0,
+            "aud_mels": 0,
+            "val_start_doc_local": 2,
+        }],
+    }), encoding="utf-8")
+    toks_mm = sample_train_tokens_for_stat_prior({"derived_dir": mm_dir}, sample_tokens=10_000)
+    assert toks_mm.size == 600
+    assert 777 not in toks_mm
+
+    # 3. A0_stat preserves SuperBPE-64k 256 control slots [65280..65535] bit-exactly
+    class _ToyWte(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wte = torch.nn.Embedding(65536, 128)
+            torch.nn.init.normal_(self.wte.weight, mean=0.0, std=0.02)
+
+    toy = _ToyWte()
+    ctrl_before = toy.wte.weight.data[DEFAULT_CONTROL_TOKEN_START:].clone()
+    active_before = toy.wte.weight.data[:DEFAULT_CONTROL_TOKEN_START].clone()
+    stat_info = apply_vocab_stat_prior(
+        toy,
+        {"kind": "encoded", "files": [npy_path], "val_start": (0, 2000)},
+        device=torch.device("cpu"),
+    )
+    assert stat_info["applied"] is True
+    assert stat_info["protected_control_slots"] == 256
+    assert torch.equal(toy.wte.weight.data[DEFAULT_CONTROL_TOKEN_START:], ctrl_before)
+    assert not torch.equal(toy.wte.weight.data[:DEFAULT_CONTROL_TOKEN_START], active_before)
+    assert abs(toy.wte.weight.data[:DEFAULT_CONTROL_TOKEN_START].std().item() - 0.02) < 1e-3
+
+    # 4. Config / checkpoint / WebUI sync
+    for cfg_name in (
+        "loop-omni-50m-v0.4.0-local.json",
+        "loop-omni-200m-v0.4.0-smoke.json",
+        "loop-omni-200m-v0.4.0-20b.json",
+    ):
+        c = load_config(ROOT / "configs" / cfg_name)
+        assert c.train.init_vocab_stat_prior is True
+        assert c.train.init_copy_prior is True
+
+    gpt_intent = json.loads((ROOT / "configs" / "loop-omni-50m-v0.4.0-local.json").read_text(encoding="utf-8"))
+    gpt_intent["model"] = {"depth": 2, "sequence_len": 32, "aspect_ratio": 32, "head_dim": 32, "n_kv_heads": None, "arch": "gpt"}
+    gpt_intent["train"]["batch_tokens"] = 64
+    gpt_intent["train"]["total_tokens"] = 256
+    gpt_intent["train"]["micro_batch_size"] = 1
+    with pytest.raises(ConfigError, match="init_copy_prior"):
+        derive(gpt_intent)
+
+    filled = _filled_saved_config({"model": {}, "train": {"lr": 1e-3}})
+    assert filled["train"]["init_vocab_stat_prior"] is False
+    assert filled["train"]["init_copy_prior"] is False
+
+    td_js = (ROOT / "webui" / "train-drawer.js").read_text(encoding="utf-8")
+    assert '"init_vocab_stat_prior"' in td_js and '"init_copy_prior"' in td_js
+
+    # 5. A0_copy on CUDA LoopOmniV4Model: exact 200M ledger preserved + zero step-1 grad spike!
+    _require_cuda()
+    dev = torch.device("cuda")
+    mc = _small_v4_model_cfg(seq_len=128, vocab_size=512, l2_page_size=4, enable_l2_fetch_gate=True)
+    m = build_loop_omni_v4_model(mc, compute_dtype=torch.bfloat16).to(dev)
+    m.init_weights()
+    n_before = m.num_params()
+    c_info = apply_copy_induction_prior(m)
+    assert m.num_params() == n_before
+    assert c_info["lag1_conv_kernel"] == [0.0, 0.0, 0.99, 0.05]
+    assert c_info["slot_induction_chain"] == "prelude.0:h1 -> core.0:h1 + coda.0:h1"
+
+    m.train()
+    torch.manual_seed(0)
+    idx = torch.randint(1, 512, (2, 128), device=dev)
+    tgt = torch.randint(1, 512, (2, 128), device=dev)
+    _, loss = m(idx, tgt)
+    loss.backward()
+    tot_gn = torch.nn.utils.clip_grad_norm_(m.parameters(), 1e9).item()
+    assert math.isfinite(tot_gn) and tot_gn < 10.0, f"A0_copy step-1 grad spike not eliminated: {tot_gn}"
+
+
+
 
 

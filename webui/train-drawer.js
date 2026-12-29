@@ -149,6 +149,8 @@ const ALLOWED_TRAIN_EXTRA_KEYS = [
   "pareto_beta_min",
   "pareto_beta_max",
   "ddp_bf16_compress",
+  "init_vocab_stat_prior",
+  "init_copy_prior",
 ];
 
 const LOOP_V4_CORE_NUM_FIELDS = [

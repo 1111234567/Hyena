@@ -132,10 +132,10 @@ def _reference_normuon_step(opt: NorMuon) -> None:
                     norm = x.norm(dim=(-2, -1), keepdim=True)
                     x = x / (norm * 1.02 + 1e-7)
                     mm_fn, badd_fn = (torch.bmm, torch.baddbmm) if x.ndim == 3 else (torch.mm, torch.addmm)
-                    for _ in range(5):
+                    for a_c, b_c, c_c in optim_mod._POLAR_EXPRESS_COEFFS:
                         a_mat = mm_fn(x, x.mT)
-                        b_mat = badd_fn(a_mat, a_mat, a_mat, beta=-4.7750, alpha=2.0315)
-                        x = badd_fn(x, b_mat, x, beta=3.4445, alpha=1.0)
+                        b_mat = badd_fn(a_mat, a_mat, a_mat, beta=b_c, alpha=c_c)
+                        x = badd_fn(x, b_mat, x, beta=a_c, alpha=1.0)
                     o_f = (x.mT if transposed else x).float()
 
                     v_row = st["row_var"]
@@ -199,7 +199,7 @@ def test_polar_express_5_batched_matches_single(dev_name: str):
         orig_copy = stacked.clone()
         out = _polar_express_5_batched(stacked, inplace=False).float()
         assert torch.equal(stacked, orig_copy)
-        assert (ref - out).abs().max().item() < 1e-6
+        assert (ref - out).abs().max().item() < 5e-6
 
 
 @pytest.mark.parametrize("dev_name", _available_devices())

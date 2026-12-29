@@ -104,7 +104,9 @@
     "pareto_beta_prob": 0.2,
     "pareto_beta_min": 0.2,
     "pareto_beta_max": 2.0,
-    "ddp_bf16_compress": false
+    "ddp_bf16_compress": false,
+    "init_vocab_stat_prior": true,
+    "init_copy_prior": true
   },
   "eval": {
     "eval_every": 400,
