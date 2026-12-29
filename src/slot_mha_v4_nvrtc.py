@@ -15092,7 +15092,7 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_fwd_kernel(
 }
 
 // Kernel L2-5b: 热路反向 Query + 开放尾槽 + sink + ssmax
-extern "C" __global__ __launch_bounds__(128) void l2_hot_bwd_q_kernel(
+extern "C" __global__ __launch_bounds__(128, 4) void l2_hot_bwd_q_kernel(
     const void* __restrict__ q_in,
     const void* __restrict__ k_in,
     const void* __restrict__ v_in,
