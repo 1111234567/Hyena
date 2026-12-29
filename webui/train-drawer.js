@@ -61,7 +61,7 @@ const DEFAULT_LOOP_OMNI = {
 
 const LOOP_OMNI_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI));
 
-// 与 src/config.py DEFAULT_LOOP_OMNI_V4_PARAMS 严格对齐（69 项白名单）
+// 与 src/config.py DEFAULT_LOOP_OMNI_V4_PARAMS 严格对齐（82 项白名单）
 const DEFAULT_LOOP_OMNI_V4 = {
   prelude_layers: 2,
   core_layers: 4,
@@ -78,6 +78,15 @@ const DEFAULT_LOOP_OMNI_V4 = {
   raw_lambda_route: 0.1,
   l2_page_size: 16,
   l2_top_pages: 16,
+  enable_adaptive_l2_pages: true,
+  l2_page_max_slots: 64,
+  page_target_rate: 0.0625,
+  page_warmup_rate: 0.15,
+  page_warmup_steps: 1000,
+  page_rand_open_prob: 0.02,
+  page_dual_lr: 0.03,
+  page_kp: 0.01,
+  page_gate_bias_init: -0.15,
   moe_shared: 1,
   moe_shared_dim: 512,
   moe_routed_pc: 8,
@@ -151,6 +160,12 @@ const ALLOWED_TRAIN_EXTRA_KEYS = [
   "ddp_bf16_compress",
   "init_vocab_stat_prior",
   "init_copy_prior",
+  "multi_lane_batch",
+  "kda_carry",
+  "long_books_dir",
+  "long_seq_len",
+  "long_book_ratio",
+  "long_ckpt_mode",
 ];
 
 const LOOP_V4_CORE_NUM_FIELDS = [
@@ -161,8 +176,10 @@ const LOOP_V4_CORE_NUM_FIELDS = [
   { key: "loop_max_steps", label: "最大自适应深度 (loop_max_steps)", type: "int", min: 1 },
   { key: "loop_target_depth", label: "目标均深 (loop_target_depth)", type: "float", min: 0.01, step: 0.1 },
   { key: "slot_target_rate", label: "目标槽开率 (slot_target_rate)", type: "float", min: 0.001, max: 1, step: 0.005 },
+  { key: "page_target_rate", label: "目标热页率 (page_target_rate)", type: "float", min: 0.001, max: 1, step: 0.005 },
   { key: "bw_target_rate", label: "目标回查带宽率 (bw_target_rate)", type: "float", min: 0.001, max: 1, step: 0.01 },
   { key: "l2_page_size", label: "L2 页大小 (l2_page_size)", type: "int", min: 1 },
+  { key: "l2_page_max_slots", label: "L2 最大章页槽数 (l2_page_max_slots)", type: "int", min: 1 },
   { key: "l2_top_pages", label: "L2 展开页数 (l2_top_pages)", type: "int", min: 1 },
   { key: "max_raw_tokens", label: "L0 原文上限 (max_raw_tokens)", type: "int", min: 1 },
   { key: "core_lr_scale", label: "Core 学习率倍率 (core_lr_scale)", type: "float", min: 0.0001, max: 2, step: 0.1 },
@@ -172,6 +189,7 @@ const LOOP_V4_CORE_BOOL_FIELDS = [
   { key: "tie_embeddings", label: "共享词嵌入 (tie_embeddings)" },
   { key: "grad_checkpoint", label: "激活重计算 (grad_checkpoint)" },
   { key: "enable_slot_compression", label: "L1 弹性压槽 (enable_slot_compression)" },
+  { key: "enable_adaptive_l2_pages", label: "L2 自适应章页 (enable_adaptive_l2_pages)" },
   { key: "enable_core_skip", label: "逐词自适应循环 (enable_core_skip)" },
   { key: "enable_raw_expand", label: "L0 原文回查 (enable_raw_expand)" },
   { key: "enable_l2_fetch_gate", label: "L2 带宽门控 (enable_l2_fetch_gate)" },
@@ -1062,7 +1080,7 @@ function buildLoopOmniV4Section() {
   const adv = document.createElement("details");
   adv.id = "d-loop-v4-adv";
   const sum = document.createElement("summary");
-  sum.textContent = "Loop-Omni v0.4.0 完整参数 JSON（69 项白名单）";
+  sum.textContent = "Loop-Omni v0.4.0 完整参数 JSON（82 项白名单）";
   adv.appendChild(sum);
 
   const tools = document.createElement("div");

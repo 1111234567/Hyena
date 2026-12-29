@@ -83,16 +83,20 @@ def test_v040_spec_cleanliness_and_ledger():
             row_nums.append(val)
 
     assert len(row_nums) == 10, f"Expected 10 ledger rows, got {len(row_nums)}: {row_nums}"
-    assert sum(row_nums) == 212_136_718
-    assert total_row_num == 212_136_718
+    assert sum(row_nums) == 212_137_791
+    assert total_row_num == 212_137_791
     assert row_nums[0] == 33_554_432  # tied wte/lm_head
+    assert row_nums[4] == 3_307_024   # 2L SlotMHA + PageGate(1,072) + FetchGate + W_raw
     assert row_nums[8] == 11_816_462  # sleep dual-wing (Phase 3A 6-group teacher heads)
-    assert total_row_num - row_nums[0] == 178_582_286  # non-emb
-    assert total_row_num - row_nums[8] == 200_320_256  # waking (coupled KDA beta + a_log)
-    assert "212,136,718" in sec21
-    assert "178,582,286" in sec21
-    assert "200,320,256" in sec21
+    assert row_nums[9] == 20_487      # Norms + LoopGate + 4 w_beta scalars
+    assert total_row_num - row_nums[0] == 178_583_359  # non-emb
+    assert total_row_num - row_nums[8] == 200_321_329  # waking (coupled KDA + Plan A PageGate)
+    assert "212,137,791" in sec21
+    assert "178,583,359" in sec21
+    assert "200,321,329" in sec21
     assert "11,816,462" in sec21
+    assert "3,307,024" in sec21
+    assert "20,487" in sec21
 
 
 # ===========================================================================
@@ -841,10 +845,13 @@ def _small_v4_model_cfg(seq_len: int = 96, vocab_size: int = 512, **overrides):
         "enable_multimodal": False,
         "enable_sleep": False,
         "enable_l2_fetch_gate": True,
+        "enable_adaptive_l2_pages": True,
         "l2_page_size": 4,
+        "l2_page_max_slots": 16,
         "l2_top_pages": 4,
         "loop_warmup_steps": 10,
         "slot_warmup_steps": 10,
+        "page_warmup_steps": 10,
         "bw_warmup_steps": 10,
         "raw_drop_prob": 0.0,
     })
@@ -879,22 +886,22 @@ def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
     model = build_loop_omni_v4_model(cfg.model, compute_dtype=torch.float32)
 
     ledger = model.param_ledger()
-    assert model.num_params() == 212_136_718
-    assert model.num_scaling_params() == 178_582_286
+    assert model.num_params() == 212_137_791
+    assert model.num_scaling_params() == 178_583_359
     assert ledger == {
-        "total": 212_136_718,
-        "non_emb": 178_582_286,
-        "waking": 200_320_256,
+        "total": 212_137_791,
+        "non_emb": 178_583_359,
+        "waking": 200_321_329,
         "sleep": 11_816_462,
         "emb": 33_554_432,
         "vision": 2_416_424,
         "audio": 980_224,
         "kda": 7_932_144,
-        "slot_and_raw": 3_305_952,
+        "slot_and_raw": 3_307_024,
         "pc_moe": 22_036_480,
         "core_moe": 110_362_624,
         "dyn_pkm": 19_711_490,
-        "norms_and_loop": 20_486,
+        "norms_and_loop": 20_487,
     }
 
     # Verify anchor_orth_decay == 0.0 locked (reject non-zero)
@@ -962,27 +969,35 @@ def test_trapezoidal_probe_ste_exactness_and_beta_gradients():
     model.init_weights()
     model.train()
 
-    # Push b_slot slightly positive so plenty of L1 slots & L2 pages form on T=96
+    # Push b_slot slightly positive & b_page near 0 so plenty of L1 slots & adaptive L2 pages form on T=96
     with torch.no_grad():
         for sm in model._slot_modules:
             sm.b_slot.fill_(0.8)
+            sm.b_page.fill_(0.1)
             sm.b_fetch.fill_(0.1)
 
     idx = torch.randint(1, 512, (2, 96), device=dev)
     tgt = torch.randint(1, 512, (2, 96), device=dev)
 
-    # At beta != 1.0, ALL 3 raw_w_beta_* scalars + LoopGate + FetchGate MUST get finite non-zero gradients
+    # At beta != 1.0, ALL 4 raw_w_beta_* scalars + LoopGate + PageGate + FetchGate MUST get finite non-zero gradients
     model.zero_grad(set_to_none=True)
-    _, loss = model(idx, tgt, beta_compute=0.5, beta_storage=0.5, beta_bw=0.5, record_stats=False)
+    _, loss = model(idx, tgt, beta_compute=0.5, beta_cold=0.5, beta_hot=0.5, beta_bw=0.5, record_stats=False)
     assert torch.isfinite(loss).item()
     loss.backward()
 
     for pname, param in (
         ("raw_w_beta_loop", model.raw_w_beta_loop),
         ("raw_w_beta_slot", model.raw_w_beta_slot),
+        ("raw_w_beta_page", model.raw_w_beta_page),
         ("raw_w_beta_bw", model.raw_w_beta_bw),
         ("w_loop.weight", model.w_loop.weight),
         ("b_loop", model.b_loop),
+        ("L2.w_page_k", model._slot_modules[0].w_page_k),
+        ("L2.w_page_m", model._slot_modules[0].w_page_m),
+        ("L2.w_page_cos", model._slot_modules[0].w_page_cos),
+        ("L2.b_page", model._slot_modules[0].b_page),
+        ("L6.w_page_k", model._slot_modules[1].w_page_k),
+        ("L6.b_page", model._slot_modules[1].b_page),
         ("L2.w_fetch.weight", model._slot_modules[0].w_fetch.weight),
         ("L2.b_fetch", model._slot_modules[0].b_fetch),
         ("L6.w_fetch.weight", model._slot_modules[1].w_fetch.weight),
@@ -992,11 +1007,11 @@ def test_trapezoidal_probe_ste_exactness_and_beta_gradients():
         assert torch.isfinite(param.grad).all().item(), f"Non-finite grad on {pname}"
         assert param.grad.abs().sum().item() > 0.0, f"Zero grad on {pname}"
 
-    # At beta == 1.0 (log(1.0) == 0.0), raw_w_beta_* should have zero/None grad
+    # At beta == 1.0 (log(1.0) == 0.0), all 4 raw_w_beta_* should have zero/None grad
     model.zero_grad(set_to_none=True)
-    _, loss_b1 = model(idx, tgt, beta_compute=1.0, beta_storage=1.0, beta_bw=1.0, record_stats=True)
+    _, loss_b1 = model(idx, tgt, beta_compute=1.0, beta_cold=1.0, beta_hot=1.0, beta_bw=1.0, record_stats=True)
     loss_b1.backward()
-    for p in (model.raw_w_beta_loop, model.raw_w_beta_slot, model.raw_w_beta_bw):
+    for p in (model.raw_w_beta_loop, model.raw_w_beta_slot, model.raw_w_beta_page, model.raw_w_beta_bw):
         assert p.grad is None or p.grad.abs().item() == 0.0
 
     # Verify loop_depth_hist uses raw unweighted integer depths (bucket 5 MUST be reachable during training,
@@ -1036,15 +1051,19 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
         return {
             "lam_l": model.lambda_loop.clone(),
             "lam_s": model.lambda_slot.clone(),
+            "lam_p": model.lambda_page.clone(),
             "lam_b": model.lambda_bw.clone(),
             "eff_l": model.lambda_loop_eff.clone(),
             "eff_s": model.lambda_slot_eff.clone(),
+            "eff_p": model.lambda_page_eff.clone(),
             "eff_b": model.lambda_bw_eff.clone(),
             "ema_l": model.e_ema_loop.clone(),
             "ema_s": model.e_ema_slot.clone(),
+            "ema_p": model.e_ema_page.clone(),
             "ema_b": model.e_ema_bw.clone(),
             "step_l": model._step_loop_tok_cnt.clone(),
             "step_s": [sm._step_nonforced_cnt.clone() for sm in model._slot_modules],
+            "step_p": [sm._step_page_nonforced_cnt.clone() for sm in model._slot_modules],
             "step_f": [sm._step_fetch_cnt.clone() for sm in model._slot_modules],
             "moe_b": [m.expert_bias.clone() for m in model._moe_modules],
             "moe_c": [m._step_counts.clone() for m in model._moe_modules],
@@ -1055,29 +1074,34 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
     # 1. record_stats=False MUST cause strictly zero mutation to waking accumulators/lambdas/MoE/PKM biases
     snap0 = _snapshot()
     model.zero_grad(set_to_none=True)
-    _, loss_nr = model(idx, tgt, beta_compute=0.4, beta_storage=1.5, beta_bw=0.3, record_stats=False)
+    _, loss_nr = model(idx, tgt, beta_compute=0.4, beta_cold=1.5, beta_hot=0.5, beta_bw=0.3, record_stats=False)
     loss_nr.backward()
     snap1 = _snapshot()
-    for k in ("lam_l", "lam_s", "lam_b", "eff_l", "eff_s", "eff_b", "ema_l", "ema_s", "ema_b", "step_l"):
+    for k in ("lam_l", "lam_s", "lam_p", "lam_b", "eff_l", "eff_s", "eff_p", "eff_b", "ema_l", "ema_s", "ema_p", "ema_b", "step_l"):
         assert torch.equal(snap0[k], snap1[k]), f"record_stats=False mutated {k}"
-    for k in ("step_s", "step_f", "moe_b", "moe_c", "pkm_b", "pkm_c"):
+    for k in ("step_s", "step_p", "step_f", "moe_b", "moe_c", "pkm_b", "pkm_c"):
         for a, b in zip(snap0[k], snap1[k]):
             assert torch.equal(a, b), f"record_stats=False mutated {k}"
 
     # post_step() when ALL microbatches had record_stats=False must leave lambdas & biases untouched!
     model.post_step(reduce_fn=None, lr_mult=1.0)
     snap2 = _snapshot()
-    for k in ("lam_l", "lam_s", "lam_b", "eff_l", "eff_s", "eff_b", "ema_l", "ema_s", "ema_b"):
+    for k in ("lam_l", "lam_s", "lam_p", "lam_b", "eff_l", "eff_s", "eff_p", "eff_b", "ema_l", "ema_s", "ema_p", "ema_b"):
         assert torch.equal(snap0[k], snap2[k]), f"empty post_step mutated {k}"
 
-    # 2. record_stats=True + post_step(reduce_fn=...) invokes reduce_fn EXACTLY ONCE and updates lambda_*_eff smoothly
+    # 2. record_stats=True + post_step(reduce_fn=...) invokes reduce_fn EXACTLY ONCE and updates all 4 lambda_*_eff smoothly
     reduce_calls = [0]
 
     def _counting_reduce(t: torch.Tensor) -> torch.Tensor:
         reduce_calls[0] += 1
         return t
 
-    prev_eff = (model.lambda_loop_eff.item(), model.lambda_slot_eff.item(), model.lambda_bw_eff.item())
+    prev_eff = (
+        model.lambda_loop_eff.item(),
+        model.lambda_slot_eff.item(),
+        model.lambda_page_eff.item(),
+        model.lambda_bw_eff.item(),
+    )
     for step_i in range(5):
         model.zero_grad(set_to_none=True)
         _, loss_r = model(idx, tgt, record_stats=True)
@@ -1086,17 +1110,35 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
         model.post_step(reduce_fn=_counting_reduce, lr_mult=1.0)
         assert reduce_calls[0] == step_i + 1, f"Expected 1 fused reduce_fn call per step, got {reduce_calls[0]}"
         for buf in (
-            model.lambda_loop, model.lambda_slot, model.lambda_bw,
-            model.lambda_loop_eff, model.lambda_slot_eff, model.lambda_bw_eff,
-            model.e_ema_loop, model.e_ema_slot, model.e_ema_bw,
+            model.lambda_loop, model.lambda_slot, model.lambda_page, model.lambda_bw,
+            model.lambda_loop_eff, model.lambda_slot_eff, model.lambda_page_eff, model.lambda_bw_eff,
+            model.e_ema_loop, model.e_ema_slot, model.e_ema_page, model.e_ema_bw,
         ):
             assert torch.isfinite(buf).all().item()
 
-    cur_eff = (model.lambda_loop_eff.item(), model.lambda_slot_eff.item(), model.lambda_bw_eff.item())
+    cur_eff = (
+        model.lambda_loop_eff.item(),
+        model.lambda_slot_eff.item(),
+        model.lambda_page_eff.item(),
+        model.lambda_bw_eff.item(),
+    )
     assert cur_eff != prev_eff, "Critically-damped PI did not update lambda_*_eff"
+    assert cur_eff[2] != prev_eff[2], "Critically-damped PI did not update lambda_page_eff"
     assert -0.05 <= cur_eff[0] <= 2.0
     assert -0.03 <= cur_eff[1] <= 2.0
     assert -0.03 <= cur_eff[2] <= 2.0
+    assert -0.03 <= cur_eff[3] <= 2.0
+
+    # 3. With enable_adaptive_l2_pages=False, lambda_page / lambda_page_eff / e_ema_page MUST remain frozen
+    model.set_stage_flags(enable_adaptive_l2_pages=False)
+    lp_snap = (model.lambda_page.clone(), model.lambda_page_eff.clone(), model.e_ema_page.clone())
+    model.zero_grad(set_to_none=True)
+    _, loss_fix = model(idx, tgt, record_stats=True)
+    loss_fix.backward()
+    model.post_step(reduce_fn=None, lr_mult=1.0)
+    assert torch.equal(model.lambda_page, lp_snap[0])
+    assert torch.equal(model.lambda_page_eff, lp_snap[1])
+    assert torch.equal(model.e_ema_page, lp_snap[2])
 
 
 def test_vision_2d_axial_rope_invariance_isolation_and_hp1_ocr():
@@ -1219,7 +1261,11 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
         p = model.get_parameter(name)
         assert p.ndim >= 2, f"1D scalar/norm leaked into sleep delta: {name} {tuple(p.shape)}"
         assert not (p.ndim == 3 and p.shape[1] == 1), f"Depthwise 1D conv leaked into sleep delta: {name}"
-        for forbidden in ("ssmax_gamma", "w_loop", "b_loop", "w_b.", "b_slot", "w_fetch", "b_fetch", "raw_w_beta", "sleep_"):
+        for forbidden in (
+            "ssmax_gamma", "w_loop", "b_loop", "w_b.", "b_slot",
+            "w_page_k", "w_page_m", "w_page_cos", "b_page",
+            "w_fetch", "b_fetch", "raw_w_beta", "sleep_",
+        ):
             assert forbidden not in name, f"Protected param leaked into sleep delta: {name}"
 
     # 3. Step-0 SleepPrelude exact identity & exact step-0 KL(q_teach || p_wake) == 0.0 (W_teach == 0, temp == 1.0)
@@ -1323,7 +1369,7 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
     # 6. Phase 3A E2E step: preserves prior waking grads, zero waking stats pollution, non-zero grads on ALL sleep heads!
     model.train()
     phi0_snap = {n: model.get_parameter(n).detach().clone() for n in waking_names[:6]}
-    lam_before = (model.lambda_loop.clone(), model.lambda_slot.clone(), model.lambda_bw.clone())
+    lam_before = (model.lambda_loop.clone(), model.lambda_slot.clone(), model.lambda_page.clone(), model.lambda_bw.clone())
     step_cnt_before = (
         model._step_loop_tok_cnt.clone(),
         [m._step_counts.clone() for m in model._moe_modules],
@@ -1352,7 +1398,8 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
     # Verify zero waking stats pollution
     assert torch.equal(model.lambda_loop, lam_before[0])
     assert torch.equal(model.lambda_slot, lam_before[1])
-    assert torch.equal(model.lambda_bw, lam_before[2])
+    assert torch.equal(model.lambda_page, lam_before[2])
+    assert torch.equal(model.lambda_bw, lam_before[3])
     assert torch.equal(model._step_loop_tok_cnt, step_cnt_before[0])
     for m, prev in zip(model._moe_modules, step_cnt_before[1]):
         assert torch.equal(m._step_counts, prev)
@@ -1541,7 +1588,7 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
     model = build_loop_omni_v4_model(c200_20b.model, compute_dtype=torch.float32)
     name_by_id = {id(p): n for n, p in model.named_parameters()}
 
-    for sleep_flag, expected_trainable in ((False, 200_320_256), (True, 212_136_718)):
+    for sleep_flag, expected_trainable in ((False, 200_321_329), (True, 212_137_791)):
         model.set_stage_flags(enable_sleep=sleep_flag)
         opt = build_optimizer(model, c200_20b.train)
         rows = optimizer_group_ledger(opt)
@@ -1550,6 +1597,17 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
             "muon_pc", "muon_core", "adamw_embed", "adamw_ctrl", "adamw_nodcy", "adamw_mem_table",
         }
         assert sum(r["params"] for r in rows) == expected_trainable
+        if not sleep_flag:
+            assert by_name["muon_pc"]["params"] == 29_196_288
+            assert by_name["muon_core"]["params"] == 115_638_272
+            assert by_name["adamw_embed"]["params"] == 33_554_432
+            assert by_name["adamw_ctrl"]["params"] == 1_199_616
+            assert by_name["adamw_nodcy"]["params"] == 1_858_353
+            assert by_name["adamw_mem_table"]["params"] == 18_874_368
+        else:
+            assert by_name["muon_pc"]["params"] == 40_730_624
+            assert by_name["adamw_ctrl"]["params"] == 1_468_928
+            assert by_name["adamw_nodcy"]["params"] == 1_871_167
 
         muon_names: list[str] = []
         ctrl_names: set[str] = set()
@@ -1565,7 +1623,10 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
                     leaf = ".".join(parts[-2:]) if len(parts) >= 2 else pn
                     assert leaf in V4_MUON_ALLOWED_LEAVES, f"Unlisted leaf in NorMuon: {pn}"
                     assert not (set(parts) & set(_V4_FORBIDDEN_MUON_SEGMENTS)), f"Forbidden segment in NorMuon: {pn}"
-                    for bad in ("bias", "norm", "conv", "raw_w_beta", "w_fetch", "w_eta", "coord_mlp", "router", "w_loop", "w_b", "w_w", "w_ent", "gamma_logit"):
+                    for bad in (
+                        "bias", "norm", "conv", "raw_w_beta", "w_fetch", "w_page_k", "w_page_m", "w_page_cos",
+                        "b_page", "w_eta", "coord_mlp", "router", "w_loop", "w_b", "w_w", "w_ent", "gamma_logit",
+                    ):
                         assert bad not in pn, f"Control/bias/norm/conv leaked into NorMuon: {pn}"
                 elif gname == "adamw_ctrl":
                     ctrl_names.add(pn)
@@ -1576,14 +1637,18 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
         # Control params explicitly in adamw_ctrl
         assert "w_loop.weight" in ctrl_names
         assert any("w_fetch.weight" in n for n in ctrl_names)
+        assert any("w_page_k" in n for n in ctrl_names)
         assert any("w_beta.weight" in n for n in ctrl_names)
         assert any("coord_mlp.fc1.weight" in n for n in ctrl_names)
         # 0D/1D control scalars explicitly in adamw_nodcy (wd=0)
-        for req_nodcy in ("raw_w_beta_loop", "raw_w_beta_slot", "raw_w_beta_bw", "b_loop", "w_loop_meta"):
+        for req_nodcy in ("raw_w_beta_loop", "raw_w_beta_slot", "raw_w_beta_page", "raw_w_beta_bw", "b_loop", "w_loop_meta"):
             assert req_nodcy in nodcy_names, f"{req_nodcy} missing from adamw_nodcy"
         assert any("a_log" in n for n in nodcy_names)
         assert any("a_bias" in n for n in nodcy_names)
         assert any("w_beta.bias" in n for n in nodcy_names)
+        assert any("b_page" in n for n in nodcy_names)
+        assert any("w_page_m" in n for n in nodcy_names)
+        assert any("w_page_cos" in n for n in nodcy_names)
         assert any("b_fetch" in n for n in nodcy_names)
         assert any("w_ent" in n for n in nodcy_names)
         assert any("b_slot" in n for n in nodcy_names)
@@ -1650,7 +1715,11 @@ def test_v040_e2e_local_gpu_train_resume_pareto_and_generate(tmp_path, capsys):
     ckpt3 = run_dir / "checkpoints" / "step_000003.pt"
     assert ckpt3.is_file(), "Checkpoint step_000003.pt not saved"
     payload3 = torch.load(ckpt3, map_location="cpu", weights_only=True)
-    for req_key in ("lambda_loop", "lambda_slot", "lambda_bw", "lambda_loop_eff", "raw_w_beta_loop", "raw_w_beta_slot", "raw_w_beta_bw"):
+    for req_key in (
+        "lambda_loop", "lambda_slot", "lambda_page", "lambda_bw",
+        "lambda_loop_eff", "lambda_page_eff",
+        "raw_w_beta_loop", "raw_w_beta_slot", "raw_w_beta_page", "raw_w_beta_bw",
+    ):
         assert req_key in payload3["model"], f"Missing v4 state key in checkpoint: {req_key}"
 
     # Phase 2: Resume steps 4..5
@@ -1672,7 +1741,11 @@ def test_v040_e2e_local_gpu_train_resume_pareto_and_generate(tmp_path, capsys):
 
     for se in step_events:
         assert math.isfinite(se["loss"])
-        for probe_k in ("depth_mean", "slot_rate", "fetch_rate", "lambda_loop", "lambda_slot", "lambda_bw", "w_beta_loop", "w_beta_slot", "w_beta_bw", "kda_beta_e_max"):
+        for probe_k in (
+            "depth_mean", "slot_rate", "page_rate", "avg_page_slots", "fetch_rate",
+            "lambda_loop", "lambda_slot", "lambda_page", "lambda_bw",
+            "w_beta_loop", "w_beta_slot", "w_beta_page", "w_beta_bw", "kda_beta_e_max",
+        ):
             assert probe_k in se and math.isfinite(se[probe_k]), f"Missing/non-finite v4 probe {probe_k} in {se}"
 
     # Phase 3: src.generate smoke test with all v4 hardware control flags (standard & --stream)
@@ -1722,7 +1795,7 @@ def test_p0_bias_offset_strict_override_and_autograd_train():
     mc = _small_v4_model_cfg(
         seq_len=T, vocab_size=512, l2_page_size=4, l2_top_pages=4,
         enable_l2_fetch_gate=True, loop_explore_prob=0.0, slot_rand_open_prob=0.0,
-        bw_explore_prob=0.0, raw_drop_prob=0.0,
+        page_rand_open_prob=0.0, bw_explore_prob=0.0, raw_drop_prob=0.0,
     )
     model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
     model.init_weights()
@@ -1730,36 +1803,38 @@ def test_p0_bias_offset_strict_override_and_autograd_train():
         model.b_loop.fill_(0.2)
         for sm in model._slot_modules:
             sm.b_slot.fill_(0.6)
+            sm.b_page.fill_(0.0)
             sm.b_fetch.fill_(0.1)
 
     idx = torch.randint(1, 512, (2, T), device=dev)
     tgt = torch.randint(1, 512, (2, T), device=dev)
 
-    # 1. Eval forward: fixing *_bias_offset makes beta_compute/storage/bw completely inert (strict override, not additive)
+    # 1. Eval forward: fixing *_bias_offset makes beta_compute/cold/hot/bw completely inert (strict override, not additive)
     model.eval()
     with torch.no_grad():
-        l_no_off_lo, _ = model(idx, beta_compute=0.2, beta_storage=0.2, beta_bw=0.2)
-        l_no_off_hi, _ = model(idx, beta_compute=2.0, beta_storage=2.0, beta_bw=2.0)
+        l_no_off_lo, _ = model(idx, beta_compute=0.2, beta_cold=0.2, beta_hot=0.2, beta_bw=0.2)
+        l_no_off_hi, _ = model(idx, beta_compute=2.0, beta_cold=2.0, beta_hot=2.0, beta_bw=2.0)
         assert (l_no_off_lo - l_no_off_hi).abs().max().item() > 1e-3, "beta sweep had no effect (vacuous test)"
 
-        lb_off, sb_off, bb_off = 0.25, -0.15, 0.35
+        lb_off, sb_off, pb_off, bb_off = 0.25, -0.15, 0.20, 0.35
         l_ov_lo, _ = model(
-            idx, beta_compute=0.2, beta_storage=0.2, beta_bw=0.2,
-            loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+            idx, beta_compute=0.2, beta_cold=0.2, beta_hot=0.2, beta_bw=0.2,
+            loop_bias_offset=lb_off, slot_bias_offset=sb_off, page_bias_offset=pb_off, bw_bias_offset=bb_off,
         )
         l_ov_hi, _ = model(
-            idx, beta_compute=2.0, beta_storage=2.0, beta_bw=2.0,
-            loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+            idx, beta_compute=2.0, beta_cold=2.0, beta_hot=2.0, beta_bw=2.0,
+            loop_bias_offset=lb_off, slot_bias_offset=sb_off, page_bias_offset=pb_off, bw_bias_offset=bb_off,
         )
         assert (l_ov_lo - l_ov_hi).abs().max().item() < 1e-6, "forward *_bias_offset leaked -w_beta*log(beta)"
 
         # Explicit offset equal to -w_beta*log(0.2) matches beta=0.2 without offset even when beta=2.0 is passed
         lb_eq = float((-model.w_beta_loop() * math.log(0.2)).item())
         sb_eq = float((-model.w_beta_slot() * math.log(0.2)).item())
+        pb_eq = float((-model.w_beta_page() * math.log(0.2)).item())
         bb_eq = float((-model.w_beta_bw() * math.log(0.2)).item())
         l_eq, _ = model(
-            idx, beta_compute=2.0, beta_storage=2.0, beta_bw=2.0,
-            loop_bias_offset=lb_eq, slot_bias_offset=sb_eq, bw_bias_offset=bb_eq,
+            idx, beta_compute=2.0, beta_cold=2.0, beta_hot=2.0, beta_bw=2.0,
+            loop_bias_offset=lb_eq, slot_bias_offset=sb_eq, page_bias_offset=pb_eq, bw_bias_offset=bb_eq,
         )
         assert (l_eq - l_no_off_lo).abs().max().item() < 1e-6
 
@@ -1767,14 +1842,14 @@ def test_p0_bias_offset_strict_override_and_autograd_train():
         split = T - 4
         def _run_stream(beta_v: float) -> torch.Tensor:
             lp, st = model.prefill(
-                idx[:, :split], beta_compute=beta_v, beta_storage=beta_v, beta_bw=beta_v,
-                loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+                idx[:, :split], beta_compute=beta_v, beta_cold=beta_v, beta_hot=beta_v, beta_bw=beta_v,
+                loop_bias_offset=lb_off, slot_bias_offset=sb_off, page_bias_offset=pb_off, bw_bias_offset=bb_off,
             )
             outs = [lp]
             for t in range(split, T):
                 lt, st = model.step_decode(
-                    idx[:, t:t + 1], st, beta_compute=beta_v, beta_storage=beta_v, beta_bw=beta_v,
-                    loop_bias_offset=lb_off, slot_bias_offset=sb_off, bw_bias_offset=bb_off,
+                    idx[:, t:t + 1], st, beta_compute=beta_v, beta_cold=beta_v, beta_hot=beta_v, beta_bw=beta_v,
+                    loop_bias_offset=lb_off, slot_bias_offset=sb_off, page_bias_offset=pb_off, bw_bias_offset=bb_off,
                 )
                 outs.append(lt)
             return torch.cat(outs, dim=1)
@@ -1784,12 +1859,12 @@ def test_p0_bias_offset_strict_override_and_autograd_train():
         assert (st_lo - st_hi).abs().max().item() < 1e-6, "prefill/step_decode *_bias_offset leaked -w_beta*log(beta)"
         assert (st_lo - l_ov_lo).abs().max().item() < 1e-4, "prefill/step_decode mismatch vs forward under *_bias_offset"
 
-    # 3. Training mode: *_bias_offset keeps raw_w_beta_* in autograd (grad is not None, exact 0.0)
+    # 3. Training mode: *_bias_offset keeps all 4 raw_w_beta_* in autograd (grad is not None, exact 0.0)
     model.train()
     model.zero_grad(set_to_none=True)
     _, loss = model(
-        idx, tgt, beta_compute=0.5, beta_storage=0.5, beta_bw=0.5,
-        loop_bias_offset=0.25, slot_bias_offset=-0.15, bw_bias_offset=0.35,
+        idx, tgt, beta_compute=0.5, beta_cold=0.5, beta_hot=0.5, beta_bw=0.5,
+        loop_bias_offset=0.25, slot_bias_offset=-0.15, page_bias_offset=0.20, bw_bias_offset=0.35,
         record_stats=False,
     )
     assert torch.isfinite(loss).item()
@@ -1797,6 +1872,7 @@ def test_p0_bias_offset_strict_override_and_autograd_train():
     for pname, param in (
         ("raw_w_beta_loop", model.raw_w_beta_loop),
         ("raw_w_beta_slot", model.raw_w_beta_slot),
+        ("raw_w_beta_page", model.raw_w_beta_page),
         ("raw_w_beta_bw", model.raw_w_beta_bw),
     ):
         assert param.grad is not None, f"{pname}.grad dropped from autograd when *_bias_offset passed"
@@ -2306,7 +2382,7 @@ def test_p0_probes_record_stats_guard_l2_fetch_accum_and_deep3_ckpt_parity():
     mc = _small_v4_model_cfg(
         seq_len=T, vocab_size=512, l2_page_size=4, l2_top_pages=4,
         enable_l2_fetch_gate=True, loop_explore_prob=0.0, slot_rand_open_prob=0.0,
-        bw_explore_prob=0.0, raw_drop_prob=0.0,
+        page_rand_open_prob=0.0, bw_explore_prob=0.0, raw_drop_prob=0.0,
     )
     model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
     model.init_weights()
@@ -2330,6 +2406,9 @@ def test_p0_probes_record_stats_guard_l2_fetch_accum_and_deep3_ckpt_parity():
     loss_base.backward()
 
     assert "fetch_gate_tanh_saturation_frac" in model.last_probes
+    assert "page_gate_tanh_saturation_frac" in model.last_probes
+    assert "page_rate" in model.last_probes
+    assert "avg_page_slots" in model.last_probes
     sat_v = model.last_probes["fetch_gate_tanh_saturation_frac"].item()
     assert math.isfinite(sat_v) and 0.0 <= sat_v <= 1.0
     # All B*T tokens ran r=0,1,2 -> L2 FetchGate MUST accumulate 3 * B * T * H (not just r=0!)
@@ -2482,6 +2561,7 @@ def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
     with torch.no_grad():
         for sm in model._slot_modules:
             sm.b_slot.fill_(0.8)
+            sm.b_page.fill_(0.1)
             sm.b_fetch.fill_(0.1)
 
     x1 = torch.randint(1, 128, (1, 48), device=dev)
@@ -2503,10 +2583,13 @@ def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
         ("w_loop.weight", model.w_loop.weight),
         ("b_loop", model.b_loop),
         ("L2.b_slot", model._slot_modules[0].b_slot),
+        ("L2.w_page_k", model._slot_modules[0].w_page_k),
+        ("L2.b_page", model._slot_modules[0].b_page),
         ("L2.w_fetch.weight", model._slot_modules[0].w_fetch.weight),
         ("L2.b_fetch", model._slot_modules[0].b_fetch),
         ("raw_w_beta_loop", model.raw_w_beta_loop),
         ("raw_w_beta_slot", model.raw_w_beta_slot),
+        ("raw_w_beta_page", model.raw_w_beta_page),
         ("raw_w_beta_bw", model.raw_w_beta_bw),
     ):
         assert param.grad is not None, f"sleep_budget_loss missing grad on {pname}"
@@ -2526,8 +2609,10 @@ def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
     for pname, param in (
         ("b_loop", model.b_loop),
         ("L2.b_slot", model._slot_modules[0].b_slot),
+        ("L2.b_page", model._slot_modules[0].b_page),
         ("L2.b_fetch", model._slot_modules[0].b_fetch),
         ("raw_w_beta_loop", model.raw_w_beta_loop),
+        ("raw_w_beta_page", model.raw_w_beta_page),
     ):
         assert param.grad is not None and param.grad.abs().sum().item() > 0.0, (
             f"phase3_meta_sleep_step did not propagate sleep_budget_loss to {pname}"
@@ -2590,11 +2675,20 @@ def test_p0_checkpoint_abort_filter_dashboard_health_abort_and_200m_20b_config(t
     assert dashboard.queue_run_status(runs_dir, "v4_health_abort_run") == "error"
     assert dashboard.run_terminal_status(runs_dir, "v4_health_abort_run") == "error"
 
-    # 3. configs/loop-omni-200m-v0.4.0-20b.json loads cleanly with exact production fields
+    # 3. configs/loop-omni-200m-v0.4.0-20b.json loads cleanly with exact production fields (incl. Plan A + Tier-1)
     cfg_20b = load_config(ROOT / "configs" / "loop-omni-200m-v0.4.0-20b.json")
     assert cfg_20b.model.arch == "loop_omni_v4"
     assert cfg_20b.model.loop_omni_v4["ckpt_mode"] == "deep3"
     assert cfg_20b.model.loop_omni_v4["l2_top_pages"] == 4
+    assert cfg_20b.model.loop_omni_v4["enable_adaptive_l2_pages"] is True
+    assert cfg_20b.model.loop_omni_v4["l2_page_max_slots"] == 64
+    assert cfg_20b.model.loop_omni_v4["page_target_rate"] == pytest.approx(0.0625)
+    assert cfg_20b.train.multi_lane_batch is True
+    assert cfg_20b.train.kda_carry is True
+    assert cfg_20b.train.long_books_dir == "data/derived/loop-omni-v0.4.0-sleep-books"
+    assert cfg_20b.train.long_seq_len == 32768
+    assert cfg_20b.train.long_book_ratio == pytest.approx(0.25)
+    assert cfg_20b.train.long_ckpt_mode == "all"
     assert cfg_20b.data.corpus == "data/derived/loop-omni-v0.3.0-50b-mm"
     assert cfg_20b.train.batch_tokens == 491520
     assert cfg_20b.train.total_tokens == 19999948800
@@ -3279,6 +3373,181 @@ def test_v040_init_priors_a0_stat_a0_copy_and_polar_express(tmp_path):
     loss.backward()
     tot_gn = torch.nn.utils.clip_grad_norm_(m.parameters(), 1e9).item()
     assert math.isfinite(tot_gn) and tot_gn < 10.0, f"A0_copy step-1 grad spike not eliminated: {tot_gn}"
+
+
+# ===========================================================================
+# 6. Plan A: 4D Orthogonal Budget, Adaptive L2 PageGate, Streaming Parity & Compat
+# ===========================================================================
+
+def test_plan_a_4d_budget_beta_storage_alias_stopgrad_and_ddp_safety():
+    """Verify Plan A 4D budget, beta_storage backward-compat alias, stopgrad zero nested STE,
+    pure CE->L2->Merge-STE->PageGate gradients, beta_hot monotonicity, and DDP safety when disabled."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(8040)
+    dev = torch.device("cuda")
+    B, T = 2, 128
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512,
+        l2_page_size=4, l2_page_max_slots=8, l2_top_pages=2,
+        enable_l2_fetch_gate=True, enable_adaptive_l2_pages=True,
+        loop_explore_prob=0.0, slot_rand_open_prob=0.0, page_rand_open_prob=0.0, bw_explore_prob=0.0,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
+    model.init_weights()
+    # Verify cold-start PageGate init avoids dead zone: b_page == -0.15 and step-0 w_page_k std == 0.15*sqrt(dh)
+    for sm in model._slot_modules:
+        assert torch.allclose(sm.b_page, torch.full_like(sm.b_page, -0.15))
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(0.9)
+            sm.b_fetch.fill_(0.0)
+
+    idx = torch.randint(1, 512, (B, T), device=dev)
+    tgt = torch.randint(1, 512, (B, T), device=dev)
+    doc_id = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    doc_id[:, 64:] = 1
+
+    # 1. beta_storage backward-compat alias: beta_storage=0.4 == beta_cold=0.4; beta_cold takes priority if both passed
+    model.eval()
+    with torch.no_grad():
+        l_cold, _ = model(idx, doc_id=doc_id, beta_cold=0.4, record_stats=False)
+        l_alias, _ = model(idx, doc_id=doc_id, beta_storage=0.4, record_stats=False)
+        assert (l_cold - l_alias).abs().max().item() == 0.0, "beta_storage alias diverged from beta_cold"
+
+        l_prio, _ = model(idx, doc_id=doc_id, beta_cold=0.4, beta_storage=2.0, record_stats=False)
+        assert (l_prio - l_cold).abs().max().item() == 0.0, "beta_cold must take priority over beta_storage"
+
+        l_def, _ = model(idx, doc_id=doc_id, record_stats=False)
+        l_one, _ = model(idx, doc_id=doc_id, beta_cold=1.0, beta_hot=1.0, record_stats=False)
+        assert (l_def - l_one).abs().max().item() == 0.0
+
+        # 2. Orthogonal beta_hot sweep at cold-start init (b_page=-0.15): strictly 3-tier monotone page_rate, 0 slot drift
+        prates = []
+        srates = []
+        for bh in (0.5, 1.0, 2.0):
+            model.last_probes = {}
+            _, _ = model(idx, doc_id=doc_id, beta_hot=bh, record_stats=True)
+            prates.append(float(model.last_probes["page_rate"].item()))
+            srates.append(float(model.last_probes["slot_rate"].item()))
+        assert prates[0] > prates[1] > prates[2], (
+            f"Cold-start beta_hot did not strictly separate 3 tiers: {prates}"
+        )
+        assert abs(srates[0] - srates[2]) < 1e-6, f"beta_hot leaked into L1 slot_rate: {srates}"
+
+    # 3. Strict stopgrad(K_slot, M_slot) zero nested STE: PageGate probs must NOT backprop to SlotGate or x_kv
+    model.train()
+    l2_sm = model._slot_modules[0]
+    x_kv = torch.randn(B, T, mc.n_embd, device=dev, dtype=torch.float32, requires_grad=True)
+    eta = torch.rand(B, T, mc.n_head, device=dev, dtype=torch.float32)
+    mod_id = torch.zeros((B, T), dtype=torch.uint8, device=dev)
+    model.zero_grad(set_to_none=True)
+    kv_c = l2_sm.prepare_kv_cache(
+        x_kv, eta_tilde=eta, doc_id=doc_id, modality_id=mod_id,
+        enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
+        record_stats=False, precompress=True,
+    )
+    kv_c["page_open_prob"].sum().backward()
+    assert l2_sm.w_page_k.grad is not None and l2_sm.w_page_k.grad.abs().sum().item() > 0.0
+    assert l2_sm.b_page.grad is not None and l2_sm.b_page.grad.abs().sum().item() > 0.0
+    assert x_kv.grad is None or x_kv.grad.abs().max().item() == 0.0, "Nested STE leak from PageGate into x_kv!"
+    for slot_p in (l2_sm.w_b.weight, l2_sm.b_slot, l2_sm.w_w.weight, l2_sm.w_s):
+        assert slot_p.grad is None or slot_p.grad.abs().max().item() == 0.0, "Nested STE leak from PageGate into SlotGate!"
+
+    # 4. Pure CE -> L2 -> Merge-STE -> PageGate gradients (with lambda_page_eff == 0 so budget term is strictly 0!)
+    with torch.no_grad():
+        model.lambda_page_eff.zero_()
+        for sm in model._slot_modules:
+            sm.b_page.fill_(0.05)  # ensure non-forced dynamic page splits open with page_rand_open_prob=0.0
+    model.zero_grad(set_to_none=True)
+    _, loss_ce = model(idx, tgt, doc_id=doc_id, loop_steps=2, record_stats=False)
+    assert torch.isfinite(loss_ce).item()
+    loss_ce.backward()
+    for pname, p in (
+        ("L2.w_page_k", model._slot_modules[0].w_page_k),
+        ("L2.w_page_m", model._slot_modules[0].w_page_m),
+        ("L2.w_page_cos", model._slot_modules[0].w_page_cos),
+        ("L2.b_page", model._slot_modules[0].b_page),
+        ("L6.w_page_k", model._slot_modules[1].w_page_k),
+        ("L6.b_page", model._slot_modules[1].b_page),
+    ):
+        assert p.grad is not None and torch.isfinite(p.grad).all().item()
+        assert p.grad.abs().sum().item() > 0.0, f"Pure CE->Merge-STE delivered zero grad to {pname}"
+
+    # 5. DDP find_unused_parameters=False safety when enable_adaptive_l2_pages=False (per-forward override & config flag)
+    model.zero_grad(set_to_none=True)
+    _, loss_ov = model(idx, tgt, doc_id=doc_id, enable_adaptive_l2_pages=False, record_stats=False)
+    loss_ov.backward()
+    missing_ov = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing_ov, f"Per-forward enable_adaptive_l2_pages=False left unused params: {missing_ov}"
+
+    model.set_stage_flags(enable_adaptive_l2_pages=False)
+    assert model.raw_w_beta_page.requires_grad is False
+    for sm in model._slot_modules:
+        assert sm.w_page_k.requires_grad is False and sm.b_page.requires_grad is False
+    model.zero_grad(set_to_none=True)
+    _, loss_off = model(idx, tgt, doc_id=doc_id, record_stats=True)
+    loss_off.backward()
+    missing_off = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing_off, f"Config enable_adaptive_l2_pages=False left unused params: {missing_off}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_plan_a_adaptive_l2_streaming_step_decode_strict_equivalence(dtype: torch.dtype):
+    """Verify prefill(T-6) + 6x step_decode strictly matches parallel forward under adaptive L2 PageGate
+    with dynamic page splits, l2_page_max_slots cap hits, mid-decode doc boundaries, and beta_hot/page_bias_offset."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(8041 + (1 if dtype == torch.bfloat16 else 0))
+    dev = torch.device("cuda")
+    B, T = 2, 96
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512,
+        l2_page_size=4, l2_page_max_slots=6, l2_top_pages=4,
+        enable_l2_fetch_gate=True, enable_adaptive_l2_pages=True,
+        loop_explore_prob=0.0, slot_rand_open_prob=0.0, page_rand_open_prob=0.0, bw_explore_prob=0.0,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=dtype).to(dev)
+    model.init_weights()
+    model.eval()
+    with torch.no_grad():
+        for sm in model._slot_modules:
+            sm.b_slot.fill_(1.2)   # dense L1 slots -> both dynamic PageGate splits AND max_slots=6 cap hits!
+            sm.b_page.fill_(-0.3)
+            sm.b_fetch.fill_(0.0)
+
+    idx = torch.randint(1, 512, (B, T), device=dev)
+    doc_id = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    doc_id[:, 44:] = 1
+    doc_id[1, T - 3:] = 2  # mid-decode doc boundary triggers _flush_doc_boundary with adaptive PageGate!
+
+    split = T - 6
+    with torch.no_grad():
+        for kw in (
+            {"beta_hot": 0.4, "beta_cold": 0.8},
+            {"beta_hot": 2.0, "page_bias_offset": 0.35},
+        ):
+            loop_kw = {"loop_steps": 2} if dtype == torch.bfloat16 else {}
+            l_full, _ = model(idx, doc_id=doc_id, **loop_kw, **kw)
+            l_pre, st = model.prefill(idx[:, :split], doc_id=doc_id[:, :split], **loop_kw, **kw)
+            assert st.pyramid[0].adaptive_pages is True and st.pyramid[1].adaptive_pages is True
+            # Verify adaptive pages actually formed with non-trivial variable counts (including >1 page)
+            n_pages_l2 = sum(len(st.pyramid[0].heads[b][h].page_slot_cnt) for b in range(B) for h in range(mc.n_head))
+            assert n_pages_l2 >= 4, f"Too few adaptive L2 pages formed during prefill: {n_pages_l2}"
+            outs = [l_pre]
+            for t in range(split, T):
+                lt, st = model.step_decode(idx[:, t : t + 1], st, doc_id=doc_id[:, t : t + 1], **loop_kw, **kw)
+                outs.append(lt)
+            l_stream = torch.cat(outs, dim=1)
+            diff = (l_stream.float() - l_full.float()).abs()
+            if dtype == torch.float32:
+                assert diff.max().item() < 1e-4, f"FP32 adaptive L2 streaming max_err={diff.max().item()} ({kw})"
+            else:
+                assert diff.max().item() < 0.08, f"BF16 adaptive L2 streaming max_err={diff.max().item()} ({kw})"
+                assert diff.mean().item() < 0.01, f"BF16 adaptive L2 streaming mean_err={diff.mean().item()} ({kw})"
+
 
 
 

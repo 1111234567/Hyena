@@ -4451,10 +4451,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void slot_attn_bwd_q_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int bh = blockIdx.x;
+    const int bh = blockIdx.y;
     const int b = bh / H;
     const int h = bh - b * H;
-    const int iq = blockIdx.y * 4 + warp;
+    const int iq = blockIdx.x * 4 + warp;
     const float inv_sqrt_d = rsqrtf((float)HEAD_DIM);
     (void)B;
 
@@ -4848,10 +4848,10 @@ extern "C" __global__ __launch_bounds__(TC_BWDQ_THREADS, TC_BWDQ_MIN_BLK) void s
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int t4 = lane & 3;
-    const int bh = blockIdx.x;
+    const int bh = blockIdx.y;
     const int b = bh / H;
     const int h = bh - b * H;
-    const int iq_base = blockIdx.y * TC_BWDQ_BQ;
+    const int iq_base = blockIdx.x * TC_BWDQ_BQ;
     const float inv_sqrt_d = rsqrtf((float)HEAD_DIM);
     (void)B;
 
@@ -5766,10 +5766,10 @@ extern "C" __global__ __launch_bounds__(128, 1) void slot_attn_bwd_q_bf16_tc_ker
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int t4 = lane & 3;
-    const int bh = blockIdx.x;
+    const int bh = blockIdx.y;
     const int b = bh / H;
     const int h = bh - b * H;
-    const int iq_base = blockIdx.y * 64;
+    const int iq_base = blockIdx.x * 64;
     const float inv_sqrt_d = rsqrtf((float)HEAD_DIM);
     (void)B;
 
@@ -6424,14 +6424,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void slot_attn_bwd_kv_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int bh = blockIdx.x;
+    const int bh = blockIdx.y;
     const int b = bh / H;
     const int h = bh - b * H;
     (void)B;
 
     const int s_off = head_offs[bh];
     const int n_closed = head_offs[bh + 1] - s_off;
-    const int s_loc = blockIdx.y * 4 + warp;
+    const int s_loc = blockIdx.x * 4 + warp;
     const bool valid_s = (s_loc < n_closed);
     const int gs = valid_s ? (s_off + s_loc) : 0;
     const bool is_simple = (bh_flags[bh] & 1) != 0;
@@ -6475,7 +6475,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void slot_attn_bwd_kv_kernel(
         }
     }
     __syncthreads();
-    if (blockIdx.y * 4 >= n_closed) return;
+    if (blockIdx.x * 4 >= n_closed) return;
 
     float dks0 = 0.0f, dks1 = 0.0f, dks2 = 0.0f, dks3 = 0.0f;
     float dvs0 = 0.0f, dvs1 = 0.0f, dvs2 = 0.0f, dvs3 = 0.0f;
@@ -6667,7 +6667,7 @@ extern "C" __global__ __launch_bounds__(64, 1) void slot_attn_bwd_kv_bf16_tc_ker
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int t4 = lane & 3;
-    const int bh = blockIdx.x;
+    const int bh = blockIdx.y;
     const int b = bh / H;
     const int h = bh - b * H;
     (void)B;
@@ -6677,25 +6677,25 @@ extern "C" __global__ __launch_bounds__(64, 1) void slot_attn_bwd_kv_bf16_tc_ker
 #if HEAD_DIM == 64
     const int n_sb = (n_closed + TC_KV_BS - 1) / TC_KV_BS;
     int q_splits = 1;
-    int s_blk = blockIdx.y;
+    int s_blk = blockIdx.x;
     int q_part = 0;
     if (n_closed > 0 && n_closed <= 256 && T_q > TC_KV_BQ) {
         const int tot_q_tiles = (T_q + TC_KV_BQ - 1) / TC_KV_BQ;
-        int cap_splits = gridDim.y / n_sb;
+        int cap_splits = gridDim.x / n_sb;
         if (cap_splits > 8) cap_splits = 8;
         if (cap_splits > tot_q_tiles) cap_splits = tot_q_tiles;
         if (cap_splits >= 2) {
             q_splits = cap_splits;
-            if (blockIdx.y >= n_sb * q_splits) return;
-            s_blk = blockIdx.y / q_splits;
-            q_part = blockIdx.y - s_blk * q_splits;
+            if (blockIdx.x >= n_sb * q_splits) return;
+            s_blk = blockIdx.x / q_splits;
+            q_part = blockIdx.x - s_blk * q_splits;
         }
     }
     const int s_blk0 = s_blk * TC_KV_BS;
 #else
     const int q_splits = 1;
     const int q_part = 0;
-    const int s_blk0 = blockIdx.y * TC_KV_BS;
+    const int s_blk0 = blockIdx.x * TC_KV_BS;
 #endif
     if (s_blk0 >= n_closed) return;
 
@@ -12192,7 +12192,7 @@ class _SlotCompressAndAttnNVRTC(torch.autograd.Function):
             pa[38 + j] = sc.i32_addr[j]
         bwdq_kname = "slot_attn_bwd_q_bf16_tc_kernel" if is_bf16 else "slot_attn_bwd_q_kernel"
         bwdq_threads = 128
-        _launch_raw(funcs[bwdq_kname], BH, n_q_blks, 1, bwdq_threads, 1, 1, stream_ptr, pa)
+        _launch_raw(funcs[bwdq_kname], n_q_blks, BH, 1, bwdq_threads, 1, 1, stream_ptr, pa)
 
         # 3b. slot_attn_bwd_kv
         max_slot_warps = max(1, min(T, S_cap))
@@ -12258,7 +12258,7 @@ class _SlotCompressAndAttnNVRTC(torch.autograd.Function):
         for j in range(n_bwdkv_ints):
             pa[25 + j] = sc.i32_addr[j]
         bwdkv_kname = "slot_attn_bwd_kv_bf16_tc_kernel" if is_bf16 else "slot_attn_bwd_kv_kernel"
-        _launch_raw(funcs[bwdkv_kname], BH, n_slot_blks, 1, threads_kv, 1, 1, stream_ptr, pa)
+        _launch_raw(funcs[bwdkv_kname], n_slot_blks, BH, 1, threads_kv, 1, 1, stream_ptr, pa)
 
         # 3c. 并行逆向写侧扫描 Pass 1 (+ Merge & Pass 2 when n_chunks > 1)
         grid_chunks = (BH * n_chunks + 3) // 4
@@ -13166,7 +13166,7 @@ class _SlotAttendCachedNVRTC(torch.autograd.Function):
         for j in range(9):
             pa[38 + j] = sc.i32_addr[j]
         bwdq_kname = "slot_attn_bwd_q_bf16_tc_kernel" if is_bf16 else "slot_attn_bwd_q_kernel"
-        _launch_raw(funcs[bwdq_kname], BH, n_q_blks, 1, 128, 1, 1, stream_ptr, pa)
+        _launch_raw(funcs[bwdq_kname], n_q_blks, BH, 1, 128, 1, 1, stream_ptr, pa)
 
         # 3b. slot_attn_bwd_kv
         max_slot_warps = max(1, min(T, S_cap))
@@ -13231,7 +13231,7 @@ class _SlotAttendCachedNVRTC(torch.autograd.Function):
         for j in range(n_bwdkv_ints):
             pa[25 + j] = sc.i32_addr[j]
         bwdkv_kname = "slot_attn_bwd_kv_bf16_tc_kernel" if is_bf16 else "slot_attn_bwd_kv_kernel"
-        _launch_raw(funcs[bwdkv_kname], BH, n_slot_blks, 1, threads_kv, 1, 1, stream_ptr, pa)
+        _launch_raw(funcs[bwdkv_kname], n_slot_blks, BH, 1, threads_kv, 1, 1, stream_ptr, pa)
 
         if accum["dK"] is None:
             accum["dK"] = dK_r
@@ -14476,13 +14476,19 @@ static __device__ __forceinline__ void l2_topk_insert_sorted(
     }
 }
 
-// Kernel L2-1: 按文档边界与固定 page_size 统计每个 (b, h) 的章页数
+// Kernel L2-1: 按文档边界与固定 page_size 或自适应 PageGate 统计每个 (b, h) 的章页数
 extern "C" __global__ __launch_bounds__(128) void l2_plan_pages_kernel(
     const int* __restrict__ slot_docs,
     const int* __restrict__ head_offs,
+    const float* __restrict__ page_open_prob,
+    const unsigned char* __restrict__ page_forced_open,
+    const unsigned char* __restrict__ page_rand_open,
     int* __restrict__ page_counts,
     int BH,
-    int page_size
+    int max_slots,
+    int adaptive,
+    int has_forced,
+    int has_rand
 ) {
     const int bh = blockIdx.x * 128 + threadIdx.x;
     if (bh >= BH) return;
@@ -14493,7 +14499,14 @@ extern "C" __global__ __launch_bounds__(128) void l2_plan_pages_kernel(
     int cur_doc = -0x7fffffff;
     for (int s = s0; s < s1; ++s) {
         const int sd = slot_docs[s];
-        if (cnt == 0 || cnt == page_size || sd != cur_doc) {
+        bool open_new = (cnt == 0) || (cnt >= max_slots) || (sd != cur_doc);
+        if (!open_new && adaptive) {
+            const bool f_in = has_forced && (page_forced_open[s] != 0);
+            const bool r_in = has_rand && (page_rand_open[s] != 0);
+            const bool p_hi = (page_open_prob[s] >= 0.5f);
+            if (f_in || r_in || p_hi) open_new = true;
+        }
+        if (open_new) {
             n_pages += 1;
             cnt = 1;
             cur_doc = sd;
@@ -14504,17 +14517,28 @@ extern "C" __global__ __launch_bounds__(128) void l2_plan_pages_kernel(
     page_counts[bh] = n_pages;
 }
 
-// Kernel L2-2: 写入每页元数据 (page_slot_start, page_slot_cnt, page_docs, page_bh)
+// Kernel L2-2: 写入每页元数据 (page_slot_start, page_slot_cnt, page_docs, page_bh, page_close_pos, page_hard_open, page_ste_eligible)
 extern "C" __global__ __launch_bounds__(128) void l2_fill_page_meta_kernel(
     const int* __restrict__ slot_docs,
+    const int* __restrict__ slot_ends,
     const int* __restrict__ head_offs,
     const int* __restrict__ page_head_offs,
+    const float* __restrict__ page_open_prob,
+    const unsigned char* __restrict__ page_forced_open,
+    const unsigned char* __restrict__ page_rand_open,
     int* __restrict__ page_slot_start,
     int* __restrict__ page_slot_cnt,
     int* __restrict__ page_docs,
     int* __restrict__ page_bh,
+    int* __restrict__ page_close_pos,
+    unsigned char* __restrict__ page_hard_open,
+    unsigned char* __restrict__ page_ste_eligible,
     int BH,
-    int page_size
+    int max_slots,
+    int adaptive,
+    int has_slot_ends,
+    int has_forced,
+    int has_rand
 ) {
     const int bh = blockIdx.x * 128 + threadIdx.x;
     if (bh >= BH) return;
@@ -14522,12 +14546,31 @@ extern "C" __global__ __launch_bounds__(128) void l2_fill_page_meta_kernel(
     const int s1 = head_offs[bh + 1];
     int p = page_head_offs[bh];
     int s = s0;
+    int prev_cnt = 0;
+    int prev_doc = -0x7fffffff;
     while (s < s1) {
         const int sd = slot_docs[s];
         const int st = s;
+        const bool is_first = (s == s0);
+        const bool doc_chg = (!is_first) && (sd != prev_doc);
+        const bool cap_hit = (!is_first) && (prev_cnt >= max_slots);
+        const bool f_in = adaptive && has_forced && (page_forced_open[s] != 0);
+        const bool eff_forced = is_first || doc_chg || cap_hit || f_in;
+
+        page_hard_open[s] = (unsigned char)1;
+        if (adaptive) {
+            page_ste_eligible[p] = eff_forced ? (unsigned char)0 : (unsigned char)1;
+        }
+
         int cnt = 1;
         s += 1;
-        while (s < s1 && cnt < page_size && slot_docs[s] == sd) {
+        while (s < s1 && cnt < max_slots && slot_docs[s] == sd) {
+            if (adaptive) {
+                const bool nf = has_forced && (page_forced_open[s] != 0);
+                const bool nr = has_rand && (page_rand_open[s] != 0);
+                const bool np = (page_open_prob[s] >= 0.5f);
+                if (nf || nr || np) break;
+            }
             cnt += 1;
             s += 1;
         }
@@ -14535,6 +14578,22 @@ extern "C" __global__ __launch_bounds__(128) void l2_fill_page_meta_kernel(
         page_slot_cnt[p] = cnt;
         page_docs[p] = sd;
         page_bh[p] = bh;
+
+        if (has_slot_ends) {
+            const int s_end = st + cnt - 1;
+            int cpos = 0x7fffffff;
+            if (cnt == max_slots) {
+                cpos = slot_ends[s_end];
+            } else if (s_end + 1 < s1 && slot_docs[s_end + 1] != sd) {
+                cpos = slot_ends[s_end];
+            } else if (adaptive && s_end + 1 < s1 && slot_docs[s_end + 1] == sd) {
+                cpos = slot_ends[s_end + 1];
+            }
+            page_close_pos[p] = cpos;
+        }
+
+        prev_cnt = cnt;
+        prev_doc = sd;
         p += 1;
     }
 }
@@ -14591,7 +14650,7 @@ extern "C" __global__ __launch_bounds__(HEAD_DIM) void l2_pack_reduce_kernel(
     }
 }
 
-// Kernel L2-4: l2_pack_pages_v4 独立调用时的精确链式反向核（1 block / page, HEAD_DIM threads）
+// Kernel L2-4a: l2_pack_pages_v4 链式反向核（1 block / page, HEAD_DIM threads，含 g_log_m / g_k_min / g_k_max）
 extern "C" __global__ __launch_bounds__(HEAD_DIM) void l2_pack_bwd_kernel(
     const float* __restrict__ slot_k,
     const float* __restrict__ slot_v,
@@ -14599,18 +14658,26 @@ extern "C" __global__ __launch_bounds__(HEAD_DIM) void l2_pack_bwd_kernel(
     const float* __restrict__ page_k_mean,
     const float* __restrict__ page_v_mean,
     const float* __restrict__ page_m,
+    const float* __restrict__ page_k_min,
+    const float* __restrict__ page_k_max,
     const int* __restrict__ page_slot_start,
     const int* __restrict__ page_slot_cnt,
     const float* __restrict__ d_page_k,
     const float* __restrict__ d_page_v,
     const float* __restrict__ d_page_m,
+    const float* __restrict__ d_page_log_m,
+    const float* __restrict__ d_page_k_min,
+    const float* __restrict__ d_page_k_max,
     float* __restrict__ d_slot_k,
     float* __restrict__ d_slot_v,
     float* __restrict__ d_slot_m,
     int P_tot,
     int has_dk,
     int has_dv,
-    int has_dm
+    int has_dm,
+    int has_dlogm,
+    int has_dkmin,
+    int has_dkmax
 ) {
     __shared__ float sh_red[HEAD_DIM / 32];
     const int p = blockIdx.x;
@@ -14625,7 +14692,22 @@ extern "C" __global__ __launch_bounds__(HEAD_DIM) void l2_pack_bwd_kernel(
     const float pv = page_v_mean[poff];
     const float dkp = has_dk ? d_page_k[poff] : 0.0f;
     const float dvp = has_dv ? d_page_v[poff] : 0.0f;
-    const float dmp = has_dm ? d_page_m[p] : 0.0f;
+    const float dmp_raw = has_dm ? d_page_m[p] : 0.0f;
+    const float dlogmp = (has_dlogm && Mp > 1e-12f) ? (d_page_log_m[p] * inv_Mp) : 0.0f;
+    const float dmp = dmp_raw + dlogmp;
+
+    const float klo = has_dkmin ? page_k_min[poff] : 0.0f;
+    const float khi = has_dkmax ? page_k_max[poff] : 0.0f;
+    int cnt_lo = 0, cnt_hi = 0;
+    if (has_dkmin || has_dkmax) {
+        for (int i = 0; i < cnt; ++i) {
+            const float ks = slot_k[(long long)(st + i) * HEAD_DIM + d];
+            if (has_dkmin && ks == klo) cnt_lo += 1;
+            if (has_dkmax && ks == khi) cnt_hi += 1;
+        }
+    }
+    const float dklo_share = (has_dkmin && cnt_lo > 0) ? (d_page_k_min[poff] / (float)cnt_lo) : 0.0f;
+    const float dkhi_share = (has_dkmax && cnt_hi > 0) ? (d_page_k_max[poff] / (float)cnt_hi) : 0.0f;
 
     for (int i = 0; i < cnt; ++i) {
         const int s = st + i;
@@ -14634,7 +14716,10 @@ extern "C" __global__ __launch_bounds__(HEAD_DIM) void l2_pack_bwd_kernel(
         const float ks = slot_k[soff];
         const float vs = slot_v[soff];
         const float ws = ms * inv_Mp;
-        d_slot_k[soff] = ws * dkp;
+        float g_ks = ws * dkp;
+        if (has_dkmin && ks == klo) g_ks += dklo_share;
+        if (has_dkmax && ks == khi) g_ks += dkhi_share;
+        d_slot_k[soff] = g_ks;
         d_slot_v[soff] = ws * dvp;
         float dot = dkp * (ks - pk) + dvp * (vs - pv);
         dot = warp_sum_32(dot);
@@ -14649,6 +14734,83 @@ extern "C" __global__ __launch_bounds__(HEAD_DIM) void l2_pack_bwd_kernel(
         if (d == 0) {
             d_slot_m[s] = dmp + tot * inv_Mp;
         }
+    }
+}
+
+// Kernel L2-4b: L1 同构无偏 Merge-STE 反向核（1 block / page, HEAD_DIM threads，零原子写冲突）
+extern "C" __global__ __launch_bounds__(HEAD_DIM) void l2_pack_bwd_ste_kernel(
+    const float* __restrict__ page_k_mean,
+    const float* __restrict__ page_v_mean,
+    const float* __restrict__ page_m,
+    const float* __restrict__ page_k_min,
+    const float* __restrict__ page_k_max,
+    const int* __restrict__ page_slot_start,
+    const unsigned char* __restrict__ page_ste_eligible,
+    const float* __restrict__ d_page_k,
+    const float* __restrict__ d_page_v,
+    const float* __restrict__ d_page_k_min,
+    const float* __restrict__ d_page_k_max,
+    float* __restrict__ d_page_open_prob,
+    int P_tot,
+    int has_dk,
+    int has_dv,
+    int has_dkmin,
+    int has_dkmax
+) {
+    __shared__ float sh_red[HEAD_DIM / 32];
+    const int p = blockIdx.x;
+    const int d = threadIdx.x;
+    if (p <= 0 || p >= P_tot || d >= HEAD_DIM) return;
+    if (page_ste_eligible[p] == 0) return;
+
+    const int p1 = p - 1;
+    const int p2 = p;
+    const float m1 = page_m[p1];
+    const float m2 = page_m[p2];
+    const float inv_m12 = 1.0f / fmaxf(m1 + m2, 1e-12f);
+
+    const long long o1 = (long long)p1 * HEAD_DIM + d;
+    const long long o2 = (long long)p2 * HEAD_DIM + d;
+
+    float term = 0.0f;
+    if (has_dk) {
+        const float k1 = page_k_mean[o1];
+        const float k2 = page_k_mean[o2];
+        const float gk1 = d_page_k[o1];
+        const float gk2 = d_page_k[o2];
+        term += ((m2 * gk1 - m1 * gk2) * inv_m12) * (k1 - k2);
+    }
+    if (has_dv) {
+        const float v1 = page_v_mean[o1];
+        const float v2 = page_v_mean[o2];
+        const float gv1 = d_page_v[o1];
+        const float gv2 = d_page_v[o2];
+        term += ((m2 * gv1 - m1 * gv2) * inv_m12) * (v1 - v2);
+    }
+    if (has_dkmin) {
+        const float lo1 = page_k_min[o1];
+        const float lo2 = page_k_min[o2];
+        const float lo12 = fminf(lo1, lo2);
+        term += d_page_k_min[o1] * (lo1 - lo12) + d_page_k_min[o2] * (lo2 - lo12);
+    }
+    if (has_dkmax) {
+        const float hi1 = page_k_max[o1];
+        const float hi2 = page_k_max[o2];
+        const float hi12 = fmaxf(hi1, hi2);
+        term += d_page_k_max[o1] * (hi1 - hi12) + d_page_k_max[o2] * (hi2 - hi12);
+    }
+
+    term = warp_sum_32(term);
+    if ((d & 31) == 0) sh_red[d >> 5] = term;
+    __syncthreads();
+#if HEAD_DIM == 64
+    const float tot = sh_red[0] + sh_red[1];
+#else
+    const float tot = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3];
+#endif
+    if (d == 0) {
+        const int s_start = page_slot_start[p2];
+        d_page_open_prob[s_start] = tot;
     }
 }
 
@@ -14678,6 +14840,7 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_fwd_kernel(
     const int* __restrict__ page_slot_start,
     const int* __restrict__ page_slot_cnt,
     const int* __restrict__ page_head_offs,
+    const int* __restrict__ page_close_pos,
     void* __restrict__ out,
     float* __restrict__ norm_entropy_out,
     int* __restrict__ top_page_idx_out,
@@ -14692,7 +14855,8 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_fwd_kernel(
     int page_size,
     int top_k2,
     int has_qidx,
-    int dtype_code
+    int dtype_code,
+    int has_close_pos
 ) {
     __shared__ float sh_top_sc[4][MAX_TOP_K2];
     __shared__ int sh_top_id[4][MAX_TOP_K2];
@@ -14700,8 +14864,8 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_fwd_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int bh = blockIdx.x;
-    const int iq = blockIdx.y * 4 + warp;
+    const int iq = blockIdx.x * 4 + warp;
+    const int bh = blockIdx.y;
     if (iq >= T_q) return;
 
     const int b = bh / H;
@@ -14797,13 +14961,16 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_fwd_kernel(
         }
         const int p_st = page_slot_start[p];
         const int p_cnt = page_slot_cnt[p];
+        if (p_cnt <= 0) continue;
         const int first_end = slot_ends[p_st];
         if (first_end >= q_pos) {
             if (is_simple) break;
             continue;
         }
-        const int last_end = slot_ends[p_st + p_cnt - 1];
-        if (p_cnt == page_size && last_end < q_pos) {
+        const int close_pos = has_close_pos
+            ? page_close_pos[p]
+            : ((p_cnt == page_size) ? slot_ends[p_st + p_cnt - 1] : 0x7fffffff);
+        if (close_pos < q_pos) {
             const long long poff = (long long)p * HEAD_DIM;
             const float pk0 = page_k_mean[poff + lane];
             const float pk1 = page_k_mean[poff + 32 + lane];
@@ -14952,6 +15119,7 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_bwd_q_kernel(
     const int* __restrict__ page_slot_start,
     const int* __restrict__ page_slot_cnt,
     const int* __restrict__ page_head_offs,
+    const int* __restrict__ page_close_pos,
     void* __restrict__ dq_out,
     float* __restrict__ D_q_out,
     float* __restrict__ d_sink_out,
@@ -14968,13 +15136,14 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_bwd_q_kernel(
     int page_size,
     int has_qidx,
     int dtype_code,
-    int direct_store
+    int direct_store,
+    int has_close_pos
 ) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int bh = blockIdx.x;
-    const int iq = blockIdx.y * 4 + warp;
+    const int iq = blockIdx.x * 4 + warp;
+    const int bh = blockIdx.y;
     if (iq >= T_q) return;
 
     const int b = bh / H;
@@ -15109,12 +15278,15 @@ extern "C" __global__ __launch_bounds__(128) void l2_hot_bwd_q_kernel(
         }
         const int p_st = page_slot_start[p];
         const int p_cnt = page_slot_cnt[p];
+        if (p_cnt <= 0) continue;
         if (slot_ends[p_st] >= q_pos) {
             if (is_simple) break;
             continue;
         }
-        const int last_end = slot_ends[p_st + p_cnt - 1];
-        if (p_cnt == page_size && last_end < q_pos) {
+        const int close_pos = has_close_pos
+            ? page_close_pos[p]
+            : ((p_cnt == page_size) ? slot_ends[p_st + p_cnt - 1] : 0x7fffffff);
+        if (close_pos < q_pos) {
             const long long poff = (long long)p * HEAD_DIM;
             const float pk0 = page_k_mean[poff + lane];
             const float pk1 = page_k_mean[poff + 32 + lane];
@@ -15211,9 +15383,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_hot_bwd_kv_kernel(
     const int* __restrict__ page_slot_start,
     const int* __restrict__ page_slot_cnt,
     const int* __restrict__ page_bh,
+    const int* __restrict__ page_close_pos,
     float* __restrict__ dK_slot,
     float* __restrict__ dV_slot,
     float* __restrict__ dM_slot,
+    float* __restrict__ d_page_k,
+    float* __restrict__ d_page_v,
+    float* __restrict__ d_page_m,
     int B,
     int T,
     int T_q,
@@ -15221,7 +15397,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_hot_bwd_kv_kernel(
     int P_tot,
     int page_size,
     int has_qidx,
-    int dtype_code
+    int dtype_code,
+    int has_close_pos,
+    int need_page_grad
 ) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -15235,13 +15413,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_hot_bwd_kv_kernel(
     const int h = bh - b * H;
     const int p_st = page_slot_start[p];
     const int p_cnt = page_slot_cnt[p];
+    if (p_cnt <= 0) return;
     const int p_doc = page_docs[p];
-    const int last_end = slot_ends[p_st + p_cnt - 1];
-    const bool is_full = (p_cnt == page_size);
+    const int close_pos = has_close_pos
+        ? page_close_pos[p]
+        : ((p_cnt == page_size) ? slot_ends[p_st + p_cnt - 1] : 0x7fffffff);
+    const bool can_close = (close_pos < 0x7fffffff);
     const bool is_simple = (bh_flags[bh] & 1) != 0;
 
-    // Step A: 闭合粗页反向 + 精确链式分摊到全部 p_cnt 子槽
-    if (is_full) {
+    // Step A: 闭合粗页反向 + 精确链式分摊到全部 p_cnt 子槽（并可选写出 d_page_k/v/m 供 Merge-STE）
+    if (can_close) {
         const long long poff = (long long)p * HEAD_DIM;
         const float pk0 = page_k_mean[poff + lane];
         const float pk1 = page_k_mean[poff + 32 + lane];
@@ -15263,10 +15444,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_hot_bwd_kv_kernel(
 #endif
         float dmp = 0.0f;
 
-        const int iq_lo = (!has_qidx && is_simple) ? min(T_q, last_end + 1) : 0;
+        const int iq_lo = (!has_qidx && is_simple) ? min(T_q, close_pos + 1) : 0;
         for (int iq = iq_lo; iq < T_q; ++iq) {
             const int qp = has_qidx ? query_indices[(long long)b * T_q + iq] : iq;
-            if (qp <= last_end || qp >= T) continue;
+            if (qp <= close_pos || qp >= T) continue;
             const int qd = doc_id[(long long)b * T + qp];
             if (qd != p_doc) {
                 if (!has_qidx && is_simple && qd > p_doc) break;
@@ -15304,6 +15485,19 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_hot_bwd_kv_kernel(
         }
 
         const float dM_p = dmp * inv_Mp;
+        if (need_page_grad) {
+            d_page_k[poff + lane] = dkp0;
+            d_page_k[poff + 32 + lane] = dkp1;
+            d_page_v[poff + lane] = dvp0;
+            d_page_v[poff + 32 + lane] = dvp1;
+#if HEAD_DIM == 128
+            d_page_k[poff + 64 + lane] = dkp2;
+            d_page_k[poff + 96 + lane] = dkp3;
+            d_page_v[poff + 64 + lane] = dvp2;
+            d_page_v[poff + 96 + lane] = dvp3;
+#endif
+            if (lane == 0) d_page_m[p] = dM_p;
+        }
         for (int i = 0; i < p_cnt; ++i) {
             const int s = p_st + i;
             const long long soff = (long long)s * HEAD_DIM;
@@ -15374,11 +15568,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_hot_bwd_kv_kernel(
         float dms = 0.0f;
 
         const int iq_lo = (!has_qidx && is_simple) ? min(T_q, end_s + 1) : 0;
-        const int iq_hi = (!has_qidx && is_simple && is_full) ? min(T_q, last_end + 1) : T_q;
+        const int iq_hi = (!has_qidx && is_simple && can_close) ? min(T_q, close_pos + 1) : T_q;
         for (int iq = iq_lo; iq < iq_hi; ++iq) {
             const int qp = has_qidx ? query_indices[(long long)b * T_q + iq] : iq;
             if (qp <= end_s || qp >= T) continue;
-            if (is_full && qp > last_end) continue;
+            if (can_close && qp > close_pos) continue;
             const int qd = doc_id[(long long)b * T + qp];
             if (qd != p_doc) {
                 if (!has_qidx && is_simple && qd > p_doc) break;
@@ -15497,6 +15691,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_fwd_kernel(
     const int* __restrict__ page_slot_start,
     const int* __restrict__ page_slot_cnt,
     const int* __restrict__ page_head_offs,
+    const int* __restrict__ page_close_pos,
     void* __restrict__ out,
     float* __restrict__ lse_out,
     float* __restrict__ scale_ss_out,
@@ -15517,7 +15712,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_fwd_kernel(
     int has_eb0,
     int has_eb1,
     int dtype_code,
-    int has_amask
+    int has_amask,
+    int has_close_pos
 ) {
     __shared__ int sh_sel_p[4][MAX_TOP_K2];
     __shared__ signed char sh_top_sgn[4][TOP_K];
@@ -15530,8 +15726,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_fwd_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int bh = blockIdx.x;
-    const int iq = blockIdx.y * 4 + warp;
+    const int iq = blockIdx.x * 4 + warp;
+    const int bh = blockIdx.y;
     if (iq >= T_q) return;
 
     const int b = bh / H;
@@ -15612,12 +15808,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_fwd_kernel(
         }
         const int p_st = page_slot_start[p];
         const int p_cnt = page_slot_cnt[p];
+        if (p_cnt <= 0) continue;
         if (slot_ends[p_st] >= q_pos) {
             if (is_simple) break;
             continue;
         }
-        const int last_end = slot_ends[p_st + p_cnt - 1];
-        const bool is_closed_p = (p_cnt == page_size && last_end < q_pos);
+        const int close_pos = has_close_pos
+            ? page_close_pos[p]
+            : ((p_cnt == page_size) ? slot_ends[p_st + p_cnt - 1] : 0x7fffffff);
+        const bool is_closed_p = (close_pos < q_pos);
         const bool p_sel = is_closed_p && (use_smem_sel ? l2_page_in_sel(sh_sel_p[warp], top_k2, p) : l2_page_in_sel(sel_row_glb, top_k2, p));
         if (is_closed_p && !p_sel) {
             const long long poff = (long long)p * HEAD_DIM;
@@ -15776,6 +15975,7 @@ extern "C" __global__ __launch_bounds__(128) void l2_twohop_bwd_q_kernel(
     const int* __restrict__ page_slot_start,
     const int* __restrict__ page_slot_cnt,
     const int* __restrict__ page_head_offs,
+    const int* __restrict__ page_close_pos,
     void* __restrict__ dq_out,
     float* __restrict__ D_q_out,
     float* __restrict__ d_sink_out,
@@ -15796,7 +15996,8 @@ extern "C" __global__ __launch_bounds__(128) void l2_twohop_bwd_q_kernel(
     int has_dtop,
     int dtype_code,
     int direct_store,
-    int has_amask
+    int has_amask,
+    int has_close_pos
 ) {
     __shared__ int sh_sel_p[4][MAX_TOP_K2];
     __shared__ int sh_top_st[4][TOP_K];
@@ -15806,8 +16007,8 @@ extern "C" __global__ __launch_bounds__(128) void l2_twohop_bwd_q_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int bh = blockIdx.x;
-    const int iq = blockIdx.y * 4 + warp;
+    const int iq = blockIdx.x * 4 + warp;
+    const int bh = blockIdx.y;
     if (iq >= T_q) return;
 
     const int b = bh / H;
@@ -15982,12 +16183,15 @@ extern "C" __global__ __launch_bounds__(128) void l2_twohop_bwd_q_kernel(
         }
         const int p_st = page_slot_start[p];
         const int p_cnt = page_slot_cnt[p];
+        if (p_cnt <= 0) continue;
         if (slot_ends[p_st] >= q_pos) {
             if (is_simple) break;
             continue;
         }
-        const int last_end = slot_ends[p_st + p_cnt - 1];
-        const bool is_closed_p = (p_cnt == page_size && last_end < q_pos);
+        const int close_pos = has_close_pos
+            ? page_close_pos[p]
+            : ((p_cnt == page_size) ? slot_ends[p_st + p_cnt - 1] : 0x7fffffff);
+        const bool is_closed_p = (close_pos < q_pos);
         if (is_closed_p && !l2_page_in_sel(sel_ptr, top_k2, p)) {
             const long long poff = (long long)p * HEAD_DIM;
             const float pk0 = page_k_mean[poff + lane];
@@ -16102,9 +16306,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_bwd_kv_kernel(
     const int* __restrict__ page_slot_start,
     const int* __restrict__ page_slot_cnt,
     const int* __restrict__ page_bh,
+    const int* __restrict__ page_close_pos,
     float* __restrict__ dK_slot,
     float* __restrict__ dV_slot,
     float* __restrict__ dM_slot,
+    float* __restrict__ d_page_k,
+    float* __restrict__ d_page_v,
+    float* __restrict__ d_page_m,
     const unsigned char* __restrict__ active_mask,
     int B,
     int T,
@@ -16116,7 +16324,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_bwd_kv_kernel(
     int has_qidx,
     int has_dtop,
     int dtype_code,
-    int has_amask
+    int has_amask,
+    int has_close_pos,
+    int need_page_grad
 ) {
     __shared__ float sh_Q[L2_KV_QTILE][HEAD_DIM];
     __shared__ float sh_dO[L2_KV_QTILE][HEAD_DIM];
@@ -16152,17 +16362,19 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_bwd_kv_kernel(
 
     const int p_doc = page_docs[p];
     const int first_end = slot_ends[p_st];
-    const int last_end = slot_ends[p_st + p_cnt - 1];
-    const bool is_full = (p_cnt == page_size);
+    const int close_pos = has_close_pos
+        ? page_close_pos[p]
+        : ((p_cnt == page_size) ? slot_ends[p_st + p_cnt - 1] : 0x7fffffff);
+    const bool can_close = (close_pos < 0x7fffffff);
     const bool is_simple = (bh_flags[bh] & 1) != 0;
-    const float logM_p = is_full ? page_log_m[p] : 0.0f;
+    const float logM_p = can_close ? page_log_m[p] : 0.0f;
 
     if (tid == 0) {
         sh_n_exp = 0;
         sh_n_crs = 0;
         sh_stop_scan = 0;
     }
-    if (is_full && tid < HEAD_DIM) {
+    if (can_close && tid < HEAD_DIM) {
         const long long poff = (long long)p * HEAD_DIM;
         sh_pk[tid] = page_k_mean[poff + tid];
         sh_pv[tid] = page_v_mean[poff + tid];
@@ -16202,7 +16414,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_bwd_kv_kernel(
                     if (qp > first_end && qp < T) {
                         const int qd = doc_id[(long long)b * T + qp];
                         if (qd == p_doc) {
-                            if (is_full && qp > last_end) {
+                            if (can_close && qp > close_pos) {
                                 cls = l2_page_in_sel(top_page_idx + bqh * top_k2, top_k2, p) ? 2 : 1;
                             } else {
                                 cls = 2;
@@ -16236,7 +16448,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_bwd_kv_kernel(
             // Step A (Coarse): 4 warps 并行直算未展开粗页梯度（每个粗查询仅读 DRAM 1 次）
             const int n_crs = sh_n_crs;
             const bool stop_now = (sh_stop_scan != 0);
-            if (is_full && n_crs > 0) {
+            if (can_close && n_crs > 0) {
                 any_crs = true;
                 const float pk0 = sh_pk[lane];
                 const float pk1 = sh_pk[32 + lane];
@@ -16413,7 +16625,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_bwd_kv_kernel(
     }
 
     // 归约 4-warp Step A 粗页梯度并链式分摊回全部 p_cnt 子槽（复用 sh_Q / sh_dO / sh_lse）
-    if (is_full && any_crs) {
+    if (can_close && any_crs) {
         sh_Q[warp][lane] = dkp0;
         sh_Q[warp][32 + lane] = dkp1;
         sh_dO[warp][lane] = dvp0;
@@ -16449,6 +16661,21 @@ extern "C" __global__ __launch_bounds__(128, 2) void l2_twohop_bwd_kv_kernel(
         const float M_p = page_m[p];
         const float inv_Mp = 1.0f / fmaxf(M_p, 1e-12f);
         const float dM_p = tot_dmp * inv_Mp;
+
+        if (need_page_grad && warp == 0) {
+            const long long poff = (long long)p * HEAD_DIM;
+            d_page_k[poff + lane] = tot_dkp0;
+            d_page_k[poff + 32 + lane] = tot_dkp1;
+            d_page_v[poff + lane] = tot_dvp0;
+            d_page_v[poff + 32 + lane] = tot_dvp1;
+#if HEAD_DIM == 128
+            d_page_k[poff + 64 + lane] = tot_dkp2;
+            d_page_k[poff + 96 + lane] = tot_dkp3;
+            d_page_v[poff + 64 + lane] = tot_dvp2;
+            d_page_v[poff + 96 + lane] = tot_dvp3;
+#endif
+            if (lane == 0) d_page_m[p] = dM_p;
+        }
 
         for (int i = warp; i < p_cnt; i += 4) {
             const int s = p_st + i;
@@ -16487,6 +16714,7 @@ _L2_KERNEL_NAMES = (
     "l2_fill_page_meta_kernel",
     "l2_pack_reduce_kernel",
     "l2_pack_bwd_kernel",
+    "l2_pack_bwd_ste_kernel",
     "l2_hot_fwd_kernel",
     "l2_hot_bwd_q_kernel",
     "l2_hot_bwd_kv_kernel",
@@ -16596,16 +16824,47 @@ def l2_pack_pages_v4_eager(
     slot_docs: torch.Tensor,
     head_offs: torch.Tensor,
     page_size: int = 16,
+    *,
+    slot_ends: torch.Tensor | None = None,
+    page_open_prob: torch.Tensor | None = None,
+    page_forced_open: torch.Tensor | None = None,
+    page_rand_open: torch.Tensor | None = None,
+    page_max_slots: int = 64,
 ) -> dict[str, Any]:
-    """L2 零参数固定 page_size 槽章页打包纯 PyTorch 参考实现（严格不跨文档、精确质量守恒与 [k_min, k_max]）。"""
+    """L2 章页打包纯 PyTorch 参考实现（支持固定 page_size 与方案 A 自适应 PageGate + page_close_pos + L1 同构无偏 Merge-STE）。"""
     page_size = int(page_size)
+    page_max_slots = int(page_max_slots)
     if page_size < 1:
         raise ValueError(f"page_size 必须 >= 1，得到 {page_size}")
+    if page_max_slots < 1:
+        raise ValueError(f"page_max_slots 必须 >= 1，得到 {page_max_slots}")
     device = slot_k.device
+    S_tot = int(slot_k.shape[0])
     dh = int(slot_k.shape[-1])
     BH = int(head_offs.numel()) - 1
+    adaptive = page_open_prob is not None
+    max_slots = page_max_slots if adaptive else page_size
+
+    if adaptive and (page_open_prob.ndim != 1 or int(page_open_prob.shape[0]) != S_tot):
+        raise ValueError(f"page_open_prob 形状必须为 ({S_tot},)，得到 {tuple(page_open_prob.shape)}")
+    if page_forced_open is not None and (page_forced_open.ndim != 1 or int(page_forced_open.shape[0]) != S_tot):
+        raise ValueError(f"page_forced_open 形状必须为 ({S_tot},)，得到 {tuple(page_forced_open.shape)}")
+    if page_rand_open is not None and (page_rand_open.ndim != 1 or int(page_rand_open.shape[0]) != S_tot):
+        raise ValueError(f"page_rand_open 形状必须为 ({S_tot},)，得到 {tuple(page_rand_open.shape)}")
+
+    has_close_pos = (slot_ends is not None) or adaptive
+    if slot_ends is not None:
+        ends_cpu = slot_ends.detach().cpu().tolist()
+    elif adaptive:
+        ends_cpu = list(range(S_tot))
+    else:
+        ends_cpu = None
+
     offs_cpu = head_offs.detach().cpu().tolist()
     docs_cpu = slot_docs.detach().cpu().tolist()
+    prob_cpu = page_open_prob.detach().float().cpu().tolist() if adaptive else None
+    forced_cpu = page_forced_open.detach().to(torch.bool).cpu().tolist() if (adaptive and page_forced_open is not None) else None
+    rand_cpu = page_rand_open.detach().to(torch.bool).cpu().tolist() if (adaptive and page_rand_open is not None) else None
 
     k_f = slot_k.float()
     v_f = slot_v.float()
@@ -16615,29 +16874,68 @@ def l2_pack_pages_v4_eager(
     p_cnts: list[int] = []
     p_docs: list[int] = []
     p_bhs: list[int] = []
+    p_close: list[int] = []
+    p_ste_elig: list[bool] = []
     p_head_offs = [0]
+    hard_open_list = [False] * S_tot
 
     for bh in range(BH):
-        s = int(offs_cpu[bh])
-        s_end = int(offs_cpu[bh + 1])
-        while s < s_end:
+        s0 = int(offs_cpu[bh])
+        s1 = int(offs_cpu[bh + 1])
+        s = s0
+        prev_cnt = 0
+        prev_doc = -0x7FFFFFFF
+        while s < s1:
             sd = int(docs_cpu[s])
             st = s
+            is_first = (s == s0)
+            doc_chg = (not is_first) and (sd != prev_doc)
+            cap_hit = (not is_first) and (prev_cnt >= max_slots)
+            f_in = bool(forced_cpu[s]) if forced_cpu is not None else False
+            eff_forced = is_first or doc_chg or cap_hit or f_in
+            hard_open_list[s] = True
+            p_ste_elig.append((not eff_forced) if adaptive else False)
+
             cnt = 1
             s += 1
-            while s < s_end and cnt < page_size and int(docs_cpu[s]) == sd:
+            while s < s1 and cnt < max_slots and int(docs_cpu[s]) == sd:
+                if adaptive:
+                    nf = bool(forced_cpu[s]) if forced_cpu is not None else False
+                    nr = bool(rand_cpu[s]) if rand_cpu is not None else False
+                    np_ = float(prob_cpu[s]) >= 0.5
+                    if nf or nr or np_:
+                        break
                 cnt += 1
                 s += 1
+
             p_starts.append(st)
             p_cnts.append(cnt)
             p_docs.append(sd)
             p_bhs.append(bh)
+
+            if ends_cpu is not None:
+                s_end = st + cnt - 1
+                cpos = 2147483647
+                if cnt == max_slots:
+                    cpos = int(ends_cpu[s_end])
+                elif s_end + 1 < s1 and int(docs_cpu[s_end + 1]) != sd:
+                    cpos = int(ends_cpu[s_end])
+                elif adaptive and s_end + 1 < s1 and int(docs_cpu[s_end + 1]) == sd:
+                    cpos = int(ends_cpu[s_end + 1])
+                p_close.append(cpos)
+
+            prev_cnt = cnt
+            prev_doc = sd
         p_head_offs.append(len(p_starts))
 
+    page_hard_open = torch.tensor(hard_open_list, dtype=torch.bool, device=device)
     P_tot = len(p_starts)
     if P_tot == 0:
-        return {
-            "page_k_mean": torch.empty((0, dh), dtype=torch.float32, device=device),
+        z_k = torch.empty((0, dh), dtype=torch.float32, device=device)
+        if adaptive and page_open_prob.requires_grad:
+            z_k = z_k + 0.0 * page_open_prob.float().sum()
+        res: dict[str, Any] = {
+            "page_k_mean": z_k,
             "page_v_mean": torch.empty((0, dh), dtype=torch.float32, device=device),
             "page_m": torch.empty((0,), dtype=torch.float32, device=device),
             "page_log_m": torch.empty((0,), dtype=torch.float32, device=device),
@@ -16649,7 +16947,13 @@ def l2_pack_pages_v4_eager(
             "page_head_offs": torch.tensor(p_head_offs, dtype=torch.int32, device=device),
             "page_bh": torch.empty((0,), dtype=torch.int32, device=device),
             "page_size": page_size,
+            "page_max_slots": max_slots,
+            "adaptive_pages": adaptive,
+            "page_hard_open": page_hard_open,
         }
+        if has_close_pos:
+            res["page_close_pos"] = torch.empty((0,), dtype=torch.int32, device=device)
+        return res
 
     km_list, vm_list, m_list, klo_list, khi_list = [], [], [], [], []
     for st, cnt in zip(p_starts, p_cnts):
@@ -16664,8 +16968,41 @@ def l2_pack_pages_v4_eager(
         klo_list.append(ks.amin(dim=0))
         khi_list.append(ks.amax(dim=0))
 
+    # L1 同构无偏 Merge-STE（零前向扰动，仅非强制且未触顶 page_max_slots 的硬开页边界注梯）
+    if adaptive and page_open_prob.requires_grad:
+        prob_f = page_open_prob.float()
+        any_ste = False
+        for p in range(1, P_tot):
+            if not p_ste_elig[p]:
+                continue
+            any_ste = True
+            p1, p2 = p - 1, p
+            s_st = p_starts[p2]
+            m1 = m_list[p1].detach()
+            m2 = m_list[p2].detach()
+            inv_m12 = 1.0 / (m1 + m2).clamp_min(1e-12)
+            dk_dir = (km_list[p1].detach() - km_list[p2].detach()) * inv_m12
+            dv_dir = (vm_list[p1].detach() - vm_list[p2].detach()) * inv_m12
+            lo1 = klo_list[p1].detach()
+            lo2 = klo_list[p2].detach()
+            lo12 = torch.minimum(lo1, lo2)
+            hi1 = khi_list[p1].detach()
+            hi2 = khi_list[p2].detach()
+            hi12 = torch.maximum(hi1, hi2)
+            delta_p = prob_f[s_st] - prob_f[s_st].detach()
+            km_list[p1] = km_list[p1] + delta_p * (m2 * dk_dir)
+            km_list[p2] = km_list[p2] - delta_p * (m1 * dk_dir)
+            vm_list[p1] = vm_list[p1] + delta_p * (m2 * dv_dir)
+            vm_list[p2] = vm_list[p2] - delta_p * (m1 * dv_dir)
+            klo_list[p1] = klo_list[p1] + delta_p * (lo1 - lo12)
+            klo_list[p2] = klo_list[p2] + delta_p * (lo2 - lo12)
+            khi_list[p1] = khi_list[p1] + delta_p * (hi1 - hi12)
+            khi_list[p2] = khi_list[p2] + delta_p * (hi2 - hi12)
+        if not any_ste:
+            km_list[0] = km_list[0] + 0.0 * prob_f.sum()
+
     page_m = torch.stack(m_list, dim=0)
-    return {
+    res = {
         "page_k_mean": torch.stack(km_list, dim=0),
         "page_v_mean": torch.stack(vm_list, dim=0),
         "page_m": page_m,
@@ -16678,7 +17015,13 @@ def l2_pack_pages_v4_eager(
         "page_head_offs": torch.tensor(p_head_offs, dtype=torch.int32, device=device),
         "page_bh": torch.tensor(p_bhs, dtype=torch.int32, device=device),
         "page_size": page_size,
+        "page_max_slots": max_slots,
+        "adaptive_pages": adaptive,
+        "page_hard_open": page_hard_open,
     }
+    if has_close_pos:
+        res["page_close_pos"] = torch.tensor(p_close, dtype=torch.int32, device=device)
+    return res
 
 
 class _L2PackPagesV4NVRTC(torch.autograd.Function):
@@ -16690,17 +17033,70 @@ class _L2PackPagesV4NVRTC(torch.autograd.Function):
         slot_m: torch.Tensor,
         slot_docs: torch.Tensor,
         head_offs: torch.Tensor,
+        slot_ends: torch.Tensor | None,
+        page_open_prob: torch.Tensor | None,
+        page_forced_open: torch.Tensor | None,
+        page_rand_open: torch.Tensor | None,
         page_size: int,
+        page_max_slots: int,
     ):
         device = slot_k.device
+        S_tot = int(slot_k.shape[0])
         dh = int(slot_k.shape[-1])
         BH = int(head_offs.numel()) - 1
+        adaptive = 1 if (page_open_prob is not None) else 0
+        max_slots = int(page_max_slots) if adaptive else int(page_size)
 
         sk_f = slot_k if (slot_k.dtype == torch.float32 and slot_k.is_contiguous()) else slot_k.float().contiguous()
         sv_f = slot_v if (slot_v.dtype == torch.float32 and slot_v.is_contiguous()) else slot_v.float().contiguous()
         sm_f = slot_m if (slot_m.dtype == torch.float32 and slot_m.is_contiguous()) else slot_m.float().contiguous()
         sd_i = slot_docs if (slot_docs.dtype == torch.int32 and slot_docs.is_contiguous()) else slot_docs.to(dtype=torch.int32).contiguous()
         ho_i = head_offs if (head_offs.dtype == torch.int32 and head_offs.is_contiguous()) else head_offs.to(dtype=torch.int32).contiguous()
+
+        has_slot_ends = 1 if (slot_ends is not None) else 0
+        if has_slot_ends:
+            se_i = slot_ends if (slot_ends.dtype == torch.int32 and slot_ends.is_contiguous()) else slot_ends.to(dtype=torch.int32).contiguous()
+            se_ptr = int(se_i.data_ptr())
+        else:
+            se_i = torch.empty(0, dtype=torch.int32, device=device)
+            se_ptr = 0
+
+        if adaptive:
+            prob_f = page_open_prob if (page_open_prob.dtype == torch.float32 and page_open_prob.is_contiguous()) else page_open_prob.float().contiguous()
+            prob_ptr = int(prob_f.data_ptr())
+            prob_dt = page_open_prob.dtype
+            has_forced = 1 if (page_forced_open is not None) else 0
+            if has_forced:
+                fo_u8 = (
+                    page_forced_open
+                    if (page_forced_open.dtype in (torch.bool, torch.uint8) and page_forced_open.is_contiguous())
+                    else page_forced_open.to(dtype=torch.uint8).contiguous()
+                )
+                fo_ptr = int(fo_u8.data_ptr())
+            else:
+                fo_u8 = torch.empty(0, dtype=torch.uint8, device=device)
+                fo_ptr = 0
+            has_rand = 1 if (page_rand_open is not None) else 0
+            if has_rand:
+                ro_u8 = (
+                    page_rand_open
+                    if (page_rand_open.dtype in (torch.bool, torch.uint8) and page_rand_open.is_contiguous())
+                    else page_rand_open.to(dtype=torch.uint8).contiguous()
+                )
+                ro_ptr = int(ro_u8.data_ptr())
+            else:
+                ro_u8 = torch.empty(0, dtype=torch.uint8, device=device)
+                ro_ptr = 0
+        else:
+            prob_f = torch.empty(0, dtype=torch.float32, device=device)
+            prob_ptr = 0
+            prob_dt = torch.float32
+            has_forced = 0
+            fo_u8 = torch.empty(0, dtype=torch.uint8, device=device)
+            fo_ptr = 0
+            has_rand = 0
+            ro_u8 = torch.empty(0, dtype=torch.uint8, device=device)
+            ro_ptr = 0
 
         maj, min_ = _device_cap(device)
         kern = _get_l2_kernels(dh, maj, min_, top_k=4)
@@ -16716,13 +17112,19 @@ class _L2PackPagesV4NVRTC(torch.autograd.Function):
             page_counts = torch.empty((BH,), dtype=torch.int32, device=device)
             u64[0].value = sd_i.data_ptr()
             u64[1].value = ho_i.data_ptr()
-            u64[2].value = page_counts.data_ptr()
+            u64[2].value = prob_ptr
+            u64[3].value = fo_ptr
+            u64[4].value = ro_ptr
+            u64[5].value = page_counts.data_ptr()
             i32[0].value = BH
-            i32[1].value = int(page_size)
-            for idx in range(3):
+            i32[1].value = max_slots
+            i32[2].value = adaptive
+            i32[3].value = has_forced
+            i32[4].value = has_rand
+            for idx in range(6):
                 pa[idx] = sc.u64_addr[idx]
-            pa[3] = sc.i32_addr[0]
-            pa[4] = sc.i32_addr[1]
+            for j in range(5):
+                pa[6 + j] = sc.i32_addr[j]
             _launch_raw(funcs["l2_plan_pages_kernel"], (BH + 127) // 128, 1, 1, 128, 1, 1, stream_ptr, pa)
 
             page_head_offs = torch.empty((BH + 1,), dtype=torch.int32, device=device)
@@ -16740,21 +17142,35 @@ class _L2PackPagesV4NVRTC(torch.autograd.Function):
         page_slot_start = torch.empty((P_tot,), dtype=torch.int32, device=device)
         page_slot_cnt = torch.empty((P_tot,), dtype=torch.int32, device=device)
         page_bh = torch.empty((P_tot,), dtype=torch.int32, device=device)
+        page_close_pos = torch.empty((P_tot if has_slot_ends else 0,), dtype=torch.int32, device=device)
+        page_hard_open = torch.zeros((S_tot,), dtype=torch.bool, device=device)
+        page_ste_eligible = torch.empty((P_tot if adaptive else 0,), dtype=torch.uint8, device=device)
 
         if P_tot > 0:
             u64[0].value = sd_i.data_ptr()
-            u64[1].value = ho_i.data_ptr()
-            u64[2].value = page_head_offs.data_ptr()
-            u64[3].value = page_slot_start.data_ptr()
-            u64[4].value = page_slot_cnt.data_ptr()
-            u64[5].value = page_docs.data_ptr()
-            u64[6].value = page_bh.data_ptr()
+            u64[1].value = se_ptr
+            u64[2].value = ho_i.data_ptr()
+            u64[3].value = page_head_offs.data_ptr()
+            u64[4].value = prob_ptr
+            u64[5].value = fo_ptr
+            u64[6].value = ro_ptr
+            u64[7].value = page_slot_start.data_ptr()
+            u64[8].value = page_slot_cnt.data_ptr()
+            u64[9].value = page_docs.data_ptr()
+            u64[10].value = page_bh.data_ptr()
+            u64[11].value = int(page_close_pos.data_ptr()) if has_slot_ends else 0
+            u64[12].value = page_hard_open.data_ptr()
+            u64[13].value = int(page_ste_eligible.data_ptr()) if adaptive else 0
             i32[0].value = BH
-            i32[1].value = int(page_size)
-            for idx in range(7):
+            i32[1].value = max_slots
+            i32[2].value = adaptive
+            i32[3].value = has_slot_ends
+            i32[4].value = has_forced
+            i32[5].value = has_rand
+            for idx in range(14):
                 pa[idx] = sc.u64_addr[idx]
-            pa[7] = sc.i32_addr[0]
-            pa[8] = sc.i32_addr[1]
+            for j in range(6):
+                pa[14 + j] = sc.i32_addr[j]
             _launch_raw(funcs["l2_fill_page_meta_kernel"], (BH + 127) // 128, 1, 1, 128, 1, 1, stream_ptr, pa)
 
             u64[0].value = sk_f.data_ptr()
@@ -16775,66 +17191,129 @@ class _L2PackPagesV4NVRTC(torch.autograd.Function):
             _launch_raw(funcs["l2_pack_reduce_kernel"], P_tot, 1, 1, dh, 1, 1, stream_ptr, pa)
 
         ctx.mark_non_differentiable(
-            page_log_m, page_k_min, page_k_max, page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh,
+            page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh,
+            page_close_pos, page_hard_open,
         )
-        ctx.save_for_backward(sk_f, sv_f, sm_f, page_k_mean, page_v_mean, page_m, page_slot_start, page_slot_cnt)
-        ctx.meta = (P_tot, dh, slot_k.dtype, slot_v.dtype, slot_m.dtype)
+        ctx.save_for_backward(
+            sk_f, sv_f, sm_f, page_k_mean, page_v_mean, page_m, page_k_min, page_k_max,
+            page_slot_start, page_slot_cnt, page_ste_eligible,
+        )
+        ctx.meta = (P_tot, S_tot, dh, adaptive, slot_k.dtype, slot_v.dtype, slot_m.dtype, prob_dt)
         return (
             page_k_mean, page_v_mean, page_m, page_log_m, page_k_min, page_k_max,
             page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh,
+            page_close_pos, page_hard_open,
         )
 
     @staticmethod
-    def backward(ctx, d_pk, d_pv, d_pm, *_rest):
-        sk_f, sv_f, sm_f, pkm, pvm, pm, pst, pcnt = ctx.saved_tensors
-        P_tot, dh, dt_k, dt_v, dt_m = ctx.meta
+    def backward(ctx, d_pk, d_pv, d_pm, d_plogm, d_pkmin, d_pkmax, *_rest):
+        (
+            sk_f, sv_f, sm_f, pkm, pvm, pm, pkmin, pkmax,
+            pst, pcnt, ste_elig,
+        ) = ctx.saved_tensors
+        P_tot, S_tot, dh, adaptive, dt_k, dt_v, dt_m, prob_dt = ctx.meta
         device = sk_f.device
 
-        d_sk = torch.zeros_like(sk_f)
-        d_sv = torch.zeros_like(sv_f)
-        d_sm = torch.zeros_like(sm_f)
-        if P_tot > 0 and (d_pk is not None or d_pv is not None or d_pm is not None):
-            has_dk = 1 if d_pk is not None else 0
-            has_dv = 1 if d_pv is not None else 0
-            has_dm = 1 if d_pm is not None else 0
+        need_slot_grad = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2])
+        need_prob_grad = bool(adaptive and ctx.needs_input_grad[6])
+
+        d_sk = torch.zeros_like(sk_f) if need_slot_grad else None
+        d_sv = torch.zeros_like(sv_f) if need_slot_grad else None
+        d_sm = torch.zeros_like(sm_f) if need_slot_grad else None
+        d_prob = torch.zeros((S_tot,), dtype=torch.float32, device=device) if need_prob_grad else None
+
+        has_dk = 1 if (d_pk is not None) else 0
+        has_dv = 1 if (d_pv is not None) else 0
+        has_dm = 1 if (d_pm is not None) else 0
+        has_dlogm = 1 if (d_plogm is not None) else 0
+        has_dkmin = 1 if (d_pkmin is not None) else 0
+        has_dkmax = 1 if (d_pkmax is not None) else 0
+        any_grad = bool(has_dk or has_dv or has_dm or has_dlogm or has_dkmin or has_dkmax)
+
+        if P_tot > 0 and any_grad and (need_slot_grad or need_prob_grad):
             dk_f = d_pk.float().contiguous() if has_dk else torch.empty(0, dtype=torch.float32, device=device)
             dv_f = d_pv.float().contiguous() if has_dv else torch.empty(0, dtype=torch.float32, device=device)
             dm_f = d_pm.float().contiguous() if has_dm else torch.empty(0, dtype=torch.float32, device=device)
+            dlogm_f = d_plogm.float().contiguous() if has_dlogm else torch.empty(0, dtype=torch.float32, device=device)
+            dkmin_f = d_pkmin.float().contiguous() if has_dkmin else torch.empty(0, dtype=torch.float32, device=device)
+            dkmax_f = d_pkmax.float().contiguous() if has_dkmax else torch.empty(0, dtype=torch.float32, device=device)
+
             maj, min_ = _device_cap(device)
             kern = _get_l2_kernels(dh, maj, min_, top_k=4)
             funcs = kern["funcs"]
             stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
             sc = _get_scratch()
             u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
-            u64[0].value = sk_f.data_ptr()
-            u64[1].value = sv_f.data_ptr()
-            u64[2].value = sm_f.data_ptr()
-            u64[3].value = pkm.data_ptr()
-            u64[4].value = pvm.data_ptr()
-            u64[5].value = pm.data_ptr()
-            u64[6].value = pst.data_ptr()
-            u64[7].value = pcnt.data_ptr()
-            u64[8].value = int(dk_f.data_ptr()) if has_dk else 0
-            u64[9].value = int(dv_f.data_ptr()) if has_dv else 0
-            u64[10].value = int(dm_f.data_ptr()) if has_dm else 0
-            u64[11].value = d_sk.data_ptr()
-            u64[12].value = d_sv.data_ptr()
-            u64[13].value = d_sm.data_ptr()
-            i32[0].value = P_tot
-            i32[1].value = has_dk
-            i32[2].value = has_dv
-            i32[3].value = has_dm
-            for idx in range(14):
-                pa[idx] = sc.u64_addr[idx]
-            for j in range(4):
-                pa[14 + j] = sc.i32_addr[j]
-            _launch_raw(funcs["l2_pack_bwd_kernel"], P_tot, 1, 1, dh, 1, 1, stream_ptr, pa)
+
+            if need_slot_grad:
+                u64[0].value = sk_f.data_ptr()
+                u64[1].value = sv_f.data_ptr()
+                u64[2].value = sm_f.data_ptr()
+                u64[3].value = pkm.data_ptr()
+                u64[4].value = pvm.data_ptr()
+                u64[5].value = pm.data_ptr()
+                u64[6].value = pkmin.data_ptr()
+                u64[7].value = pkmax.data_ptr()
+                u64[8].value = pst.data_ptr()
+                u64[9].value = pcnt.data_ptr()
+                u64[10].value = int(dk_f.data_ptr()) if has_dk else 0
+                u64[11].value = int(dv_f.data_ptr()) if has_dv else 0
+                u64[12].value = int(dm_f.data_ptr()) if has_dm else 0
+                u64[13].value = int(dlogm_f.data_ptr()) if has_dlogm else 0
+                u64[14].value = int(dkmin_f.data_ptr()) if has_dkmin else 0
+                u64[15].value = int(dkmax_f.data_ptr()) if has_dkmax else 0
+                u64[16].value = d_sk.data_ptr()
+                u64[17].value = d_sv.data_ptr()
+                u64[18].value = d_sm.data_ptr()
+                i32[0].value = P_tot
+                i32[1].value = has_dk
+                i32[2].value = has_dv
+                i32[3].value = has_dm
+                i32[4].value = has_dlogm
+                i32[5].value = has_dkmin
+                i32[6].value = has_dkmax
+                for idx in range(19):
+                    pa[idx] = sc.u64_addr[idx]
+                for j in range(7):
+                    pa[19 + j] = sc.i32_addr[j]
+                _launch_raw(funcs["l2_pack_bwd_kernel"], P_tot, 1, 1, dh, 1, 1, stream_ptr, pa)
+
+            if need_prob_grad and P_tot > 1 and (has_dk or has_dv or has_dkmin or has_dkmax):
+                u64[0].value = pkm.data_ptr()
+                u64[1].value = pvm.data_ptr()
+                u64[2].value = pm.data_ptr()
+                u64[3].value = pkmin.data_ptr()
+                u64[4].value = pkmax.data_ptr()
+                u64[5].value = pst.data_ptr()
+                u64[6].value = ste_elig.data_ptr()
+                u64[7].value = int(dk_f.data_ptr()) if has_dk else 0
+                u64[8].value = int(dv_f.data_ptr()) if has_dv else 0
+                u64[9].value = int(dkmin_f.data_ptr()) if has_dkmin else 0
+                u64[10].value = int(dkmax_f.data_ptr()) if has_dkmax else 0
+                u64[11].value = d_prob.data_ptr()
+                i32[0].value = P_tot
+                i32[1].value = has_dk
+                i32[2].value = has_dv
+                i32[3].value = has_dkmin
+                i32[4].value = has_dkmax
+                for idx in range(12):
+                    pa[idx] = sc.u64_addr[idx]
+                for j in range(5):
+                    pa[12 + j] = sc.i32_addr[j]
+                _launch_raw(funcs["l2_pack_bwd_ste_kernel"], P_tot, 1, 1, dh, 1, 1, stream_ptr, pa)
 
         return (
-            (d_sk if dt_k == torch.float32 else d_sk.to(dtype=dt_k)) if ctx.needs_input_grad[0] else None,
-            (d_sv if dt_v == torch.float32 else d_sv.to(dtype=dt_v)) if ctx.needs_input_grad[1] else None,
-            (d_sm if dt_m == torch.float32 else d_sm.to(dtype=dt_m)) if ctx.needs_input_grad[2] else None,
-            None, None, None,
+            (d_sk if dt_k == torch.float32 else d_sk.to(dtype=dt_k)) if (ctx.needs_input_grad[0] and d_sk is not None) else None,
+            (d_sv if dt_v == torch.float32 else d_sv.to(dtype=dt_v)) if (ctx.needs_input_grad[1] and d_sv is not None) else None,
+            (d_sm if dt_m == torch.float32 else d_sm.to(dtype=dt_m)) if (ctx.needs_input_grad[2] and d_sm is not None) else None,
+            None,
+            None,
+            None,
+            (d_prob if prob_dt == torch.float32 else d_prob.to(dtype=prob_dt)) if (need_prob_grad and d_prob is not None) else None,
+            None,
+            None,
+            None,
+            None,
         )
 
 
@@ -16845,18 +17324,44 @@ def l2_pack_pages_v4(
     slot_docs: torch.Tensor,
     head_offs: torch.Tensor,
     page_size: int = 16,
+    *,
+    slot_ends: torch.Tensor | None = None,
+    page_open_prob: torch.Tensor | None = None,
+    page_forced_open: torch.Tensor | None = None,
+    page_rand_open: torch.Tensor | None = None,
+    page_max_slots: int = 64,
 ) -> dict[str, Any]:
-    """L2 零参数固定 page_size 槽章页打包（NVRTC CUDA 核，自动回退 eager）。"""
+    """L2 章页打包统一入口（支持固定 page_size 与方案 A 自适应 PageGate + page_close_pos + 无偏 Merge-STE，自动回退 eager）。"""
     page_size = int(page_size)
+    page_max_slots = int(page_max_slots)
     if page_size < 1:
         raise ValueError(f"page_size 必须 >= 1，得到 {page_size}")
+    if page_max_slots < 1:
+        raise ValueError(f"page_max_slots 必须 >= 1，得到 {page_max_slots}")
+    S_tot = int(slot_k.shape[0])
     dh = int(slot_k.shape[-1])
+    adaptive = page_open_prob is not None
+    if adaptive and (page_open_prob.ndim != 1 or int(page_open_prob.shape[0]) != S_tot):
+        raise ValueError(f"page_open_prob 形状必须为 ({S_tot},)，得到 {tuple(page_open_prob.shape)}")
+    if page_forced_open is not None and (page_forced_open.ndim != 1 or int(page_forced_open.shape[0]) != S_tot):
+        raise ValueError(f"page_forced_open 形状必须为 ({S_tot},)，得到 {tuple(page_forced_open.shape)}")
+    if page_rand_open is not None and (page_rand_open.ndim != 1 or int(page_rand_open.shape[0]) != S_tot):
+        raise ValueError(f"page_rand_open 形状必须为 ({S_tot},)，得到 {tuple(page_rand_open.shape)}")
+
     if slot_k.is_cuda and dh in (64, 128) and slot_mha_v4_available():
+        slot_ends_in = slot_ends
+        if adaptive and slot_ends_in is None:
+            slot_ends_in = torch.arange(S_tot, dtype=torch.int32, device=slot_k.device)
         (
             page_k_mean, page_v_mean, page_m, page_log_m, page_k_min, page_k_max,
             page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh,
-        ) = _L2PackPagesV4NVRTC.apply(slot_k, slot_v, slot_m, slot_docs, head_offs, page_size)
-        return {
+            page_close_pos, page_hard_open,
+        ) = _L2PackPagesV4NVRTC.apply(
+            slot_k, slot_v, slot_m, slot_docs, head_offs,
+            slot_ends_in, page_open_prob, page_forced_open, page_rand_open,
+            page_size, page_max_slots,
+        )
+        res: dict[str, Any] = {
             "page_k_mean": page_k_mean,
             "page_v_mean": page_v_mean,
             "page_m": page_m,
@@ -16869,8 +17374,22 @@ def l2_pack_pages_v4(
             "page_head_offs": page_head_offs,
             "page_bh": page_bh,
             "page_size": page_size,
+            "page_max_slots": page_max_slots if adaptive else page_size,
+            "adaptive_pages": adaptive,
+            "page_hard_open": page_hard_open,
         }
-    return l2_pack_pages_v4_eager(slot_k, slot_v, slot_m, slot_docs, head_offs, page_size=page_size)
+        if slot_ends_in is not None:
+            res["page_close_pos"] = page_close_pos
+        return res
+    return l2_pack_pages_v4_eager(
+        slot_k, slot_v, slot_m, slot_docs, head_offs,
+        page_size=page_size,
+        slot_ends=slot_ends,
+        page_open_prob=page_open_prob,
+        page_forced_open=page_forced_open,
+        page_rand_open=page_rand_open,
+        page_max_slots=page_max_slots,
+    )
 
 
 def _ensure_l2_page_bh(l2_pages: dict[str, Any]) -> torch.Tensor:
@@ -17238,6 +17757,8 @@ def l2_hot_read_v4_eager(
     p_st_cpu = l2_pages["page_slot_start"].detach().cpu().tolist()
     p_cnt_cpu = l2_pages["page_slot_cnt"].detach().cpu().tolist()
     p_offs_cpu = l2_pages["page_head_offs"].detach().cpu().tolist()
+    p_close_t = l2_pages.get("page_close_pos")
+    p_close_cpu = p_close_t.detach().cpu().tolist() if (p_close_t is not None and isinstance(p_close_t, torch.Tensor)) else None
 
     doc_cpu = doc_id.detach().cpu().tolist()
     qidx_cpu = query_indices.detach().cpu().tolist() if query_indices is not None else None
@@ -17275,10 +17796,14 @@ def l2_hot_read_v4_eager(
                         continue
                     pst = int(p_st_cpu[p])
                     pcnt = int(p_cnt_cpu[p])
-                    if int(slot_ends_cpu[pst]) >= qp:
+                    if pcnt <= 0 or int(slot_ends_cpu[pst]) >= qp:
                         continue
-                    last_end = int(slot_ends_cpu[pst + pcnt - 1])
-                    if pcnt == page_size and last_end < qp:
+                    if p_close_cpu is not None:
+                        is_closed_p = int(p_close_cpu[p]) < qp
+                    else:
+                        last_end = int(slot_ends_cpu[pst + pcnt - 1])
+                        is_closed_p = (pcnt == page_size and last_end < qp)
+                    if is_closed_p:
                         lgt = scale_ss * torch.dot(qv, pk_mean[p]) + torch.log(pm[p].clamp_min(1e-12))
                         logits_list.append(lgt.view(1))
                         vals_list.append(pv_mean[p].unsqueeze(0))
@@ -17351,6 +17876,7 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         page_slot_cnt: torch.Tensor,
         page_head_offs: torch.Tensor,
         page_bh: torch.Tensor,
+        page_close_pos: torch.Tensor | None,
         meta: tuple[Any, ...],
         page_size: int,
         top_k2: int,
@@ -17373,6 +17899,14 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         else:
             qidx_i = torch.empty(0, dtype=torch.int32, device=device)
             qidx_ptr = 0
+
+        has_close_pos = 1 if (page_close_pos is not None and P_tot > 0) else 0
+        if has_close_pos:
+            cpos_i = page_close_pos if (page_close_pos.dtype == torch.int32 and page_close_pos.is_contiguous()) else page_close_pos.to(dtype=torch.int32).contiguous()
+            cpos_ptr = int(cpos_i.data_ptr())
+        else:
+            cpos_i = torch.empty(0, dtype=torch.int32, device=device)
+            cpos_ptr = 0
 
         out = torch.empty((B, T_q, H, dh), dtype=io_dtype, device=device)
         norm_ent = torch.empty((B, T_q, H), dtype=torch.float32, device=device)
@@ -17414,12 +17948,13 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
             u64[21].value = int(page_slot_start.data_ptr()) if P_tot > 0 else 0
             u64[22].value = int(page_slot_cnt.data_ptr()) if P_tot > 0 else 0
             u64[23].value = page_head_offs.data_ptr()
-            u64[24].value = out.data_ptr()
-            u64[25].value = norm_ent.data_ptr()
-            u64[26].value = top_pidx.data_ptr()
-            u64[27].value = lse_out.data_ptr()
-            u64[28].value = scale_ss_out.data_ptr()
-            u64[29].value = n_vis_out.data_ptr()
+            u64[24].value = cpos_ptr
+            u64[25].value = out.data_ptr()
+            u64[26].value = norm_ent.data_ptr()
+            u64[27].value = top_pidx.data_ptr()
+            u64[28].value = lse_out.data_ptr()
+            u64[29].value = scale_ss_out.data_ptr()
+            u64[30].value = n_vis_out.data_ptr()
             i32[0].value = B
             i32[1].value = T
             i32[2].value = T_q
@@ -17429,11 +17964,12 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
             i32[6].value = top_k2
             i32[7].value = has_qidx
             i32[8].value = dtype_code
-            for i in range(30):
+            i32[9].value = has_close_pos
+            for i in range(31):
                 pa[i] = sc.u64_addr[i]
-            for j in range(9):
-                pa[30 + j] = sc.i32_addr[j]
-            _launch_raw(funcs["l2_hot_fwd_kernel"], BH, n_q_blks, 1, 128, 1, 1, stream_ptr, pa)
+            for j in range(10):
+                pa[31 + j] = sc.i32_addr[j]
+            _launch_raw(funcs["l2_hot_fwd_kernel"], n_q_blks, BH, 1, 128, 1, 1, stream_ptr, pa)
         else:
             out.zero_()
             norm_ent.zero_()
@@ -17443,11 +17979,11 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         ctx.save_for_backward(
             q_c, k_c, v_c, out, ss_f, doc_i, qidx_i, bh_flags,
             K_slot, V_slot, M_slot, log_M_slot, slot_ends, Tail_ckpt, b_flags, w_eff_buf,
-            page_k_mean, page_v_mean, page_m, page_log_m, page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh,
+            page_k_mean, page_v_mean, page_m, page_log_m, page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh, cpos_i,
             lse_out, scale_ss_out, n_vis_out,
         )
         ctx.bwd_accum = bwd_accum
-        ctx.meta = (B, T, T_q, H, dh, S_cap, n_ckpt, P_tot, page_size, has_qidx, dtype_code, io_dtype, q.dtype, sink_sigma.dtype, ssmax_gamma.dtype)
+        ctx.meta = (B, T, T_q, H, dh, S_cap, n_ckpt, P_tot, page_size, has_qidx, has_close_pos, dtype_code, io_dtype, q.dtype, sink_sigma.dtype, ssmax_gamma.dtype)
         return out, norm_ent, top_pidx
 
     @staticmethod
@@ -17455,20 +17991,28 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         (
             q_c, k_c, v_c, out, ss_f, doc_i, qidx_i, bh_flags,
             K_slot, V_slot, M_slot, log_M_slot, slot_ends, Tail_ckpt, b_flags, w_eff_buf,
-            pkm, pvm, pm, plogm, pdocs, pst, pcnt, phoffs, pbh,
+            pkm, pvm, pm, plogm, pdocs, pst, pcnt, phoffs, pbh, cpos_i,
             lse_in, scale_ss_in, n_vis_in,
         ) = ctx.saved_tensors
-        B, T, T_q, H, dh, S_cap, n_ckpt, P_tot, page_size, has_qidx, dtype_code, io_dtype, dt_q, dt_ss, dt_sg = ctx.meta
+        B, T, T_q, H, dh, S_cap, n_ckpt, P_tot, page_size, has_qidx, has_close_pos, dtype_code, io_dtype, dt_q, dt_ss, dt_sg = ctx.meta
         device = q_c.device
-        none_tail = (None,) * 28
+        need_page_grad = bool(
+            ctx.needs_input_grad[17] or ctx.needs_input_grad[18] or ctx.needs_input_grad[19] or ctx.needs_input_grad[20]
+        )
 
         if B == 0 or T == 0 or T_q == 0 or H == 0:
+            z_pkm = torch.zeros_like(pkm) if ctx.needs_input_grad[17] else None
+            z_pvm = torch.zeros_like(pvm) if ctx.needs_input_grad[18] else None
+            z_pm = torch.zeros_like(pm) if ctx.needs_input_grad[19] else None
+            z_plogm = torch.zeros_like(plogm) if (not ctx.needs_input_grad[19] and ctx.needs_input_grad[20]) else None
             return (
                 torch.zeros((B, T_q, H, dh), dtype=dt_q, device=device) if ctx.needs_input_grad[0] else None,
                 torch.zeros((1,), dtype=torch.float32, device=device) if ctx.needs_input_grad[1] else None,
                 torch.zeros((H,), dtype=dt_ss, device=device) if ctx.needs_input_grad[2] else None,
                 torch.zeros((H,), dtype=dt_sg, device=device) if ctx.needs_input_grad[3] else None,
-                *none_tail,
+                *(None,) * 13,
+                z_pkm, z_pvm, z_pm, z_plogm,
+                *(None,) * 12,
             )
 
         do_c = (
@@ -17484,6 +18028,9 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         dK_r = torch.zeros((S_cap, dh), dtype=torch.float32, device=device)
         dV_r = torch.zeros((S_cap, dh), dtype=torch.float32, device=device)
         dM_r = torch.zeros((S_cap,), dtype=torch.float32, device=device)
+        d_pkm = torch.zeros((P_tot, dh), dtype=torch.float32, device=device) if need_page_grad else None
+        d_pvm = torch.zeros((P_tot, dh), dtype=torch.float32, device=device) if need_page_grad else None
+        d_pm = torch.zeros((P_tot,), dtype=torch.float32, device=device) if need_page_grad else None
 
         direct_store = 1 if (has_qidx == 0 and T_q == T) else 0
         if direct_store:
@@ -17502,6 +18049,7 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         funcs = kern["funcs"]
         stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
         qidx_ptr = int(qidx_i.data_ptr()) if has_qidx else 0
+        cpos_ptr = int(cpos_i.data_ptr()) if has_close_pos else 0
         sc = _get_scratch()
         u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
 
@@ -17532,14 +18080,15 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         u64[23].value = int(pst.data_ptr()) if P_tot > 0 else 0
         u64[24].value = int(pcnt.data_ptr()) if P_tot > 0 else 0
         u64[25].value = phoffs.data_ptr()
-        u64[26].value = dq_out.data_ptr()
-        u64[27].value = D_q_buf.data_ptr()
-        u64[28].value = d_sink_out.data_ptr()
-        u64[29].value = d_gamma_out.data_ptr()
-        u64[30].value = G_k_r.data_ptr()
-        u64[31].value = G_v_r.data_ptr()
-        u64[32].value = G_c_r.data_ptr()
-        u64[33].value = inv_om_r.data_ptr()
+        u64[26].value = cpos_ptr
+        u64[27].value = dq_out.data_ptr()
+        u64[28].value = D_q_buf.data_ptr()
+        u64[29].value = d_sink_out.data_ptr()
+        u64[30].value = d_gamma_out.data_ptr()
+        u64[31].value = G_k_r.data_ptr()
+        u64[32].value = G_v_r.data_ptr()
+        u64[33].value = G_c_r.data_ptr()
+        u64[34].value = inv_om_r.data_ptr()
         i32[0].value = B
         i32[1].value = T
         i32[2].value = T_q
@@ -17549,11 +18098,12 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
         i32[6].value = has_qidx
         i32[7].value = dtype_code
         i32[8].value = direct_store
-        for i in range(34):
+        i32[9].value = has_close_pos
+        for i in range(35):
             pa[i] = sc.u64_addr[i]
-        for j in range(9):
-            pa[34 + j] = sc.i32_addr[j]
-        _launch_raw(funcs["l2_hot_bwd_q_kernel"], BH, n_q_blks, 1, 128, 1, 1, stream_ptr, pa)
+        for j in range(10):
+            pa[35 + j] = sc.i32_addr[j]
+        _launch_raw(funcs["l2_hot_bwd_q_kernel"], n_q_blks, BH, 1, 128, 1, 1, stream_ptr, pa)
 
         if P_tot > 0:
             u64[0].value = q_c.data_ptr()
@@ -17577,9 +18127,13 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
             u64[18].value = pst.data_ptr()
             u64[19].value = pcnt.data_ptr()
             u64[20].value = pbh.data_ptr()
-            u64[21].value = dK_r.data_ptr()
-            u64[22].value = dV_r.data_ptr()
-            u64[23].value = dM_r.data_ptr()
+            u64[21].value = cpos_ptr
+            u64[22].value = dK_r.data_ptr()
+            u64[23].value = dV_r.data_ptr()
+            u64[24].value = dM_r.data_ptr()
+            u64[25].value = int(d_pkm.data_ptr()) if need_page_grad else 0
+            u64[26].value = int(d_pvm.data_ptr()) if need_page_grad else 0
+            u64[27].value = int(d_pm.data_ptr()) if need_page_grad else 0
             i32[0].value = B
             i32[1].value = T
             i32[2].value = T_q
@@ -17588,19 +18142,27 @@ class _L2HotReadV4NVRTC(torch.autograd.Function):
             i32[5].value = page_size
             i32[6].value = has_qidx
             i32[7].value = dtype_code
-            for i in range(24):
+            i32[8].value = has_close_pos
+            i32[9].value = 1 if need_page_grad else 0
+            for i in range(28):
                 pa[i] = sc.u64_addr[i]
-            for j in range(8):
-                pa[24 + j] = sc.i32_addr[j]
+            for j in range(10):
+                pa[28 + j] = sc.i32_addr[j]
             _launch_raw(funcs["l2_hot_bwd_kv_kernel"], (P_tot + 3) // 4, 1, 1, 128, 1, 1, stream_ptr, pa)
 
         _accum_slot_bwd(ctx.bwd_accum, dK_r, dV_r, dM_r, G_k_r, G_v_r, G_c_r, inv_om_r, gv_is_bf16=0)
+        g_pkm_out = d_pkm if (need_page_grad and ctx.needs_input_grad[17]) else None
+        g_pvm_out = d_pvm if (need_page_grad and ctx.needs_input_grad[18]) else None
+        g_pm_out = d_pm if (need_page_grad and ctx.needs_input_grad[19]) else None
+        g_plogm_out = (d_pm * pm) if (need_page_grad and (not ctx.needs_input_grad[19]) and ctx.needs_input_grad[20]) else None
         return (
             (dq_out if dt_q == io_dtype else dq_out.to(dtype=dt_q)) if ctx.needs_input_grad[0] else None,
             torch.zeros((1,), dtype=torch.float32, device=device) if ctx.needs_input_grad[1] else None,
             (d_sink_out if dt_ss == torch.float32 else d_sink_out.to(dtype=dt_ss)) if ctx.needs_input_grad[2] else None,
             (d_gamma_out if dt_sg == torch.float32 else d_gamma_out.to(dtype=dt_sg)) if ctx.needs_input_grad[3] else None,
-            *none_tail,
+            *(None,) * 13,
+            g_pkm_out, g_pvm_out, g_pm_out, g_plogm_out,
+            *(None,) * 12,
         )
 
 
@@ -17630,6 +18192,7 @@ def l2_hot_read_v4(
         plogm = l2_pages.get("page_log_m")
         if plogm is None:
             plogm = torch.log(l2_pages["page_m"].float().clamp_min(1e-12))
+        page_close_pos = l2_pages.get("page_close_pos")
         return _L2HotReadV4NVRTC.apply(
             q,
             compressed["open_tok"],
@@ -17659,6 +18222,7 @@ def l2_hot_read_v4(
             l2_pages["page_slot_cnt"].to(dtype=torch.int32).contiguous(),
             l2_pages["page_head_offs"].to(dtype=torch.int32).contiguous(),
             pbh,
+            page_close_pos,
             compressed["meta"],
             page_size,
             top_k2,
@@ -17736,6 +18300,8 @@ def l2_twohop_expand_attn_v4_eager(
     p_st_cpu = l2_pages["page_slot_start"].detach().cpu().tolist()
     p_cnt_cpu = l2_pages["page_slot_cnt"].detach().cpu().tolist()
     p_offs_cpu = l2_pages["page_head_offs"].detach().cpu().tolist()
+    p_close_t = l2_pages.get("page_close_pos")
+    p_close_cpu = p_close_t.detach().cpu().tolist() if (p_close_t is not None and isinstance(p_close_t, torch.Tensor)) else None
 
     doc_cpu = doc_id.detach().cpu().tolist()
     qidx_cpu = query_indices.detach().cpu().tolist() if query_indices is not None else None
@@ -17783,10 +18349,13 @@ def l2_twohop_expand_attn_v4_eager(
                         continue
                     pst = int(p_st_cpu[p])
                     pcnt = int(p_cnt_cpu[p])
-                    if int(slot_ends_cpu[pst]) >= qp:
+                    if pcnt <= 0 or int(slot_ends_cpu[pst]) >= qp:
                         continue
-                    last_end = int(slot_ends_cpu[pst + pcnt - 1])
-                    is_closed_p = (pcnt == page_size and last_end < qp)
+                    if p_close_cpu is not None:
+                        is_closed_p = int(p_close_cpu[p]) < qp
+                    else:
+                        last_end = int(slot_ends_cpu[pst + pcnt - 1])
+                        is_closed_p = (pcnt == page_size and last_end < qp)
                     if is_closed_p and (p not in sel_set):
                         lgt = scale_ss * torch.dot(qv, pk_mean[p]) + torch.log(pm[p].clamp_min(1e-12))
                         logits_list.append(lgt.view(1))
@@ -17895,6 +18464,7 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
         page_slot_cnt: torch.Tensor,
         page_head_offs: torch.Tensor,
         page_bh: torch.Tensor,
+        page_close_pos: torch.Tensor | None,
         meta: tuple[Any, ...],
         page_size: int,
         top_k: int,
@@ -17940,6 +18510,14 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
         else:
             amask_u8 = torch.empty(0, dtype=torch.uint8, device=device)
             amask_ptr = 0
+
+        has_close_pos = 1 if (page_close_pos is not None and P_tot > 0) else 0
+        if has_close_pos:
+            cpos_i = page_close_pos if (page_close_pos.dtype == torch.int32 and page_close_pos.is_contiguous()) else page_close_pos.to(dtype=torch.int32).contiguous()
+            cpos_ptr = int(cpos_i.data_ptr())
+        else:
+            cpos_i = torch.empty(0, dtype=torch.int32, device=device)
+            cpos_ptr = 0
 
         out = torch.empty((B, T_q, H, dh), dtype=io_dtype, device=device)
         lse_out = torch.empty((B, T_q, H), dtype=torch.float32, device=device)
@@ -17987,15 +18565,16 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
             u64[25].value = int(page_slot_start.data_ptr()) if P_tot > 0 else 0
             u64[26].value = int(page_slot_cnt.data_ptr()) if P_tot > 0 else 0
             u64[27].value = page_head_offs.data_ptr()
-            u64[28].value = out.data_ptr()
-            u64[29].value = lse_out.data_ptr()
-            u64[30].value = scale_ss_out.data_ptr()
-            u64[31].value = n_vis_out.data_ptr()
-            u64[32].value = top_st.data_ptr()
-            u64[33].value = top_ln.data_ptr()
-            u64[34].value = top_al.data_ptr()
-            u64[35].value = top_dp.data_ptr()
-            u64[36].value = amask_ptr
+            u64[28].value = cpos_ptr
+            u64[29].value = out.data_ptr()
+            u64[30].value = lse_out.data_ptr()
+            u64[31].value = scale_ss_out.data_ptr()
+            u64[32].value = n_vis_out.data_ptr()
+            u64[33].value = top_st.data_ptr()
+            u64[34].value = top_ln.data_ptr()
+            u64[35].value = top_al.data_ptr()
+            u64[36].value = top_dp.data_ptr()
+            u64[37].value = amask_ptr
             i32[0].value = B
             i32[1].value = T
             i32[2].value = T_q
@@ -18008,11 +18587,12 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
             i32[9].value = has_eb1
             i32[10].value = dtype_code
             i32[11].value = has_amask
-            for i in range(37):
+            i32[12].value = has_close_pos
+            for i in range(38):
                 pa[i] = sc.u64_addr[i]
-            for j in range(12):
-                pa[37 + j] = sc.i32_addr[j]
-            _launch_raw(funcs["l2_twohop_fwd_kernel"], BH, n_q_blks, 1, 128, 1, 1, stream_ptr, pa)
+            for j in range(13):
+                pa[38 + j] = sc.i32_addr[j]
+            _launch_raw(funcs["l2_twohop_fwd_kernel"], n_q_blks, BH, 1, 128, 1, 1, stream_ptr, pa)
         else:
             out.zero_()
             top_st.zero_()
@@ -18025,13 +18605,13 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
             q_c, k_c, v_c, out, ss_f, doc_i, tpi_i, qidx_i, bh_flags,
             K_slot, V_slot, M_slot, log_M_slot, slot_starts, slot_lens, slot_ends,
             Tail_ckpt, b_flags, w_eff_buf,
-            page_k_mean, page_v_mean, page_m, page_log_m, page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh,
+            page_k_mean, page_v_mean, page_m, page_log_m, page_docs, page_slot_start, page_slot_cnt, page_head_offs, page_bh, cpos_i,
             lse_out, scale_ss_out, n_vis_out, top_st, top_ln, top_al, amask_u8,
         )
         ctx.bwd_accum = bwd_accum
         ctx.meta = (
             B, T, T_q, H, dh, S_cap, n_ckpt, P_tot, page_size, top_k, top_k2,
-            has_qidx, has_amask, dtype_code, io_dtype, q.dtype, sink_sigma.dtype, ssmax_gamma.dtype,
+            has_qidx, has_amask, has_close_pos, dtype_code, io_dtype, q.dtype, sink_sigma.dtype, ssmax_gamma.dtype,
         )
         return out, top_st, top_ln, top_al, top_dp
 
@@ -18041,23 +18621,31 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
             q_c, k_c, v_c, out, ss_f, doc_i, tpi_i, qidx_i, bh_flags,
             K_slot, V_slot, M_slot, log_M_slot, slot_starts, slot_lens, slot_ends,
             Tail_ckpt, b_flags, w_eff_buf,
-            pkm, pvm, pm, plogm, pdocs, pst, pcnt, phoffs, pbh,
+            pkm, pvm, pm, plogm, pdocs, pst, pcnt, phoffs, pbh, cpos_i,
             lse_in, scale_ss_in, n_vis_in, top_st, top_ln, top_al, amask_u8,
         ) = ctx.saved_tensors
         (
             B, T, T_q, H, dh, S_cap, n_ckpt, P_tot, page_size, top_k, top_k2,
-            has_qidx, has_amask, dtype_code, io_dtype, dt_q, dt_ss, dt_sg,
+            has_qidx, has_amask, has_close_pos, dtype_code, io_dtype, dt_q, dt_ss, dt_sg,
         ) = ctx.meta
         device = q_c.device
-        none_tail = (None,) * 33
+        need_page_grad = bool(
+            ctx.needs_input_grad[23] or ctx.needs_input_grad[24] or ctx.needs_input_grad[25] or ctx.needs_input_grad[26]
+        )
 
         if B == 0 or T == 0 or T_q == 0 or H == 0:
+            z_pkm = torch.zeros_like(pkm) if ctx.needs_input_grad[23] else None
+            z_pvm = torch.zeros_like(pvm) if ctx.needs_input_grad[24] else None
+            z_pm = torch.zeros_like(pm) if ctx.needs_input_grad[25] else None
+            z_plogm = torch.zeros_like(plogm) if (not ctx.needs_input_grad[25] and ctx.needs_input_grad[26]) else None
             return (
                 torch.zeros((B, T_q, H, dh), dtype=dt_q, device=device) if ctx.needs_input_grad[0] else None,
                 torch.zeros((1,), dtype=torch.float32, device=device) if ctx.needs_input_grad[1] else None,
                 torch.zeros((H,), dtype=dt_ss, device=device) if ctx.needs_input_grad[2] else None,
                 torch.zeros((H,), dtype=dt_sg, device=device) if ctx.needs_input_grad[3] else None,
-                *none_tail,
+                *(None,) * 19,
+                z_pkm, z_pvm, z_pm, z_plogm,
+                *(None,) * 11,
             )
 
         do_c = (
@@ -18081,6 +18669,9 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
         dK_r = torch.zeros((S_cap, dh), dtype=torch.float32, device=device)
         dV_r = torch.zeros((S_cap, dh), dtype=torch.float32, device=device)
         dM_r = torch.zeros((S_cap,), dtype=torch.float32, device=device)
+        d_pkm = torch.zeros((P_tot, dh), dtype=torch.float32, device=device) if need_page_grad else None
+        d_pvm = torch.zeros((P_tot, dh), dtype=torch.float32, device=device) if need_page_grad else None
+        d_pm = torch.zeros((P_tot,), dtype=torch.float32, device=device) if need_page_grad else None
 
         direct_store = 1 if (has_qidx == 0 and T_q == T) else 0
         if direct_store:
@@ -18100,6 +18691,7 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
         stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
         qidx_ptr = int(qidx_i.data_ptr()) if has_qidx else 0
         amask_ptr = int(amask_u8.data_ptr()) if has_amask else 0
+        cpos_ptr = int(cpos_i.data_ptr()) if has_close_pos else 0
         sc = _get_scratch()
         u64, i32, pa = sc.u64, sc.i32, sc.ptrs_arr
 
@@ -18137,15 +18729,16 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
         u64[30].value = int(pst.data_ptr()) if P_tot > 0 else 0
         u64[31].value = int(pcnt.data_ptr()) if P_tot > 0 else 0
         u64[32].value = phoffs.data_ptr()
-        u64[33].value = dq_out.data_ptr()
-        u64[34].value = D_q_buf.data_ptr()
-        u64[35].value = d_sink_out.data_ptr()
-        u64[36].value = d_gamma_out.data_ptr()
-        u64[37].value = G_k_r.data_ptr()
-        u64[38].value = G_v_r.data_ptr()
-        u64[39].value = G_c_r.data_ptr()
-        u64[40].value = inv_om_r.data_ptr()
-        u64[41].value = amask_ptr
+        u64[33].value = cpos_ptr
+        u64[34].value = dq_out.data_ptr()
+        u64[35].value = D_q_buf.data_ptr()
+        u64[36].value = d_sink_out.data_ptr()
+        u64[37].value = d_gamma_out.data_ptr()
+        u64[38].value = G_k_r.data_ptr()
+        u64[39].value = G_v_r.data_ptr()
+        u64[40].value = G_c_r.data_ptr()
+        u64[41].value = inv_om_r.data_ptr()
+        u64[42].value = amask_ptr
         i32[0].value = B
         i32[1].value = T
         i32[2].value = T_q
@@ -18158,11 +18751,12 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
         i32[9].value = dtype_code
         i32[10].value = direct_store
         i32[11].value = has_amask
-        for i in range(42):
+        i32[12].value = has_close_pos
+        for i in range(43):
             pa[i] = sc.u64_addr[i]
-        for j in range(12):
-            pa[42 + j] = sc.i32_addr[j]
-        _launch_raw(funcs["l2_twohop_bwd_q_kernel"], BH, n_q_blks, 1, 128, 1, 1, stream_ptr, pa)
+        for j in range(13):
+            pa[43 + j] = sc.i32_addr[j]
+        _launch_raw(funcs["l2_twohop_bwd_q_kernel"], n_q_blks, BH, 1, 128, 1, 1, stream_ptr, pa)
 
         if P_tot > 0:
             u64[0].value = q_c.data_ptr()
@@ -18192,10 +18786,14 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
             u64[24].value = pst.data_ptr()
             u64[25].value = pcnt.data_ptr()
             u64[26].value = pbh.data_ptr()
-            u64[27].value = dK_r.data_ptr()
-            u64[28].value = dV_r.data_ptr()
-            u64[29].value = dM_r.data_ptr()
-            u64[30].value = amask_ptr
+            u64[27].value = cpos_ptr
+            u64[28].value = dK_r.data_ptr()
+            u64[29].value = dV_r.data_ptr()
+            u64[30].value = dM_r.data_ptr()
+            u64[31].value = int(d_pkm.data_ptr()) if need_page_grad else 0
+            u64[32].value = int(d_pvm.data_ptr()) if need_page_grad else 0
+            u64[33].value = int(d_pm.data_ptr()) if need_page_grad else 0
+            u64[34].value = amask_ptr
             i32[0].value = B
             i32[1].value = T
             i32[2].value = T_q
@@ -18207,19 +18805,27 @@ class _L2TwoHopExpandAttnV4NVRTC(torch.autograd.Function):
             i32[8].value = has_dtop
             i32[9].value = dtype_code
             i32[10].value = has_amask
-            for i in range(31):
+            i32[11].value = has_close_pos
+            i32[12].value = 1 if need_page_grad else 0
+            for i in range(35):
                 pa[i] = sc.u64_addr[i]
-            for j in range(11):
-                pa[31 + j] = sc.i32_addr[j]
+            for j in range(13):
+                pa[35 + j] = sc.i32_addr[j]
             _launch_raw(funcs["l2_twohop_bwd_kv_kernel"], P_tot, 1, 1, 128, 1, 1, stream_ptr, pa)
 
         _accum_slot_bwd(ctx.bwd_accum, dK_r, dV_r, dM_r, G_k_r, G_v_r, G_c_r, inv_om_r, gv_is_bf16=0)
+        g_pkm_out = d_pkm if (need_page_grad and ctx.needs_input_grad[23]) else None
+        g_pvm_out = d_pvm if (need_page_grad and ctx.needs_input_grad[24]) else None
+        g_pm_out = d_pm if (need_page_grad and ctx.needs_input_grad[25]) else None
+        g_plogm_out = (d_pm * pm) if (need_page_grad and (not ctx.needs_input_grad[25]) and ctx.needs_input_grad[26]) else None
         return (
             (dq_out if dt_q == io_dtype else dq_out.to(dtype=dt_q)) if ctx.needs_input_grad[0] else None,
             torch.zeros((1,), dtype=torch.float32, device=device) if ctx.needs_input_grad[1] else None,
             (d_sink_out if dt_ss == torch.float32 else d_sink_out.to(dtype=dt_ss)) if ctx.needs_input_grad[2] else None,
             (d_gamma_out if dt_sg == torch.float32 else d_gamma_out.to(dtype=dt_sg)) if ctx.needs_input_grad[3] else None,
-            *none_tail,
+            *(None,) * 19,
+            g_pkm_out, g_pvm_out, g_pm_out, g_plogm_out,
+            *(None,) * 11,
         )
 
 
@@ -18255,6 +18861,7 @@ def l2_twohop_expand_attn_v4(
         plogm = l2_pages.get("page_log_m")
         if plogm is None:
             plogm = torch.log(l2_pages["page_m"].float().clamp_min(1e-12))
+        page_close_pos = l2_pages.get("page_close_pos")
         out, t_st, t_ln, t_al, t_dp = _L2TwoHopExpandAttnV4NVRTC.apply(
             q,
             compressed["open_tok"],
@@ -18288,6 +18895,7 @@ def l2_twohop_expand_attn_v4(
             l2_pages["page_slot_cnt"].to(dtype=torch.int32).contiguous(),
             l2_pages["page_head_offs"].to(dtype=torch.int32).contiguous(),
             pbh,
+            page_close_pos,
             compressed["meta"],
             page_size,
             top_k,

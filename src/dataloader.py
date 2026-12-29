@@ -33,14 +33,25 @@ class TokenStream:
     的区间端点（缺省 = 整条流）。
     """
 
-    def __init__(self, files, sequence_len: int, device, *, start=None, stop=None):
+    def __init__(
+        self,
+        files,
+        sequence_len: int,
+        device,
+        *,
+        start=None,
+        stop=None,
+        multi_lane: bool = False,
+    ):
         if isinstance(files, (str, Path)):
             files = [files]
         self.files = [Path(f) for f in files]
         if not self.files:
             raise ValueError("TokenStream 至少需要一个分片文件")
-        self.row_len = sequence_len + 1
+        self.sequence_len = int(sequence_len)
+        self.row_len = self.sequence_len + 1
         self.device = device
+        self.multi_lane = bool(multi_lane)
         self._lengths = [int(np.load(f, mmap_mode="r").shape[0]) for f in self.files]
         self._sizes = [int(f.stat().st_size) for f in self.files]
         self._prefix = np.concatenate(
@@ -62,6 +73,9 @@ class TokenStream:
         self._fi: int | None = None
         self._mm_cache: dict[int, np.ndarray] = {}
         self._prefix_hash_cache: dict[int, str] = {}
+        self._lane_positions: list[int] | None = None
+        self._lane_continued_next: list[bool] | None = None
+        self.last_lane_continued: np.ndarray | None = None
 
     # ---- 位置换算 ----
 
@@ -93,21 +107,27 @@ class TokenStream:
 
     # ---- 读取 ----
 
+    def _read_span_into(self, pos: int, dst: np.ndarray) -> None:
+        """从线性位置 pos 顺序读取 row_len 个连续 token（跨文件自然拼接）写入 dst。"""
+        cur = int(pos)
+        filled = 0
+        while filled < self.row_len:
+            fi = self._file_of(cur)
+            off = cur - int(self._prefix[fi])
+            arr = self._mm(fi)
+            take = min(len(arr) - off, self.row_len - filled)
+            dst[filled:filled + take] = arr[off:off + take]
+            filled += take
+            cur += take
+
     def _read_row_into(self, dst: np.ndarray) -> None:
         """将一行（row_len 个连续 token，跨文件拼接）直接写入预分配数组 dst；末端不足一行时回绕。"""
         if self._pos + self.row_len > self._stop:
             self._pos = self._start
             self._fi = None
             self.epoch += 1
-        filled = 0
-        while filled < self.row_len:
-            fi = self._file_of(self._pos)
-            off = self._pos - int(self._prefix[fi])
-            arr = self._mm(fi)
-            take = min(len(arr) - off, self.row_len - filled)
-            dst[filled:filled + take] = arr[off:off + take]
-            filled += take
-            self._pos += take
+        self._read_span_into(self._pos, dst)
+        self._pos += self.row_len
 
     def _read_row(self) -> np.ndarray:
         """读一行（row_len 个连续 token，跨文件拼接）；末端不足一行时回绕。"""
@@ -115,12 +135,79 @@ class TokenStream:
         self._read_row_into(row)
         return row
 
+    def set_multi_lane(self, enabled: bool) -> None:
+        """开启/关闭多路去相关泳道模式（切换时重置泳道缓存以便按需均匀错开）。"""
+        en = bool(enabled)
+        if en != self.multi_lane:
+            self.multi_lane = en
+            self._lane_positions = None
+            self._lane_continued_next = None
+            self.last_lane_continued = None
+
+    def _init_lanes(self, n_rows: int) -> None:
+        """在 [self._start, self._stop) 上初始化 n_rows 条均匀错开的独立泳道游标。"""
+        n = int(n_rows)
+        if n < 1:
+            raise ValueError(f"n_rows 必须 >= 1，得到 {n_rows}")
+        span = self._stop - self._start
+        base_pos = self._pos
+        if base_pos < self._start or base_pos + self.row_len > self._stop:
+            base_pos = self._start
+        if n == 1:
+            positions = [int(base_pos)]
+        elif span >= n * self.row_len:
+            stride = span // n
+            base_off = base_pos - self._start
+            max_off = max(1, span - self.row_len + 1)
+            positions = []
+            for i in range(n):
+                p = self._start + ((base_off + i * stride) % span)
+                if p + self.row_len > self._stop:
+                    p = self._start + ((p - self._start) % max_off)
+                positions.append(int(p))
+        else:
+            avail = span - self.row_len
+            positions = [
+                int(self._start + ((i * avail) // (n - 1) if avail > 0 else 0))
+                for i in range(n)
+            ]
+            if base_pos != self._start:
+                positions[0] = int(base_pos)
+        self._lane_positions = positions
+        self._lane_continued_next = [False] * n
+        self._pos = positions[0]
+
+    def _read_lane_batch_into(self, dst: np.ndarray) -> np.ndarray:
+        """多路去相关泳道读取：每条泳道连续推进 sequence_len，返回 [n_rows] bool 续接掩码。"""
+        n_rows = int(dst.shape[0])
+        if self._lane_positions is None or len(self._lane_positions) != n_rows:
+            self._init_lanes(n_rows)
+        assert self._lane_positions is not None and self._lane_continued_next is not None
+        cont = np.empty(n_rows, dtype=np.bool_)
+        for i in range(n_rows):
+            pos = self._lane_positions[i]
+            is_cont = self._lane_continued_next[i]
+            if pos + self.row_len > self._stop:
+                pos = self._start
+                is_cont = False
+                self._fi = None
+                self.epoch += 1
+            self._read_span_into(pos, dst[i])
+            cont[i] = is_cont
+            self._lane_positions[i] = pos + self.sequence_len
+            self._lane_continued_next[i] = True
+        self._pos = self._lane_positions[0]
+        self.last_lane_continued = cont
+        return cont
+
     def _clone_cursor(self) -> TokenStream:
-        """克隆一个独立 CPU 游标（共享不可变分片元数据，独立 _pos/epoch/_fi/_mm_cache）。"""
+        """克隆一个独立 CPU 游标（共享不可变分片元数据，独立 _pos/epoch/_fi/_mm_cache/泳道游标）。"""
         clone = object.__new__(TokenStream)
         clone.files = list(self.files)
+        clone.sequence_len = self.sequence_len
         clone.row_len = self.row_len
         clone.device = torch.device("cpu")
+        clone.multi_lane = self.multi_lane
         clone._lengths = self._lengths
         clone._sizes = self._sizes
         clone._prefix = self._prefix
@@ -132,6 +219,15 @@ class TokenStream:
         clone._fi = None
         clone._mm_cache = {}
         clone._prefix_hash_cache = dict(self._prefix_hash_cache)
+        clone._lane_positions = (
+            list(self._lane_positions) if self._lane_positions is not None else None
+        )
+        clone._lane_continued_next = (
+            list(self._lane_continued_next) if self._lane_continued_next is not None else None
+        )
+        clone.last_lane_continued = (
+            self.last_lane_continued.copy() if self.last_lane_continued is not None else None
+        )
         return clone
 
     # ---- 对外协议 ----
@@ -147,19 +243,47 @@ class TokenStream:
             raise ValueError(f"位置越界：{pos}（可用区间 [0, {self._stop}]）")
         self._pos = int(pos)
         self._fi = None
+        self._lane_positions = None
+        self._lane_continued_next = None
+        self.last_lane_continued = None
 
     def next_batch(self, n_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         """取一批 [n_rows, sequence_len] 的 (x, y)。"""
         rows = np.empty((n_rows, self.row_len), dtype=np.int64)
-        for i in range(n_rows):
-            rows[i] = self._read_row()
+        if self.multi_lane:
+            self._read_lane_batch_into(rows)
+        else:
+            for i in range(n_rows):
+                self._read_row_into(rows[i])
+            self.last_lane_continued = np.zeros(n_rows, dtype=np.bool_)
         block = torch.from_numpy(rows)
         x = block[:, :-1].contiguous().to(self.device)
         y = block[:, 1:].contiguous().to(self.device)
         return x, y
 
     def state(self) -> dict:
-        """位置状态（精确）：pos + epoch + 语料前缀指纹（已消费区涉及的分片）。"""
+        """位置状态（精确）：pos + epoch + 语料前缀指纹（multi_lane=True 时同时保存全部泳道游标）。"""
+        if self.multi_lane:
+            max_pos = max(self._lane_positions) if self._lane_positions else self._pos
+            k = 0 if max_pos == 0 else self._file_of(max_pos - 1) + 1
+            return {
+                "kind": "stream-position",
+                "pos": int(self._pos),
+                "epoch": int(self.epoch),
+                "prefix_files": int(k),
+                "prefix_hash": self._prefix_hash(k),
+                "multi_lane": True,
+                "lane_positions": (
+                    [int(p) for p in self._lane_positions]
+                    if self._lane_positions is not None
+                    else None
+                ),
+                "lane_continued_next": (
+                    [bool(c) for c in self._lane_continued_next]
+                    if self._lane_continued_next is not None
+                    else None
+                ),
+            }
         k = 0 if self._pos == 0 else self._file_of(self._pos - 1) + 1
         return {
             "kind": "stream-position",
@@ -182,7 +306,7 @@ class TokenStream:
         return digest
 
     def load_state(self, s: dict) -> None:
-        """恢复位置状态；语料前缀变化或格式不符时显式报错。"""
+        """恢复位置状态；语料前缀变化或格式不符时显式报错（multi_lane 兼容加载旧单游标 state）。"""
         if not isinstance(s, dict) or s.get("kind") != "stream-position":
             raise ValueError("无法恢复：位置记录不是流位置格式（旧代记录已废弃）")
         k = int(s.get("prefix_files", 0))
@@ -195,9 +319,36 @@ class TokenStream:
         pos = int(s["pos"])
         if not 0 <= pos <= self._stop:
             raise ValueError(f"位置越界：{pos}（可用区间 [0, {self._stop}]）")
-        self._pos = pos
         self.epoch = int(s.get("epoch", 0))
         self._fi = None
+        if self.multi_lane:
+            lp = s.get("lane_positions")
+            if isinstance(lp, list) and len(lp) > 0:
+                parsed_lp: list[int] = []
+                for p in lp:
+                    pi = int(p)
+                    if not 0 <= pi <= self._stop:
+                        raise ValueError(f"泳道位置越界：{pi}（可用区间 [0, {self._stop}]）")
+                    parsed_lp.append(pi)
+                self._lane_positions = parsed_lp
+                lc = s.get("lane_continued_next")
+                if isinstance(lc, list) and len(lc) == len(parsed_lp):
+                    self._lane_continued_next = [bool(c) for c in lc]
+                else:
+                    self._lane_continued_next = [False] * len(parsed_lp)
+                self._pos = parsed_lp[0]
+                self.last_lane_continued = np.zeros(len(parsed_lp), dtype=np.bool_)
+            else:
+                # 兼容加载旧单游标 state：下次 next_batch 时以 pos 为首泳道自动均匀错开
+                self._pos = pos
+                self._lane_positions = None
+                self._lane_continued_next = None
+                self.last_lane_continued = None
+        else:
+            self._pos = pos
+            self._lane_positions = None
+            self._lane_continued_next = None
+            self.last_lane_continued = None
 
     def state_dict(self) -> dict:
         """与 state() 等价的标准状态字典接口。"""
@@ -212,6 +363,20 @@ class TokenStream:
         self._pos = self._start
         self.epoch = 0
         self._fi = None
+        self._lane_positions = None
+        self._lane_continued_next = None
+        self.last_lane_continued = None
+
+    def close(self) -> None:
+        """释放只读 mmap 句柄缓存（Windows 下便于立即清理临时分片文件）。"""
+        for arr in self._mm_cache.values():
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+        self._mm_cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -297,12 +462,13 @@ class AsyncCudaPrefetcher:
 
         self._cond = threading.Condition()
         self._free_slots: deque[int] = deque()
-        self._ready: deque[tuple[int, object, dict | None]] = deque()
+        self._ready: deque[tuple[int, object, dict | None, np.ndarray | None]] = deque()
         self._stop_flag = False
         self._closed = False
         self._exhausted = False
         self._error: BaseException | None = None
         self._thread: threading.Thread | None = None
+        self.last_lane_continued: np.ndarray | None = None
 
         self._copy_stream: torch.cuda.Stream | None = None
         self._cpu_slots: list[torch.Tensor] = []
@@ -413,7 +579,7 @@ class AsyncCudaPrefetcher:
             return {k: self._stage_generic_tree(slot, v, leaf_counter) for k, v in obj.items()}
         return obj
 
-    def _produce_one(self, slot: int) -> tuple[int, object, dict | None]:
+    def _produce_one(self, slot: int) -> tuple[int, object, dict | None, np.ndarray | None]:
         if self._use_cuda and self._slot_h2d_pending[slot]:
             # 等待该槽位上一次 H2D DMA 完成，再覆写 pinned CPU 缓冲（零数据竞争）
             self._h2d_events[slot].synchronize()
@@ -424,8 +590,12 @@ class AsyncCudaPrefetcher:
             if self._use_cuda:
                 assert self._copy_stream is not None
                 rows_np = self._cpu_slots_np[slot]
-                for i in range(self.n_rows):
-                    self._shadow_stream._read_row_into(rows_np[i])
+                if self._shadow_stream.multi_lane:
+                    lane_cont = self._shadow_stream._read_lane_batch_into(rows_np).copy()
+                else:
+                    for i in range(self.n_rows):
+                        self._shadow_stream._read_row_into(rows_np[i])
+                    lane_cont = np.zeros(self.n_rows, dtype=np.bool_)
                 post_state = self._shadow_stream.state()
                 with torch.cuda.stream(self._copy_stream):
                     gpu_block = self._cpu_slots[slot].to(self.device, non_blocking=True)
@@ -433,14 +603,18 @@ class AsyncCudaPrefetcher:
                     y = gpu_block[:, 1:].contiguous()
                     self._h2d_events[slot].record(self._copy_stream)
                     self._slot_h2d_pending[slot] = True
-                return slot, (x, y), post_state
+                return slot, (x, y), post_state, lane_cont
             else:
                 block = torch.empty((self.n_rows, self._shadow_stream.row_len), dtype=torch.int64)
                 rows_np = block.numpy()
-                for i in range(self.n_rows):
-                    self._shadow_stream._read_row_into(rows_np[i])
+                if self._shadow_stream.multi_lane:
+                    lane_cont = self._shadow_stream._read_lane_batch_into(rows_np).copy()
+                else:
+                    for i in range(self.n_rows):
+                        self._shadow_stream._read_row_into(rows_np[i])
+                    lane_cont = np.zeros(self.n_rows, dtype=np.bool_)
                 post_state = self._shadow_stream.state()
-                return slot, (block[:, :-1].contiguous(), block[:, 1:].contiguous()), post_state
+                return slot, (block[:, :-1].contiguous(), block[:, 1:].contiguous()), post_state, lane_cont
 
         # 泛型 loader 路径（兼容返回 (x, y) / (x, y, reset_mask) / dict 的任意数据源）
         if hasattr(self._stream, "next_batch"):
@@ -450,6 +624,8 @@ class AsyncCudaPrefetcher:
         else:
             assert self._iter is not None
             raw = next(self._iter)
+        raw_lc = getattr(self._stream, "last_lane_continued", None)
+        lane_cont = np.asarray(raw_lc, dtype=np.bool_).copy() if raw_lc is not None else None
         post_state = _snapshot_loader_state(self._stream)
 
         if self._use_cuda:
@@ -458,8 +634,8 @@ class AsyncCudaPrefetcher:
                 staged = self._stage_generic_tree(slot, raw, [0])
                 self._h2d_events[slot].record(self._copy_stream)
                 self._slot_h2d_pending[slot] = True
-            return slot, staged, post_state
-        return slot, self._stage_generic_tree(slot, raw, [0]), post_state
+            return slot, staged, post_state, lane_cont
+        return slot, self._stage_generic_tree(slot, raw, [0]), post_state, lane_cont
 
     def _worker_loop(self) -> None:
         if self._use_cuda:
@@ -513,7 +689,7 @@ class AsyncCudaPrefetcher:
             while not self._ready and self._error is None and not self._exhausted and not self._closed:
                 self._cond.wait()
             if self._ready:
-                slot, batch, post_state = self._ready.popleft()
+                slot, batch, post_state, lane_cont = self._ready.popleft()
             elif self._error is not None:
                 err = self._error
                 self._error = None
@@ -530,10 +706,21 @@ class AsyncCudaPrefetcher:
 
         # 游标状态严格在消费时刻同步推进（绝不超前）
         self._last_state = post_state
+        self.last_lane_continued = lane_cont
         if self._is_token_stream and post_state is not None:
             self._stream._pos = int(post_state["pos"])
             self._stream.epoch = int(post_state["epoch"])
             self._stream._fi = None
+            if self._stream.multi_lane:
+                lp = post_state.get("lane_positions")
+                lc = post_state.get("lane_continued_next")
+                self._stream._lane_positions = (
+                    [int(p) for p in lp] if isinstance(lp, list) else None
+                )
+                self._stream._lane_continued_next = (
+                    [bool(c) for c in lc] if isinstance(lc, list) else None
+                )
+            self._stream.last_lane_continued = lane_cont
 
         with self._cond:
             if not self._closed and not self._stop_flag:

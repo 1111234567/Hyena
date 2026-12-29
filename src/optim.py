@@ -59,6 +59,7 @@ V4_MUON_ALLOWED_LEAVES: frozenset[str] = V3_MUON_ALLOWED_LEAVES
 _V4_CTRL_EXACT_SEGMENTS: frozenset[str] = _V3_CTRL_EXACT_SEGMENTS | frozenset({
     "w_beta",
     "w_fetch",
+    "w_page_k",
     "sleep_w_teach",
     "sleep_w_obs",
     "sleep_w_distill",
@@ -69,11 +70,15 @@ _V4_CTRL_EXACT_SEGMENTS: frozenset[str] = _V3_CTRL_EXACT_SEGMENTS | frozenset({
 _V4_FORBIDDEN_MUON_SEGMENTS: frozenset[str] = frozenset({
     "raw_w_beta_loop",
     "raw_w_beta_slot",
+    "raw_w_beta_page",
     "raw_w_beta_bw",
     "b_loop",
     "b_slot",
+    "b_page",
     "b_fetch",
     "w_ent",
+    "w_page_m",
+    "w_page_cos",
     "w_loop_meta",
 })
 

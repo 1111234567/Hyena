@@ -1316,9 +1316,10 @@ def evaluate_v4_health_probe(
 
     for scalar_key in (
         "kda_beta_e_max",
-        "lambda_loop", "lambda_slot", "lambda_bw",
-        "lambda_loop_eff", "lambda_slot_eff", "lambda_bw_eff",
-        "w_beta_loop", "w_beta_slot", "w_beta_bw",
+        "lambda_loop", "lambda_slot", "lambda_page", "lambda_bw",
+        "lambda_loop_eff", "lambda_slot_eff", "lambda_page_eff", "lambda_bw_eff",
+        "w_beta_loop", "w_beta_slot", "w_beta_page", "w_beta_bw",
+        "page_rate", "avg_page_slots",
     ):
         v = probes.get(scalar_key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)):
@@ -1327,6 +1328,7 @@ def evaluate_v4_health_probe(
     in_warmup = warmup_steps > 0 and step_done <= warmup_steps
     for sat_key in (
         "slot_gate_tanh_saturation_frac",
+        "page_gate_tanh_saturation_frac",
         "loop_gate_tanh_saturation_frac",
         "fetch_gate_tanh_saturation_frac",
     ):
@@ -1368,6 +1370,7 @@ def _open_mm_v3_streams(
 
     micro = int(cfg.train.micro_batch_size)
     seq_len = int(cfg.model.sequence_len)
+    multi_lane_text = bool(getattr(cfg.train, "multi_lane_batch", False))
 
     train_loader = MMBatchPrefetcher(
         corpus_path,
@@ -1380,6 +1383,7 @@ def _open_mm_v3_streams(
         device=device,
         num_buffers=2,
         require_gate=True,
+        multi_lane_text=multi_lane_text,
     )
     val_loader = MMShardedDataset(
         corpus_path,
@@ -1991,6 +1995,87 @@ def _run_v4_eval_checks(
     return out
 
 
+class _LongShortTokenScheduler:
+    """每步严格守恒 local_step_tokens 的短微批 + 整本长书微批调度器（支持断点续训）。"""
+
+    def __init__(
+        self,
+        *,
+        local_step_tokens: int,
+        short_mb_tokens: int,
+        long_mb_tokens: int,
+        long_book_ratio: float,
+    ) -> None:
+        self.local_step_tokens = int(local_step_tokens)
+        self.short_mb_tokens = int(short_mb_tokens)
+        self.long_mb_tokens = int(long_mb_tokens)
+        self.long_book_ratio = float(long_book_ratio)
+        if self.local_step_tokens <= 0 or self.short_mb_tokens <= 0 or self.long_mb_tokens <= 0:
+            raise ValueError(
+                f"token 数必须为正整数: local_step={local_step_tokens}, "
+                f"short_mb={short_mb_tokens}, long_mb={long_mb_tokens}"
+            )
+        if self.local_step_tokens % self.short_mb_tokens != 0:
+            raise ValueError(
+                f"local_step_tokens ({self.local_step_tokens}) 必须整除 short_mb_tokens ({self.short_mb_tokens})"
+            )
+        if not (0.0 <= self.long_book_ratio <= 1.0):
+            raise ValueError(f"long_book_ratio 必须在 [0, 1] 内，收到 {long_book_ratio}")
+        self.base_short_slots = self.local_step_tokens // self.short_mb_tokens
+        g = math.gcd(self.short_mb_tokens, self.long_mb_tokens)
+        self.unit_tokens = (self.short_mb_tokens // g) * self.long_mb_tokens
+        self.slots_per_unit = self.unit_tokens // self.short_mb_tokens
+        self.longs_per_unit = self.unit_tokens // self.long_mb_tokens
+        self.max_units_per_step = self.base_short_slots // self.slots_per_unit
+        if self.max_units_per_step < 1:
+            raise ValueError(
+                f"无法守恒每步总 token：long_seq_len={self.long_mb_tokens} 与 "
+                f"short_mb={self.short_mb_tokens} 的最小公倍置换单元 {self.unit_tokens} > "
+                f"单卡每步额度 local_step_tokens={self.local_step_tokens}"
+            )
+        self.credit: float = 0.0
+        self.total_long_tokens: int = 0
+        self.total_short_tokens: int = 0
+
+    def next_step_plan(self) -> list[tuple[str, int]]:
+        """返回本步微批计划 [(kind, mb_tokens), ...]，严格保证 sum(mb_tokens) == local_step_tokens。"""
+        self.credit += float(self.local_step_tokens) * self.long_book_ratio
+        want_units = int(math.floor((self.credit + 1e-6) / float(self.unit_tokens)))
+        n_units = max(0, min(self.max_units_per_step, want_units))
+        n_long = n_units * self.longs_per_unit
+        n_short = self.base_short_slots - n_units * self.slots_per_unit
+        self.credit -= float(n_long * self.long_mb_tokens)
+        self.total_long_tokens += n_long * self.long_mb_tokens
+        self.total_short_tokens += n_short * self.short_mb_tokens
+        plan: list[tuple[str, int]] = [("long", self.long_mb_tokens)] * n_long
+        plan.extend([("short", self.short_mb_tokens)] * n_short)
+        return plan
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "credit": float(self.credit),
+            "total_long_tokens": int(self.total_long_tokens),
+            "total_short_tokens": int(self.total_short_tokens),
+        }
+
+    def load_state_dict(self, s: dict[str, Any]) -> None:
+        if isinstance(s, dict):
+            self.credit = float(s.get("credit", 0.0))
+            self.total_long_tokens = int(s.get("total_long_tokens", 0))
+            self.total_short_tokens = int(s.get("total_short_tokens", 0))
+
+
+@torch.no_grad()
+def _fill_missing_v4_page_metrics(raw_model: torch.nn.Module, probes: dict[str, Any]) -> None:
+    """补齐方案 A 热页门控标量（若模型已写入 last_probes 则保持原值不变）。"""
+    if "lambda_page" not in probes and hasattr(raw_model, "lambda_page"):
+        lp_buf = getattr(raw_model, "lambda_page")
+        if torch.is_tensor(lp_buf) and lp_buf.numel() == 1:
+            probes["lambda_page"] = _to_python_probe_value(lp_buf)
+    if "w_beta_page" not in probes and hasattr(raw_model, "w_beta_page") and callable(raw_model.w_beta_page):
+        probes["w_beta_page"] = _to_python_probe_value(raw_model.w_beta_page())
+
+
 def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None,
                  max_steps: int | None = None,
                  project_root: Path | None = None,
@@ -2038,6 +2123,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     cfg.model.vocab_size = tokenizer.vocab_size          # 装配期注入
 
     is_mm_v3 = (cfg.data.kind == "mm_v3")
+    use_multi_lane = bool(getattr(cfg.train, "multi_lane_batch", False))
     if is_mm_v3:
         train_stream, val_stream, data = _open_mm_v3_streams(cfg, root, device, dist_ctx, run)
     else:
@@ -2060,7 +2146,41 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 rank=dist_ctx.rank, world_size=dist_ctx.world_size,
             )
             val_stream = TokenStream([data["val_path"]], cfg.model.sequence_len, device)
+        if use_multi_lane:
+            if hasattr(train_stream, "set_multi_lane"):
+                train_stream.set_multi_lane(True)
+            elif hasattr(train_stream, "_stream") and hasattr(train_stream._stream, "set_multi_lane"):
+                train_stream._stream.set_multi_lane(True)
     token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32, device=device)
+
+    long_books_dir_str = str(getattr(cfg.train, "long_books_dir", "") or "").strip()
+    long_seq_len_cfg = int(getattr(cfg.train, "long_seq_len", 0))
+    long_book_ratio_cfg = float(getattr(cfg.train, "long_book_ratio", 0.0))
+    long_ckpt_mode_cfg = str(getattr(cfg.train, "long_ckpt_mode", "all") or "")
+    use_long_books = bool(long_books_dir_str and long_seq_len_cfg > 0 and long_book_ratio_cfg > 0.0)
+    long_book_stream: Any = None
+    long_scheduler: _LongShortTokenScheduler | None = None
+    if use_long_books:
+        from .sleep_books import LongBookLaneStream
+
+        lb_path = Path(long_books_dir_str)
+        if not lb_path.is_absolute():
+            lb_path = root / lb_path
+        long_book_stream = LongBookLaneStream(
+            lb_path,
+            seq_len=long_seq_len_cfg,
+            split="train",
+            rank=dist_ctx.rank,
+            world_size=dist_ctx.world_size,
+            seed=int(cfg.train.seed) + 17,
+            device=device,
+            require_gate=True,
+        )
+        run.log_line(
+            f"[tier1-long] 挂载整本长书流 {lb_path.name} | long_seq_len={long_seq_len_cfg} | "
+            f"ratio={long_book_ratio_cfg:.3f} | long_ckpt_mode={long_ckpt_mode_cfg!r} | "
+            f"books={len(long_book_stream.book_ids):,} (rank={dist_ctx.rank}/{dist_ctx.world_size})"
+        )
 
     # ---- 模型与优化器 ----
     raw_model = _build_model_for_cfg(cfg.model, compute_dtype=compute_dtype).to(device)
@@ -2289,6 +2409,15 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             f"(rows_per_batch={cfg.train.rows_per_batch}, micro_batch_size={micro})"
         )
     local_accum = accum // dist_ctx.world_size
+    if use_long_books:
+        short_mb_tokens = int(micro) * int(cfg.model.sequence_len)
+        local_step_tokens = int(local_accum) * short_mb_tokens
+        long_scheduler = _LongShortTokenScheduler(
+            local_step_tokens=local_step_tokens,
+            short_mb_tokens=short_mb_tokens,
+            long_mb_tokens=long_seq_len_cfg,
+            long_book_ratio=long_book_ratio_cfg,
+        )
 
     # ---- 续训：从检查点恢复全部状态（在 DDP 包装前载入，确保多卡初态一致） ----
     start_step = 0
@@ -2390,6 +2519,22 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             if hasattr(train_stream, "seek"):
                 train_stream.seek(pos)
             run.log_line(f"跨拓扑/旧代数据位置已重映射：按已训 {start_step} 步续点（本卡流位置 {pos:,}）")
+        if long_book_stream is not None:
+            lb_saved = old_state.get("long_book_state") if isinstance(old_state, dict) else None
+            if isinstance(lb_saved, dict):
+                long_book_stream.load_state_dict(lb_saved)
+            else:
+                all_lb = [
+                    st["long_book_state"]
+                    for st in extract_all_rank_data_states(payload.get("data_state"))
+                    if isinstance(st.get("long_book_state"), dict)
+                ]
+                if all_lb:
+                    lb_info = long_book_stream.load_state_from_ranks(all_lb)
+                    run.log_line(f"[tier1-long] 长书流续训重分片：{lb_info}")
+            sched_saved = old_state.get("long_scheduler_state") if isinstance(old_state, dict) else None
+            if long_scheduler is not None and isinstance(sched_saved, dict):
+                long_scheduler.load_state_dict(sched_saved)
         if dist_ctx.is_main:
             restore_rng(payload["rng"])
         else:
@@ -2534,23 +2679,29 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             torch.cuda.empty_cache()
 
     def _get_local_data_state() -> dict:
+        base_st: dict = {}
         if hasattr(prefetcher, "state") and callable(prefetcher.state):
             st = prefetcher.state()
             if isinstance(st, dict):
-                return st
-        if hasattr(prefetcher, "state_dict") and callable(prefetcher.state_dict):
+                base_st = st
+        elif hasattr(prefetcher, "state_dict") and callable(prefetcher.state_dict):
             st = prefetcher.state_dict()
             if isinstance(st, dict):
-                return st
-        if hasattr(train_stream, "state") and callable(train_stream.state):
+                base_st = st
+        elif hasattr(train_stream, "state") and callable(train_stream.state):
             st = train_stream.state()
             if isinstance(st, dict):
-                return st
-        if hasattr(train_stream, "state_dict") and callable(train_stream.state_dict):
+                base_st = st
+        elif hasattr(train_stream, "state_dict") and callable(train_stream.state_dict):
             st = train_stream.state_dict()
             if isinstance(st, dict):
-                return st
-        return {}
+                base_st = st
+        if long_book_stream is not None:
+            base_st = dict(base_st)
+            base_st["long_book_state"] = long_book_stream.state_dict()
+            if long_scheduler is not None:
+                base_st["long_scheduler_state"] = long_scheduler.state_dict()
+        return base_st
 
     last_v3_eval_checks: dict[str, Any] = {}
 
@@ -2806,6 +2957,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
 
         if is_v4_arch and not has_diag:
             v4_probes = _extract_v3_probes(raw_model, dist_ctx)
+            _fill_missing_v4_page_metrics(raw_model, v4_probes)
             if last_v3_eval_checks:
                 v4_probes.update(last_v3_eval_checks)
             verdict = evaluate_v4_health_probe(
@@ -2832,12 +2984,15 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 f"[health-v4] step {step_done} | status={verdict['status']} | "
                 f"depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', 'n/a'))} | "
                 f"slot={v4_probes.get('slot_rate', 'n/a')} | "
+                f"page={v4_probes.get('page_rate', 'n/a')}(slots={v4_probes.get('avg_page_slots', 'n/a')}) | "
                 f"fetch={v4_probes.get('fetch_rate', 'n/a')} | "
-                f"lam(l/s/bw)={v4_probes.get('lambda_loop', 'n/a')}/"
+                f"lam(l/s/p/bw)={v4_probes.get('lambda_loop', 'n/a')}/"
                 f"{v4_probes.get('lambda_slot', 'n/a')}/"
+                f"{v4_probes.get('lambda_page', 'n/a')}/"
                 f"{v4_probes.get('lambda_bw', 'n/a')} | "
-                f"w_beta(l/s/bw)={v4_probes.get('w_beta_loop', 'n/a')}/"
+                f"w_beta(l/s/p/bw)={v4_probes.get('w_beta_loop', 'n/a')}/"
                 f"{v4_probes.get('w_beta_slot', 'n/a')}/"
+                f"{v4_probes.get('w_beta_page', 'n/a')}/"
                 f"{v4_probes.get('w_beta_bw', 'n/a')} | "
                 f"kda_be_max={v4_probes.get('kda_beta_e_max', 'n/a')}"
             )
@@ -3024,6 +3179,24 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         prefetcher = train_stream
     else:
         prefetcher = AsyncCudaPrefetcher(train_stream, micro, device=device, num_buffers=4)
+    try:
+        forward_params = set(inspect.signature(raw_model.forward).parameters)
+    except (TypeError, ValueError):
+        forward_params = set()
+    supports_grad_scale = ("grad_scale" in forward_params)
+    use_kda_carry = bool(getattr(cfg.train, "kda_carry", False)) and ("kda_carry_state" in forward_params)
+    supports_beta_cold = ("beta_cold" in forward_params)
+    supports_beta_hot = ("beta_hot" in forward_params)
+    supports_return_kda_carry = ("return_kda_carry" in forward_params)
+    adaptive_l2_on = bool(loop_omni_cfg.get("enable_adaptive_l2_pages", True))
+    short_kda_carry: dict[str, Any] | None = None
+    long_kda_carry: dict[str, Any] | None = None
+    if use_multi_lane or use_kda_carry:
+        run.log_line(
+            f"[tier1] multi_lane_batch={use_multi_lane} | kda_carry={use_kda_carry} | "
+            f"adaptive_l2_pages={adaptive_l2_on if is_v4_arch else 'n/a'}"
+        )
+
     cg_enabled = bool(
         use_cuda_graph
         and device.type == "cuda"
@@ -3031,6 +3204,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         and not is_mm_v3
         and not is_v3_arch
         and not is_v4_arch
+        and not use_kda_carry
+        and not use_long_books
         and cfg.train.compute != "fp8"
         and (total_steps - start_step) > 2
     )
@@ -3044,11 +3219,6 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         warmup_steps=2,
         max_graph_loop_steps=8,
     )
-    try:
-        forward_params = set(inspect.signature(raw_model.forward).parameters)
-    except (TypeError, ValueError):
-        forward_params = set()
-    supports_grad_scale = ("grad_scale" in forward_params)
     micro_grad_scale = 1.0 / float(local_accum)
 
     loss_acc = torch.zeros((), dtype=torch.float32, device=device)
@@ -3205,6 +3375,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         v3_probe_str = ""
         if is_log_m and has_v4_probes:
             v4_probes = _extract_v3_probes(raw_model, dist_ctx)
+            _fill_missing_v4_page_metrics(raw_model, v4_probes)
             if v4_probes:
                 step_record.update(v4_probes)
                 if v4_native_adaptive:
@@ -3216,12 +3387,15 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 v3_probe_str = (
                     f" | depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', '-'))}"
                     f" slot={v4_probes.get('slot_rate', '-')}"
+                    f" page={v4_probes.get('page_rate', '-')}(s={v4_probes.get('avg_page_slots', '-')})"
                     f" fetch={v4_probes.get('fetch_rate', '-')}"
-                    f" lam(l/s/bw)={v4_probes.get('lambda_loop', '-')}/"
+                    f" lam(l/s/p/bw)={v4_probes.get('lambda_loop', '-')}/"
                     f"{v4_probes.get('lambda_slot', '-')}/"
+                    f"{v4_probes.get('lambda_page', '-')}/"
                     f"{v4_probes.get('lambda_bw', '-')}"
-                    f" w_beta(l/s/bw)={v4_probes.get('w_beta_loop', '-')}/"
+                    f" w_beta(l/s/p/bw)={v4_probes.get('w_beta_loop', '-')}/"
                     f"{v4_probes.get('w_beta_slot', '-')}/"
+                    f"{v4_probes.get('w_beta_page', '-')}/"
                     f"{v4_probes.get('w_beta_bw', '-')}"
                     f" kda_be_max={v4_probes.get('kda_beta_e_max', '-')}"
                 )
@@ -3329,14 +3503,51 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             loss_acc.zero_()
 
             step_r_list: list[int] = []
-            for mb_idx in range(local_accum):
-                if is_mm_v3:
+            short_mb_toks = int(micro) * int(cfg.model.sequence_len)
+            local_step_toks = int(local_accum) * short_mb_toks
+            mb_plan: list[tuple[str, int]] = (
+                long_scheduler.next_step_plan()
+                if long_scheduler is not None
+                else [("short", short_mb_toks)] * local_accum
+            )
+            total_mbs = len(mb_plan)
+
+            for mb_idx, (mb_kind, mb_tokens) in enumerate(mb_plan):
+                mb_grad_scale = float(mb_tokens) / float(local_step_toks)
+                mb_loss_alpha = float(mb_tokens) / float(short_mb_toks)
+                long_doc_id_t: torch.Tensor | None = None
+                lane_cont_t: torch.Tensor | None = None
+
+                if mb_kind == "long":
+                    assert long_book_stream is not None
+                    lx, ly, long_doc_id_t, lane_cont_t = long_book_stream.next_batch(1)
+                    batch: Any = (lx, ly)
+                elif is_mm_v3:
                     batch = prefetcher.next_batch(micro) if hasattr(prefetcher, "next_batch") else next(prefetcher)
                     batch = _move_batch_to_device(batch, device)
+                    if isinstance(batch, dict):
+                        lc_b = batch.get("lane_continued")
+                        if torch.is_tensor(lc_b):
+                            lane_cont_t = lc_b.to(device=device, dtype=torch.bool, non_blocking=True)
                 else:
                     batch = prefetcher.next_batch(micro)
+                    lc_np = getattr(prefetcher, "last_lane_continued", None)
+                    if lc_np is None:
+                        lc_np = getattr(train_stream, "last_lane_continued", None)
+                    if lc_np is not None:
+                        lane_cont_t = torch.from_numpy(lc_np).to(
+                            device=device, dtype=torch.bool, non_blocking=True
+                        )
 
-                if not is_v3_arch and not is_v4_arch and not is_mm_v3 and not dist_ctx.distributed:
+                if (
+                    mb_kind == "short"
+                    and not is_v3_arch
+                    and not is_v4_arch
+                    and not is_mm_v3
+                    and not dist_ctx.distributed
+                    and not use_kda_carry
+                    and not use_long_books
+                ):
                     x, y = batch
                     cg_runner.run_micro_step(
                         x, y, loss_acc,
@@ -3345,7 +3556,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     )
                 else:
                     mb_r = step_loop_steps
-                    mb_extra_kw: dict[str, Any] | None = None
+                    mb_extra_kw: dict[str, Any] = {}
                     if is_v4_arch:
                         if v4_native_adaptive:
                             mb_r = None
@@ -3361,20 +3572,33 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                             and step >= pareto_start_step
                             and pareto_rng.random() < pareto_beta_prob
                         )
+                        cold_key = "beta_cold" if supports_beta_cold else "beta_storage"
                         if is_pareto:
-                            mb_extra_kw = {
-                                "beta_compute": math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max)),
-                                "beta_storage": math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max)),
-                                "beta_bw": math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max)),
+                            b_comp = math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
+                            b_cold = math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
+                            b_hot = (
+                                math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
+                                if adaptive_l2_on
+                                else 1.0
+                            )
+                            b_bw = math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
+                            mb_extra_kw.update({
+                                "beta_compute": b_comp,
+                                cold_key: b_cold,
+                                "beta_bw": b_bw,
                                 "record_stats": False,
-                            }
+                            })
+                            if supports_beta_hot:
+                                mb_extra_kw["beta_hot"] = b_hot
                         else:
-                            mb_extra_kw = {
+                            mb_extra_kw.update({
                                 "beta_compute": 1.0,
-                                "beta_storage": 1.0,
+                                cold_key: 1.0,
                                 "beta_bw": 1.0,
                                 "record_stats": True,
-                            }
+                            })
+                            if supports_beta_hot:
+                                mb_extra_kw["beta_hot"] = 1.0
                     elif is_v3_arch:
                         if v3_native_adaptive:
                             mb_r = None
@@ -3391,26 +3615,124 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                         if mb_r is not None:
                             step_r_list.append(int(mb_r))
 
-                    sync_ctx = (
-                        model.no_sync()
-                        if (dist_ctx.distributed and hasattr(model, "no_sync") and mb_idx < local_accum - 1)
-                        else contextlib.nullcontext()
-                    )
-                    with sync_ctx:
-                        _, mb_loss = _invoke_model_forward(
-                            model,
-                            batch,
-                            loop_steps=mb_r,
-                            grad_scale=(micro_grad_scale if supports_grad_scale else None),
-                            supports_grad_scale=supports_grad_scale,
-                            forward_params=forward_params,
-                            extra_kw=mb_extra_kw,
+                    if mb_kind == "long":
+                        assert long_doc_id_t is not None
+                        active_carry = long_kda_carry if use_kda_carry else None
+                        eff_carry_mask = (
+                            lane_cont_t
+                            if (use_kda_carry and active_carry is not None and lane_cont_t is not None)
+                            else None
                         )
-                        if supports_grad_scale:
-                            mb_loss.backward()
+                        col0_rst = (
+                            (~eff_carry_mask).unsqueeze(1)
+                            if eff_carry_mask is not None
+                            else torch.ones((long_doc_id_t.size(0), 1), dtype=torch.bool, device=device)
+                        )
+                        rst_long = torch.cat(
+                            [col0_rst, long_doc_id_t[:, 1:] != long_doc_id_t[:, :-1]], dim=1
+                        )
+                        mb_extra_kw["doc_id"] = long_doc_id_t
+                        mb_extra_kw["reset_mask"] = rst_long
+                        if use_kda_carry:
+                            mb_extra_kw["kda_carry_state"] = active_carry
+                            mb_extra_kw["kda_carry_mask"] = eff_carry_mask
+                            if supports_return_kda_carry:
+                                mb_extra_kw["return_kda_carry"] = True
+                    elif use_kda_carry:
+                        active_carry = short_kda_carry
+                        if isinstance(batch, dict):
+                            eff_carry_mask = (
+                                lane_cont_t
+                                if (active_carry is not None and lane_cont_t is not None)
+                                else None
+                            )
+                            doc_t = batch.get("doc_id")
+                            if torch.is_tensor(doc_t):
+                                col0_rst = (
+                                    (~eff_carry_mask).unsqueeze(1)
+                                    if eff_carry_mask is not None
+                                    else torch.ones((doc_t.size(0), 1), dtype=torch.bool, device=device)
+                                )
+                                mb_extra_kw["reset_mask"] = torch.cat(
+                                    [col0_rst, doc_t[:, 1:] != doc_t[:, :-1]], dim=1
+                                )
                         else:
-                            (mb_loss / float(local_accum)).backward()
-                    loss_acc.add_(mb_loss.detach())
+                            x_s = batch[0]
+                            bos_id_val = getattr(tokenizer, "bos_id", None)
+                            rst_s = (
+                                (x_s == bos_id_val)
+                                if bos_id_val is not None
+                                else torch.zeros_like(x_s, dtype=torch.bool)
+                            )
+                            if active_carry is not None and lane_cont_t is not None:
+                                eff_carry_mask = lane_cont_t & (~rst_s[:, 0])
+                                rst_s[:, 0] = ~eff_carry_mask
+                            else:
+                                rst_s[:, 0] = True
+                                eff_carry_mask = None
+                            mb_extra_kw["reset_mask"] = rst_s
+                            mb_extra_kw["doc_id"] = rst_s.to(torch.int32).cumsum(dim=1)
+                        mb_extra_kw["kda_carry_state"] = active_carry
+                        mb_extra_kw["kda_carry_mask"] = eff_carry_mask
+                        if supports_return_kda_carry:
+                            mb_extra_kw["return_kda_carry"] = True
+
+                    need_ckpt_switch = (
+                        mb_kind == "long"
+                        and bool(long_ckpt_mode_cfg)
+                        and hasattr(raw_model, "set_ckpt_mode")
+                        and hasattr(raw_model, "ckpt_mode")
+                    )
+                    prev_ckpt_mode = raw_model.ckpt_mode if need_ckpt_switch else None
+                    if need_ckpt_switch and long_ckpt_mode_cfg != prev_ckpt_mode:
+                        raw_model.set_ckpt_mode(long_ckpt_mode_cfg)
+                    try:
+                        sync_ctx = (
+                            model.no_sync()
+                            if (dist_ctx.distributed and hasattr(model, "no_sync") and mb_idx < total_mbs - 1)
+                            else contextlib.nullcontext()
+                        )
+                        with sync_ctx:
+                            fwd_out = _invoke_model_forward(
+                                model,
+                                batch,
+                                loop_steps=mb_r,
+                                grad_scale=(mb_grad_scale if supports_grad_scale else None),
+                                supports_grad_scale=supports_grad_scale,
+                                forward_params=forward_params,
+                                extra_kw=(mb_extra_kw or None),
+                            )
+                            mb_loss = fwd_out[1]
+                            new_carry = (
+                                (
+                                    fwd_out[2]
+                                    if (isinstance(fwd_out, tuple) and len(fwd_out) >= 3)
+                                    else getattr(raw_model, "last_kda_carry", None)
+                                )
+                                if use_kda_carry
+                                else None
+                            )
+                            if supports_grad_scale:
+                                mb_loss.backward()
+                            else:
+                                (mb_loss * mb_grad_scale).backward()
+                        if use_kda_carry:
+                            if mb_kind == "long":
+                                long_kda_carry = new_carry
+                            else:
+                                short_kda_carry = new_carry
+                    finally:
+                        if (
+                            need_ckpt_switch
+                            and prev_ckpt_mode is not None
+                            and raw_model.ckpt_mode != prev_ckpt_mode
+                        ):
+                            raw_model.set_ckpt_mode(prev_ckpt_mode)
+
+                    if mb_loss_alpha == 1.0:
+                        loss_acc.add_(mb_loss.detach())
+                    else:
+                        loss_acc.add_(mb_loss.detach(), alpha=mb_loss_alpha)
                     del mb_loss
 
                 if use_async_cuda_readback and mb_idx == 0 and pending_step is not None:
@@ -3597,6 +3919,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         cg_runner.close()
         if hasattr(prefetcher, "close") and callable(prefetcher.close):
             prefetcher.close()
+        if long_book_stream is not None and hasattr(long_book_stream, "close"):
+            long_book_stream.close()
         if hasattr(val_stream, "close") and callable(val_stream.close):
             val_stream.close()
         # 收尾检查点：正常完成 / 停止 / 异常均尽力保存（失败不影响退出流程）

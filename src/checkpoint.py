@@ -171,6 +171,12 @@ _CONFIG_DEFAULTS = {
         "ddp_bf16_compress": False,
         "init_vocab_stat_prior": False,
         "init_copy_prior": False,
+        "multi_lane_batch": False,
+        "kda_carry": False,
+        "long_books_dir": "",
+        "long_seq_len": 0,
+        "long_book_ratio": 0.0,
+        "long_ckpt_mode": "all",
     },
 }
 _LOOP_OMNI_ADDED_DEFAULTS = {
@@ -192,6 +198,15 @@ _LOOP_OMNI_ADDED_DEFAULTS = {
 
 _LOOP_OMNI_V4_ADDED_DEFAULTS = {
     "ckpt_mode": "none",
+    "enable_adaptive_l2_pages": True,
+    "l2_page_max_slots": 64,
+    "page_target_rate": 0.0625,
+    "page_warmup_rate": 0.15,
+    "page_warmup_steps": 1000,
+    "page_rand_open_prob": 0.02,
+    "page_dual_lr": 0.03,
+    "page_kp": 0.01,
+    "page_gate_bias_init": -0.15,
 }
 
 
@@ -241,6 +256,7 @@ _MONITOR_FIELDS = {"eval.eval_every", "eval.eval_batches",
 _EXEC_EQUIV_FIELDS = {
     "train.micro_batch_size",
     "train.grad_accum_steps",
+    "train.long_ckpt_mode",
     "model.loop_omni.grad_checkpoint",
     "model.loop_omni.ckpt_mode",
     "model.loop_omni_v3.grad_checkpoint",

@@ -408,10 +408,13 @@ class _ModalityCursor:
         pos = int(s["pos"])
         if n > 0 and not (0 <= pos < n):
             raise ValueError(f"游标 pos 越界：{pos} not in [0, {n})")
+        new_epoch = max(0, int(s.get("epoch", 0)))
+        epoch_changed = (new_epoch != self.epoch)
         self.pos = pos
         self.sub_off = max(0, int(s.get("sub_off", 0)))
-        self.epoch = max(0, int(s.get("epoch", 0)))
-        self._rebuild_order()
+        self.epoch = new_epoch
+        if epoch_changed or (self.shuffle and self.epoch > 0 and n > 1 and self._order is None):
+            self._rebuild_order()
 
     def reset(self) -> None:
         self.pos = 0
@@ -465,6 +468,7 @@ class MMShardedDataset:
         aud_ratio: float = 0.15,
         require_gate: bool = False,
         decode_workers: int | None = None,
+        multi_lane_text: bool = False,
     ) -> None:
         if int(sequence_len) < 2:
             raise ValueError(f"sequence_len 必须 >= 2，收到 {sequence_len}")
@@ -481,6 +485,7 @@ class MMShardedDataset:
         self.seed = int(seed)
         self.device = torch.device(device)
         self.ensure_all_modalities = bool(ensure_all_modalities)
+        self.multi_lane_text = bool(multi_lane_text)
         self.vis_ratio = float(vis_ratio)
         self.aud_ratio = float(aud_ratio)
         if self.vis_ratio < 0.0 or self.aud_ratio < 0.0 or (self.vis_ratio + self.aud_ratio) >= 1.0:
@@ -617,6 +622,8 @@ class MMShardedDataset:
         }
         self._group_tokens_seen: list[int] = [0, 0, 0]
         self._batches_served: int = 0
+        self._text_lane_cursors: list[_ModalityCursor] | None = None
+        self._prev_row_end: list[tuple[int, int, int, int] | None] | None = None
         self._closed = False
 
     def _check_global_groups_present(
@@ -698,6 +705,8 @@ class MMShardedDataset:
 
     @property
     def epoch(self) -> int:
+        if self.multi_lane_text and self._text_lane_cursors:
+            return max(c.epoch for c in self._text_lane_cursors)
         if not self._cursors[MOD_GROUP_TEXT].empty():
             return self._cursors[MOD_GROUP_TEXT].epoch
         return max(c.epoch for c in self._cursors.values())
@@ -718,14 +727,48 @@ class MMShardedDataset:
 
     # ---- 文档切片提取 ----
 
-    def _slice_info(
-        self, group: int, max_len: int
-    ) -> tuple[int, int, int, int, int, int]:
-        """读取当前游标文档元数据并计算本次提取长度 [sub_off, sub_off + take)。
+    def _ensure_text_lanes(self, batch_size: int) -> None:
+        """为 multi_lane_text 模式初始化 B 条在文本文档池上均匀错开的独立游标。"""
+        B = int(batch_size)
+        base = self._cursors[MOD_GROUP_TEXT]
+        if (
+            self._text_lane_cursors is not None
+            and len(self._text_lane_cursors) == B
+        ):
+            if self._prev_row_end is None or len(self._prev_row_end) != B:
+                self._prev_row_end = [None] * B
+            return
+        n_docs = len(base.entries)
+        lanes: list[_ModalityCursor] = []
+        for r in range(B):
+            cur = _ModalityCursor(
+                base.entries,
+                group=MOD_GROUP_TEXT,
+                seed=base.seed,
+                rank=base.rank,
+                shuffle=base.shuffle,
+            )
+            cur.epoch = base.epoch
+            cur._rebuild_order()
+            if n_docs > 1:
+                cur.pos = (base.pos + (r * n_docs) // B) % n_docs
+                cur.sub_off = base.sub_off if r == 0 else 0
+            elif n_docs == 1:
+                cur.pos = 0
+                s_idx, doc_idx = cur.peek_entry()
+                tok_len = int(self._readers[s_idx].doc_index[doc_idx]["tok_len"])
+                if r == 0:
+                    cur.sub_off = base.sub_off
+                else:
+                    cur.sub_off = (base.sub_off + (r * tok_len) // B) % max(1, tok_len)
+            lanes.append(cur)
+        self._text_lane_cursors = lanes
+        self._prev_row_end = [None] * B
 
-        返回 (shard_idx, doc_idx, sub_off, take, vis_cnt, aud_cnt)。
-        """
-        cur = self._cursors[group]
+    def _slice_info_for_cursor(
+        self, cur: _ModalityCursor, group: int, max_len: int
+    ) -> tuple[int, int, int, int, int, int]:
+        """读取指定游标文档元数据并计算本次提取长度 [sub_off, sub_off + take)。"""
         s_idx, doc_idx = cur.peek_entry()
         reader = self._readers[s_idx]
         rec = reader.doc_index[doc_idx]
@@ -746,7 +789,6 @@ class MMShardedDataset:
         a = tok_start + sub
         b = a + take
         if group == MOD_GROUP_TEXT or reader.is_text_only or reader.modality_id is None:
-            # 纯文本文档可直接 O(1) 判定无视听载荷
             vis_cnt = 0
             aud_cnt = 0
         else:
@@ -754,6 +796,29 @@ class MMShardedDataset:
             vis_cnt = int(np.count_nonzero(mod_slice == MODALITY_VISION))
             aud_cnt = int(np.count_nonzero(mod_slice == MODALITY_AUDIO))
         return s_idx, doc_idx, sub, take, vis_cnt, aud_cnt
+
+    def _consume_slice_for_cursor(
+        self, cur: _ModalityCursor, take: int
+    ) -> tuple[int, int, int, int]:
+        """推进指定游标，返回 (shard_idx, doc_idx, sub_off, take)。"""
+        s_idx, doc_idx = cur.peek_entry()
+        reader = self._readers[s_idx]
+        tok_len = int(reader.doc_index[doc_idx]["tok_len"])
+        sub = cur.sub_off
+        if sub + take >= tok_len:
+            cur.advance_doc()
+        else:
+            cur.sub_off = sub + take
+        return s_idx, doc_idx, sub, take
+
+    def _slice_info(
+        self, group: int, max_len: int
+    ) -> tuple[int, int, int, int, int, int]:
+        """读取当前游标文档元数据并计算本次提取长度 [sub_off, sub_off + take)。
+
+        返回 (shard_idx, doc_idx, sub_off, take, vis_cnt, aud_cnt)。
+        """
+        return self._slice_info_for_cursor(self._cursors[group], group, max_len)
 
     def _capped_first_mm_take(
         self,
@@ -783,16 +848,7 @@ class MMShardedDataset:
 
     def _consume_slice(self, group: int, take: int) -> tuple[int, int, int, int]:
         """推进游标，返回 (shard_idx, doc_idx, sub_off, take)。"""
-        cur = self._cursors[group]
-        s_idx, doc_idx = cur.peek_entry()
-        reader = self._readers[s_idx]
-        tok_len = int(reader.doc_index[doc_idx]["tok_len"])
-        sub = cur.sub_off
-        if sub + take >= tok_len:
-            cur.advance_doc()
-        else:
-            cur.sub_off = sub + take
-        return s_idx, doc_idx, sub, take
+        return self._consume_slice_for_cursor(self._cursors[group], take)
 
     def _peek_doc_full_len(self, group: int) -> tuple[int, int]:
         """返回 (剩余文档长度, 完整文档长度)。"""
@@ -824,6 +880,28 @@ class MMShardedDataset:
         if not (has_txt or has_vis or has_aud):
             raise RuntimeError("MMShardedDataset 所有模态游标均为空")
 
+        if self.multi_lane_text:
+            self._ensure_text_lanes(B)
+            assert self._text_lane_cursors is not None and self._prev_row_end is not None
+            row_has_text_cont = [
+                (
+                    self._prev_row_end[r] is not None
+                    and self._prev_row_end[r][0] == MOD_GROUP_TEXT
+                )
+                for r in range(B)
+            ]
+        else:
+            row_has_text_cont = [False] * B
+
+        def _pick_mm_row() -> int:
+            if not self.multi_lane_text:
+                return max(range(B), key=lambda r: row_rem[r])
+            # 多路文本模式下优先把视听样本放到高行号、且当前无未完长文续接的行，保护低行号连续长文泳道
+            return max(
+                range(B),
+                key=lambda r: (row_rem[r], 0 if row_has_text_cont[r] else 1, r),
+            )
+
         total_seen = sum(self._group_tokens_seen) + total_tok
         raw_vis_target = int(round(self.vis_ratio * total_seen - self._group_tokens_seen[1])) if has_vis else 0
         raw_aud_target = int(round(self.aud_ratio * total_seen - self._group_tokens_seen[2])) if has_aud else 0
@@ -845,18 +923,23 @@ class MMShardedDataset:
             rem_doc, full_len = self._peek_doc_full_len(group)
             # 寻找最适合整篇放入的行
             best_r = -1
-            best_rem = -1
+            best_key = None
             for r in range(B):
                 if row_rem[r] >= rem_doc:
-                    if best_r == -1 or row_rem[r] < best_rem:
+                    if not self.multi_lane_text:
+                        cand_key = (row_rem[r], r)
+                    else:
+                        # 优先选非长文续接行，再选余量最紧的行、高行号
+                        cand_key = (1 if row_has_text_cont[r] else 0, row_rem[r], -r)
+                    if best_r == -1 or cand_key < best_key:
                         best_r = r
-                        best_rem = row_rem[r]
+                        best_key = cand_key
             if best_r != -1:
                 take_max = rem_doc
                 r_pick = best_r
             else:
                 # 无法整篇放入任何行：找最空余的行
-                r_pick = max(range(B), key=lambda r: row_rem[r])
+                r_pick = _pick_mm_row()
                 if row_rem[r_pick] <= 0:
                     return 0
                 # 若文档本身 <= T 但只是现有行不够大，非强制时留到下一批以防不必要拆断
@@ -887,7 +970,7 @@ class MMShardedDataset:
             # 若遇上一篇被切残的纯文本尾段，最多尝试几个片段直到本批至少拿进 1 个 mod==1
             for _ in range(4):
                 rem_doc, _ = self._peek_doc_full_len(MOD_GROUP_VISION)
-                r_pick = max(range(B), key=lambda r: row_rem[r])
+                r_pick = _pick_mm_row()
                 other_space = sum(row_rem) - row_rem[r_pick]
                 need_reserve = max(0, (aud_guard + txt_guard) - other_space)
                 avail_row = row_rem[r_pick] - need_reserve
@@ -910,7 +993,7 @@ class MMShardedDataset:
         if has_aud and self.ensure_all_modalities and aud_mods_in_batch == 0:
             for _ in range(4):
                 rem_doc, _ = self._peek_doc_full_len(MOD_GROUP_AUDIO)
-                r_pick = max(range(B), key=lambda r: row_rem[r])
+                r_pick = _pick_mm_row()
                 other_space = sum(row_rem) - row_rem[r_pick]
                 need_reserve = max(0, txt_guard - other_space)
                 avail_row = row_rem[r_pick] - need_reserve
@@ -943,12 +1026,24 @@ class MMShardedDataset:
                 break
             aud_placed += added
 
-        # 第 3 步：用文本（或兜底其它可用模态）精确填满每行剩余空间至 T
+        # 第 3 步：用文本（multi_lane_text=True 时各行用独立错开游标）精确填满每行剩余空间至 T
         fill_order = [MOD_GROUP_TEXT, MOD_GROUP_VISION, MOD_GROUP_AUDIO]
         for r in range(B):
+            row_text_slices: list[tuple[int, int, int, int, int]] = []
             while row_rem[r] > 0:
                 filled_step = False
                 for g in fill_order:
+                    if g == MOD_GROUP_TEXT and self.multi_lane_text and self._text_lane_cursors is not None:
+                        tcur = self._text_lane_cursors[r]
+                        if tcur.empty():
+                            continue
+                        s_idx, doc_idx, sub, take, _, _ = self._slice_info_for_cursor(tcur, g, row_rem[r])
+                        self._consume_slice_for_cursor(tcur, take)
+                        row_text_slices.append((g, s_idx, doc_idx, sub, take))
+                        row_rem[r] -= take
+                        self._group_tokens_seen[g] += take
+                        filled_step = True
+                        break
                     if self._cursors[g].empty():
                         continue
                     s_idx, doc_idx, sub, take, _, _ = self._slice_info(g, row_rem[r])
@@ -960,6 +1055,31 @@ class MMShardedDataset:
                     break
                 if not filled_step:
                     raise RuntimeError("所有模态游标均无可用数据可填充微批")
+            if row_text_slices:
+                # 若本行首段文本正好续接上批行尾未完文档，将其置于行首以保持跨批无缝 carry
+                if (
+                    self.multi_lane_text
+                    and self._prev_row_end is not None
+                    and self._prev_row_end[r] is not None
+                    and rows[r]
+                ):
+                    pg, ps, pd, pend = self._prev_row_end[r]
+                    fg, fs, fd, fsub, _ = row_text_slices[0]
+                    if fg == pg and fs == ps and fd == pd and fsub == pend and fsub > 0:
+                        rows[r] = [row_text_slices[0]] + rows[r] + row_text_slices[1:]
+                    else:
+                        rows[r].extend(row_text_slices)
+                else:
+                    rows[r].extend(row_text_slices)
+
+        # 同步 lane 0 到主文本游标以便常规监控/旧状态读取看到一致进度
+        if self.multi_lane_text and self._text_lane_cursors:
+            t0 = self._text_lane_cursors[0]
+            base_t = self._cursors[MOD_GROUP_TEXT]
+            base_t.pos = t0.pos
+            base_t.sub_off = t0.sub_off
+            base_t.epoch = t0.epoch
+            base_t._order = t0._order.copy() if t0._order is not None else None
 
         return rows
 
@@ -1220,8 +1340,34 @@ class MMShardedDataset:
         if b < 1:
             raise ValueError(f"batch_size 必须 >= 1，收到 {batch_size}")
         rows = self._plan_batch_rows(b)
+        lane_cont_np: np.ndarray | None = None
+        if self.multi_lane_text:
+            assert self._prev_row_end is not None and len(self._prev_row_end) == b
+            lane_cont_np = np.zeros(b, dtype=np.bool_)
+            new_ends: list[tuple[int, int, int, int] | None] = [None] * b
+            for r, slices in enumerate(rows):
+                if slices:
+                    g0, s0, d0, sub0, _ = slices[0]
+                    prev = self._prev_row_end[r]
+                    if (
+                        prev is not None
+                        and g0 == prev[0]
+                        and s0 == prev[1]
+                        and d0 == prev[2]
+                        and sub0 == prev[3]
+                        and sub0 > 0
+                    ):
+                        lane_cont_np[r] = True
+                    gl, sl, dl, subl, takel = slices[-1]
+                    tok_len_l = int(self._readers[sl].doc_index[dl]["tok_len"])
+                    if subl + takel < tok_len_l:
+                        new_ends[r] = (gl, sl, dl, subl + takel)
+            self._prev_row_end = new_ends
         self._batches_served += 1
-        return self._assemble_batch_cpu(rows)
+        batch = self._assemble_batch_cpu(rows)
+        if lane_cont_np is not None:
+            batch["lane_continued"] = torch.from_numpy(lane_cont_np)
+        return batch
 
     def next_batch(self, batch_size: int) -> dict[str, torch.Tensor]:
         """取出一批契约多模态张量字典并搬运至目标设备。"""
@@ -1233,7 +1379,7 @@ class MMShardedDataset:
     # ---- 状态快照与精确恢复 ----
 
     def state(self) -> dict[str, Any]:
-        return {
+        st: dict[str, Any] = {
             "kind": "mm-sharded-position",
             "version": MM_FORMAT_VERSION,
             "corpus_hash": self._corpus_hash,
@@ -1245,6 +1391,19 @@ class MMShardedDataset:
             "group_tokens_seen": list(self._group_tokens_seen),
             "batches_served": int(self._batches_served),
         }
+        if self.multi_lane_text:
+            st["multi_lane_text"] = True
+            st["text_lane_cursors"] = (
+                [c.state() for c in self._text_lane_cursors]
+                if self._text_lane_cursors is not None
+                else None
+            )
+            st["prev_row_end"] = (
+                [list(x) if x is not None else None for x in self._prev_row_end]
+                if self._prev_row_end is not None
+                else None
+            )
+        return st
 
     def state_dict(self) -> dict[str, Any]:
         return self.state()
@@ -1264,6 +1423,45 @@ class MMShardedDataset:
         seen = s.get("group_tokens_seen") or [0, 0, 0]
         self._group_tokens_seen = [int(x) for x in seen[:3]]
         self._batches_served = int(s.get("batches_served", 0))
+        if self.multi_lane_text:
+            tlc = s.get("text_lane_cursors")
+            if isinstance(tlc, list) and len(tlc) > 0:
+                base = self._cursors[MOD_GROUP_TEXT]
+                if (
+                    self._text_lane_cursors is not None
+                    and len(self._text_lane_cursors) == len(tlc)
+                ):
+                    for cur_i, cs in zip(self._text_lane_cursors, tlc):
+                        cur_i.load_state(cs)
+                else:
+                    lanes: list[_ModalityCursor] = []
+                    for cs in tlc:
+                        nc = _ModalityCursor(
+                            base.entries,
+                            group=MOD_GROUP_TEXT,
+                            seed=base.seed,
+                            rank=base.rank,
+                            shuffle=base.shuffle,
+                        )
+                        nc.load_state(cs)
+                        lanes.append(nc)
+                    self._text_lane_cursors = lanes
+                pre = s.get("prev_row_end")
+                if isinstance(pre, list) and len(pre) == len(tlc):
+                    self._prev_row_end = [
+                        (int(x[0]), int(x[1]), int(x[2]), int(x[3]))
+                        if isinstance(x, (list, tuple)) and len(x) == 4
+                        else None
+                        for x in pre
+                    ]
+                else:
+                    self._prev_row_end = [None] * len(tlc)
+            else:
+                self._text_lane_cursors = None
+                self._prev_row_end = None
+        else:
+            self._text_lane_cursors = None
+            self._prev_row_end = None
 
     def load_state_dict(self, s: dict[str, Any]) -> None:
         self.load_state(s)
@@ -1299,6 +1497,17 @@ class MMShardedDataset:
         for g, cur in self._cursors.items():
             progs: list[float] = []
             for st in rank_states:
+                if g == MOD_GROUP_TEXT and isinstance(st.get("text_lane_cursors"), list) and st["text_lane_cursors"]:
+                    for cs in st["text_lane_cursors"]:
+                        if not isinstance(cs, dict):
+                            continue
+                        old_len = int(cs.get("len", 0))
+                        if old_len <= 0:
+                            continue
+                        old_ep = max(0, int(cs.get("epoch", 0)))
+                        old_pos = max(0, min(old_len, int(cs.get("pos", 0))))
+                        progs.append(float(old_ep) + float(old_pos) / float(old_len))
+                    continue
                 cs = (st.get("cursors") or {}).get(str(g))
                 if not isinstance(cs, dict):
                     continue
@@ -1319,6 +1528,8 @@ class MMShardedDataset:
                 cur.sub_off = 0
                 cur._rebuild_order()
 
+        self._text_lane_cursors = None
+        self._prev_row_end = None
         agg_seen = [0, 0, 0]
         for st in rank_states:
             seen = st.get("group_tokens_seen") or [0, 0, 0]
@@ -1339,6 +1550,8 @@ class MMShardedDataset:
             cur.reset()
         self._group_tokens_seen = [0, 0, 0]
         self._batches_served = 0
+        self._text_lane_cursors = None
+        self._prev_row_end = None
 
     def _shutdown_decode_executor(self) -> None:
         ex = self._decode_executor
@@ -1398,6 +1611,7 @@ class MMBatchPrefetcher:
         ensure_all_modalities: bool = True,
         require_gate: bool = False,
         decode_workers: int | None = None,
+        multi_lane_text: bool = False,
     ) -> None:
         if int(num_buffers) < 1:
             raise ValueError(f"num_buffers 必须 >= 1，收到 {num_buffers}")
@@ -1431,6 +1645,7 @@ class MMBatchPrefetcher:
                 ensure_all_modalities=ensure_all_modalities,
                 require_gate=require_gate,
                 decode_workers=self.decode_workers,
+                multi_lane_text=multi_lane_text,
             )
 
         raw_dev = device if device is not None else self._dataset.device
@@ -1468,6 +1683,7 @@ class MMBatchPrefetcher:
         clone.seed = src.seed
         clone.device = torch.device("cpu")
         clone.ensure_all_modalities = src.ensure_all_modalities
+        clone.multi_lane_text = src.multi_lane_text
         clone.vis_ratio = src.vis_ratio
         clone.aud_ratio = src.aud_ratio
         clone.text_ratio = src.text_ratio
@@ -1481,6 +1697,14 @@ class MMBatchPrefetcher:
         clone._cursors = {g: cur.clone() for g, cur in src._cursors.items()}
         clone._group_tokens_seen = list(src._group_tokens_seen)
         clone._batches_served = src._batches_served
+        clone._text_lane_cursors = (
+            [c.clone() for c in src._text_lane_cursors]
+            if src._text_lane_cursors is not None
+            else None
+        )
+        clone._prev_row_end = (
+            list(src._prev_row_end) if src._prev_row_end is not None else None
+        )
         clone._closed = False
         return clone
 

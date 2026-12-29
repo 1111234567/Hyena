@@ -129,6 +129,15 @@ DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "raw_lambda_route": 0.1,
     "l2_page_size": 16,
     "l2_top_pages": 16,
+    "enable_adaptive_l2_pages": True,
+    "l2_page_max_slots": 64,
+    "page_target_rate": 0.0625,
+    "page_warmup_rate": 0.15,
+    "page_warmup_steps": 1000,
+    "page_rand_open_prob": 0.02,
+    "page_dual_lr": 0.03,
+    "page_kp": 0.01,
+    "page_gate_bias_init": -0.15,
     "moe_shared": 1,
     "moe_shared_dim": 512,
     "moe_routed_pc": 8,
@@ -254,6 +263,12 @@ class TrainConfig:
     ddp_bf16_compress: bool = False
     init_vocab_stat_prior: bool = False
     init_copy_prior: bool = False
+    multi_lane_batch: bool = False
+    kda_carry: bool = False
+    long_books_dir: str = ""
+    long_seq_len: int = 0
+    long_book_ratio: float = 0.0
+    long_ckpt_mode: str = "all"
 
 
 @dataclass
@@ -621,6 +636,24 @@ def _derive_loop_omni_v4(raw: object, depth: int, n_embd: int, head_dim: int) ->
     _check(merged["raw_lambda_route"] >= 0.0, "raw_lambda_route 必须 >= 0", "model.loop_omni_v4")
     _check(merged["l2_page_size"] >= 1, "l2_page_size 必须 >= 1", "model.loop_omni_v4")
     _check(merged["l2_top_pages"] >= 1, "l2_top_pages 必须 >= 1", "model.loop_omni_v4")
+    _check(merged["l2_page_max_slots"] >= 1, "l2_page_max_slots 必须 >= 1", "model.loop_omni_v4")
+    _check(
+        0.0 < merged["page_target_rate"] <= 1.0 and 0.0 < merged["page_warmup_rate"] <= 1.0,
+        "page_target_rate / page_warmup_rate 必须在 (0, 1] 范围内",
+        "model.loop_omni_v4",
+    )
+    _check(
+        merged["page_warmup_steps"] >= 0
+        and merged["page_dual_lr"] >= 0.0
+        and merged["page_kp"] >= 0.0,
+        "page_warmup_steps / page_dual_lr / page_kp 非法",
+        "model.loop_omni_v4",
+    )
+    _check(
+        0.0 <= merged["page_rand_open_prob"] <= 1.0,
+        "page_rand_open_prob 必须在 [0, 1] 范围内",
+        "model.loop_omni_v4",
+    )
     _check(merged["moe_shared"] >= 0, "moe_shared 必须 >= 0", "model.loop_omni_v4")
     _check(merged["moe_shared_dim"] >= 16 and merged["moe_shared_dim"] % 16 == 0, "moe_shared_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v4")
     _check(merged["moe_routed_dim"] >= 16 and merged["moe_routed_dim"] % 16 == 0, "moe_routed_dim 必须是 >=16 的 16 倍数", "model.loop_omni_v4")
@@ -750,7 +783,10 @@ def derive(intent: dict) -> Config:
                   "wsd_decay_ratio", "wsd_stable_ratio",
                   "pareto_beta_prob", "pareto_beta_min", "pareto_beta_max",
                   "ddp_bf16_compress",
-                  "init_vocab_stat_prior", "init_copy_prior"}, "train")
+                  "init_vocab_stat_prior", "init_copy_prior",
+                  "multi_lane_batch", "kda_carry",
+                  "long_books_dir", "long_seq_len",
+                  "long_book_ratio", "long_ckpt_mode"}, "train")
     total_tokens = _get(t, "total_tokens", int, "train")
     batch_tokens = _get(t, "batch_tokens", int, "train")
     micro_batch_size = _get(t, "micro_batch_size", int, "train")
@@ -827,6 +863,33 @@ def derive(intent: dict) -> Config:
         raise ConfigError("train: 字段 init_copy_prior 类型不正确（期望 bool）")
     if init_copy_prior:
         _check(arch == "loop_omni_v4", "train.init_copy_prior 仅支持 model.arch=loop_omni_v4", "train")
+    multi_lane_batch = t.get("multi_lane_batch", False)
+    if not isinstance(multi_lane_batch, bool):
+        raise ConfigError("train: 字段 multi_lane_batch 类型不正确（期望 bool）")
+    kda_carry = t.get("kda_carry", False)
+    if not isinstance(kda_carry, bool):
+        raise ConfigError("train: 字段 kda_carry 类型不正确（期望 bool）")
+    long_books_dir = t.get("long_books_dir", "")
+    if not isinstance(long_books_dir, str):
+        raise ConfigError("train: 字段 long_books_dir 类型不正确（期望 str）")
+    long_seq_len = t.get("long_seq_len", 0)
+    if isinstance(long_seq_len, bool) or not isinstance(long_seq_len, int):
+        raise ConfigError("train: 字段 long_seq_len 类型不正确（期望 int）")
+    _check(long_seq_len >= 0, "long_seq_len 必须 >= 0", "train")
+    raw_long_book_ratio = t.get("long_book_ratio", 0.0)
+    if isinstance(raw_long_book_ratio, bool) or not isinstance(raw_long_book_ratio, (int, float)):
+        raise ConfigError("train: 字段 long_book_ratio 类型不正确（期望 float）")
+    long_book_ratio = float(raw_long_book_ratio)
+    _check(math.isfinite(long_book_ratio) and 0.0 <= long_book_ratio <= 1.0,
+           "long_book_ratio 必须在 [0.0, 1.0] 范围内", "train")
+    long_ckpt_mode = t.get("long_ckpt_mode", "all")
+    if not isinstance(long_ckpt_mode, str):
+        raise ConfigError("train: 字段 long_ckpt_mode 类型不正确（期望 str）")
+    _check(
+        long_ckpt_mode in {"", "none", "kda", "deep3", "kda+deep3", "all"},
+        f"long_ckpt_mode 仅支持 ''、none、kda、deep3、kda+deep3 或 all，得到 {long_ckpt_mode!r}",
+        "train",
+    )
     _check(lr > 0.0, "lr 必须 > 0", "train")
     if lr_schedule == "linear":
         _check(0.0 < warmdown_ratio <= 1.0, "warmdown_ratio 必须在 (0, 1] 范围内", "train")
@@ -895,6 +958,12 @@ def derive(intent: dict) -> Config:
             ddp_bf16_compress=ddp_bf16_compress,
             init_vocab_stat_prior=init_vocab_stat_prior,
             init_copy_prior=init_copy_prior,
+            multi_lane_batch=multi_lane_batch,
+            kda_carry=kda_carry,
+            long_books_dir=long_books_dir,
+            long_seq_len=long_seq_len,
+            long_book_ratio=long_book_ratio,
+            long_ckpt_mode=long_ckpt_mode,
         ),
         eval=EvalConfig(
             eval_every=eval_every, eval_batches=eval_batches,
