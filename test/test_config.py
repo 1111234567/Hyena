@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from src.config import ConfigError, DEFAULT_LOOP_OMNI_PARAMS, derive, load_config
+from src.config import (
+    ConfigError,
+    DEFAULT_LOOP_OMNI_PARAMS,
+    DEFAULT_LOOP_OMNI_V4_PARAMS,
+    derive,
+    load_config,
+)
 
 
 def _intent() -> dict:
@@ -135,17 +141,17 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
     root = Path(__file__).resolve().parents[1]
     script = (
         "import sys, src.dashboard, src.config\n"
-        "cfg = src.config.load_config('configs/loop-omni-50m.json')\n"
+        "cfg = src.config.load_config('archived/configs/loop-omni-50m.json')\n"
         "assert cfg.model.arch == 'loop_omni'\n"
         "assert len(cfg.model.loop_omni) == 32\n"
         "assert cfg.model.loop_omni['muon_clip_tau'] == 0.0\n"
-        "cfg2 = src.config.load_config('configs/loop-omni-50m-extrap.json')\n"
+        "cfg2 = src.config.load_config('archived/configs/loop-omni-50m-extrap.json')\n"
         "assert cfg2.model.loop_omni['loop_train_min'] == 1\n"
         "assert cfg2.model.loop_omni['loop_train_max'] == 8\n"
         "assert cfg2.model.loop_omni['loop_train_decay'] == 0.75\n"
-        "cfg21 = src.config.load_config('configs/loop-omni-50m-v0.2.1.json')\n"
+        "cfg21 = src.config.load_config('archived/configs/loop-omni-50m-v0.2.1.json')\n"
         "assert len(cfg21.model.loop_omni) == 32 and cfg21.model.loop_omni['pkm_grid'] == 128\n"
-        "cfg21_15b = src.config.load_config('configs/loop-omni-50m-v0.2.1-1.5b.json')\n"
+        "cfg21_15b = src.config.load_config('archived/configs/loop-omni-50m-v0.2.1-1.5b.json')\n"
         "assert cfg21_15b.train.num_steps == 46000 and cfg21_15b.model.loop_omni['pkm_grid'] == 128\n"
         "assert 'torch' not in sys.modules, f'unexpected torch import: {list(k for k in sys.modules if k.startswith(\"torch\"))}'\n"
     )
@@ -157,6 +163,66 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
         timeout=30,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+
+
+def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
+    """校验 v0.4.0 默认值收紧 (32/0.005)、ckpt_mode='kda' 全链路放行，以及 WebUI 表单同步。"""
+    import src.train as train_mod
+
+    assert DEFAULT_LOOP_OMNI_V4_PARAMS["l2_page_max_slots"] == 32
+    assert DEFAULT_LOOP_OMNI_V4_PARAMS["page_rand_open_prob"] == pytest.approx(0.005)
+
+    def _v4_intent(ckpt_mode: str = "none") -> dict:
+        intent = _intent()
+        intent["model"] = {
+            "arch": "loop_omni_v4",
+            "depth": 8,
+            "sequence_len": 128,
+            "aspect_ratio": 32,
+            "head_dim": 64,
+            "n_kv_heads": None,
+            "loop_omni_v4": {
+                "prelude_layers": 2,
+                "core_layers": 4,
+                "coda_layers": 2,
+                "ckpt_mode": ckpt_mode,
+            },
+        }
+        return intent
+
+    cfg_default = derive(_v4_intent())
+    assert cfg_default.model.loop_omni_v4["l2_page_max_slots"] == 32
+    assert cfg_default.model.loop_omni_v4["page_rand_open_prob"] == pytest.approx(0.005)
+
+    for mode in ("none", "kda", "all", "deep3", "kda+deep3"):
+        c = derive(_v4_intent(mode))
+        assert c.model.loop_omni_v4["ckpt_mode"] == mode
+
+    with pytest.raises(ConfigError, match="ckpt_mode"):
+        derive(_v4_intent("invalid_mode"))
+
+    # train._resolve_ckpt_mode 放行 loop_omni_v4 + ckpt_mode="kda"
+    cfg_kda, resolved_mode = train_mod._resolve_ckpt_mode(cfg_default, None, "kda")
+    assert resolved_mode == "kda"
+    assert cfg_kda.model.loop_omni_v4["ckpt_mode"] == "kda"
+    assert cfg_kda.model.loop_omni_v4["grad_checkpoint"] is True
+
+    # WebUI DEFAULT_LOOP_OMNI_V4 与后端白名单、默认值及 ckpt_mode='kda' 完全同步
+    root = Path(__file__).resolve().parents[1]
+    drawer_js = (root / "webui" / "train-drawer.js").read_text(encoding="utf-8")
+    start_marker = "const DEFAULT_LOOP_OMNI_V4 = {"
+    s_idx = drawer_js.index(start_marker) + len(start_marker)
+    e_idx = drawer_js.index("};", s_idx)
+    block = drawer_js[s_idx:e_idx]
+    js_keys = {
+        ln.split(":", 1)[0].strip()
+        for ln in block.splitlines()
+        if ":" in ln and not ln.strip().startswith("//")
+    }
+    assert js_keys == set(DEFAULT_LOOP_OMNI_V4_PARAMS)
+    assert "l2_page_max_slots: 32," in block
+    assert "page_rand_open_prob: 0.005," in block
+    assert '"kda"' in drawer_js[drawer_js.index("LOOP_V4_VALID_CKPT_MODES"):drawer_js.index("LOOP_V4_VALID_CKPT_MODES") + 120]
 
 
 def test_loop_omni_v2_config_whitelist_and_boundary_validation():
@@ -194,16 +260,17 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert DEFAULT_LOOP_OMNI_PARAMS["pkm_bias_lr"] == pytest.approx(0.005)
 
     root = Path(__file__).resolve().parents[1]
-    raw_base = json.loads((root / "configs" / "loop-omni-50m.json").read_text(encoding="utf-8"))
-    raw_extrap = json.loads((root / "configs" / "loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
-    raw_v21 = json.loads((root / "configs" / "loop-omni-50m-v0.2.1.json").read_text(encoding="utf-8"))
-    raw_v21_15b = json.loads((root / "configs" / "loop-omni-50m-v0.2.1-1.5b.json").read_text(encoding="utf-8"))
+    archived_cfg = root / "archived" / "configs"
+    raw_base = json.loads((archived_cfg / "loop-omni-50m.json").read_text(encoding="utf-8"))
+    raw_extrap = json.loads((archived_cfg / "loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
+    raw_v21 = json.loads((archived_cfg / "loop-omni-50m-v0.2.1.json").read_text(encoding="utf-8"))
+    raw_v21_15b = json.loads((archived_cfg / "loop-omni-50m-v0.2.1-1.5b.json").read_text(encoding="utf-8"))
     assert set(raw_base["model"]["loop_omni"]) <= expected_keys
     assert set(raw_extrap["model"]["loop_omni"]) <= expected_keys
     assert set(raw_v21["model"]["loop_omni"]) == expected_keys
     assert set(raw_v21_15b["model"]["loop_omni"]) == expected_keys
 
-    base_cfg = load_config(root / "configs" / "loop-omni-50m.json")
+    base_cfg = load_config(archived_cfg / "loop-omni-50m.json")
     assert base_cfg.model.loop_omni["loop_steps"] == 4
     assert base_cfg.model.loop_omni["loop_train_min"] == 0
     assert base_cfg.model.loop_omni["loop_train_max"] == 0
@@ -211,7 +278,7 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert base_cfg.model.loop_omni["grad_checkpoint"] is True
     assert base_cfg.model.loop_omni["muon_clip_tau"] == pytest.approx(0.0)
 
-    extrap_cfg = load_config(root / "configs" / "loop-omni-50m-extrap.json")
+    extrap_cfg = load_config(archived_cfg / "loop-omni-50m-extrap.json")
     assert extrap_cfg.name == "loop-omni-50m-extrap"
     assert extrap_cfg.model.loop_omni["loop_steps"] == 4
     assert extrap_cfg.model.loop_omni["loop_train_min"] == 1
@@ -223,7 +290,7 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert extrap_cfg.train.micro_batch_size == base_cfg.train.micro_batch_size
     assert extrap_cfg.train.seed == base_cfg.train.seed
 
-    v21_cfg = load_config(root / "configs" / "loop-omni-50m-v0.2.1.json")
+    v21_cfg = load_config(archived_cfg / "loop-omni-50m-v0.2.1.json")
     assert v21_cfg.name == "loop-omni-50m-v0.2.1"
     assert v21_cfg.model.loop_omni["loop_train_peak"] == 4
     assert v21_cfg.model.loop_omni["anchor_orth_decay"] == pytest.approx(0.55)
@@ -236,7 +303,7 @@ def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     assert v21_cfg.model.loop_omni["pkm_topk"] == 8
     assert v21_cfg.train.micro_batch_size == 4
 
-    v21_15b_cfg = load_config(root / "configs" / "loop-omni-50m-v0.2.1-1.5b.json")
+    v21_15b_cfg = load_config(archived_cfg / "loop-omni-50m-v0.2.1-1.5b.json")
     assert v21_15b_cfg.name == "loop-omni-50m-v0.2.1-1.5b"
     assert v21_15b_cfg.model.loop_omni == v21_cfg.model.loop_omni
     assert v21_15b_cfg.train.num_steps == 46000
@@ -368,8 +435,8 @@ def test_platform_version_independent_from_loop_omni_model_version():
         "import tomllib, pathlib\n"
         "meta = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))\n"
         "assert meta['project']['version'] == '0.19.2', meta['project']['version']\n"
-        "import src.loop_omni\n"
-        "assert src.loop_omni.LOOP_OMNI_VERSION == '0.2.1', src.loop_omni.LOOP_OMNI_VERSION\n"
+        "import src.legacy.loop_omni\n"
+        "assert src.legacy.loop_omni.LOOP_OMNI_VERSION == '0.2.1', src.legacy.loop_omni.LOOP_OMNI_VERSION\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -379,3 +446,63 @@ def test_platform_version_independent_from_loop_omni_model_version():
         timeout=30,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+
+
+def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
+    """校验 v0.4.0 默认值收紧 (32/0.005)、ckpt_mode='kda' 全链路放行，以及 WebUI 表单同步。"""
+    import src.train as train_mod
+
+    assert DEFAULT_LOOP_OMNI_V4_PARAMS["l2_page_max_slots"] == 32
+    assert DEFAULT_LOOP_OMNI_V4_PARAMS["page_rand_open_prob"] == pytest.approx(0.005)
+
+    def _v4_intent(ckpt_mode: str = "none") -> dict:
+        intent = _intent()
+        intent["model"] = {
+            "arch": "loop_omni_v4",
+            "depth": 8,
+            "sequence_len": 128,
+            "aspect_ratio": 32,
+            "head_dim": 64,
+            "n_kv_heads": None,
+            "loop_omni_v4": {
+                "prelude_layers": 2,
+                "core_layers": 4,
+                "coda_layers": 2,
+                "ckpt_mode": ckpt_mode,
+            },
+        }
+        return intent
+
+    cfg_default = derive(_v4_intent())
+    assert cfg_default.model.loop_omni_v4["l2_page_max_slots"] == 32
+    assert cfg_default.model.loop_omni_v4["page_rand_open_prob"] == pytest.approx(0.005)
+
+    for mode in ("none", "kda", "all", "deep3", "kda+deep3"):
+        c = derive(_v4_intent(mode))
+        assert c.model.loop_omni_v4["ckpt_mode"] == mode
+
+    with pytest.raises(ConfigError, match="ckpt_mode"):
+        derive(_v4_intent("invalid_mode"))
+
+    # train._resolve_ckpt_mode 放行 loop_omni_v4 + ckpt_mode="kda"
+    cfg_kda, resolved_mode = train_mod._resolve_ckpt_mode(cfg_default, None, "kda")
+    assert resolved_mode == "kda"
+    assert cfg_kda.model.loop_omni_v4["ckpt_mode"] == "kda"
+    assert cfg_kda.model.loop_omni_v4["grad_checkpoint"] is True
+
+    # WebUI DEFAULT_LOOP_OMNI_V4 与后端白名单、默认值及 ckpt_mode='kda' 完全同步
+    root = Path(__file__).resolve().parents[1]
+    drawer_js = (root / "webui" / "train-drawer.js").read_text(encoding="utf-8")
+    start_marker = "const DEFAULT_LOOP_OMNI_V4 = {"
+    s_idx = drawer_js.index(start_marker) + len(start_marker)
+    e_idx = drawer_js.index("};", s_idx)
+    block = drawer_js[s_idx:e_idx]
+    js_keys = {
+        ln.split(":", 1)[0].strip()
+        for ln in block.splitlines()
+        if ":" in ln and not ln.strip().startswith("//")
+    }
+    assert js_keys == set(DEFAULT_LOOP_OMNI_V4_PARAMS)
+    assert "l2_page_max_slots: 32," in block
+    assert "page_rand_open_prob: 0.005," in block
+    assert '"kda"' in drawer_js[drawer_js.index("LOOP_V4_VALID_CKPT_MODES"):drawer_js.index("LOOP_V4_VALID_CKPT_MODES") + 120]

@@ -21,374 +21,44 @@
 from __future__ import annotations
 
 import ctypes
-import glob
-import hashlib
-import os
-import struct
-import tempfile
-import threading
-from pathlib import Path
 from typing import Any
 
 import torch
 
+from . import _nvrtc_runtime as _rt
+
 # ---------------------------------------------------------------------------
-# CUDA Driver API / NVRTC ctypes 封装
+# CUDA Driver API / NVRTC 公共运行时委托（零外依、二进制指针严守 c_void_p）
 # ---------------------------------------------------------------------------
 
-CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0
-CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1
-CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES = 2
-CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
-CU_FUNC_ATTRIBUTE_NUM_REGS = 4
+CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = _rt.CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK
+CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = _rt.CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES
+CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES = _rt.CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES
+CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = _rt.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES
+CU_FUNC_ATTRIBUTE_NUM_REGS = _rt.CU_FUNC_ATTRIBUTE_NUM_REGS
 
-_INIT_LOCK = threading.Lock()
-_CUDA_INITIALIZED = False
-_NVRTC_LIB = None
-_NVRTC_PATH: str | None = None
-_NVRTC_VERSION: tuple[int, int] | None = None
-_CU_LIB = None
-_CU_LAUNCH = None
-_CU_CONTEXT = ctypes.c_void_p()
-_CU_TLS = threading.local()
-_DEVICE_CAP_CACHE: dict[int, tuple[int, int]] = {}
+_LaunchScratch = _rt.LaunchScratch
+_get_scratch = _rt.get_scratch
+_device_cap = _rt.device_cap
+_parse_arch = _rt.parse_arch
+_find_nvrtc_dll = _rt.find_nvrtc_dll
+_load_nvrtc_only = _rt.load_nvrtc_only
+_ensure_thread_ctx = _rt.ensure_thread_ctx
+_cache_dir = _rt.cache_dir
+_parse_cubin_elf_metrics = _rt.parse_cubin_elf_metrics
+_launch_raw = _rt.launch_raw
+
 _KERNEL_CACHE: dict[tuple[int, int, int], dict[str, Any]] = {}
 _BF16_KERNEL_CACHE: dict[tuple[int, int, int], dict[str, Any]] = {}
 _DWCONV_KERNEL_CACHE: dict[tuple[int, int, int, int], dict[str, Any]] = {}
 
 
-class _LaunchScratch:
-    """线程私有零分配 cuLaunchKernel 参数槽缓冲。"""
-
-    __slots__ = ("u64", "i32", "f32", "ptrs_arr", "u64_addr", "i32_addr", "f32_addr")
-
-    def __init__(self) -> None:
-        self.u64 = [ctypes.c_uint64(0) for _ in range(28)]
-        self.i32 = [ctypes.c_int32(0) for _ in range(16)]
-        self.f32 = [ctypes.c_float(0.0) for _ in range(4)]
-        self.ptrs_arr = (ctypes.c_void_p * 48)()
-        self.u64_addr = [ctypes.addressof(x) for x in self.u64]
-        self.i32_addr = [ctypes.addressof(x) for x in self.i32]
-        self.f32_addr = [ctypes.addressof(x) for x in self.f32]
-
-
-def _get_scratch() -> _LaunchScratch:
-    sc = getattr(_CU_TLS, "scratch", None)
-    if sc is None:
-        sc = _LaunchScratch()
-        _CU_TLS.scratch = sc
-    return sc
-
-
-def _device_cap(device: torch.device) -> tuple[int, int]:
-    idx = 0 if device.index is None else int(device.index)
-    cap = _DEVICE_CAP_CACHE.get(idx)
-    if cap is None:
-        cap = torch.cuda.get_device_capability(device)
-        _DEVICE_CAP_CACHE[idx] = cap
-    return cap
-
-
-def _parse_arch(arch: Any) -> tuple[int, int]:
-    if arch is None:
-        env = os.environ.get("LOOP_OMNI_NVRTC_ARCH", "").strip()
-        if env:
-            arch = env
-        elif torch.cuda.is_available():
-            return torch.cuda.get_device_capability()
-        else:
-            return (8, 9)
-    if isinstance(arch, (tuple, list)) and len(arch) == 2:
-        return int(arch[0]), int(arch[1])
-    if isinstance(arch, int):
-        return arch // 10, arch % 10
-    s = str(arch).strip().lower()
-    for prefix in ("sm_", "compute_"):
-        if s.startswith(prefix):
-            s = s[len(prefix):]
-    if "." in s:
-        p = s.split(".", 1)
-        return int(p[0]), int(p[1])
-    val = int(s)
-    if val >= 100:
-        return val // 10, val % 10
-    return val // 10, val % 10
-
-
-def _find_nvrtc_dll() -> str:
-    torch_lib = Path(torch.__file__).resolve().parent / "lib"
-    candidates: list[str] = []
-    if os.name == "nt":
-        if torch_lib.is_dir():
-            candidates.extend(sorted(glob.glob(str(torch_lib / "nvrtc64_*.dll"))))
-        cuda_path = os.environ.get("CUDA_PATH", "")
-        if cuda_path:
-            candidates.extend(
-                sorted(glob.glob(str(Path(cuda_path) / "bin" / "**" / "nvrtc64_*.dll"), recursive=True))
-            )
-        candidates.extend(
-            sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\**\nvrtc64_*.dll", recursive=True))
-        )
-    else:
-        if torch_lib.is_dir():
-            candidates.extend(sorted(glob.glob(str(torch_lib / "libnvrtc.so*"))))
-        candidates.extend(["libnvrtc.so"])
-
-    for p in candidates:
-        base = os.path.basename(p).lower()
-        if "builtins" in base or "caffe2" in base or ".alt." in base:
-            continue
-        if Path(p).exists() or os.name != "nt":
-            return p
-    raise RuntimeError("未找到可用的 NVRTC 动态库（nvrtc64_*.dll / libnvrtc.so）")
-
-
-def _load_nvrtc_only():
-    """纯 CPU 加载 NVRTC 动态库（绝不触碰 CUDA Driver / Context）。"""
-    global _NVRTC_LIB, _NVRTC_PATH, _NVRTC_VERSION
-    if _NVRTC_LIB is not None:
-        return _NVRTC_LIB
-    with _INIT_LOCK:
-        if _NVRTC_LIB is not None:
-            return _NVRTC_LIB
-        nvrtc_path = _find_nvrtc_dll()
-        if os.name == "nt" and hasattr(os, "add_dll_directory"):
-            nvrtc_dir = str(Path(nvrtc_path).resolve().parent)
-            if os.path.isdir(nvrtc_dir):
-                os.add_dll_directory(nvrtc_dir)
-        nvrtc = ctypes.CDLL(nvrtc_path) if os.name != "nt" else ctypes.WinDLL(nvrtc_path)
-
-        nvrtc.nvrtcVersion.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
-        nvrtc.nvrtcVersion.restype = ctypes.c_int
-        nvrtc.nvrtcGetErrorString.argtypes = [ctypes.c_int]
-        nvrtc.nvrtcGetErrorString.restype = ctypes.c_char_p
-        nvrtc.nvrtcCreateProgram.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        nvrtc.nvrtcCreateProgram.restype = ctypes.c_int
-        nvrtc.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        nvrtc.nvrtcDestroyProgram.restype = ctypes.c_int
-        nvrtc.nvrtcCompileProgram.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_char_p),
-        ]
-        nvrtc.nvrtcCompileProgram.restype = ctypes.c_int
-        nvrtc.nvrtcGetProgramLogSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        nvrtc.nvrtcGetProgramLogSize.restype = ctypes.c_int
-        nvrtc.nvrtcGetProgramLog.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        nvrtc.nvrtcGetProgramLog.restype = ctypes.c_int
-        nvrtc.nvrtcGetPTXSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        nvrtc.nvrtcGetPTXSize.restype = ctypes.c_int
-        nvrtc.nvrtcGetPTX.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        nvrtc.nvrtcGetPTX.restype = ctypes.c_int
-        if hasattr(nvrtc, "nvrtcGetCUBINSize") and hasattr(nvrtc, "nvrtcGetCUBIN"):
-            nvrtc.nvrtcGetCUBINSize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-            nvrtc.nvrtcGetCUBINSize.restype = ctypes.c_int
-            nvrtc.nvrtcGetCUBIN.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            nvrtc.nvrtcGetCUBIN.restype = ctypes.c_int
-
-        maj, min_ = ctypes.c_int(), ctypes.c_int()
-        rc = nvrtc.nvrtcVersion(ctypes.byref(maj), ctypes.byref(min_))
-        if rc != 0:
-            raise RuntimeError(f"nvrtcVersion 调用失败：{rc}")
-        _NVRTC_LIB = nvrtc
-        _NVRTC_PATH = nvrtc_path
-        _NVRTC_VERSION = (maj.value, min_.value)
-        return nvrtc
+def __getattr__(name: str) -> Any:
+    return _rt.resolve_live_attr(name)
 
 
 def _init_cuda_and_nvrtc() -> None:
-    global _CUDA_INITIALIZED, _CU_LIB, _CU_LAUNCH
-    if _CUDA_INITIALIZED:
-        return
-    _load_nvrtc_only()
-    with _INIT_LOCK:
-        if _CUDA_INITIALIZED:
-            return
-        cu = ctypes.CDLL("libcuda.so") if os.name != "nt" else ctypes.WinDLL("nvcuda.dll")
-
-        cu.cuInit.argtypes = [ctypes.c_uint]
-        cu.cuInit.restype = ctypes.c_int
-        cu.cuCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        cu.cuCtxGetCurrent.restype = ctypes.c_int
-        cu.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
-        cu.cuDevicePrimaryCtxRetain.restype = ctypes.c_int
-        cu.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
-        cu.cuCtxSetCurrent.restype = ctypes.c_int
-        cu.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        cu.cuModuleLoadData.restype = ctypes.c_int
-        cu.cuModuleUnload.argtypes = [ctypes.c_void_p]
-        cu.cuModuleUnload.restype = ctypes.c_int
-        cu.cuModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
-        cu.cuModuleGetFunction.restype = ctypes.c_int
-        cu.cuFuncGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p]
-        cu.cuFuncGetAttribute.restype = ctypes.c_int
-        if hasattr(cu, "cuOccupancyMaxActiveBlocksPerMultiprocessor"):
-            cu.cuOccupancyMaxActiveBlocksPerMultiprocessor.argtypes = [
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_size_t,
-            ]
-            cu.cuOccupancyMaxActiveBlocksPerMultiprocessor.restype = ctypes.c_int
-        cu.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-            ctypes.c_uint,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-        ]
-        cu.cuLaunchKernel.restype = ctypes.c_int
-
-        rc = cu.cuInit(0)
-        if rc != 0:
-            raise RuntimeError(f"cuInit 失败：{rc}")
-
-        torch.cuda.init()
-        _ = torch.empty(1, device="cuda")
-        rc = cu.cuCtxGetCurrent(ctypes.byref(_CU_CONTEXT))
-        if rc != 0 or not _CU_CONTEXT.value:
-            dev = torch.cuda.current_device()
-            rc = cu.cuDevicePrimaryCtxRetain(ctypes.byref(_CU_CONTEXT), dev)
-            if rc != 0:
-                raise RuntimeError(f"cuDevicePrimaryCtxRetain 失败：{rc}")
-            cu.cuCtxSetCurrent(_CU_CONTEXT)
-
-        _CU_LIB = cu
-        _CU_LAUNCH = cu.cuLaunchKernel
-        _CU_TLS.ctx_bound = True
-        _CUDA_INITIALIZED = True
-
-
-def _ensure_thread_ctx() -> None:
-    if getattr(_CU_TLS, "ctx_bound", False):
-        return
-    cur = ctypes.c_void_p()
-    rc = _CU_LIB.cuCtxGetCurrent(ctypes.byref(cur))
-    if rc != 0 or not cur.value:
-        rc = _CU_LIB.cuCtxSetCurrent(_CU_CONTEXT)
-        if rc != 0:
-            raise RuntimeError(f"cuCtxSetCurrent 失败：{rc}")
-    _CU_TLS.ctx_bound = True
-
-
-def _cache_dir() -> Path:
-    env = os.environ.get("NVRTC_CACHE_DIR", "").strip()
-    if env:
-        return Path(env)
-    return Path(tempfile.gettempdir()) / "nvrtc_cache"
-
-
-def _parse_cubin_elf_metrics(cubin: bytes) -> dict[str, dict[str, int]]:
-    """纯 CPU 解析 64-bit NVIDIA ELF .cubin 提取 regs / shared_bytes / local_spill_bytes。"""
-    if len(cubin) < 64 or cubin[:4] != b"\x7fELF" or cubin[4] != 2:
-        return {}
-    e_shoff = struct.unpack_from("<Q", cubin, 40)[0]
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", cubin, 58)
-    if e_shoff == 0 or e_shnum == 0 or e_shstrndx >= e_shnum:
-        return {}
-
-    sections: list[tuple[int, int, int, int, int, int]] = []
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        sh_name, sh_type = struct.unpack_from("<II", cubin, off)
-        sh_offset, sh_size = struct.unpack_from("<QQ", cubin, off + 24)
-        sh_link, sh_info = struct.unpack_from("<II", cubin, off + 40)
-        sections.append((sh_name, sh_type, sh_offset, sh_size, sh_link, sh_info))
-
-    str_off = sections[e_shstrndx][2]
-    str_sz = sections[e_shstrndx][3]
-    shstrtab = cubin[str_off:str_off + str_sz]
-
-    def _sec_name(idx: int) -> str:
-        end = shstrtab.find(b"\x00", idx)
-        return shstrtab[idx:end].decode("ascii", "replace") if end >= 0 else ""
-
-    sym_names_by_sec: dict[int, dict[int, str]] = {}
-    for sec_i, (sh_name, sh_type, sh_offset, sh_size, sh_link, _sh_info) in enumerate(sections):
-        if sh_type == 2 or _sec_name(sh_name) == ".symtab":  # SHT_SYMTAB
-            if 0 <= sh_link < e_shnum and sh_size >= 24:
-                _, _, str_o, str_s, _, _ = sections[sh_link]
-                strtab = cubin[str_o:str_o + str_s]
-                n_syms = sh_size // 24
-                smap: dict[int, str] = {}
-                for si in range(n_syms):
-                    st_name = struct.unpack_from("<I", cubin, sh_offset + si * 24)[0]
-                    end = strtab.find(b"\x00", st_name)
-                    smap[si] = strtab[st_name:end].decode("ascii", "replace") if end >= 0 else ""
-                sym_names_by_sec[sec_i] = smap
-
-    metrics: dict[str, dict[str, int]] = {}
-    for sh_name, _sh_type, sh_offset, sh_size, sh_link, sh_info in sections:
-        name = _sec_name(sh_name)
-        if name.startswith(".text."):
-            kname = name[len(".text."):]
-            entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
-            entry["regs"] = max(entry["regs"], (sh_info >> 24) & 0xFF)
-        elif name.startswith(".nv.shared."):
-            kname = name[len(".nv.shared."):]
-            entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
-            entry["shared_bytes"] = int(sh_size)
-        elif name.startswith(".nv.local."):
-            kname = name[len(".nv.local."):]
-            entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
-            entry["local_spill_bytes"] = max(entry["local_spill_bytes"], int(sh_size))
-        elif name == ".nv.info":
-            smap = sym_names_by_sec.get(sh_link, {})
-            data = cubin[sh_offset:sh_offset + sh_size]
-            pos = 0
-            while pos + 4 <= len(data):
-                fmt, attr, val_or_sz = struct.unpack_from("<BBH", data, pos)
-                pos += 4
-                if fmt == 4:
-                    payload = data[pos:pos + val_or_sz]
-                    pos += val_or_sz
-                    if len(payload) >= 8 and attr in (0x11, 0x12, 0x2F):
-                        sym_idx, val = struct.unpack_from("<II", payload, 0)
-                        kname = smap.get(sym_idx, "")
-                        if kname in metrics or (kname and not kname.startswith("$")):
-                            entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
-                            if attr == 0x2F:
-                                entry["regs"] = max(entry["regs"], int(val))
-                            else:
-                                entry["local_spill_bytes"] = max(entry["local_spill_bytes"], int(val))
-                elif fmt in (1, 2, 3):
-                    pass
-                else:
-                    break
-        elif name.startswith(".nv.info."):
-            kname = name[len(".nv.info."):]
-            entry = metrics.setdefault(kname, {"regs": 0, "shared_bytes": 0, "local_spill_bytes": 0})
-            data = cubin[sh_offset:sh_offset + sh_size]
-            pos = 0
-            while pos + 4 <= len(data):
-                fmt, attr, val_or_sz = struct.unpack_from("<BBH", data, pos)
-                pos += 4
-                if fmt == 4:
-                    payload = data[pos:pos + val_or_sz]
-                    pos += val_or_sz
-                    if attr == 0x11 and len(payload) >= 4:
-                        frame_sz = struct.unpack_from("<I", payload, 4 if len(payload) >= 8 else 0)[0]
-                        entry["local_spill_bytes"] = max(entry["local_spill_bytes"], int(frame_sz))
-                    elif attr == 0x12 and len(payload) >= 8:
-                        st_sz = struct.unpack_from("<I", payload, 4)[0]
-                        entry["local_spill_bytes"] = max(entry["local_spill_bytes"], int(st_sz))
-                    elif attr == 0x2F and len(payload) >= 8:
-                        reg_cnt = struct.unpack_from("<I", payload, 4)[0]
-                        entry["regs"] = max(entry["regs"], int(reg_cnt))
-                elif fmt in (1, 2, 3):
-                    pass
-                else:
-                    break
-    return metrics
+    _rt.init_cuda_and_nvrtc()
 
 
 def _compile_source_offline(
@@ -401,94 +71,15 @@ def _compile_source_offline(
     prefer_cubin: bool = True,
     use_cache: bool = True,
 ) -> tuple[bytes, str, bool, str]:
-    nvrtc = _load_nvrtc_only()
-    disable_cache = (not use_cache) or (os.environ.get("NVRTC_DISABLE_CACHE", "0") == "1")
-
-    key_payload = (
-        f"tag={tag}|nvrtc={_NVRTC_VERSION}|torch_cuda={torch.version.cuda}|"
-        f"sm={sm_major}{sm_minor}|flags={' '.join(flags)}|\n{source}"
+    return _rt.compile_nvrtc_cached(
+        source,
+        sm_major,
+        sm_minor,
+        flags,
+        tag=tag,
+        prefer_cubin=prefer_cubin,
+        use_cache=use_cache,
     )
-    digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
-    cdir = _cache_dir()
-    cubin_path = cdir / f"{tag}_{digest}.cubin"
-    ptx_path = cdir / f"{tag}_{digest}.ptx"
-
-    if not disable_cache:
-        if prefer_cubin and cubin_path.is_file():
-            return cubin_path.read_bytes(), "cubin", True, ""
-        if (not prefer_cubin) and ptx_path.is_file():
-            return ptx_path.read_bytes(), "ptx", True, ""
-        if prefer_cubin and ptx_path.is_file():
-            return ptx_path.read_bytes(), "ptx", True, ""
-
-    can_cubin = prefer_cubin and hasattr(nvrtc, "nvrtcGetCUBINSize") and hasattr(nvrtc, "nvrtcGetCUBIN")
-    attempts: list[tuple[str, list[str]]] = []
-    if can_cubin:
-        attempts.append(("cubin", [f"--gpu-architecture=sm_{sm_major}{sm_minor}", *flags]))
-    attempts.append(("ptx", [f"--gpu-architecture=compute_{sm_major}{sm_minor}", *flags]))
-
-    last_err = ""
-    for kind, opts in attempts:
-        prog = ctypes.c_void_p()
-        src_bytes = source.encode("utf-8")
-        prog_name = f"{tag}_kernel.cu".encode("utf-8")
-        rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src_bytes, prog_name, 0, None, None)
-        if rc != 0:
-            raise RuntimeError(f"nvrtcCreateProgram ({tag}) 失败：{rc}")
-        try:
-            c_opts = (ctypes.c_char_p * len(opts))(*[o.encode("utf-8") for o in opts])
-            rc = nvrtc.nvrtcCompileProgram(prog, len(opts), c_opts)
-            log_sz = ctypes.c_size_t()
-            nvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
-            log_text = ""
-            if log_sz.value > 1:
-                log_buf = ctypes.create_string_buffer(log_sz.value)
-                nvrtc.nvrtcGetProgramLog(prog, ctypes.cast(log_buf, ctypes.c_void_p))
-                log_text = log_buf.value.decode("utf-8", "replace").strip()
-
-            if rc != 0:
-                last_err = (
-                    f"{tag}/{kind} 编译失败 ({nvrtc.nvrtcGetErrorString(rc).decode('utf-8', 'replace')}):\n"
-                    f"{log_text}"
-                )
-                continue
-
-            sz = ctypes.c_size_t()
-            if kind == "cubin":
-                rc = nvrtc.nvrtcGetCUBINSize(prog, ctypes.byref(sz))
-                if rc != 0 or sz.value == 0:
-                    last_err = f"nvrtcGetCUBINSize 失败：{rc}"
-                    continue
-                buf = (ctypes.c_ubyte * sz.value)()
-                rc = nvrtc.nvrtcGetCUBIN(prog, ctypes.cast(buf, ctypes.c_void_p))
-                if rc != 0:
-                    last_err = f"nvrtcGetCUBIN 失败：{rc}"
-                    continue
-                raw = bytes(buf)
-                target_path = cubin_path
-            else:
-                rc = nvrtc.nvrtcGetPTXSize(prog, ctypes.byref(sz))
-                if rc != 0 or sz.value == 0:
-                    last_err = f"nvrtcGetPTXSize 失败：{rc}"
-                    continue
-                buf = (ctypes.c_ubyte * sz.value)()
-                rc = nvrtc.nvrtcGetPTX(prog, ctypes.cast(buf, ctypes.c_void_p))
-                if rc != 0:
-                    last_err = f"nvrtcGetPTX 失败：{rc}"
-                    continue
-                raw = bytes(buf)
-                target_path = ptx_path
-
-            if not disable_cache:
-                cdir.mkdir(parents=True, exist_ok=True)
-                tmp = target_path.with_name(f"{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_bytes(raw)
-                os.replace(tmp, target_path)
-            return raw, kind, False, log_text
-        finally:
-            nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
-
-    raise RuntimeError(f"NVRTC 编译 ({tag}) 全部失败：\n{last_err}")
 
 
 def _compile_with_cache(source: str, sm_major: int, sm_minor: int, flags: list[str], *, tag: str = "kda_plus_v4") -> tuple[bytes, str, bool]:
@@ -5727,47 +5318,10 @@ def _get_kernels(head_dim: int, sm_major: int, sm_minor: int) -> dict[str, Any]:
     cached = _KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
-
     flags = [f"-DHEAD_DIM={head_dim}", "-DBV=8", "--use_fast_math"]
-    raw_bin, bin_kind, cache_hit = _compile_with_cache(_CUDA_SOURCE, sm_major, sm_minor, flags, tag="kda_plus_v4")
-    _ensure_thread_ctx()
-
-    cu = _CU_LIB
-    mod = ctypes.c_void_p()
-    bin_buf = (ctypes.c_ubyte * len(raw_bin)).from_buffer_copy(raw_bin)
-    rc = cu.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(bin_buf, ctypes.c_void_p))
-    if rc != 0:
-        raise RuntimeError(f"cuModuleLoadData (kda_plus/{bin_kind}) 失败：{rc}")
-
-    funcs: dict[str, ctypes.c_void_p] = {}
-    meta: dict[str, dict[str, int]] = {}
-    for name in _KERNEL_NAMES:
-        fn = ctypes.c_void_p()
-        rc = cu.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode("utf-8"))
-        if rc != 0:
-            cu.cuModuleUnload(mod)
-            raise RuntimeError(f"cuModuleGetFunction (kda_plus/{name}) 失败：{rc}")
-        funcs[name] = fn
-
-        def _attr(a: int) -> int:
-            v = ctypes.c_int()
-            cu.cuFuncGetAttribute(ctypes.byref(v), a, fn)
-            return int(v.value)
-
-        meta[name] = {
-            "local_spill_bytes": _attr(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
-            "regs": _attr(CU_FUNC_ATTRIBUTE_NUM_REGS),
-            "shared_bytes": _attr(CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
-        }
-
-    entry = {
-        "module": mod,
-        "funcs": funcs,
-        "meta": meta,
-        "bin_kind": bin_kind,
-        "cache_hit": cache_hit,
-        "sm": f"sm_{sm_major}{sm_minor}",
-    }
+    entry = _rt.compile_and_load_module(
+        _CUDA_SOURCE, _KERNEL_NAMES, sm_major, sm_minor, flags, tag="kda_plus_v4", include_sm=True,
+    )
     _KERNEL_CACHE[key] = entry
     return entry
 
@@ -5779,82 +5333,17 @@ def _get_bf16_kernels(head_dim: int, sm_major: int, sm_minor: int) -> dict[str, 
     cached = _BF16_KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
-
     flags = [f"-DHEAD_DIM={head_dim}", "--use_fast_math"]
-    raw_bin, bin_kind, cache_hit = _compile_with_cache(_CUDA_SOURCE_BF16, sm_major, sm_minor, flags, tag="kda_plus_v4_bf16")
-    _ensure_thread_ctx()
-
-    cu = _CU_LIB
-    mod = ctypes.c_void_p()
-    bin_buf = (ctypes.c_ubyte * len(raw_bin)).from_buffer_copy(raw_bin)
-    rc = cu.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(bin_buf, ctypes.c_void_p))
-    if rc != 0:
-        raise RuntimeError(f"cuModuleLoadData (kda_plus_bf16/{bin_kind}) 失败：{rc}")
-
-    funcs: dict[str, ctypes.c_void_p] = {}
-    meta: dict[str, dict[str, int]] = {}
-    for name in _BF16_KERNEL_NAMES:
-        fn = ctypes.c_void_p()
-        rc = cu.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode("utf-8"))
-        if rc != 0:
-            cu.cuModuleUnload(mod)
-            raise RuntimeError(f"cuModuleGetFunction (kda_plus_bf16/{name}) 失败：{rc}")
-        funcs[name] = fn
-
-        def _attr(a: int) -> int:
-            v = ctypes.c_int()
-            cu.cuFuncGetAttribute(ctypes.byref(v), a, fn)
-            return int(v.value)
-
-        meta[name] = {
-            "local_spill_bytes": _attr(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
-            "regs": _attr(CU_FUNC_ATTRIBUTE_NUM_REGS),
-            "shared_bytes": _attr(CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
-        }
-
-    entry = {
-        "module": mod,
-        "funcs": funcs,
-        "meta": meta,
-        "bin_kind": bin_kind,
-        "cache_hit": cache_hit,
-        "sm": f"sm_{sm_major}{sm_minor}",
-    }
+    entry = _rt.compile_and_load_module(
+        _CUDA_SOURCE_BF16, _BF16_KERNEL_NAMES, sm_major, sm_minor, flags, tag="kda_plus_v4_bf16", include_sm=True,
+    )
     _BF16_KERNEL_CACHE[key] = entry
     return entry
 
 
-def _launch_raw(
-    fn: ctypes.c_void_p,
-    gx: int,
-    gy: int,
-    gz: int,
-    bx: int,
-    by: int,
-    bz: int,
-    stream_ptr: int,
-    c_params: Any,
-) -> None:
-    if not getattr(_CU_TLS, "ctx_bound", False):
-        _ensure_thread_ctx()
-    rc = _CU_LAUNCH(fn, gx, gy, gz, bx, by, bz, 0, stream_ptr, c_params, None)
-    if rc == 201:
-        _CU_TLS.ctx_bound = False
-        _ensure_thread_ctx()
-        rc = _CU_LAUNCH(fn, gx, gy, gz, bx, by, bz, 0, stream_ptr, c_params, None)
-    if rc != 0:
-        raise RuntimeError(f"cuLaunchKernel 失败：{rc}")
-
-
 def kda_plus_v4_available() -> bool:
     """检查当前环境是否支持 NVRTC KDA+ CUDA 核执行。"""
-    if not torch.cuda.is_available():
-        return False
-    try:
-        _load_nvrtc_only()
-        return True
-    except Exception:
-        return False
+    return _rt.nvrtc_available()
 
 
 def compile_kda_plus_v4_offline(arch: Any = None) -> dict[str, Any]:
@@ -5911,8 +5400,8 @@ def compile_kda_plus_v4_offline(arch: Any = None) -> dict[str, Any]:
                 max_regs = max(max_regs, int(m.get("regs", 0)))
 
     return {
-        "nvrtc_path": _NVRTC_PATH,
-        "nvrtc_version": _NVRTC_VERSION,
+        "nvrtc_path": _rt.get_nvrtc_path(),
+        "nvrtc_version": _rt.get_nvrtc_version(),
         "sm": f"sm_{maj}{min_}",
         "bin_kind": bin_kind,
         "compile_log": "\n".join(logs),
@@ -5974,8 +5463,8 @@ def get_kda_plus_v4_kernel_info(head_dim: int | None = None, arch: Any = None) -
                 max_regs = max(max_regs, int(m["regs"]))
     return {
         "available": True,
-        "nvrtc_path": _NVRTC_PATH,
-        "nvrtc_version": _NVRTC_VERSION,
+        "nvrtc_path": _rt.get_nvrtc_path(),
+        "nvrtc_version": _rt.get_nvrtc_version(),
         "sm": f"sm_{maj}{min_}",
         "bin_kind": bin_kind,
         "cache_hit": cache_hit,
@@ -7370,49 +6859,11 @@ def _get_dwconv_v4_kernels(head_dim: int, use_bf16: int, sm_major: int, sm_minor
     cached = _DWCONV_KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
-
     flags = [f"-DKDA_DH={head_dim}", f"-DUSE_BF16={use_bf16}", "--use_fast_math"]
-    raw_bin, bin_kind, cache_hit = _compile_with_cache(
-        _QKV_DWCONV_V4_CUDA_SOURCE, sm_major, sm_minor, flags, tag="kda_qkv_dwconv_v4",
+    entry = _rt.compile_and_load_module(
+        _QKV_DWCONV_V4_CUDA_SOURCE, _DWCONV_KERNEL_NAMES, sm_major, sm_minor, flags,
+        tag="kda_qkv_dwconv_v4", include_sm=True,
     )
-    _ensure_thread_ctx()
-
-    cu = _CU_LIB
-    mod = ctypes.c_void_p()
-    bin_buf = (ctypes.c_ubyte * len(raw_bin)).from_buffer_copy(raw_bin)
-    rc = cu.cuModuleLoadData(ctypes.byref(mod), ctypes.cast(bin_buf, ctypes.c_void_p))
-    if rc != 0:
-        raise RuntimeError(f"cuModuleLoadData (kda_qkv_dwconv_v4/{bin_kind}) 失败：{rc}")
-
-    funcs: dict[str, ctypes.c_void_p] = {}
-    meta: dict[str, dict[str, int]] = {}
-    for name in _DWCONV_KERNEL_NAMES:
-        fn = ctypes.c_void_p()
-        rc = cu.cuModuleGetFunction(ctypes.byref(fn), mod, name.encode("utf-8"))
-        if rc != 0:
-            cu.cuModuleUnload(mod)
-            raise RuntimeError(f"cuModuleGetFunction (kda_qkv_dwconv_v4/{name}) 失败：{rc}")
-        funcs[name] = fn
-
-        def _attr(a: int) -> int:
-            v = ctypes.c_int()
-            cu.cuFuncGetAttribute(ctypes.byref(v), a, fn)
-            return int(v.value)
-
-        meta[name] = {
-            "local_spill_bytes": _attr(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
-            "regs": _attr(CU_FUNC_ATTRIBUTE_NUM_REGS),
-            "shared_bytes": _attr(CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
-        }
-
-    entry = {
-        "module": mod,
-        "funcs": funcs,
-        "meta": meta,
-        "bin_kind": bin_kind,
-        "cache_hit": cache_hit,
-        "sm": f"sm_{sm_major}{sm_minor}",
-    }
     _DWCONV_KERNEL_CACHE[key] = entry
     return entry
 

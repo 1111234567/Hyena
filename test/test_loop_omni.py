@@ -12,15 +12,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import scripts.calibrate_voi as voi_mod
+import archived.scripts.calibrate_voi as voi_mod
 import src.train as train_mod
 from src.checkpoint import assert_matches, load_checkpoint, save_checkpoint
 from src.config import ConfigError, ModelConfig, TrainConfig, derive, load_config
 from src.experiment import RunLogger
-from src.loop_omni import (
-    AnchorRMSNorm,
+from src.layers_common import AnchorRMSNorm, DynPKM
+from src.legacy.loop_omni import (
     DEFAULT_LOOP_OMNI_PARAMS,
-    DynPKM,
     IsoExpMoE,
     KDAAttention,
     LoopOmniConfig,
@@ -124,7 +123,7 @@ def test_config_derive_loop_omni_v2_32_params():
     assert DEFAULT_LOOP_OMNI_PARAMS["muon_clip_tau"] == pytest.approx(0.0)
     assert DEFAULT_LOOP_OMNI_PARAMS["infi_beta"] == pytest.approx(0.9)
 
-    raw = json.loads(Path("configs/loop-omni-50m.json").read_text(encoding="utf-8"))
+    raw = json.loads(Path("archived/configs/loop-omni-50m.json").read_text(encoding="utf-8"))
     cfg = derive(raw)
     assert cfg.model.arch == "loop_omni"
     assert cfg.model.n_embd == 256 and cfg.model.n_head == 4
@@ -133,7 +132,7 @@ def test_config_derive_loop_omni_v2_32_params():
     assert cfg.model.loop_omni["muon_clip_tau"] == pytest.approx(0.0)
     assert cfg.model.loop_omni["router_bias_lr"] == pytest.approx(0.002)
 
-    raw_ext = json.loads(Path("configs/loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
+    raw_ext = json.loads(Path("archived/configs/loop-omni-50m-extrap.json").read_text(encoding="utf-8"))
     cfg_ext = derive(raw_ext)
     assert set(cfg_ext.model.loop_omni) == EXPECTED_32_KEYS
     assert cfg_ext.model.loop_omni["loop_train_min"] == 1
@@ -165,7 +164,7 @@ def test_config_derive_loop_omni_v2_32_params():
 
 def test_50m_v2_param_budget_prelude_norm_and_pure_core_redline():
     """校验 50M v0.2.0 精确参数 (51,478,244)、301 键、固定交替 RoPE/NoPE 与彻底移除冗余机制。"""
-    raw = json.loads(Path("configs/loop-omni-50m.json").read_text(encoding="utf-8"))
+    raw = json.loads(Path("archived/configs/loop-omni-50m.json").read_text(encoding="utf-8"))
     cfg = derive(raw)
     cfg.model.vocab_size = 65536
     m = build_model(cfg.model, compute_dtype=torch.float32)
@@ -705,7 +704,7 @@ def test_cuda_bf16_50m_v2_step_and_vram_green_zone():
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
 
-    raw = json.loads(Path("configs/loop-omni-50m.json").read_text(encoding="utf-8"))
+    raw = json.loads(Path("archived/configs/loop-omni-50m.json").read_text(encoding="utf-8"))
     cfg = derive(raw)
     cfg.model.vocab_size = 65536
     m = build_model(cfg.model, compute_dtype=torch.bfloat16).to(device)
@@ -906,7 +905,7 @@ def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
     assert float(probs_p4[0].item()) == pytest.approx(float(probs_p4[6].item()), rel=1e-12)  # R=1 与 R=7 对称
 
     # 2. 50M v0.2.1 装配 + 6 组 NorMuon（adamw_mem_table == 5x adamw_lr, wd=0）
-    raw_v21 = json.loads(Path("configs/loop-omni-50m-v0.2.1.json").read_text(encoding="utf-8"))
+    raw_v21 = json.loads(Path("archived/configs/loop-omni-50m-v0.2.1.json").read_text(encoding="utf-8"))
     cfg_v21 = derive(raw_v21)
     cfg_v21.model.vocab_size = 65536
     m50 = build_model(cfg_v21.model, compute_dtype=torch.float32)
@@ -1031,7 +1030,7 @@ def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
     if extrap_ckpt.is_file():
         pl_v2 = load_checkpoint(extrap_ckpt)
         tok_64k = load_tokenizer("bpe", Path("assets/tokenizer/superbpe-64k"))
-        cfg_ext = load_config("configs/loop-omni-50m-extrap.json")
+        cfg_ext = load_config("archived/configs/loop-omni-50m-extrap.json")
         cfg_ext.model.vocab_size = tok_64k.vocab_size
         assert assert_matches(pl_v2, cfg=cfg_ext, tokenizer=tok_64k) == []
 
@@ -1043,7 +1042,7 @@ def test_v21_dynpkm_moe_routing_optimizer_peak4_and_ckpt(tmp_path):
 def test_wave2_selective_ckpt_modes_grad_scale_last_token_and_shadows(monkeypatch):
     """验证 5 种 set_ckpt_mode 梯度与统计精确等价、无嵌套重算、grad_scale、last_token_only 及影子刷新。"""
     import inspect
-    import src.loop_omni as lo_mod
+    import src.legacy.loop_omni as lo_mod
 
     torch.manual_seed(123)
     mc = _small_loop_omni_cfg(

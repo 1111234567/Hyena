@@ -52,15 +52,20 @@ from src.mm_dataloader import MMShardedDataset
 from src.sleep_books import SLEEP_BOOK_INDEX_DTYPE, SLEEP_BOOKS_FORMAT
 from src.tokenizer import load_tokenizer
 from src.train import (
+    PARETO_BETA_HOT_MIN,
     _apply_cuda_memory_fraction,
     _build_model_for_cfg,
     _evaluate_mm_v3_bpb,
     _move_batch_to_device,
+    _pareto_beta_hot_bounds,
     run_training,
 )
 
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "configs" / "loop-omni-200m-v0.4.0-20b.json"
 DEFAULT_LONG_BOOKS_DIR = PROJECT_ROOT / "data" / "derived" / "loop-omni-v0.4.0-sleep-books"
+
+PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS = 32
+PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB = 0.005
 
 ARM_SPECS: dict[str, dict[str, Any]] = {
     "ctrl_4k": {
@@ -68,6 +73,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.0,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": False,
+        "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
+        "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
         "kda_carry": True,
     },
@@ -76,6 +83,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.25,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": False,
+        "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
+        "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
         "kda_carry": True,
     },
@@ -84,6 +93,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.25,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": True,
+        "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
+        "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
         "kda_carry": True,
     },
@@ -92,6 +103,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.25,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": True,
+        "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
+        "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
         "kda_carry": True,
     },
@@ -187,6 +200,16 @@ def build_arm_intent(args: argparse.Namespace) -> tuple[dict[str, Any], Config, 
         raise ValueError(f"本脚本仅支持 arch=loop_omni_v4，收到 {model_d.get('arch')!r}")
     v4_d = dict(model_d.get("loop_omni_v4") or {})
     v4_d["enable_adaptive_l2_pages"] = bool(spec["enable_adaptive_l2_pages"])
+    v4_d["l2_page_max_slots"] = int(
+        args.l2_page_max_slots
+        if getattr(args, "l2_page_max_slots", None) is not None
+        else spec.get("l2_page_max_slots", PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS)
+    )
+    v4_d["page_rand_open_prob"] = float(
+        args.page_rand_open_prob
+        if getattr(args, "page_rand_open_prob", None) is not None
+        else spec.get("page_rand_open_prob", PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB)
+    )
     model_d["loop_omni_v4"] = v4_d
 
     if args.short_seq_len is not None:
@@ -712,7 +735,7 @@ def _eval_pareto_4d_sweep(
 
         cold_key = "beta_cold" if "beta_cold" in f_params else "beta_storage"
         has_hot = "beta_hot" in f_params
-        betas = (0.5, 1.0, 2.0)
+        betas = (max(0.5, PARETO_BETA_HOT_MIN), 1.0, 2.0)
 
         axes_spec = [
             ("beta_compute", "beta_compute", "depth_mean"),
@@ -819,6 +842,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="覆盖长书微批激活重算模式",
     )
     parser.add_argument(
+        "--l2-page-max-slots",
+        type=int,
+        default=None,
+        help="覆盖 Plan A l2_page_max_slots（默认 32）",
+    )
+    parser.add_argument(
+        "--page-rand-open-prob",
+        type=float,
+        default=None,
+        help="覆盖 Plan A page_rand_open_prob（默认 0.005）",
+    )
+    parser.add_argument(
         "--eval-long-lens",
         default="4096,16384,32768",
         help="完训后单通长书评测长度列表，逗号分隔（本地冒烟可传 4096,8192）",
@@ -866,11 +901,17 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     encoding="utf-8",
                 )
             run.write_job_info()
+            hot_lo, hot_hi = _pareto_beta_hot_bounds(
+                cfg.train.pareto_beta_min, cfg.train.pareto_beta_max
+            )
             run.log_line(
                 f"[cloud-ablation] arm={args.arm} | device={device} | steps={cfg.train.num_steps} | "
                 f"batch_tokens={cfg.train.batch_tokens:,} | short_seq={cfg.model.sequence_len} | "
                 f"long_seq={cfg.train.long_seq_len} (ratio={cfg.train.long_book_ratio:.2f}) | "
-                f"adaptive_l2={cfg.model.loop_omni_v4['enable_adaptive_l2_pages']}"
+                f"adaptive_l2={cfg.model.loop_omni_v4['enable_adaptive_l2_pages']} "
+                f"(g2max={cfg.model.loop_omni_v4['l2_page_max_slots']}, "
+                f"rand_p={cfg.model.loop_omni_v4['page_rand_open_prob']}, "
+                f"beta_hot=[{hot_lo},{hot_hi}])"
             )
             train_result = run_training(
                 cfg,
@@ -979,6 +1020,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "multi_lane_batch": bool(cfg.train.multi_lane_batch),
             "kda_carry": bool(cfg.train.kda_carry),
             "enable_adaptive_l2_pages": bool(cfg.model.loop_omni_v4["enable_adaptive_l2_pages"]),
+            "l2_page_max_slots": int(cfg.model.loop_omni_v4["l2_page_max_slots"]),
+            "page_rand_open_prob": float(cfg.model.loop_omni_v4["page_rand_open_prob"]),
+            "pareto_beta_hot_bounds": list(
+                _pareto_beta_hot_bounds(cfg.train.pareto_beta_min, cfg.train.pareto_beta_max)
+            ),
             "train_wall_s": round(train_wall_s, 2),
             "peak_vram_alloc_gib": peak_vram_alloc_gib,
             "peak_vram_res_gib": peak_vram_res_gib,

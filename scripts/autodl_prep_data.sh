@@ -8,7 +8,7 @@
 #   下载、离线预处理、二进制分片与 5 道门禁校验（gate_passed: true）后再换卡开训。
 #
 # 特性：
-#   - 精确读取 configs/loop_omni_20b_buckets.json（本地实测 0 失败的 20 桶清单）
+#   - 精确读取 assets/loop_omni_20b_buckets.json（本地实测 0 失败的 20 桶清单）
 #   - 纯 Python 标准库调 ModelScope repo/tree 与多线程断点续传下载器（零 SDK 依赖）
 #   - 内置 --preset p1-text（~15-18 GB 纯文本快跑 P1a/P1b/P2）与
 #     --preset 50b-compact（~220-260 GB 原料 -> <175 GB v2 紧凑分片）
@@ -40,7 +40,7 @@ else
 fi
 
 PRESET="${PRESET:-50b-compact}"             # p1-text | 50b-compact | full
-BUCKETS_CONFIG="${LOOP_OMNI_BUCKETS_JSON:-${REPO_ROOT}/configs/loop_omni_20b_buckets.json}"
+BUCKETS_CONFIG="${LOOP_OMNI_BUCKETS_JSON:-${REPO_ROOT}/assets/loop_omni_20b_buckets.json}"
 RAW_DIR="${RAW_DIR:-${DEFAULT_DATA_BASE}/raw}"
 OUT_DIR="${OUT_DIR:-}"
 OUT_DIR_EXPLICIT=0
@@ -69,7 +69,7 @@ usage() {
 
 选项:
   --preset NAME         预设方案: p1-text (~15-18GB 纯文本) | 50b-compact (默认, ~245GB 原料 -> <175GB v2) | full (~693GB)
-  --config PATH         桶清单 JSON 路径 (默认: configs/loop_omni_20b_buckets.json)
+  --config PATH         桶清单 JSON 路径 (默认: assets/loop_omni_20b_buckets.json)
   --raw-dir DIR         原始语料根目录 (默认: /root/autodl-tmp/loop_omni_v030/raw 或 ./data/raw)
   --out DIR             输出二进制分片目录 (默认按 --preset 自动设置到 derived/ 下)
   --source SRC          下载源: modelscope (默认, 纯标准库直连 ModelScope API)

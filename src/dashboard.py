@@ -97,6 +97,35 @@ WEBUI_DIR = PROJECT_ROOT / "webui"
 # 试跑（生成）并发防呆：同步子进程耗时较长，本地单人工具同一时刻只允许一个
 _GENERATE_STATE = {"lock": threading.Lock(), "busy": False}
 
+
+class _ChunkedWriter:
+    """HTTP/1.1 Transfer-Encoding: chunked 底层写封装（供 GzipStream 包裹）。
+
+    解决 Windows loopback 下 HTTP/1.0 短流关连接作 EOF 偶发 WinError 10054 的问题。
+    """
+
+    def __init__(self, wfile):
+        self._wfile = wfile
+        self._closed = False
+
+    def write(self, data: bytes) -> int:
+        if not data:
+            return 0
+        self._wfile.write(f"{len(data):x}\r\n".encode("ascii"))
+        self._wfile.write(data)
+        self._wfile.write(b"\r\n")
+        return len(data)
+
+    def flush(self) -> None:
+        self._wfile.flush()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._wfile.write(b"0\r\n\r\n")
+        self._wfile.flush()
+
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -888,11 +917,32 @@ def resolve_config_path(configs_dir: Path, name: str) -> Path | None:
     return configs_dir / f"{name}.json"
 
 
+def _is_training_config_json(path: Path) -> bool:
+    """判断 JSON 是否为合法训练配置（顶层 dict 且包含 'model' 与 'train' 字典键）。"""
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("model"), dict)
+        and isinstance(obj.get("train"), dict)
+    )
+
+
 def list_configs(configs_dir: Path) -> list[dict]:
     if not configs_dir.is_dir():
         return []
-    return [{"name": p.stem, "mtime": p.stat().st_mtime}
-            for p in sorted(configs_dir.glob("*.json"))]
+    items: list[dict] = []
+    for p in sorted(configs_dir.glob("*.json")):
+        if not _is_training_config_json(p):
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        items.append({"name": p.stem, "mtime": mtime})
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -1541,7 +1591,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _post_generate_stream(self, name: str, body: dict | None) -> None:
         """试跑（流式）：把子进程的 NDJSON 事件逐行转发给客户端。
 
-        HTTP/1.0：不设 Content-Length，响应体写完（连接关闭）即结束。
+        仅当前实例走 HTTP/1.1 + Transfer-Encoding: chunked + Connection: close，
+        由显式 0\\r\\n\\r\\n 终结符标明 EOF（兼容 gzip / fetch / urllib，避免 Windows
+        loopback 短流以关连接作 EOF 触发 WinError 10054）。
         子进程启动失败 / 中途失败时以 error 事件收尾（头已发出，无法改状态码）。
         客户端断连或异常退出时，在释放 _GENERATE_STATE['busy'] 前安全终止并回收子进程。
         """
@@ -1558,18 +1610,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     {"error": "已有生成任务在进行，请等它完成"}, 409)
             _GENERATE_STATE["busy"] = True
+        chunked = None
         writer = None
         proc = None
         reaped = False
         try:
             use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            writer = GzipStream(self.wfile, use_gzip)
+            chunked = _ChunkedWriter(self.wfile)
+            writer = GzipStream(chunked, use_gzip)
 
             def send_event(obj: dict) -> None:
                 line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -1620,6 +1678,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if writer is not None:
                 try:
                     writer.close()
+                except OSError:
+                    pass
+            if chunked is not None:
+                try:
+                    chunked.close()
                 except OSError:
                     pass
             with _GENERATE_STATE["lock"]:

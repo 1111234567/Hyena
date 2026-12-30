@@ -19,7 +19,7 @@ r"""Loop-Omni v0.4.0（纯残差自适应循环 · 无滑窗三级记忆 · 方�
      临界阻尼 PI-on-Output 控制器（慢积分 `λ_base` 初值 `0.001` + 瞬时 P 阻尼 `λ_eff = clamp(λ_base + K_P * e_ema, ...)`），
      `post_step()` 合并为单次融合 DDP `all_reduce`；
    - 4 个单调正自校准灵敏度标量 `w_beta = softplus(raw_w_beta_*) > 0`（`u = 6*tanh(s/6) - w_beta * log(beta)`）；
-   - 方案 A 轻量头独立 `PageGate`（`stopgrad(K_slot, M_slot)` 零嵌套 STE、每层 `H*(dh+3)` 参、`G_2_max = 64` 严因果闭合位 `page_close_pos`）。
+   - 方案 A 轻量头独立 `PageGate`（`stopgrad(K_slot, M_slot)` 零嵌套 STE、每层 `H*(dh+3)` 参、`G_2_max = 32` 严因果闭合位 `page_close_pos`）。
 3. **“先查后想”纯因果清醒主干（`6 KDA+ v4 : 2 三级 SlotMHA v4`）与 Tier-1 无同步跨微批 KDA+ Carry**：
    - 解除 `sequence_len` 硬长度锁，原生支持任意 `T >= 1`（`32k / 64k / 128k+`）；
    - 原生 `kda_carry_state` / `kda_carry_mask` / `self.last_kda_carry`（零 `.item()` 同步，显式张量传入 `grad_ckpt`，全 `ckpt_mode` 数值等价）。
@@ -48,32 +48,31 @@ from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 from .common import pick_compute_dtype, pick_device
 from .fused_ops_nvrtc import (
-    fused_anchor_rmsnorm,
     fused_cross_entropy_linear,
     fused_head_anchor_rmsnorm,
     fused_kda_gate_prep_v4,
     fused_residual_anchor_rmsnorm,
     fused_soft_floor_norm_nvrtc,
 )
-from .loop_omni import AnchorRMSNorm, DynPKM
-from .loop_omni_v3 import (
+from .layers_common import (
+    AnchorRMSNorm,
     AudioConvStem,
     BF16Linear,
     CTRL_BOS_ID,
-    CTRL_EOS_ID,
     CTRL_PAD_ID,
-    ChannelAnchorRMSNorm,
+    DynPKM,
     HeadAnchorRMSNorm,
+    Linear,
     V3DynPKM,
     V3IsoExpMoE,
     VisionConvStem,
     _BF16ShadowBMMFn,
     _ChunkedFP8CrossEntropy,
     _DELTA_H_SOFT_FLOOR_SQ,
-    _FusedKDAInProjFn,
     _SDPASinkFn,
     _VALID_CKPT_MODES,
-    _flash_sdpa_available,
+    _apply_repetition_penalty,
+    _ban_repeat_ngrams,
     _run_bf16_linear,
     _run_stacked_linear_split,
     _scale_grad,
@@ -81,8 +80,6 @@ from .loop_omni_v3 import (
     _sync_stacked_bf16_shadow,
     refresh_all_bf16_shadows,
 )
-from .model import GPT, Linear
-from .moe_nvrtc import ensure_moe_bf16_shadows, fused_shared_swiglu_nvrtc
 
 LOOP_OMNI_V4_VERSION = "0.4.0"
 
@@ -104,11 +101,11 @@ DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "l2_page_size": 16,
     "l2_top_pages": 16,
     "enable_adaptive_l2_pages": True,
-    "l2_page_max_slots": 64,
+    "l2_page_max_slots": 32,
     "page_target_rate": 0.0625,
     "page_warmup_rate": 0.15,
     "page_warmup_steps": 1000,
-    "page_rand_open_prob": 0.02,
+    "page_rand_open_prob": 0.005,
     "page_dual_lr": 0.03,
     "page_kp": 0.01,
     "page_gate_bias_init": -0.15,
@@ -201,11 +198,11 @@ class LoopOmniV4Config:
     l2_page_size: int = 16
     l2_top_pages: int = 16
     enable_adaptive_l2_pages: bool = True
-    l2_page_max_slots: int = 64
+    l2_page_max_slots: int = 32
     page_target_rate: float = 0.0625
     page_warmup_rate: float = 0.15
     page_warmup_steps: int = 1000
-    page_rand_open_prob: float = 0.02
+    page_rand_open_prob: float = 0.005
     page_dual_lr: float = 0.03
     page_kp: float = 0.01
     page_gate_bias_init: float = -0.15
@@ -548,6 +545,32 @@ def _resolve_beta_cold(beta_cold: float | None, beta_storage: float | None) -> f
     return 1.0
 
 
+def _validate_positive_beta(name: str, val: float) -> float:
+    fval = float(val)
+    if not (math.isfinite(fval) and fval > 0.0):
+        raise ValueError(f"{name} 必须为有限正数 (> 0)，得到 {val!r}")
+    return fval
+
+
+def _validate_budget_betas(
+    beta_compute: float,
+    beta_cold: float | None,
+    beta_storage: float | None,
+    beta_hot: float,
+    beta_bw: float,
+) -> tuple[float, float, float, float]:
+    """统一校验四门控预算倍率均为有限正数，返回 `(beta_compute, eff_beta_cold, beta_hot, beta_bw)`。"""
+    bc = _validate_positive_beta("beta_compute", beta_compute)
+    if beta_cold is not None:
+        _validate_positive_beta("beta_cold", beta_cold)
+    if beta_storage is not None:
+        _validate_positive_beta("beta_storage", beta_storage)
+    eff_cold = _resolve_beta_cold(beta_cold, beta_storage)
+    bh = _validate_positive_beta("beta_hot", beta_hot)
+    bb = _validate_positive_beta("beta_bw", beta_bw)
+    return bc, eff_cold, bh, bb
+
+
 def _extract_kda_carry_entry(
     carry_state: dict[str, Any] | None,
     layer_key: str,
@@ -612,13 +635,8 @@ def _mask_kda_carry_pair(
 
 
 def _refresh_all_bf16_shadows_v4(module: nn.Module, dtype: torch.dtype = torch.bfloat16) -> None:
-    """刷新全部 persistent=False BF16 权重影子（兼容 v3 构件与 v4 新增模块）。"""
+    """刷新全部 persistent=False BF16 权重影子（统一委托 `layers_common.refresh_all_bf16_shadows`）。"""
     refresh_all_bf16_shadows(module, dtype=dtype)
-    for m in module.modules():
-        if isinstance(m, SlotPyramidAttentionV4) and m.q_raw_proj.is_cuda and m.q_raw_proj.dtype != dtype:
-            _sync_bf16_tensor_shadow(
-                m, "_q_raw_proj_bf16", "_q_raw_proj_bf16_ver", m.q_raw_proj, dtype, only_if_stale=False
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -1369,7 +1387,7 @@ class KDAPlusAttentionV4(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 3. 序列混合器 2：三级 SlotPyramidAttentionV4 + FetchGate（1,620,176 参/层）
+# 3. 序列混合器 2：三级 SlotPyramidAttentionV4 + PageGate + FetchGate（1,620,712 参/层）
 # ---------------------------------------------------------------------------
 
 def _symmetric_trapezoidal_ste(
@@ -1458,7 +1476,7 @@ class SlotPyramidState:
     has_any_token: torch.Tensor    # [B] bool
     heads: list[list[_HeadPyramidBuf]]  # [B][H]
     adaptive_pages: bool = False
-    page_max_slots: int = 64
+    page_max_slots: int = 32
 
     @classmethod
     def empty(
@@ -1470,7 +1488,7 @@ class SlotPyramidState:
         device: torch.device,
         *,
         adaptive_pages: bool = False,
-        page_max_slots: int = 64,
+        page_max_slots: int = 32,
     ) -> "SlotPyramidState":
         return cls(
             n_batch=B,
@@ -1904,49 +1922,87 @@ class SlotPyramidAttentionV4(nn.Module):
                     BH = B * H
                     dev_s = slot_k.device
                     pb_add = page_bias_tensor if torch.is_tensor(page_bias_tensor) else float(page_bias_tensor)
+                    is_capturing = bool(k_unit.is_cuda and torch.cuda.is_current_stream_capturing())
                     if S_arena > 0:
-                        s_idx = torch.arange(S_arena, device=dev_s, dtype=torch.int32)
-                        used_end = head_offs[-1]
-                        valid_slot = s_idx < used_end
+                        if is_capturing:
+                            S_eff = S_arena
+                            s_idx = torch.arange(S_eff, device=dev_s, dtype=torch.int32)
+                            valid_eff = s_idx < head_offs[-1]
+                        else:
+                            S_eff = min(max(int(head_offs[-1].item()), 0), S_arena)
+                            s_idx = torch.arange(S_eff, device=dev_s, dtype=torch.int32) if S_eff > 0 else None
+                            valid_eff = None
+                    else:
+                        S_eff = 0
+                        s_idx = None
+                        valid_eff = None
+
+                    if S_eff > 0:
+                        assert s_idx is not None
+                        sk_eff = slot_k[:S_eff]
+                        sm_eff = slot_m[:S_eff]
+                        sdoc_eff = slot_docs[:S_eff]
+                        if valid_eff is None:
+                            valid_eff = torch.ones((S_eff,), dtype=torch.bool, device=dev_s)
                         bh_of_s = torch.searchsorted(head_offs[1:], s_idx, right=True).clamp(0, max(0, BH - 1))
                         h_of_s = (bh_of_s % H).to(torch.long)
-                        is_bh_start = valid_slot & (s_idx == head_offs[bh_of_s.to(torch.long)])
+                        is_bh_start = valid_eff & (s_idx == head_offs[bh_of_s.to(torch.long)])
                         prev_doc_eq = torch.cat(
-                            [torch.zeros((1,), dtype=torch.bool, device=dev_s), slot_docs[1:] == slot_docs[:-1]],
+                            [torch.zeros((1,), dtype=torch.bool, device=dev_s), sdoc_eff[1:] == sdoc_eff[:-1]],
                             dim=0,
                         )
-                        same_prev = valid_slot & (~is_bh_start) & prev_doc_eq
-                        page_forced_open = ~same_prev
-                        page_nonforced = same_prev
+                        same_prev_eff = valid_eff & (~is_bh_start) & prev_doc_eq
 
                         zero_f = slot_k.new_zeros((), dtype=torch.float32)
-                        k_safe = torch.where(valid_slot.unsqueeze(-1), slot_k.detach().float(), zero_f)
-                        m_safe = torch.where(valid_slot, slot_m.detach().float(), zero_f)
+                        if is_capturing:
+                            k_safe = torch.where(valid_eff.unsqueeze(-1), sk_eff.detach().float(), zero_f)
+                            m_safe = torch.where(valid_eff, sm_eff.detach().float(), zero_f)
+                        else:
+                            k_safe = sk_eff.detach().float()
+                            m_safe = sm_eff.detach().float()
                         k_unit_s = F.normalize(k_safe, dim=-1, eps=1e-6)
                         log_m_s = torch.log1p(m_safe.clamp_min(0.0))
                         k_unit_prev = torch.cat([k_unit_s.new_zeros((1, dh)), k_unit_s[:-1]], dim=0)
-                        cos_diff_s = torch.where(same_prev, 1.0 - (k_unit_s * k_unit_prev).sum(dim=-1), zero_f)
+                        cos_diff_s = torch.where(same_prev_eff, 1.0 - (k_unit_s * k_unit_prev).sum(dim=-1), zero_f)
 
                         inv_sqrt_dh = 1.0 / math.sqrt(float(dh))
-                        s_page = (
-                            (k_unit_s * self.w_page_k[h_of_s]).sum(dim=-1) * inv_sqrt_dh
-                            + self.w_page_m[h_of_s] * log_m_s
-                            + self.w_page_cos[h_of_s] * cos_diff_s
-                            + self.b_page[h_of_s]
+                        all_s = (
+                            F.linear(k_unit_s, self.w_page_k.float()) * inv_sqrt_dh
+                            + log_m_s.unsqueeze(-1) * self.w_page_m.float().unsqueeze(0)
+                            + cos_diff_s.unsqueeze(-1) * self.w_page_cos.float().unsqueeze(0)
+                            + self.b_page.float().unsqueeze(0)
                         )
-                        u_page = 6.0 * torch.tanh(s_page / 6.0) + pb_add
-                        page_open_prob = torch.where(valid_slot, torch.sigmoid(u_page), zero_f)
+                        s_page_eff = all_s.gather(1, h_of_s.unsqueeze(1)).squeeze(1)
+                        u_page_eff = 6.0 * torch.tanh(s_page_eff / 6.0) + pb_add
+                        prob_eff = torch.sigmoid(u_page_eff)
+                        if is_capturing:
+                            prob_eff = torch.where(valid_eff, prob_eff, zero_f)
+
                         if self.training and self.page_rand_open_prob > 0.0:
-                            page_rand_open = (torch.rand((S_arena,), device=dev_s) < self.page_rand_open_prob) & page_nonforced
+                            rand_eff = (torch.rand((S_eff,), device=dev_s) < self.page_rand_open_prob) & same_prev_eff
                         else:
-                            page_rand_open = torch.zeros((S_arena,), dtype=torch.bool, device=dev_s)
+                            rand_eff = torch.zeros((S_eff,), dtype=torch.bool, device=dev_s)
+
+                        pad_tail = S_arena - S_eff
+                        if pad_tail > 0:
+                            page_nonforced = F.pad(same_prev_eff, (0, pad_tail), value=False)
+                            page_forced_open = F.pad(~same_prev_eff, (0, pad_tail), value=True)
+                            page_rand_open = F.pad(rand_eff, (0, pad_tail), value=False)
+                            page_open_prob = F.pad(prob_eff, (0, pad_tail), value=0.0)
+                        else:
+                            page_nonforced = same_prev_eff
+                            page_forced_open = ~same_prev_eff
+                            page_rand_open = rand_eff
+                            page_open_prob = prob_eff
                     else:
-                        valid_slot = torch.zeros((0,), dtype=torch.bool, device=dev_s)
-                        page_forced_open = torch.zeros((0,), dtype=torch.bool, device=dev_s)
-                        page_nonforced = torch.zeros((0,), dtype=torch.bool, device=dev_s)
-                        page_rand_open = torch.zeros((0,), dtype=torch.bool, device=dev_s)
-                        s_page = torch.zeros((0,), dtype=torch.float32, device=dev_s)
-                        page_open_prob = torch.zeros((0,), dtype=torch.float32, device=dev_s)
+                        valid_eff = torch.zeros((0,), dtype=torch.bool, device=dev_s)
+                        same_prev_eff = torch.zeros((0,), dtype=torch.bool, device=dev_s)
+                        s_page_eff = torch.zeros((0,), dtype=torch.float32, device=dev_s)
+                        u_page_eff = torch.zeros((0,), dtype=torch.float32, device=dev_s)
+                        page_forced_open = torch.ones((S_arena,), dtype=torch.bool, device=dev_s)
+                        page_nonforced = torch.zeros((S_arena,), dtype=torch.bool, device=dev_s)
+                        page_rand_open = torch.zeros((S_arena,), dtype=torch.bool, device=dev_s)
+                        page_open_prob = torch.zeros((S_arena,), dtype=torch.float32, device=dev_s)
                         if torch.is_grad_enabled():
                             tie = (
                                 self.w_page_k.sum() + self.w_page_m.sum() + self.w_page_cos.sum() + self.b_page.sum()
@@ -1973,20 +2029,16 @@ class SlotPyramidAttentionV4(nn.Module):
                     if record_stats:
                         do_page_step_stats = bool(self.training and torch.is_grad_enabled())
                         with torch.no_grad():
-                            pho = l2_pages.get("page_hard_open")
-                            if pho is None:
-                                pho_b = (page_open_prob.detach() >= 0.5) | page_forced_open
-                            else:
-                                pho_b = pho.detach().to(torch.bool)
-                            nf_cnt_p = page_nonforced.float().sum()
-                            hard_nf_p = (pho_b & page_nonforced).float().sum()
-                            tot_valid_s = valid_slot.float().sum()
-                            hard_all_p = (pho_b & valid_slot).float().sum()
+                            # 对齐 SlotGate：PI 反馈与 _last_page_rate 仅统计纯策略判定 (u_page >= 0) & nonforced，
+                            # 彻底剥离 page_rand_open 与 G_2_max 强制切页噪底！
+                            nf_cnt_p = same_prev_eff.float().sum()
+                            hard_nf_p = ((u_page_eff.detach() >= 0.0) & same_prev_eff).float().sum()
+                            tot_valid_s = valid_eff.float().sum()
                             zero_z = nf_cnt_p.new_zeros(())
                             rate_cur = torch.where(
                                 nf_cnt_p > 0.0,
                                 hard_nf_p / nf_cnt_p.clamp_min(1.0),
-                                torch.where(tot_valid_s > 0.0, hard_all_p / tot_valid_s.clamp_min(1.0), zero_z),
+                                zero_z,
                             )
                             self._last_page_rate.copy_(rate_cur)
                             pcnt = l2_pages["page_slot_cnt"]
@@ -1995,7 +2047,7 @@ class SlotPyramidAttentionV4(nn.Module):
                             )
                             sat_p = torch.where(
                                 tot_valid_s > 0.0,
-                                (((s_page.detach().abs() / 6.0) > 2.0) & valid_slot).float().sum() / tot_valid_s.clamp_min(1.0),
+                                (((s_page_eff.detach().abs() / 6.0) > 2.0) & valid_eff).float().sum() / tot_valid_s.clamp_min(1.0),
                                 zero_z,
                             )
                             self._last_page_tanh_sat_frac.copy_(sat_p)
@@ -2168,7 +2220,7 @@ class SlotPyramidAttentionV4(nn.Module):
                     v_f = valid_q.float()
                     v_sum = v_f.sum()
                     w_sum = want_fetch.float().sum()
-                    sat_sum = ((((s_fetch.detach() / 6.0).abs() > 0.9).float()) * v_f).sum()
+                    sat_sum = ((((s_fetch.detach() / 6.0).abs() > 2.0).float()) * v_f).sum()
                     if rec_slot:
                         self._fwd_fetch_cnt.copy_(v_sum)
                         self._fwd_fetch_hard.copy_(w_sum)
@@ -2249,10 +2301,12 @@ class SlotPyramidAttentionV4(nn.Module):
                     self._last_slot_len1_frac.copy_((sl == 1).float().mean())
                     self._last_slot_len_ge2_frac.copy_((sl >= 2).float().mean())
             elif rec_slot and not aux:
-                # FetchGate 全跳冷路时直接由 u_b 更新开槽率探针
-                hard_b = (kv_cache["u_b"].detach() >= 0.0) | kv_cache["forced_open"]
-                self._last_hard_rate.copy_(hard_b.float().mean())
-                self._last_head_hard_rates.copy_(hard_b.float().mean(dim=(0, 1)))
+                # FetchGate 全跳冷路时直接由 u_b 更新纯策略非强制开槽率探针（与主路径口径一致）
+                nonforced = ~kv_cache["forced_open"]
+                hard_nf = ((kv_cache["u_b"].detach() >= 0.0) & nonforced).float()
+                nf_f = nonforced.float()
+                self._last_hard_rate.copy_(hard_nf.sum() / nf_f.sum().clamp_min(1.0))
+                self._last_head_hard_rates.copy_(hard_nf.sum(dim=(0, 1)) / nf_f.sum(dim=(0, 1)).clamp_min(1.0))
 
         o_coarse_flat = o_coarse.reshape(B, T_q, d) * torch.sigmoid(w_gate_logits)
 
@@ -2863,7 +2917,7 @@ class LoopOmniV4State:
 # ---------------------------------------------------------------------------
 
 class LoopOmniV4Model(nn.Module):
-    """Loop-Omni v0.4.0 完整主模型（212,136,718 唯一参数 @ 200M 参考档；清醒 200.32M + 睡眠双翼 11.82M）。"""
+    """Loop-Omni v0.4.0 完整主模型（212,137,791 唯一参数 @ 200M 参考档；清醒 200.32M + 睡眠双翼 11.82M）。"""
 
     _is_loop_omni_v4: bool = True
 
@@ -2992,7 +3046,7 @@ class LoopOmniV4Model(nn.Module):
                 nn.init.normal_(self.dyn_pkm.k1, mean=0.0, std=0.02)
                 nn.init.normal_(self.dyn_pkm.k2, mean=0.0, std=0.02)
 
-        # 8. 蝶形双翼睡眠（SleepPrelude 2L + SleepCoda 2L + norm_sleep + 控制头 = 12,071,938 参，清醒 0 FLOPs）
+        # 8. 蝶形双翼睡眠（SleepPrelude 2L + SleepCoda 2L + norm_sleep + 控制头 = 11,816,462 参，清醒 0 FLOPs）
         sleep_mlp_dim = int(cfg.sleep_mlp_mult) * d
         self.sleep_prelude = nn.ModuleList([
             SleepTransformerBlock(
@@ -3294,7 +3348,7 @@ class LoopOmniV4Model(nn.Module):
         return sum(p.numel() for n, p in self.named_parameters() if n != "wte.weight")
 
     def param_ledger(self) -> dict[str, int]:
-        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 212,136,718）。"""
+        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 212,137,791）。"""
         seen: set[int] = set()
 
         def _cnt(*mods_or_params: nn.Module | nn.Parameter | None) -> int:
@@ -3955,8 +4009,6 @@ class LoopOmniV4Model(nn.Module):
         B, T, d = e_anchor.shape
         dev = e_anchor.device
         H = self.cfg.n_head
-        _ = _resolve_beta_cold(beta_cold, beta_storage)
-        _ = beta_hot
         grad_enabled = torch.is_grad_enabled()
         in_train_grad = bool(self.training and grad_enabled)
         do_stats = bool(record_stats and in_train_grad)
@@ -4706,6 +4758,9 @@ class LoopOmniV4Model(nn.Module):
         kda_carry_mask: torch.Tensor | None = None,
         return_kda_carry: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None] | tuple[torch.Tensor | None, torch.Tensor | None, dict[str, Any] | None]:
+        beta_compute, eff_beta_cold, beta_hot, beta_bw = _validate_budget_betas(
+            beta_compute, beta_cold, beta_storage, beta_hot, beta_bw
+        )
         if sleep_delta is not None:
             if torch.is_grad_enabled():
                 raise RuntimeError(
@@ -4794,13 +4849,11 @@ class LoopOmniV4Model(nn.Module):
         use_adaptive_l2 = self.cfg.enable_adaptive_l2_pages if enable_adaptive_l2_pages is None else bool(enable_adaptive_l2_pages)
         use_mm = self.cfg.enable_multimodal if enable_multimodal is None else bool(enable_multimodal)
 
-        eff_beta_cold = _resolve_beta_cold(beta_cold, beta_storage)
-
         # 四维正交自校准 w_beta 注入：显式传 *_bias_offset 时覆盖 -w_beta * log(beta)，训练期保 0.0*wb 防 DDP 报错
-        log_bc = math.log(max(float(beta_compute), 1e-6))
+        log_bc = math.log(max(beta_compute, 1e-6))
         log_bs = math.log(max(eff_beta_cold, 1e-6))
-        log_bp = math.log(max(float(beta_hot), 1e-6))
-        log_bb = math.log(max(float(beta_bw), 1e-6))
+        log_bp = math.log(max(beta_hot, 1e-6))
+        log_bb = math.log(max(beta_bw, 1e-6))
         wb_l = self.w_beta_loop()
         wb_s = self.w_beta_slot()
         wb_p = self.w_beta_page()
@@ -5458,6 +5511,9 @@ class LoopOmniV4Model(nn.Module):
         sleep_delta: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, LoopOmniV4State]:
         """流式预填充：整段运行前向并构建与后续 `step_decode` 严格数值等价的 `LoopOmniV4State`。"""
+        beta_compute, eff_beta_cold, beta_hot, beta_bw = _validate_budget_betas(
+            beta_compute, beta_cold, beta_storage, beta_hot, beta_bw
+        )
         if sleep_delta is not None:
             with self.apply_sleep_delta(sleep_delta, scale=1.0):
                 return self.prefill(
@@ -5493,11 +5549,10 @@ class LoopOmniV4Model(nn.Module):
         use_l2_fetch = self.cfg.enable_l2_fetch_gate if enable_l2_fetch_gate is None else bool(enable_l2_fetch_gate)
         use_adaptive_l2 = self.cfg.enable_adaptive_l2_pages if enable_adaptive_l2_pages is None else bool(enable_adaptive_l2_pages)
 
-        eff_beta_cold = _resolve_beta_cold(beta_cold, beta_storage)
-        log_bc = math.log(max(float(beta_compute), 1e-6))
+        log_bc = math.log(max(beta_compute, 1e-6))
         log_bs = math.log(max(eff_beta_cold, 1e-6))
-        log_bp = math.log(max(float(beta_hot), 1e-6))
-        log_bb = math.log(max(float(beta_bw), 1e-6))
+        log_bp = math.log(max(beta_hot, 1e-6))
+        log_bb = math.log(max(beta_bw, 1e-6))
         lb_f = float(loop_bias_offset) if loop_bias_offset is not None else float((-self.w_beta_loop() * log_bc).item())
         sb_f = float(slot_bias_offset) if slot_bias_offset is not None else float((-self.w_beta_slot() * log_bs).item())
         pb_f = float(page_bias_offset) if page_bias_offset is not None else float((-self.w_beta_page() * log_bp).item())
@@ -5734,6 +5789,9 @@ class LoopOmniV4Model(nn.Module):
         enable_adaptive_l2_pages: bool | None = None,
     ) -> tuple[torch.Tensor, LoopOmniV4State]:
         """T=1 增量单步解码（原地推进 `LoopOmniV4State`，与整段前向严格数值等价）。"""
+        beta_compute, eff_beta_cold, beta_hot, beta_bw = _validate_budget_betas(
+            beta_compute, beta_cold, beta_storage, beta_hot, beta_bw
+        )
         if next_tok.ndim == 1:
             next_tok = next_tok.unsqueeze(1)
         B, T1 = next_tok.shape
@@ -5750,11 +5808,10 @@ class LoopOmniV4Model(nn.Module):
             state.pyramid[0].adaptive_pages = bool(use_l2_fetch and enable_adaptive_l2_pages)
             state.pyramid[1].adaptive_pages = bool(use_l2_fetch and enable_adaptive_l2_pages)
 
-        eff_beta_cold = _resolve_beta_cold(beta_cold, beta_storage)
-        log_bc = math.log(max(float(beta_compute), 1e-6))
+        log_bc = math.log(max(beta_compute, 1e-6))
         log_bs = math.log(max(eff_beta_cold, 1e-6))
-        log_bp = math.log(max(float(beta_hot), 1e-6))
-        log_bb = math.log(max(float(beta_bw), 1e-6))
+        log_bp = math.log(max(beta_hot, 1e-6))
+        log_bb = math.log(max(beta_bw, 1e-6))
         lb_f = float(loop_bias_offset) if loop_bias_offset is not None else float((-self.w_beta_loop() * log_bc).item())
         sb_f = float(slot_bias_offset) if slot_bias_offset is not None else float((-self.w_beta_slot() * log_bs).item())
         pb_f = float(page_bias_offset) if page_bias_offset is not None else float((-self.w_beta_page() * log_bp).item())
@@ -5765,6 +5822,22 @@ class LoopOmniV4Model(nn.Module):
             if use_core_skip
             else (self.cfg.loop_steps if loop_steps is None else int(loop_steps))
         )
+        if R_max < 1:
+            raise ValueError(f"loop_steps 必须 >= 1，得到 {R_max}")
+        if R_max > state.r_max:
+            # 动态扩展 r_max 状态槽以支持任意显式 loop_steps（对齐 prefill，防止 IndexError）
+            H = self.cfg.n_head
+            dw_dt = state.dwconv_buf[0].dtype if state.dwconv_buf else self.compute_dtype
+            for _ in range(R_max - state.r_max):
+                for _k in range(3):
+                    state.kda_states.append(
+                        torch.zeros((B, H, self.cfg.head_dim, self.cfg.head_dim), dtype=torch.float32, device=dev)
+                    )
+                    state.dwconv_buf.append(torch.zeros((B, 3 * d, 3), dtype=dw_dt, device=dev))
+                state.last_active_pos.append(torch.full((B,), -1, dtype=torch.int64, device=dev))
+                state.last_active_t_phys.append(torch.zeros((B,), dtype=torch.float32, device=dev))
+                state.last_active_doc_id.append(torch.full((B,), -1, dtype=torch.int32, device=dev))
+            state.r_max = R_max
 
         pos_cur = state.pos.clone()  # [B] int64
         has_prev = (pos_cur > 0)
@@ -6052,9 +6125,9 @@ class LoopOmniV4Model(nn.Module):
                         )
                         logits = logits_step[:, -1, :].float()
                     if repetition_penalty != 1.0:
-                        GPT._apply_repetition_penalty(logits[0], idx[0], repetition_penalty)
+                        _apply_repetition_penalty(logits[0], idx[0], repetition_penalty)
                     if no_repeat_ngram_size > 0:
-                        GPT._ban_repeat_ngrams(idx[0], logits[0], no_repeat_ngram_size)
+                        _ban_repeat_ngrams(idx[0], logits[0], no_repeat_ngram_size)
                     logits = logits / max(temperature, 1e-6)
                     if top_k is not None:
                         v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
@@ -6085,9 +6158,9 @@ class LoopOmniV4Model(nn.Module):
                 assert logits is not None
                 logits = logits[:, -1, :].float()
                 if repetition_penalty != 1.0:
-                    GPT._apply_repetition_penalty(logits[0], idx_cond[0], repetition_penalty)
+                    _apply_repetition_penalty(logits[0], idx_cond[0], repetition_penalty)
                 if no_repeat_ngram_size > 0:
-                    GPT._ban_repeat_ngrams(idx_cond[0], logits[0], no_repeat_ngram_size)
+                    _ban_repeat_ngrams(idx_cond[0], logits[0], no_repeat_ngram_size)
                 logits = logits / max(temperature, 1e-6)
                 if top_k is not None:
                     v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
@@ -6236,9 +6309,9 @@ class LoopOmniV4Model(nn.Module):
                     cl = cur_lens[i]
                     seq_row = idx_cond[i, :cl]
                     if repetition_penalty != 1.0:
-                        GPT._apply_repetition_penalty(logits_f[i], seq_row, repetition_penalty)
+                        _apply_repetition_penalty(logits_f[i], seq_row, repetition_penalty)
                     if no_repeat_ngram_size > 0:
-                        GPT._ban_repeat_ngrams(seq_row, logits_f[i], no_repeat_ngram_size)
+                        _ban_repeat_ngrams(seq_row, logits_f[i], no_repeat_ngram_size)
 
                 logits_f = logits_f / max(temperature, 1e-6)
                 if top_k is not None:

@@ -17,7 +17,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from src.loop_omni import IsoExpMoE
+from src.legacy.loop_omni import IsoExpMoE
 from src.moe_nvrtc import (
     _CUDA_SOURCE,
     _KERNEL_NAMES,

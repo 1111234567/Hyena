@@ -15,13 +15,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from src.kda_nvrtc import (
+from src.legacy.kda_nvrtc import (
     compile_kda_cuda_offline,
     kda_out_gate_nvrtc,
     kda_prep_qkvab_nvrtc,
     kda_recurrence,
 )
-from src.loop_omni import DynPKM, LoopOmniConfig, KDAAttention
+from src.layers_common import DynPKM
+from src.legacy.loop_omni import KDAAttention, LoopOmniConfig
 from src.pkm_nvrtc import (
     _PKM_FUNC_NAMES,
     compile_pkm_cuda_offline,
@@ -419,15 +420,21 @@ def test_kda_nvrtc_offline_compile_sm89_smem_and_zero_spill(head_dim: int, ckpt_
 
 def test_nvrtc_source_static_hygiene():
     """静态检查 NVRTC 工程红线：c_void_p 二进制指针、零第三方依赖、宏体内零 #pragma unroll。"""
-    for rel in ("src/pkm_nvrtc.py", "src/kda_nvrtc.py"):
+    rt_path = _ROOT / "src/_nvrtc_runtime.py"
+    rt_text = rt_path.read_text(encoding="utf-8") if rt_path.is_file() else ""
+    files_to_check = ["src/pkm_nvrtc.py", "src/legacy/kda_nvrtc.py"]
+    if rt_text:
+        files_to_check.append("src/_nvrtc_runtime.py")
+    for rel in files_to_check:
         text = (_ROOT / rel).read_text(encoding="utf-8")
         # 1. 零第三方依赖
         assert not re.search(r"^\s*(?:import|from)\s+(?:cupy|triton|pycuda)\b", text, re.M), f"{rel} 出现禁用依赖"
-        # 2. 二进制缓冲签名一律 c_void_p
+        # 2. 二进制缓冲签名一律 c_void_p（若模块委托 src/_nvrtc_runtime.py 则检查共享运行时）
+        api_text = rt_text if (rel == "src/pkm_nvrtc.py" and rt_text and "_nvrtc_runtime" in text) else text
         for api in ("nvrtcGetCUBIN.argtypes", "nvrtcGetPTX.argtypes", "cuModuleLoadData.argtypes"):
-            idx = text.find(api)
+            idx = api_text.find(api)
             assert idx != -1, f"{rel} 缺少 {api}"
-            snippet = text[idx:idx + 120]
+            snippet = api_text[idx:idx + 120]
             assert "c_char_p" not in snippet, f"{rel} {api} 误用 c_char_p：{snippet}"
             assert "c_void_p" in snippet, f"{rel} {api} 未声明 c_void_p：{snippet}"
         # 3. 宏体内禁止 #pragma unroll（按行首预处理器指令匹配，避免误伤中文注释）
@@ -580,7 +587,7 @@ def test_pkm_nvrtc_gpu_parity_and_zero_spill():
 
 @_SKIP_GPU
 def test_kda_nvrtc_v2_gpu_atomic_and_aux_parity():
-    from src.kda_nvrtc import get_kda_kernel_info
+    from src.legacy.kda_nvrtc import get_kda_kernel_info
 
     info = get_kda_kernel_info(64, ckpt_step=8)
     assert info["fwd_local_spill_bytes"] == 0

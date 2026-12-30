@@ -21,6 +21,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .common import pick_compute_dtype, pick_device
 from .fp8 import fp8_linear
+from .layers_common import Linear, _apply_repetition_penalty, _ban_repeat_ngrams
 
 
 @dataclass
@@ -47,21 +48,6 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.rms_norm(x, (x.size(-1),), eps=1e-6)
-
-
-class Linear(nn.Linear):
-    """前向时把权重转到输入 dtype（权重保持 fp32 供优化器使用）。
-
-    use_fp8 为实验开关（默认关）：开时矩阵乘走 8 位精度（见 fp8 模块），
-    由 enable_matmul_fp8() 在装配期设置。
-    """
-
-    use_fp8 = False
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.use_fp8:
-            return fp8_linear(x, self.weight)
-        return F.linear(x, self.weight.to(dtype=x.dtype))
 
 
 def build_rotary(seq_len: int, head_dim: int, base: float = 10000.0):
@@ -284,36 +270,8 @@ class GPT(nn.Module):
         logits = self.lm_head(x)
         return logits, None
 
-    @staticmethod
-    def _apply_repetition_penalty(logits_row: torch.Tensor, seq_row: torch.Tensor,
-                                  penalty: float) -> None:
-        """对已出现的 token 施加重复惩罚（HF 语义：正 logit 除以 penalty，负 logit 乘以 penalty）。
-
-        原地修改 logits_row。penalty=1.0 时不调用（无变化）。
-        """
-        seen = torch.unique(seq_row)
-        vals = logits_row[seen]
-        logits_row[seen] = torch.where(vals > 0, vals / penalty, vals * penalty)
-
-    @staticmethod
-    def _ban_repeat_ngrams(seq_row: torch.Tensor, logits_row: torch.Tensor,
-                           n: int) -> None:
-        """禁止生成会造成长度 n 的 n-gram 重复的 token（原地改 logits）。
-
-        n=1 即禁止任何重复 token（很激进，只用于诊断）；n>=2 时只禁「当前末尾
-        (n-1)-gram 曾经出现过」对应的下一个 token。
-        """
-        seq = seq_row.tolist()
-        if n <= 1:
-            for t in set(seq):
-                logits_row[t] = float("-inf")
-            return
-        if len(seq) < n:
-            return
-        prefix = tuple(seq[-(n - 1):])
-        for i in range(len(seq) - n + 1):
-            if tuple(seq[i:i + n - 1]) == prefix:
-                logits_row[seq[i + n - 1]] = float("-inf")
+    _apply_repetition_penalty = staticmethod(_apply_repetition_penalty)
+    _ban_repeat_ngrams = staticmethod(_ban_repeat_ngrams)
 
     @torch.no_grad()
     def generate_iter(self, idx: torch.Tensor, max_new_tokens: int,
@@ -381,10 +339,10 @@ def build_model(model_cfg, compute_dtype: torch.dtype | None = None) -> nn.Modul
         raise ValueError("model config 的 vocab_size 尚未注入（应由分词器提供）")
     arch = getattr(model_cfg, "arch", "gpt")
     if arch == "loop_omni":
-        from .loop_omni import build_loop_omni_model
+        from .legacy.loop_omni import build_loop_omni_model
         return build_loop_omni_model(model_cfg, compute_dtype=compute_dtype)
     if arch == "loop_omni_v3":
-        from .loop_omni_v3 import build_loop_omni_v3_model
+        from .legacy.loop_omni_v3 import build_loop_omni_v3_model
         return build_loop_omni_v3_model(model_cfg, compute_dtype=compute_dtype)
     if arch == "loop_omni_v4":
         from .loop_omni_v4 import build_loop_omni_v4_model

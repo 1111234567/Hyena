@@ -336,12 +336,33 @@ def test_samples_and_log(tmp_path):
 def test_configs_helpers(tmp_path):
     configs = tmp_path / "configs"
     configs.mkdir()
-    (configs / "a.json").write_text("{}", encoding="utf-8")
+    (configs / "a.json").write_text(json.dumps(_valid_intent("a")), encoding="utf-8")
     assert [c["name"] for c in list_configs(configs)] == ["a"]
     assert resolve_config_path(configs, "a") == configs / "a.json"
     assert resolve_config_path(configs, "a/b") is None
     assert resolve_config_path(configs, "..") is None
     assert resolve_config_path(configs, "a:b") is None
+
+
+def test_list_configs_filters_non_training_json(tmp_path):
+    """list_configs 仅列出顶层为 dict 且含 'model'/'train' 键的合法训练配置，安全跳过清单与坏 JSON。"""
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "valid.json").write_text(json.dumps(_valid_intent("valid")), encoding="utf-8")
+    (configs / "minimal.json").write_text(json.dumps({"model": {}, "train": {}}), encoding="utf-8")
+    # 模拟 ModelScope 桶下载清单（缺 model/train）
+    (configs / "loop_omni_20b_buckets.json").write_text(
+        json.dumps({"schema_version": 1, "buckets": {}, "presets": {}}), encoding="utf-8")
+    # 仅含单键 / 非 dict 顶层 / model 非 dict / 损坏 JSON / 空对象
+    (configs / "only_model.json").write_text(json.dumps({"model": {}}), encoding="utf-8")
+    (configs / "only_train.json").write_text(json.dumps({"train": {}}), encoding="utf-8")
+    (configs / "non_dict_fields.json").write_text(
+        json.dumps({"model": "gpt", "train": True}), encoding="utf-8")
+    (configs / "array_top.json").write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+    (configs / "empty_obj.json").write_text("{}", encoding="utf-8")
+    (configs / "broken.json").write_text("{not valid json", encoding="utf-8")
+
+    assert [c["name"] for c in list_configs(configs)] == ["minimal", "valid"]
 
 
 def test_gpu_status_shape():

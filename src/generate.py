@@ -42,7 +42,7 @@ def _resolve_tokenizer_dir(cfg):
     return tok_dir
 
 
-def main(argv=None) -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="从检查点生成（简易推理入口）")
     parser.add_argument("--run-dir", required=True,
                         help="run 目录（含 intent.json 与 checkpoints/）")
@@ -61,20 +61,28 @@ def main(argv=None) -> None:
                         help="流式输出：每事件一行 JSON（NDJSON）——start / token / done")
     parser.add_argument("--beta-compute", type=float, default=None,
                         help="Loop-Omni v0.4.0 算力报价倍率 β_compute（>0；1.0 为基准，0.2 为深思档）")
-    parser.add_argument("--beta-storage", type=float, default=None,
-                        help="Loop-Omni v0.4.0 存储报价倍率 β_storage（>0；1.0 为基准，0.2 为高密档）")
+    parser.add_argument("--beta-cold", type=float, default=None,
+                        help="Loop-Omni v0.4.0 L1 冷槽存储报价倍率 β_cold（>0；1.0 为基准，0.2 为高密档）")
+    parser.add_argument("--beta-storage", "--beta-s", dest="beta_storage", type=float, default=None,
+                        help="Loop-Omni v0.3/v0.4 存储报价倍率 β_storage（--beta-cold 向后兼容别名，>0）")
+    parser.add_argument("--beta-hot", type=float, default=None,
+                        help="Loop-Omni v0.4.0 L2 热章页报价倍率 β_hot（>0；1.0 为基准，0.5 为细页档）")
     parser.add_argument("--beta-bw", type=float, default=None,
                         help="Loop-Omni v0.4.0 跨层带宽报价倍率 β_bw（>0；1.0 为基准，0.2 为高回查档）")
     parser.add_argument("--loop-bias-offset", type=float, default=None,
                         help="LoopGate 手动偏置偏移（非 None 时覆写 β_compute 衍生偏置）")
     parser.add_argument("--slot-bias-offset", type=float, default=None,
-                        help="SlotGate 手动偏置偏移（非 None 时覆写 β_storage 衍生偏置）")
+                        help="SlotGate 手动偏置偏移（非 None 时覆写 β_cold / β_storage 衍生偏置）")
+    parser.add_argument("--page-bias-offset", type=float, default=None,
+                        help="PageGate 手动偏置偏移（非 None 时覆写 β_hot 衍生偏置）")
     parser.add_argument("--bw-bias-offset", type=float, default=None,
                         help="FetchGate 手动偏置偏移（非 None 时覆写 β_bw 衍生偏置）")
     parser.add_argument("--sleep-delta", "--delta-e", dest="sleep_delta", default=None,
                         help="Loop-Omni v0.4.0 全网 6 功能组睡眠增量权重路径（.pt，含参数名->Tensor 字典）")
-    args = parser.parse_args(argv)
+    return parser
 
+
+def _validate_args(args: argparse.Namespace) -> None:
     if not 1 <= args.max_new_tokens <= 2000:
         raise SystemExit("max-new-tokens 必须在 [1, 2000] 范围内")
     if args.top_k is not None and args.top_k < 1:
@@ -85,7 +93,9 @@ def main(argv=None) -> None:
         raise SystemExit("no-repeat-ngram-size 必须 >= 0（0 = 关闭）")
     for flag_name, val in (
         ("beta-compute", args.beta_compute),
+        ("beta-cold", args.beta_cold),
         ("beta-storage", args.beta_storage),
+        ("beta-hot", args.beta_hot),
         ("beta-bw", args.beta_bw),
     ):
         if val is not None and (not math.isfinite(val) or val <= 0.0):
@@ -93,10 +103,17 @@ def main(argv=None) -> None:
     for flag_name, val in (
         ("loop-bias-offset", args.loop_bias_offset),
         ("slot-bias-offset", args.slot_bias_offset),
+        ("page-bias-offset", args.page_bias_offset),
         ("bw-bias-offset", args.bw_bias_offset),
     ):
         if val is not None and not math.isfinite(val):
             raise SystemExit(f"{flag_name} 必须为有限浮点数")
+
+
+def main(argv=None) -> None:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    _validate_args(args)
 
     run_dir = Path(args.run_dir)
     intent_path = run_dir / "intent.json"
@@ -237,12 +254,15 @@ def _build_generate_kwargs(
         "no_repeat_ngram_size": args.no_repeat_ngram_size,
     }
     optional_flags = {
-        "beta_compute": args.beta_compute,
-        "beta_storage": args.beta_storage,
-        "beta_bw": args.beta_bw,
-        "loop_bias_offset": args.loop_bias_offset,
-        "slot_bias_offset": args.slot_bias_offset,
-        "bw_bias_offset": args.bw_bias_offset,
+        "beta_compute": getattr(args, "beta_compute", None),
+        "beta_cold": getattr(args, "beta_cold", None),
+        "beta_storage": getattr(args, "beta_storage", None),
+        "beta_hot": getattr(args, "beta_hot", None),
+        "beta_bw": getattr(args, "beta_bw", None),
+        "loop_bias_offset": getattr(args, "loop_bias_offset", None),
+        "slot_bias_offset": getattr(args, "slot_bias_offset", None),
+        "page_bias_offset": getattr(args, "page_bias_offset", None),
+        "bw_bias_offset": getattr(args, "bw_bias_offset", None),
     }
     target_fn = model.generate_iter if args.stream else model.generate
     try:

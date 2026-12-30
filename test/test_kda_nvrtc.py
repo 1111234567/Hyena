@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from src.kda_nvrtc import get_kda_kernel_info, kda_recurrence
+from src.legacy.kda_nvrtc import get_kda_kernel_info, kda_recurrence
 
 
 def test_kda_cpu_eager_reset_and_init_state():

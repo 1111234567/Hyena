@@ -233,19 +233,19 @@ def apply_sleep_delta_inplace(
         return
     sc = float(scale)
     applied: list[tuple[nn.Parameter, torch.Tensor]] = []
-    with torch.no_grad():
-        for name, d_val in sleep_delta.items():
-            p = model.get_parameter(name)
-            d_cast = d_val.to(device=p.device, dtype=p.dtype)
-            p.data.add_(d_cast, alpha=sc)
-            applied.append((p, d_cast))
-        if hasattr(model, "refresh_bf16_shadows"):
-            model.refresh_bf16_shadows()
     try:
+        with torch.no_grad():
+            for name, d_val in sleep_delta.items():
+                p = model.get_parameter(name)
+                d_cast = d_val.to(device=p.device, dtype=p.dtype)
+                p.data.add_(d_cast, alpha=sc)
+                applied.append((p, d_cast))
+            if hasattr(model, "refresh_bf16_shadows"):
+                model.refresh_bf16_shadows()
         yield
     finally:
         with torch.no_grad():
-            for p, d_cast in applied:
+            for p, d_cast in reversed(applied):
                 p.data.add_(d_cast, alpha=-sc)
             if hasattr(model, "refresh_bf16_shadows"):
                 model.refresh_bf16_shadows()
@@ -320,7 +320,7 @@ def forward_waking_hidden_v4(
       - `record_masks` / `frozen_masks`：记录或回放全部离散掩码（MoE top-k、DynPKM top-k、SlotGate、L2 top-pages、STE），
         使真实 NVRTC 内核上的中央差分隐态 JVP 严格光滑、零掩码边界跳变。
     """
-    from . import loop_omni_v3 as _lv3
+    from . import layers_common as _lc
     from . import loop_omni_v4 as _lv4
     from . import slot_mha_v4_nvrtc as _slot4
 
@@ -423,8 +423,8 @@ def forward_waking_hidden_v4(
 
             _patch(moe, "forward", _make_moe_wrap(bname, moe, orig_moe_fwd))
 
-        if model.dyn_pkm is not None and _lv3.pkm_score_route_2level_nvrtc is not None:
-            orig_pkm_route = _lv3.pkm_score_route_2level_nvrtc
+        if model.dyn_pkm is not None and _lc.pkm_score_route_2level_nvrtc is not None:
+            orig_pkm_route = _lc.pkm_score_route_2level_nvrtc
             pkm_ctr = [0]
 
             def _pkm_route_wrap(q1, q2, k1, k2, log_scale, bias1, bias2, slot_bias, *args, **kwargs):
@@ -453,7 +453,7 @@ def forward_waking_hidden_v4(
                     routing_info["pkm"].append((top_idx.detach(), attn_w.detach()))
                 return top_idx, attn_w
 
-            _patch(_lv3, "pkm_score_route_2level_nvrtc", _pkm_route_wrap)
+            _patch(_lc, "pkm_score_route_2level_nvrtc", _pkm_route_wrap)
 
         if frozen_masks is not None or record_masks is not None:
             orig_comp = _slot4.slot_compress_kv_v4
@@ -767,172 +767,176 @@ def sleep_consolidate_step(
     last_cache: dict[str, Any] = {}
     sleep_info: dict[str, Any] = {}
 
-    h_base_anc: torch.Tensor | None = None
-    w_base_lm: torch.Tensor | None = None
-    if x_anchor is not None and anc_w > 0.0:
-        with torch.no_grad():
-            h_base_anc, _ = forward_waking_hidden_v4(model, x_anchor)
-            h_base_anc = h_base_anc.detach().float()
-            w_base_lm = lm_param.detach().float().clone()
-
-    for _ in range(max(1, int(n_inner_steps))):
-        jvp_masks: dict[str, Any] | None = {} if record_jvp_masks else None
-        jvp_masks_anc: dict[str, Any] | None = {} if (record_jvp_masks and h_base_anc is not None) else None
-
-        # 1. 睡眠教师前向（无梯度，读取完整经历序列）
-        with torch.no_grad(), apply_sleep_delta_inplace(model, cur_delta, scale=1.0):
-            h_wake_ref, _ = forward_waking_hidden_v4(model, x1)
-            h_wake_ref = h_wake_ref.detach().float()
-            t_in = x1 if x1_full_for_teacher is None else x1_full_for_teacher
-            h_sleep_full = run_sleep_wings_hidden(
-                model, t_in, beta_sleep=beta_sleep, max_sleep_steps=max_sleep_steps,
-                return_budget_and_stats=False,
-            )
-            assert isinstance(h_sleep_full, torch.Tensor)
-            h_sleep_t = h_sleep_full[:, :x1.shape[1], :]
-            tout = evaluate_sleep_head(model, h_sleep_t, h_wake_ref)
-            eta_obs = tout["eta_obs"]
-            eta_dis = tout["eta_distill"]
-            w_obs = eta_obs / (1.0 + eta_obs.sum())
-            w_dis = eta_dis / (1.0 + eta_dis.sum())
-            eta_tot = eta_obs + eta_dis
-            s_chunk = eta_tot.sum() / (1.0 + eta_tot.sum())
-            h_teach = tout["h_teach"].detach()
-            alpha_m = tout["alpha_m"].detach()
-            gamma_m = tout["gamma_m"].detach()
-
-        # 2. 清醒学生隐态前向 + 分块 C=512 解析 Softmax 反向（纯 autograd.grad，零 .grad 污染！）
-        with torch.enable_grad(), apply_sleep_delta_inplace(model, cur_delta, scale=1.0):
-            h_wake, routing_info = forward_waking_hidden_v4(
-                model, x1, capture_routing=True, record_masks=jvp_masks,
-            )
-            B, T, d = h_wake.shape
-            N = B * T
-            w_lm_live = lm_param.detach().float()
-            h_flat = h_wake.detach().float().reshape(N, d)
-            ht_flat = h_teach.reshape(N, d).float()
-            y_flat = y1.reshape(N)
-            wo_flat = w_obs.reshape(N)
-            wd_flat = w_dis.reshape(N)
-
-            grad_h_flat = torch.zeros_like(h_flat)
-            grad_w_lm = torch.zeros_like(w_lm_live)
+    try:
+        h_base_anc: torch.Tensor | None = None
+        w_base_lm: torch.Tensor | None = None
+        if x_anchor is not None and anc_w > 0.0:
             with torch.no_grad():
-                for s in range(0, N, max(1, chunk_sz)):
-                    e = min(N, s + chunk_sz)
-                    hc = h_flat[s:e]
-                    pc = F.softmax(hc @ w_lm_live.T, dim=-1)
-                    qc = F.softmax(ht_flat[s:e] @ w_lm_live.T, dim=-1)
-                    woc = wo_flat[s:e].unsqueeze(-1)
-                    wdc = wd_flat[s:e].unsqueeze(-1)
-                    gz = (woc + wdc) * pc - wdc * qc
-                    gz.scatter_add_(1, y_flat[s:e].unsqueeze(-1), -woc)
-                    grad_h_flat[s:e] = gz @ w_lm_live
-                    grad_w_lm.addmm_(gz.T, hc)
+                h_base_anc, _ = forward_waking_hidden_v4(model, x_anchor)
+                h_base_anc = h_base_anc.detach().float()
+                w_base_lm = lm_param.detach().float().clone()
 
-            # 仅对需要梯度的清醒参数求导（兼容部分参数冻结场景）
-            req_idx = [i for i, p in enumerate(waking_params) if p.requires_grad]
-            req_params = [waking_params[i] for i in req_idx]
-            g_map: dict[str, torch.Tensor] = {
-                n: torch.zeros_like(p, dtype=torch.float32) for n, p in zip(waking_names, waking_params)
-            }
-            if req_params:
-                g_wake = torch.autograd.grad(
-                    h_wake,
-                    req_params,
-                    grad_outputs=grad_h_flat.to(dtype=h_wake.dtype).view(B, T, d),
-                    allow_unused=True,
+        for _ in range(max(1, int(n_inner_steps))):
+            jvp_masks: dict[str, Any] | None = {} if record_jvp_masks else None
+            jvp_masks_anc: dict[str, Any] | None = {} if (record_jvp_masks and h_base_anc is not None) else None
+
+            # 1. 睡眠教师前向（无梯度，读取完整经历序列）
+            with torch.no_grad(), apply_sleep_delta_inplace(model, cur_delta, scale=1.0):
+                h_wake_ref, _ = forward_waking_hidden_v4(model, x1)
+                h_wake_ref = h_wake_ref.detach().float()
+                t_in = x1 if x1_full_for_teacher is None else x1_full_for_teacher
+                h_sleep_full = run_sleep_wings_hidden(
+                    model, t_in, beta_sleep=beta_sleep, max_sleep_steps=max_sleep_steps,
+                    return_budget_and_stats=False,
                 )
-                for idx_i, g_val in zip(req_idx, g_wake):
-                    if g_val is not None:
-                        g_map[waking_names[idx_i]].add_(g_val.detach().float())
-            if lm_name in g_map:
-                g_map[lm_name].add_(grad_w_lm)
+                assert isinstance(h_sleep_full, torch.Tensor)
+                h_sleep_t = h_sleep_full[:, :x1.shape[1], :]
+                tout = evaluate_sleep_head(model, h_sleep_t, h_wake_ref)
+                eta_obs = tout["eta_obs"]
+                eta_dis = tout["eta_distill"]
+                w_obs = eta_obs / (1.0 + eta_obs.sum())
+                w_dis = eta_dis / (1.0 + eta_dis.sum())
+                eta_tot = eta_obs + eta_dis
+                s_chunk = eta_tot.sum() / (1.0 + eta_tot.sum())
+                h_teach = tout["h_teach"].detach()
+                alpha_m = tout["alpha_m"].detach()
+                gamma_m = tout["gamma_m"].detach()
 
-            # 3. 分块锚定 KL 反向（同样零 [B,T,V] 分配、零 .grad 污染！）
-            if h_base_anc is not None and w_base_lm is not None and float(s_chunk.item()) > 0.0:
-                assert x_anchor is not None
-                h_anc_live, _ = forward_waking_hidden_v4(model, x_anchor, record_masks=jvp_masks_anc)
-                Na = h_anc_live.shape[0] * h_anc_live.shape[1]
-                ha_b = h_base_anc.reshape(Na, d)
-                ha_l = h_anc_live.detach().float().reshape(Na, d)
-                grad_ha = torch.zeros_like(ha_l)
-                grad_w_anc = torch.zeros_like(w_lm_live)
-                anc_coef = float(anc_w * s_chunk.item()) / float(max(1, Na))
+            # 2. 清醒学生隐态前向 + 分块 C=512 解析 Softmax 反向（纯 autograd.grad，零 .grad 污染！）
+            with torch.enable_grad(), apply_sleep_delta_inplace(model, cur_delta, scale=1.0):
+                h_wake, routing_info = forward_waking_hidden_v4(
+                    model, x1, capture_routing=True, record_masks=jvp_masks,
+                )
+                B, T, d = h_wake.shape
+                N = B * T
+                w_lm_live = lm_param.detach().float()
+                h_flat = h_wake.detach().float().reshape(N, d)
+                ht_flat = h_teach.reshape(N, d).float()
+                y_flat = y1.reshape(N)
+                wo_flat = w_obs.reshape(N)
+                wd_flat = w_dis.reshape(N)
+
+                grad_h_flat = torch.zeros_like(h_flat)
+                grad_w_lm = torch.zeros_like(w_lm_live)
                 with torch.no_grad():
-                    for s in range(0, Na, max(1, chunk_sz)):
-                        e = min(Na, s + chunk_sz)
-                        pb = F.softmax(ha_b[s:e] @ w_base_lm.T, dim=-1)
-                        pl = F.softmax(ha_l[s:e] @ w_lm_live.T, dim=-1)
-                        gza = (pl - pb) * anc_coef
-                        grad_ha[s:e] = gza @ w_lm_live
-                        grad_w_anc.addmm_(gza.T, ha_l[s:e])
+                    for s in range(0, N, max(1, chunk_sz)):
+                        e = min(N, s + chunk_sz)
+                        hc = h_flat[s:e]
+                        pc = F.softmax(hc @ w_lm_live.T, dim=-1)
+                        qc = F.softmax(ht_flat[s:e] @ w_lm_live.T, dim=-1)
+                        y_s = y_flat[s:e]
+                        valid = y_s >= 0
+                        y_safe = y_s.clamp_min(0).to(torch.long)
+                        woc = wo_flat[s:e].unsqueeze(-1)
+                        woc_eff = torch.where(valid.unsqueeze(-1), woc, woc.new_zeros(()))
+                        wdc = wd_flat[s:e].unsqueeze(-1)
+                        gz = (woc_eff + wdc) * pc - wdc * qc
+                        gz.scatter_add_(1, y_safe.unsqueeze(-1), -woc_eff)
+                        grad_h_flat[s:e] = gz @ w_lm_live
+                        grad_w_lm.addmm_(gz.T, hc)
+
+                # 仅对需要梯度的清醒参数求导（兼容部分参数冻结场景）
+                req_idx = [i for i, p in enumerate(waking_params) if p.requires_grad]
+                req_params = [waking_params[i] for i in req_idx]
+                g_map: dict[str, torch.Tensor] = {
+                    n: torch.zeros_like(p, dtype=torch.float32) for n, p in zip(waking_names, waking_params)
+                }
                 if req_params:
-                    g_anc = torch.autograd.grad(
-                        h_anc_live,
+                    g_wake = torch.autograd.grad(
+                        h_wake,
                         req_params,
-                        grad_outputs=grad_ha.to(dtype=h_anc_live.dtype).view_as(h_anc_live),
+                        grad_outputs=grad_h_flat.to(dtype=h_wake.dtype).view(B, T, d),
                         allow_unused=True,
                     )
-                    for idx_i, g_val in zip(req_idx, g_anc):
+                    for idx_i, g_val in zip(req_idx, g_wake):
                         if g_val is not None:
                             g_map[waking_names[idx_i]].add_(g_val.detach().float())
                 if lm_name in g_map:
-                    g_map[lm_name].add_(grad_w_anc)
+                    g_map[lm_name].add_(grad_w_lm)
 
-        # 4. 路由加权稀疏命中质量 M_u / (1 + M_u) + μP 1/fan_in 增量更新
-        with torch.no_grad():
-            unit_masses = _compute_routing_hit_mass(model, group_map, x1, eta_tot, routing_info)
-            prev_delta = cur_delta
-            new_delta: dict[str, torch.Tensor] = {}
-            for n in waking_names:
-                mi = SLEEP_GROUP_TO_IDX[group_map[n]]
-                am = alpha_m[mi]
-                gm = gamma_m[mi]
-                pd_f = prev_delta[n].float()
-                if n in unit_masses:
-                    mu = unit_masses[n]
-                    s_p = (mu / (1.0 + mu)).view(-1, *([1] * (pd_f.ndim - 1)))
-                else:
-                    s_p = s_chunk
-                upd = (1.0 - gm * s_p) * pd_f - am * scales[n] * g_map[n]
-                new_delta[n] = upd.to(dtype=out_dt)
-            cur_delta = new_delta
+                # 3. 分块锚定 KL 反向（同样零 [B,T,V] 分配、零 .grad 污染！）
+                if h_base_anc is not None and w_base_lm is not None and float(s_chunk.item()) > 0.0:
+                    assert x_anchor is not None
+                    h_anc_live, _ = forward_waking_hidden_v4(model, x_anchor, record_masks=jvp_masks_anc)
+                    Na = h_anc_live.shape[0] * h_anc_live.shape[1]
+                    ha_b = h_base_anc.reshape(Na, d)
+                    ha_l = h_anc_live.detach().float().reshape(Na, d)
+                    grad_ha = torch.zeros_like(ha_l)
+                    grad_w_anc = torch.zeros_like(w_lm_live)
+                    anc_coef = float(anc_w * s_chunk.item()) / float(max(1, Na))
+                    with torch.no_grad():
+                        for s in range(0, Na, max(1, chunk_sz)):
+                            e = min(Na, s + chunk_sz)
+                            pb = F.softmax(ha_b[s:e] @ w_base_lm.T, dim=-1)
+                            pl = F.softmax(ha_l[s:e] @ w_lm_live.T, dim=-1)
+                            gza = (pl - pb) * anc_coef
+                            grad_ha[s:e] = gza @ w_lm_live
+                            grad_w_anc.addmm_(gza.T, ha_l[s:e])
+                    if req_params:
+                        g_anc = torch.autograd.grad(
+                            h_anc_live,
+                            req_params,
+                            grad_outputs=grad_ha.to(dtype=h_anc_live.dtype).view_as(h_anc_live),
+                            allow_unused=True,
+                        )
+                        for idx_i, g_val in zip(req_idx, g_anc):
+                            if g_val is not None:
+                                g_map[waking_names[idx_i]].add_(g_val.detach().float())
+                    if lm_name in g_map:
+                        g_map[lm_name].add_(grad_w_anc)
 
-            last_cache = {
-                "group_map": group_map,
-                "waking_names": waking_names,
-                "scales": scales,
-                "prev_delta": prev_delta,
-                "g_map": g_map,
-                "h_wake_ref": h_wake_ref,
-                "routing_info": routing_info,
-                "tout_det": tout,
-                "jvp_masks": jvp_masks,
-                "jvp_masks_anc": jvp_masks_anc,
-                "h_base_anc": h_base_anc,
-                "w_base_lm": w_base_lm,
-                "x_anchor": x_anchor,
-                "x1_full_for_teacher": x1_full_for_teacher,
-                "anchor_weight": anc_w,
-                "ce_chunk": chunk_sz,
-            }
+            # 4. 路由加权稀疏命中质量 M_u / (1 + M_u) + μP 1/fan_in 增量更新
+            with torch.no_grad():
+                unit_masses = _compute_routing_hit_mass(model, group_map, x1, eta_tot, routing_info)
+                prev_delta = cur_delta
+                new_delta: dict[str, torch.Tensor] = {}
+                for n in waking_names:
+                    mi = SLEEP_GROUP_TO_IDX[group_map[n]]
+                    am = alpha_m[mi]
+                    gm = gamma_m[mi]
+                    pd_f = prev_delta[n].float()
+                    if n in unit_masses:
+                        mu = unit_masses[n]
+                        s_p = (mu / (1.0 + mu)).view(-1, *([1] * (pd_f.ndim - 1)))
+                    else:
+                        s_p = s_chunk
+                    upd = (1.0 - gm * s_p) * pd_f - am * scales[n] * g_map[n]
+                    new_delta[n] = upd.to(dtype=out_dt)
+                cur_delta = new_delta
 
-            phi_sq = sum(float(p.detach().float().pow(2).sum().item()) for p in waking_params)
-            del_sq = sum(float(cur_delta[n].detach().float().pow(2).sum().item()) for n in waking_names)
-            sleep_info = {
-                "sleep_eta_obs_mean": float(eta_obs.mean().item()),
-                "sleep_eta_obs_zero_frac": float((eta_obs <= 0.0).float().mean().item()),
-                "sleep_eta_distill_mean": float(eta_dis.mean().item()),
-                "sleep_s_chunk": float(s_chunk.item()),
-                "sleep_delta_rel_norm": math.sqrt(del_sq) / max(math.sqrt(phi_sq), 1e-8),
-                "sleep_alpha_m": {g: float(alpha_m[i].item()) for i, g in enumerate(SLEEP_FUNC_GROUPS)},
-                "sleep_gamma_m": {g: float(gamma_m[i].item()) for i, g in enumerate(SLEEP_FUNC_GROUPS)},
-                "sleep_w_teach_norm": float(model.sleep_w_teach.weight.detach().float().norm().item()),
-            }
+                last_cache = {
+                    "group_map": group_map,
+                    "waking_names": waking_names,
+                    "scales": scales,
+                    "prev_delta": prev_delta,
+                    "g_map": g_map,
+                    "h_wake_ref": h_wake_ref,
+                    "routing_info": routing_info,
+                    "tout_det": tout,
+                    "jvp_masks": jvp_masks,
+                    "jvp_masks_anc": jvp_masks_anc,
+                    "h_base_anc": h_base_anc,
+                    "w_base_lm": w_base_lm,
+                    "x_anchor": x_anchor,
+                    "x1_full_for_teacher": x1_full_for_teacher,
+                    "anchor_weight": anc_w,
+                    "ce_chunk": chunk_sz,
+                }
 
-    if was_tr:
-        model.train()
+                phi_sq = sum(float(p.detach().float().pow(2).sum().item()) for p in waking_params)
+                del_sq = sum(float(cur_delta[n].detach().float().pow(2).sum().item()) for n in waking_names)
+                sleep_info = {
+                    "sleep_eta_obs_mean": float(eta_obs.mean().item()),
+                    "sleep_eta_obs_zero_frac": float((eta_obs <= 0.0).float().mean().item()),
+                    "sleep_eta_distill_mean": float(eta_dis.mean().item()),
+                    "sleep_s_chunk": float(s_chunk.item()),
+                    "sleep_delta_rel_norm": math.sqrt(del_sq) / max(math.sqrt(phi_sq), 1e-8),
+                    "sleep_alpha_m": {g: float(alpha_m[i].item()) for i, g in enumerate(SLEEP_FUNC_GROUPS)},
+                    "sleep_gamma_m": {g: float(gamma_m[i].item()) for i, g in enumerate(SLEEP_FUNC_GROUPS)},
+                    "sleep_w_teach_norm": float(model.sleep_w_teach.weight.detach().float().norm().item()),
+                }
+    finally:
+        model.train(was_tr)
     return cur_delta, sleep_info, last_cache
 
 
@@ -986,47 +990,69 @@ def sleep_meta_backward(
     c_anc = 0.0
     if v_norm > 1e-12:
         h_step = eps / v_norm
+        c_by_name: dict[str, float] = {
+            n: float(alpha_m_det[SLEEP_GROUP_TO_IDX[group_map[n]]].item()) * scales[n]
+            for n in waking_names
+        }
+        delta_applied: dict[str, float] = {}
+        u_applied: dict[str, float] = {}
         model.eval()
-        with torch.no_grad():
-            model.compute_dtype = torch.float32
-            for n in waking_names:
-                p = model.get_parameter(n)
-                c = float(alpha_m_det[SLEEP_GROUP_TO_IDX[group_map[n]]].item()) * scales[n]
-                p.data.add_(prev_delta[n].to(device=p.device, dtype=p.dtype))
-                p.data.add_(u_map[n].to(device=p.device, dtype=p.dtype), alpha=h_step * c)
-            model.refresh_bf16_shadows()
+        try:
+            with torch.no_grad():
+                model.compute_dtype = torch.float32
+                for n in waking_names:
+                    p = model.get_parameter(n)
+                    d_src = prev_delta[n] if prev_delta[n].device == p.device else prev_delta[n].to(device=p.device)
+                    p.data.add_(d_src, alpha=1.0)
+                    delta_applied[n] = 1.0
+                    c = c_by_name[n]
+                    u_src = u_map[n] if u_map[n].device == p.device else u_map[n].to(device=p.device)
+                    p.data.add_(u_src, alpha=h_step * c)
+                    u_applied[n] = 1.0
+                model.refresh_bf16_shadows()
 
-            h_plus, _ = forward_waking_hidden_v4(model, x1, frozen_masks=jvp_masks)
-            h_plus = h_plus.float()
-            l_anc_plus = 0.0
-            if h_base_anc is not None and w_base_lm is not None and x_anchor is not None:
-                ha_p, _ = forward_waking_hidden_v4(model, x_anchor, frozen_masks=jvp_masks_anc)
-                l_anc_plus = chunked_kl_scalar(h_base_anc, ha_p, w_base_lm, lm_param, ce_chunk=chunk_sz)
+                h_plus, _ = forward_waking_hidden_v4(model, x1, frozen_masks=jvp_masks)
+                h_plus = h_plus.float()
+                l_anc_plus = 0.0
+                if h_base_anc is not None and w_base_lm is not None and x_anchor is not None:
+                    ha_p, _ = forward_waking_hidden_v4(model, x_anchor, frozen_masks=jvp_masks_anc)
+                    l_anc_plus = chunked_kl_scalar(h_base_anc, ha_p, w_base_lm, lm_param, ce_chunk=chunk_sz)
 
-            for n in waking_names:
-                p = model.get_parameter(n)
-                c = float(alpha_m_det[SLEEP_GROUP_TO_IDX[group_map[n]]].item()) * scales[n]
-                p.data.add_(u_map[n].to(device=p.device, dtype=p.dtype), alpha=-2.0 * h_step * c)
-            model.refresh_bf16_shadows()
+                for n in waking_names:
+                    p = model.get_parameter(n)
+                    c = c_by_name[n]
+                    u_src = u_map[n] if u_map[n].device == p.device else u_map[n].to(device=p.device)
+                    p.data.add_(u_src, alpha=-2.0 * h_step * c)
+                    u_applied[n] = -1.0
+                model.refresh_bf16_shadows()
 
-            h_minus, _ = forward_waking_hidden_v4(model, x1, frozen_masks=jvp_masks)
-            h_minus = h_minus.float()
-            l_anc_minus = 0.0
-            if h_base_anc is not None and w_base_lm is not None and x_anchor is not None:
-                ha_m, _ = forward_waking_hidden_v4(model, x_anchor, frozen_masks=jvp_masks_anc)
-                l_anc_minus = chunked_kl_scalar(h_base_anc, ha_m, w_base_lm, lm_param, ce_chunk=chunk_sz)
+                h_minus, _ = forward_waking_hidden_v4(model, x1, frozen_masks=jvp_masks)
+                h_minus = h_minus.float()
+                l_anc_minus = 0.0
+                if h_base_anc is not None and w_base_lm is not None and x_anchor is not None:
+                    ha_m, _ = forward_waking_hidden_v4(model, x_anchor, frozen_masks=jvp_masks_anc)
+                    l_anc_minus = chunked_kl_scalar(h_base_anc, ha_m, w_base_lm, lm_param, ce_chunk=chunk_sz)
 
-            for n in waking_names:
-                p = model.get_parameter(n)
-                c = float(alpha_m_det[SLEEP_GROUP_TO_IDX[group_map[n]]].item()) * scales[n]
-                p.data.add_(u_map[n].to(device=p.device, dtype=p.dtype), alpha=h_step * c)
-                p.data.add_(prev_delta[n].to(device=p.device, dtype=p.dtype), alpha=-1.0)
-            model.compute_dtype = orig_dt
-            model.refresh_bf16_shadows()
-
-            dh = (h_plus - h_minus) / (2.0 * h_step)
-            h_mid = 0.5 * (h_plus + h_minus)
-            c_anc = (l_anc_plus - l_anc_minus) / (2.0 * h_step)
+                dh = (h_plus - h_minus) / (2.0 * h_step)
+                h_mid = 0.5 * (h_plus + h_minus)
+                c_anc = (l_anc_plus - l_anc_minus) / (2.0 * h_step)
+        finally:
+            with torch.no_grad():
+                for n in waking_names:
+                    u_s = u_applied.get(n, 0.0)
+                    d_s = delta_applied.get(n, 0.0)
+                    if u_s != 0.0 or d_s != 0.0:
+                        p = model.get_parameter(n)
+                        if u_s != 0.0:
+                            c = c_by_name[n]
+                            u_src = u_map[n] if u_map[n].device == p.device else u_map[n].to(device=p.device)
+                            p.data.add_(u_src, alpha=-u_s * h_step * c)
+                        if d_s != 0.0:
+                            d_src = prev_delta[n] if prev_delta[n].device == p.device else prev_delta[n].to(device=p.device)
+                            p.data.add_(d_src, alpha=-d_s)
+                model.compute_dtype = orig_dt
+                model.train(was_tr)
+                model.refresh_bf16_shadows()
     else:
         dh = torch.zeros_like(cache["h_wake_ref"])
         h_mid = cache["h_wake_ref"]
@@ -1112,9 +1138,12 @@ def sleep_meta_backward(
                 p1_c = F.softmax(href_flat[s:e] @ w_lm_live.T, dim=-1)
                 q_c = F.softmax(ht_det[s:e] @ w_lm_live.T, dim=-1)
                 dz_dot_p1 = (dz_c * p1_c).sum(dim=-1)
-                dz_at_y1 = dz_c.gather(-1, y_flat[s:e].unsqueeze(-1)).squeeze(-1)
+                y_s = y_flat[s:e]
+                valid = y_s >= 0
+                y_safe = y_s.clamp_min(0).to(torch.long)
+                dz_at_y1 = dz_c.gather(-1, y_safe.unsqueeze(-1)).squeeze(-1)
                 dz_dot_q = (dz_c * q_c).sum(dim=-1)
-                c_obs_all[s:e] = dz_dot_p1 - dz_at_y1
+                c_obs_all[s:e] = torch.where(valid, dz_dot_p1 - dz_at_y1, dz_dot_p1.new_zeros(()))
                 c_dis_all[s:e] = dz_dot_p1 - dz_dot_q
                 g_zt = wd_det[s:e].unsqueeze(-1) * q_c * (dz_c - dz_dot_q.unsqueeze(-1))
                 grad_ht_flat[s:e] = g_zt @ w_lm_live

@@ -47,34 +47,59 @@ def evaluate_bpb(
         loop_steps = int(loop_steps)
         if loop_steps < 1:
             raise ValueError(f"evaluate_bpb: loop_steps 必须 >= 1，得到 {loop_steps}")
+    was_training = bool(model.training)
     model.eval()
     total_loss = torch.zeros((), device=token_bytes.device)
     total_bytes = torch.zeros((), device=token_bytes.device)
     use_fused_ce = getattr(model, "ce_chunk_size", None) is not None
-    for x, y in batches:
-        if use_fused_ce:
-            if y.numel() == 0:
-                continue
-            if loop_steps is not None:
-                _, mean_loss = model(x, y, loop_steps=loop_steps)
-            else:
-                _, mean_loss = model(x, y)
-            if mean_loss is not None:
-                total_loss += mean_loss.float() * float(y.numel())
-                total_bytes += token_bytes[y.reshape(-1)].sum()
-                continue
-        for i in range(x.size(0)):
-            if loop_steps is not None:
-                logits, _ = model(x[i:i + 1], loop_steps=loop_steps)   # 行级多深度前向
-            else:
-                logits, _ = model(x[i:i + 1])                          # 行级前向
-            loss_tok = F.cross_entropy(
-                logits.float().reshape(-1, logits.size(-1)),
-                y[i:i + 1].reshape(-1), reduction="none",
-            )
-            total_loss += loss_tok.sum()
-            total_bytes += token_bytes[y[i:i + 1].reshape(-1)].sum()
-    model.train()
+    try:
+        for x, y in batches:
+            if use_fused_ce:
+                if y.numel() == 0:
+                    continue
+                y_flat = y.reshape(-1)
+                valid = y_flat >= 0
+                n_valid = int(valid.sum().item())
+                if n_valid == 0:
+                    continue
+                if loop_steps is not None:
+                    _, mean_loss = model(x, y, loop_steps=loop_steps)
+                else:
+                    _, mean_loss = model(x, y)
+                if mean_loss is not None:
+                    total_loss += mean_loss.float().to(device=token_bytes.device) * float(n_valid)
+                    valid_tb = valid.to(device=token_bytes.device)
+                    y_safe_tb = y_flat.clamp_min(0).to(device=token_bytes.device)
+                    total_bytes += torch.where(
+                        valid_tb,
+                        token_bytes[y_safe_tb],
+                        token_bytes.new_zeros(y_safe_tb.shape),
+                    ).sum()
+                    continue
+            for i in range(x.size(0)):
+                y_row = y[i:i + 1].reshape(-1)
+                valid_row = y_row >= 0
+                if not bool(valid_row.any().item()):
+                    continue
+                if loop_steps is not None:
+                    logits, _ = model(x[i:i + 1], loop_steps=loop_steps)   # 行级多深度前向
+                else:
+                    logits, _ = model(x[i:i + 1])                          # 行级前向
+                y_ce = torch.where(valid_row, y_row, y_row.new_full(y_row.shape, -100))
+                loss_tok = F.cross_entropy(
+                    logits.float().reshape(-1, logits.size(-1)),
+                    y_ce, reduction="none", ignore_index=-100,
+                )
+                total_loss += loss_tok.sum().to(device=token_bytes.device)
+                valid_tb = valid_row.to(device=token_bytes.device)
+                y_safe_tb = y_row.clamp_min(0).to(device=token_bytes.device)
+                total_bytes += torch.where(
+                    valid_tb,
+                    token_bytes[y_safe_tb],
+                    token_bytes.new_zeros(y_safe_tb.shape),
+                ).sum()
+    finally:
+        model.train(was_training)
     return float(total_loss / (math.log(2.0) * total_bytes))
 
 
@@ -84,29 +109,32 @@ def sample_and_save(model, tokenizer, prompts: list[str], device: torch.device,
                     max_new_tokens: int = SAMPLE_MAX_NEW_TOKENS,
                     suffix: str = "") -> Path:
     """用固定提示集合采样并把结果写入 samples 目录（suffix 用于区分手动检视）。"""
+    was_training = bool(model.training)
     model.eval()
-    gen_kwargs: dict[str, object] = {
-        "max_new_tokens": max_new_tokens,
-        "temperature": SAMPLE_TEMPERATURE,
-        "top_k": SAMPLE_TOP_K,
-        "repetition_penalty": SAMPLE_REPETITION_PENALTY,
-        "no_repeat_ngram_size": SAMPLE_NO_REPEAT_NGRAM_SIZE,
-    }
     try:
-        if "last_token_only" in inspect.signature(model.generate).parameters:
-            gen_kwargs["last_token_only"] = True
-    except (TypeError, ValueError):
-        pass
-    lines = []
-    for i, prompt in enumerate(prompts):
-        ids = tokenizer.encode(prompt) or [tokenizer.bos_id]
-        idx = torch.tensor([ids], dtype=torch.long, device=device)
-        out = model.generate(idx, **gen_kwargs)
-        text = tokenizer.decode(out[0].tolist())
-        lines.append(f"### prompt {i}: {prompt!r}\n{text}\n")
-    samples_dir = Path(samples_dir)
-    samples_dir.mkdir(parents=True, exist_ok=True)
-    path = samples_dir / f"step_{step:06d}{suffix}.txt"
-    path.write_text("\n".join(lines), encoding="utf-8")
-    model.train()
-    return path
+        gen_kwargs: dict[str, object] = {
+            "max_new_tokens": max_new_tokens,
+            "temperature": SAMPLE_TEMPERATURE,
+            "top_k": SAMPLE_TOP_K,
+            "repetition_penalty": SAMPLE_REPETITION_PENALTY,
+            "no_repeat_ngram_size": SAMPLE_NO_REPEAT_NGRAM_SIZE,
+        }
+        try:
+            if "last_token_only" in inspect.signature(model.generate).parameters:
+                gen_kwargs["last_token_only"] = True
+        except (TypeError, ValueError):
+            pass
+        lines = []
+        for i, prompt in enumerate(prompts):
+            ids = tokenizer.encode(prompt) or [tokenizer.bos_id]
+            idx = torch.tensor([ids], dtype=torch.long, device=device)
+            out = model.generate(idx, **gen_kwargs)
+            text = tokenizer.decode(out[0].tolist())
+            lines.append(f"### prompt {i}: {prompt!r}\n{text}\n")
+        samples_dir = Path(samples_dir)
+        samples_dir.mkdir(parents=True, exist_ok=True)
+        path = samples_dir / f"step_{step:06d}{suffix}.txt"
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return path
+    finally:
+        model.train(was_training)

@@ -25,7 +25,8 @@ from src.fused_ops_nvrtc import (
     fused_cross_entropy_linear,
     get_fused_ops_kernel_info,
 )
-from src.loop_omni import AnchorRMSNorm, KDAAttention, LoopOmniConfig
+from src.layers_common import AnchorRMSNorm
+from src.legacy.loop_omni import KDAAttention, LoopOmniConfig
 from src.model import chunked_cross_entropy
 
 CUDA_AVAILABLE = torch.cuda.is_available()

@@ -439,7 +439,7 @@ def _worker_gloo_r1_and_mismatched_probes(rank: int, world_size: int, port: int,
     ctx = init_distributed(backend="gloo", prefer_device="cpu")
     try:
         from src.config import ModelConfig
-        from src.loop_omni_v3 import build_loop_omni_v3_model
+        from src.legacy.loop_omni_v3 import build_loop_omni_v3_model
 
         torch.manual_seed(99)
         mc = ModelConfig(
@@ -573,7 +573,7 @@ def _worker_gloo_real_v3_mismatched_steps_run(rank: int, world_size: int, port: 
     ctx = init_distributed(backend="gloo", prefer_device="cpu")
     try:
         from src.config import ModelConfig
-        from src.loop_omni_v3 import build_loop_omni_v3_model
+        from src.legacy.loop_omni_v3 import build_loop_omni_v3_model
 
         torch.manual_seed(123)
         mc = ModelConfig(
@@ -861,16 +861,13 @@ def test_autodl_scripts_hygiene_and_requirements():
     ):
         assert token in prep_txt, f"autodl_prep_data.sh 缺少关键项: {token}"
 
-    buckets_cfg_path = PROJECT_ROOT / "configs" / "loop_omni_20b_buckets.json"
-    if buckets_cfg_path.is_file():
-        assert "loop_omni_20b_buckets.json" in prep_txt
-        buckets_data = json.loads(buckets_cfg_path.read_text(encoding="utf-8"))
-        buckets_dict = buckets_data.get("buckets", {})
-        for bucket in ("vision_finevision_ocr", "video_finevideo", "audio_emilia_en", "audio_emilia_zh"):
-            assert bucket in buckets_dict, f"loop_omni_20b_buckets.json 缺少关键桶: {bucket}"
-    else:
-        for bucket in ("vision_finevision_ocr", "video_finevideo", "audio_emilia_en", "audio_emilia_zh"):
-            assert bucket in prep_txt, f"autodl_prep_data.sh 缺少关键项: {bucket}"
+    buckets_cfg_path = PROJECT_ROOT / "assets" / "loop_omni_20b_buckets.json"
+    assert buckets_cfg_path.is_file(), f"缺少桶清单配置: {buckets_cfg_path}"
+    assert "assets/loop_omni_20b_buckets.json" in prep_txt
+    buckets_data = json.loads(buckets_cfg_path.read_text(encoding="utf-8"))
+    buckets_dict = buckets_data.get("buckets", {})
+    for bucket in ("vision_finevision_ocr", "video_finevideo", "audio_emilia_en", "audio_emilia_zh"):
+        assert bucket in buckets_dict, f"loop_omni_20b_buckets.json 缺少关键桶: {bucket}"
 
     launch_txt = launch_path.read_text(encoding="utf-8")
     for token in (
@@ -884,7 +881,7 @@ def test_autodl_scripts_hygiene_and_requirements():
         "--nproc_per_node",
         "--resume",
         "--batch-tokens",
-        "configs/loop-omni-200m-v0.3.0-50b.json",
+        "archived/configs/loop-omni-200m-v0.3.0-50b.json",
     ):
         assert token in launch_txt, f"autodl_launch_8x5090.sh 缺少关键项: {token}"
 
@@ -1070,7 +1067,7 @@ def test_autodl_launch_batch_tokens_alignment_all_nproc(tmp_path):
         bash_chk = subprocess.run([bash_bin, "-n", str(launch_path)], capture_output=True, text=True)
         assert bash_chk.returncode == 0, bash_chk.stderr
 
-    cfg_50b_path = PROJECT_ROOT / "configs" / "loop-omni-200m-v0.3.0-50b.json"
+    cfg_50b_path = PROJECT_ROOT / "archived" / "configs" / "loop-omni-200m-v0.3.0-50b.json"
     cfg_50b = load_config(cfg_50b_path)
 
     def _run_align(cfg_file: Path, nproc: int, cli_micro: str = "", cli_bt: str = "") -> tuple[int, ...]:
@@ -1225,11 +1222,11 @@ def test_autodl_launch_batch_tokens_alignment_all_nproc(tmp_path):
 
 def _has_real_v3_stack() -> bool:
     try:
-        import src.kda_plus_nvrtc  # noqa: F401
-        import src.slot_mha_nvrtc  # noqa: F401
-        import src.loop_omni_v3  # noqa: F401
+        import src.legacy.kda_plus_nvrtc  # noqa: F401
+        import src.legacy.slot_mha_nvrtc  # noqa: F401
+        import src.legacy.loop_omni_v3  # noqa: F401
         import src.mm_dataloader  # noqa: F401
-        return (PROJECT_ROOT / "configs" / "loop-omni-200m-v0.3.0-smoke.json").is_file()
+        return (PROJECT_ROOT / "archived" / "configs" / "loop-omni-200m-v0.3.0-smoke.json").is_file()
     except ImportError:
         return False
 
@@ -1246,7 +1243,7 @@ def test_real_v030_smoke_4060ti_and_resume(tmp_path):
     run_dir = tmp_path / "runs" / "smoke-4060ti"
     torch.cuda.reset_peak_memory_stats()
     train_mod.main([
-        "--config", str(PROJECT_ROOT / "configs" / "loop-omni-200m-v0.3.0-smoke.json"),
+        "--config", str(PROJECT_ROOT / "archived" / "configs" / "loop-omni-200m-v0.3.0-smoke.json"),
         "--run-dir", str(run_dir),
         "--device", "cuda",
         "--max-steps", "20",
@@ -1372,9 +1369,11 @@ def _worker_gloo_resume_from_1gpu(rank: int, world_size: int, port: int, run_dir
         cleanup_distributed()
 
 
-def test_end_to_end_1gpu_to_2gpu_to_1gpu_and_auto_align_3gpu(tmp_path):
+def test_end_to_end_1gpu_to_2gpu_to_1gpu_and_auto_align_3gpu(tmp_path, monkeypatch):
     """验证真实训练断点在 1 卡 -> 2 卡 Gloo DDP -> 1 卡 与 --auto-align-batch (batch 变更) 之间无缝续训。"""
     from src.ddp_utils import align_batch_tokens_for_world_size, extract_all_rank_data_states
+
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
 
     # 1. 对齐函数单测
     assert align_batch_tokens_for_world_size(524288, 8, 4096, 1) == (524288, False)
@@ -1458,7 +1457,7 @@ def test_end_to_end_1gpu_to_2gpu_to_1gpu_and_auto_align_3gpu(tmp_path):
 def test_run_v3_eval_checks_detects_bf16_layer_and_rejects_future_leak(monkeypatch):
     """回归：参数 #0 为 FP32 但 slot_mods[0] 输出 BF16（或含 BF16 参数）时应启用 BF16 容差，同时严守 future_diff <= 1e-4。"""
     import types
-    import src.slot_mha_nvrtc as slot_nvrtc
+    import src.legacy.slot_mha_nvrtc as slot_nvrtc
 
     class _DummySlot(torch.nn.Module):
         def __init__(self):

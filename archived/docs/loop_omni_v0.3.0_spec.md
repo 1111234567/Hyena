@@ -1,7 +1,9 @@
 # Loop-Omni v0.3.0（199M 全原生全模态 · 全链路自适应基座）正式设计规格书
 
+> **[已归档]** 本文档为已完成 20B 预训收官（`step 40,690`, `val_bpb = 0.8921`）的前代 `v0.3.0` 架构历史归档，不再随主线演进；现行主线规格书请见 [`../../docs/loop_omni_v0.4.0_spec.md`](../../docs/loop_omni_v0.4.0_spec.md)。
+
 > **文档状态**：**原生逐词自适应原始-对偶双统一预算定版（零补丁/零精度损失重构完成，待验证后 Step 0 重训）** —— 本文档锁死下一代 **Loop-Omni `v0.3.0`**（`198.98M` 全原生全模态基座 + `LoopGate(h^(r), Δh^(r))` 原生逐词自适应深度 `R_t ∈ {0, 1, ..., 8}` + 原始-对偶拉格朗日双统一影子价 `lambda_loop / lambda_slot` + `L1` 滑窗 3D 交错 MRoPE 帧内双向 + `L5 / L7` 纯 NoPE 每头弹性压槽全 MHA-8 + `L5` 单次压缩槽表 + `r>=2` 整轮重算 + 全层共享 MQA 原文缓存与每查询因果展开）的完整数学方程、参数账本、NVRTC 内核流水线与分期验证规范。  
-> **与现网基线的关系**：现网已完成代码落地与 1.5B 验证的基线仍是 **`Loop-Omni v0.2.1`**（见 [`../src/loop_omni.py`](../src/loop_omni.py) 与 [`../model-training.md`](../model-training.md)）；历史 `50M (v0.1.0–v0.2.1)` 实测与 `8.3B-A1.3B` 早期 MLA 规划档案保留于 [`loop_omni_infinity_master_spec.md`](loop_omni_infinity_master_spec.md)。
+> **与现网基线的关系**：现网已完成代码落地与 1.5B 验证的基线仍是 **`Loop-Omni v0.2.1`**（见 [`../src/loop_omni.py`](../../src/legacy/loop_omni.py) 与 [`../model-training.md`](../model-training.md)）；历史 `50M (v0.1.0–v0.2.1)` 实测与 `8.3B-A1.3B` 早期 MLA 规划档案保留于 [`loop_omni_infinity_master_spec.md`](loop_omni_infinity_master_spec.md)。
 
 ---
 
@@ -78,7 +80,7 @@ flowchart LR
 
 ### 2.1 `Loop-Omni v0.3.0` 逐模块精确参数账本（全 64/16 对齐）
 
-全局规格：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json) 并保持 `tie_embeddings=True`）、`d = 512`、`H = 8` 全独立头、`d_h = 64`、`rank = 128`（KDA 门/衰减低秩）、全层共享 MQA 原文缓存 `d_raw = 128`（`64k + 64v`）、`M_max = 64`。经脚本精确核算，**推理唯一总参数 `198,976,886`（`198.98M`）、非词表容量 `165,422,454`（`165.42M`，为 `v0.2.1` 50M `31.11M` 的 `5.32×`）**：
+全局规格：`V = 65,536`（复用 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../../assets/tokenizer/superbpe-64k/tokenizer.json) 并保持 `tie_embeddings=True`）、`d = 512`、`H = 8` 全独立头、`d_h = 64`、`rank = 128`（KDA 门/衰减低秩）、全层共享 MQA 原文缓存 `d_raw = 128`（`64k + 64v`）、`M_max = 64`。经脚本精确核算，**推理唯一总参数 `198,976,886`（`198.98M`）、非词表容量 `165,422,454`（`165.42M`，为 `v0.2.1` 50M `31.11M` 的 `5.32×`）**：
 
 | 模块分区 | 层索引与详细结构 | 单层参数量 | 总参数量 | 占唯一总参比例 |
 | :--- | :--- | ---: | ---: | ---: |
@@ -134,7 +136,7 @@ flowchart LR
      3. 触发采用**滞回双阈值（$\tau_{\text{on}} > \tau_{\text{off}}$）**防压缩噪点抖动闪烁；
      4. 若单帧触发块比例 `> 50%`（相机大位移/切镜）直接整帧标为关键帧；每 `4s` 强制插入全量关键帧，且每位置设置最大沉默年龄上限保证训练截断窗口内总能拿到完整背景参照。
 3. **复用 `SuperBPE-64k` 原生控制槽（严禁改词表字符串）**：
-   - 直接沿用现有 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../assets/tokenizer/superbpe-64k/tokenizer.json) 末尾 256 个原生控制槽：`65280 <|bos|>`, `65281 <|eos|>`, `65282 <|pad|>`, `65291 <frame_s>`, `65292 <frame_e>`, `65293 <audio_s>`, `65294 <audio_e>`, `65295 <im_start>`, `65296 <im_end>`（`65283–65290` 为 `<think>/<vzoom>/<azoom>/<zoom_obs>`）。
+   - 直接沿用现有 [`../assets/tokenizer/superbpe-64k/tokenizer.json`](../../assets/tokenizer/superbpe-64k/tokenizer.json) 末尾 256 个原生控制槽：`65280 <|bos|>`, `65281 <|eos|>`, `65282 <|pad|>`, `65291 <frame_s>`, `65292 <frame_e>`, `65293 <audio_s>`, `65294 <audio_e>`, `65295 <im_start>`, `65296 <im_end>`（`65283–65290` 为 `<think>/<vzoom>/<azoom>/<zoom_obs>`）。
    - **词表指纹铁律**：严禁修改 `tokenizer.json` 内已有控制词字符串，`<vid_s>/<vid_e>` 在数据加载与模型代码里作为 `<|ctrl_023|>` (`65303`) / `<|ctrl_024|>` (`65304`) 的逻辑别名映射使用。
 4. **视觉梯度补足策略**：
    - 砍掉容易发生方向塌缩且双路不闭合的训练期掩码预测头，Phase 3 起步优先靠**密集 OCR、文档版面解析、图表与稠密图文描述的文本 NTP 损失**配合视听模态进核下限向 `ConvStem` 与 `Prelude` 提供真实梯度；若后续消融验证视觉语义仍不足，再可选挂载**训练期冻结教师特征蒸馏**（如 `SigLIP2-B` patch 特征对齐，推理阶段丢弃保持 0 参数）。
@@ -306,7 +308,7 @@ $$\text{ExpandScore}_{t,s,h} = \alpha^{\text{coarse}}_{t,s,h}\cdot\big(\beta_{0,
 
 ### 4.1 `[B, H]` 二维锯齿变长槽的三段式 NVRTC 内核流水线（100% 兼容 `CUDAGraph`）
 
-严格遵循现网 [`../src/kda_nvrtc.py`](../src/kda_nvrtc.py) / [`../src/moe_nvrtc.py`](../src/moe_nvrtc.py) 红线（纯 `ctypes` 调 `nvrtc` + `nvcuda`、`#include` 零头文件 PTX `mma.m16n8k16` + 16B-XOR SMEM、`local_spill_bytes == 0` 门禁、零 `.item()` 同步）：
+严格遵循现网 [`../src/kda_nvrtc.py`](../../src/legacy/kda_nvrtc.py) / [`../src/moe_nvrtc.py`](../../src/moe_nvrtc.py) 红线（纯 `ctypes` 调 `nvrtc` + `nvcuda`、`#include` 零头文件 PTX `mma.m16n8k16` + 16B-XOR SMEM、`local_spill_bytes == 0` 门禁、零 `.item()` 同步）：
 
 1. **Stage 0 静态 Arena 与无溢出护栏**（仅服务 `L5 / L7`）：预分配全局扁平闭槽池 `K_slot, V_slot [S_cap, d_h]`（`S_cap = max(B·H, ceil(s_cap_ratio · 0.25 · B · H · T))`，按 `(b, h)` 均分得 `per_bh_cap = max(1, S_cap // (B·H))`；默认 `s_cap_ratio = 4.0` 对应单头硬上限 **`1.0 · T`**，彻底消除暖启期专职头 1:1 开槽与强制边界开槽溢出；**不影响 1M 推理分页 KV 显存**）、`M_slot[S_cap]`、`Span_slot[S_cap] (int32 start, uint16 len)`。若极少数步超过 `per_bh_cap`，前缀扫描核就地按末端比例合并入尾槽，绝对保住 `CUDAGraph` 静态显存地址与零越界；可选配 `int32 pos_map[N]`。
 2. **Stage 1 `slot_scan_compact_fwd / bwd`**：
@@ -330,9 +332,9 @@ $$\text{ExpandScore}_{t,s,h} = \alpha^{\text{coarse}}_{t,s,h}\cdot\big(\beta_{0,
   - **云端 `1M` 训练 FLOPs 参考账（8.3B 4 层 MHA-16）**：全因果不压槽时仅注意力部分需 `~18.0 PFLOPs`，经 `@1/16` 压槽后注意力部分降至 **`~1.13 PFLOPs`**（加上稠密骨干与 MoE 约 `2.7 PFLOPs × 循环倍数`）；对照同口径现网吸收态 MLA 仅注意力计算即需 **`~76.6 PFLOPs`**。
 
 ### 4.3 动手落地 `v0.3.0` 前必须拆除的 3 颗现网 128k–1M 地雷
-1. [`../src/loop_omni.py`](../src/loop_omni.py) `_build_doc_causal_mask`：现网物化 `[B, 1, T, T]` bool 掩码（128k 即占 16 GiB），必须删除并统一改传 `int32 doc_id[B, T]` + `int32 frame_id[B, T]` 进 NVRTC 核内判断；
-2. [`../src/kda_nvrtc.py`](../src/kda_nvrtc.py) `kda_prep_qkvab_nvrtc` 与 `S_ckpt`：`kda_prep` 硬锁 `dh == 64` 会在放大 `dh=128` 时静默退回 PyTorch eager FP32；且 `S_ckpt` 在 `128k+` 会爆显存，8.3B 扩展前必须升级为 **Chunkwise Parallel WY**（200M `dh=64` 本身仍可高速直吃现有 `.cubin` 并平滑迁 WY）；
-3. [`../src/train.py`](../src/train.py) Windows WDDM 2s TDR：`4k–16k` 200M 调试与冒烟可在本地 4060 Ti 跑稳，`32k–1M` 长程预训强制在 Linux 上云执行。
+1. [`../src/loop_omni.py`](../../src/legacy/loop_omni.py) `_build_doc_causal_mask`：现网物化 `[B, 1, T, T]` bool 掩码（128k 即占 16 GiB），必须删除并统一改传 `int32 doc_id[B, T]` + `int32 frame_id[B, T]` 进 NVRTC 核内判断；
+2. [`../src/kda_nvrtc.py`](../../src/legacy/kda_nvrtc.py) `kda_prep_qkvab_nvrtc` 与 `S_ckpt`：`kda_prep` 硬锁 `dh == 64` 会在放大 `dh=128` 时静默退回 PyTorch eager FP32；且 `S_ckpt` 在 `128k+` 会爆显存，8.3B 扩展前必须升级为 **Chunkwise Parallel WY**（200M `dh=64` 本身仍可高速直吃现有 `.cubin` 并平滑迁 WY）；
+3. [`../src/train.py`](../../src/train.py) Windows WDDM 2s TDR：`4k–16k` 200M 调试与冒烟可在本地 4060 Ti 跑稳，`32k–1M` 长程预训强制在 Linux 上云执行。
 
 ---
 

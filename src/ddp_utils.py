@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 import hashlib
 import inspect
-import math
 import os
 from typing import Any
 
@@ -27,7 +26,15 @@ import torch.nn as nn
 
 from .common import pick_device
 from .dataloader import TokenStream
-from .optim import lr_multiplier as _legacy_lr_multiplier
+from .optim import (
+    _resolve_wsd_decay_steps,
+    compute_lr_multiplier,
+    cosine_lr_multiplier,
+    lr_multiplier,
+    lr_phase,
+    wsd_decay_start_step,
+    wsd_lr_multiplier,
+)
 
 
 @dataclass(frozen=True)
@@ -63,11 +70,6 @@ def get_world_size() -> int:
     if dist.is_available() and dist.is_initialized():
         return int(dist.get_world_size())
     return int(os.environ.get("WORLD_SIZE", "1"))
-
-
-def get_local_rank() -> int:
-    """本机卡号（LOCAL_RANK，缺省 0）。"""
-    return int(os.environ.get("LOCAL_RANK", "0"))
 
 
 def is_main_process(rank: int | None = None) -> bool:
@@ -377,94 +379,17 @@ def sync_loop_steps(
 
 
 # ---------------------------------------------------------------------------
-# WSD / Cosine 学习率调度
+# WSD / Cosine 学习率调度（单一真源位于 src/optim.py，此处重导出保持向后兼容）
 # ---------------------------------------------------------------------------
-
-def _resolve_wsd_decay_steps(cfg) -> int:
-    """解析 WSD 退火段总步数（优先显式 wsd_decay_steps/decay_steps/wsd_decay_ratio，回退 warmdown_ratio）。"""
-    num_steps = int(cfg.num_steps)
-    for attr in ("wsd_decay_steps", "decay_steps"):
-        val = getattr(cfg, attr, None)
-        if val is not None:
-            return max(0, int(val))
-    decay_ratio = getattr(cfg, "wsd_decay_ratio", None)
-    if decay_ratio is not None:
-        return max(0, int(round(num_steps * float(decay_ratio))))
-    stable_ratio = getattr(cfg, "wsd_stable_ratio", None)
-    if stable_ratio is not None:
-        warmup = max(0, int(cfg.warmup_steps))
-        stable_steps = int(round(num_steps * float(stable_ratio)))
-        return max(0, num_steps - warmup - stable_steps)
-    return max(0, int(round(num_steps * float(getattr(cfg, "warmdown_ratio", 0.0)))))
-
-
-def wsd_decay_start_step(cfg) -> int:
-    """返回 WSD 恒定平台结束 / 余弦退火开始的步号（0 起；即平台期末步数 completed）。"""
-    num_steps = int(cfg.num_steps)
-    warmup_steps = max(0, int(cfg.warmup_steps))
-    decay_steps = _resolve_wsd_decay_steps(cfg)
-    if decay_steps <= 0:
-        return num_steps
-    return max(warmup_steps, min(num_steps, num_steps - decay_steps))
-
-
-def lr_phase(step: int, cfg) -> str:
-    """返回第 step 步的学习率阶段标签：warmup / stable / decay。"""
-    if step < int(cfg.warmup_steps):
-        return "warmup"
-    sched = str(getattr(cfg, "lr_schedule", "linear")).lower()
-    if sched == "wsd":
-        return "stable" if step < wsd_decay_start_step(cfg) else "decay"
-    if sched == "cosine":
-        return "decay"
-    warmdown_steps = int(round(int(cfg.num_steps) * float(cfg.warmdown_ratio)))
-    warmdown_start = int(cfg.num_steps) - warmdown_steps
-    return "stable" if step < warmdown_start else "decay"
-
-
-def wsd_lr_multiplier(step: int, cfg, start_frac: float = 0.0) -> float:
-    """WSD（Warmup -> 恒定平台 Stable -> 余弦退火 Cosine Decay）学习率倍率。"""
-    warmup_steps = int(cfg.warmup_steps)
-    if step < warmup_steps:
-        t = (step + 1) / max(warmup_steps, 1)
-        return float(start_frac) + (1.0 - float(start_frac)) * t
-
-    num_steps = int(cfg.num_steps)
-    decay_start = wsd_decay_start_step(cfg)
-    if step < decay_start or decay_start >= num_steps:
-        return 1.0
-
-    final_frac = float(cfg.final_lr_frac)
-    if step >= num_steps - 1:
-        return final_frac
-    t = (step - decay_start) / max(num_steps - 1 - decay_start, 1)
-    cosine_decay = 0.5 * (1.0 + math.cos(math.pi * t))
-    return final_frac + (1.0 - final_frac) * cosine_decay
-
-
-def cosine_lr_multiplier(step: int, cfg, start_frac: float = 0.0) -> float:
-    """标准 Warmup + 余弦退火学习率倍率。"""
-    warmup_steps = int(cfg.warmup_steps)
-    if step < warmup_steps:
-        t = (step + 1) / max(warmup_steps, 1)
-        return float(start_frac) + (1.0 - float(start_frac)) * t
-    num_steps = int(cfg.num_steps)
-    final_frac = float(cfg.final_lr_frac)
-    if step >= num_steps - 1:
-        return final_frac
-    t = (step - warmup_steps) / max(num_steps - 1 - warmup_steps, 1)
-    cosine_decay = 0.5 * (1.0 + math.cos(math.pi * t))
-    return final_frac + (1.0 - final_frac) * cosine_decay
-
-
-def compute_lr_multiplier(step: int, cfg, start_frac: float = 0.0) -> float:
-    """统一学习率调度入口：兼容 v0.2.1 梯形线性（缺省）及 v0.3.0 WSD / Cosine。"""
-    sched = str(getattr(cfg, "lr_schedule", "linear")).lower()
-    if sched == "wsd":
-        return wsd_lr_multiplier(step, cfg, start_frac=start_frac)
-    if sched == "cosine":
-        return cosine_lr_multiplier(step, cfg, start_frac=start_frac)
-    return _legacy_lr_multiplier(step, cfg, start_frac=start_frac)
+__lr_schedule_exports__ = (
+    _resolve_wsd_decay_steps,
+    wsd_decay_start_step,
+    lr_phase,
+    wsd_lr_multiplier,
+    cosine_lr_multiplier,
+    lr_multiplier,
+    compute_lr_multiplier,
+)
 
 
 # ---------------------------------------------------------------------------

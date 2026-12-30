@@ -132,9 +132,25 @@ def test_default_python():
 
 
 def test_is_process_alive():
-    assert is_process_alive(os.getpid(), time.time()) is True
+    import subprocess as sp
+
+    assert is_process_alive(os.getpid()) is True
     assert is_process_alive(os.getpid(), time.time() + 100000) is False   # 创建时间不匹配
     assert is_process_alive(99999999) is False                            # 不存在
+
+    # 现场起短命子进程校验 started_at 容差（避免全量长跑 pytest 存活 >120s 误报）
+    p = sp.Popen([sp.sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        now = time.time()
+        assert is_process_alive(p.pid, now) is True
+        assert is_process_alive(p.pid, now + 100000) is False
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except sp.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=5)
 
 
 def test_is_process_alive_zombie_handle():

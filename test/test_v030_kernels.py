@@ -16,14 +16,14 @@ _ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from src.kda_plus_nvrtc import (  # noqa: E402
+from src.legacy.kda_plus_nvrtc import (  # noqa: E402
     compile_kda_plus_offline,
     get_kda_plus_kernel_info,
     kda_plus_available,
     kda_plus_chunk_wy_eager,
     kda_plus_chunk_wy_nvrtc,
 )
-from src.slot_mha_nvrtc import (  # noqa: E402
+from src.legacy.slot_mha_nvrtc import (  # noqa: E402
     compile_slot_mha_offline,
     get_slot_mha_kernel_info,
     raw_mqa_micro_attn,
@@ -82,8 +82,8 @@ def test_v030_runtime_kernel_info_and_hygiene():
         assert sinfo["local_spill_bytes"] == 0
         assert 0 < sinfo["max_regs"] <= 255
 
-    import src.kda_plus_nvrtc as kda_mod
-    import src.slot_mha_nvrtc as slot_mod
+    import src.legacy.kda_plus_nvrtc as kda_mod
+    import src.legacy.slot_mha_nvrtc as slot_mod
     import ctypes
 
     for mod in (kda_mod, slot_mod):
@@ -95,7 +95,7 @@ def test_v030_runtime_kernel_info_and_hygiene():
         assert nvrtc.nvrtcGetProgramLog.argtypes[-1] is ctypes.c_void_p
         assert cu.cuModuleLoadData.argtypes[-1] is ctypes.c_void_p
 
-    for fname in ("src/kda_plus_nvrtc.py", "src/slot_mha_nvrtc.py"):
+    for fname in ("src/legacy/kda_plus_nvrtc.py", "src/legacy/slot_mha_nvrtc.py"):
         src_text = (_ROOT / fname).read_text(encoding="utf-8")
         tree = ast.parse(src_text)
         for node in ast.walk(tree):
@@ -736,7 +736,7 @@ def test_round2_fused_ops_parity_and_zero_spill(dtype: torch.dtype):
 def test_round2_moe_dw_accum_and_shadow_invariance():
     _require_cuda()
     import src.moe_nvrtc as moe
-    from src.loop_omni_v3 import LoopOmniV3Config, LoopOmniV3Model
+    from src.legacy.loop_omni_v3 import LoopOmniV3Config, LoopOmniV3Model
 
     dev = torch.device("cuda")
     # 1) dw_accum parity: dense, empty experts, split_k > 1
@@ -825,7 +825,7 @@ def test_round2_moe_dw_accum_and_shadow_invariance():
 def test_round3_offline_cubin_zero_spill_fused_ops_and_pkm():
     import src.fused_ops_nvrtc as fo
     import src.pkm_nvrtc as pkm
-    from src.kda_plus_nvrtc import _parse_cubin_elf_metrics
+    from src.legacy.kda_plus_nvrtc import _parse_cubin_elf_metrics
 
     for maj, min_ in ((8, 9), (12, 0)):
         fo_res = fo.compile_all_kernels_offline(maj, min_, dtypes=(1, 0), include_binaries=True)
@@ -933,7 +933,7 @@ def test_round3_fused_interleaved_mrope_3d_parity(dtype: torch.dtype):
 def test_round3_fused_l1_sliding_attn_parity_and_isolation():
     _require_cuda()
     import src.fused_ops_nvrtc as fo
-    from src.loop_omni_v3 import LoopOmniV3Config, SlidingWindowMRoPEAttention
+    from src.legacy.loop_omni_v3 import LoopOmniV3Config, SlidingWindowMRoPEAttention
 
     dev = torch.device("cuda")
     torch.manual_seed(919)
@@ -1007,7 +1007,7 @@ def test_round3_fused_l1_sliding_attn_parity_and_isolation():
 def test_round3_pkm_optimizations_and_record_stats_guards():
     _require_cuda()
     import src.pkm_nvrtc as pkm
-    from src.loop_omni_v3 import LoopOmniV3Config, SlotElasticAttention
+    from src.legacy.loop_omni_v3 import LoopOmniV3Config, SlotElasticAttention
 
     dev = torch.device("cuda")
     torch.manual_seed(777)
@@ -1163,12 +1163,14 @@ def _collect_grad_fn_names(root: torch.Tensor) -> set[str]:
 
 def test_round4_fused_stacked_linear_split_parity_and_zero_slice_bwd():
     _require_cuda()
-    from src.loop_omni_v3 import (
+    from src.layers_common import (
         BF16Linear,
-        KDAPlusAttention,
-        LoopOmniV3Config,
         _run_stacked_linear,
         _run_stacked_linear_split,
+    )
+    from src.legacy.loop_omni_v3 import (
+        KDAPlusAttention,
+        LoopOmniV3Config,
     )
 
     dev = torch.device("cuda")
@@ -1285,8 +1287,7 @@ def test_round4_fused_stacked_linear_split_parity_and_zero_slice_bwd():
 
 def test_round4_v3_dynpkm_parity_and_state_dict():
     _require_cuda()
-    from src.loop_omni import DynPKM
-    from src.loop_omni_v3 import V3DynPKM, refresh_all_bf16_shadows
+    from src.layers_common import DynPKM, V3DynPKM, refresh_all_bf16_shadows
 
     dev = torch.device("cuda")
     torch.manual_seed(4202)
@@ -1378,7 +1379,8 @@ def test_round4_v3_dynpkm_parity_and_state_dict():
 
 def test_round4_slot_q_raw_bmm_parity_and_dw_accum():
     _require_cuda()
-    from src.loop_omni_v3 import LoopOmniV3Config, SlotElasticAttention, refresh_all_bf16_shadows
+    from src.layers_common import refresh_all_bf16_shadows
+    from src.legacy.loop_omni_v3 import LoopOmniV3Config, SlotElasticAttention
 
     dev = torch.device("cuda")
     torch.manual_seed(4303)
@@ -1434,8 +1436,8 @@ def test_round4_slot_q_raw_bmm_parity_and_dw_accum():
 
 def test_round4_l1_bthd_wiring_smoke(monkeypatch):
     _require_cuda()
-    import src.loop_omni_v3 as v3
-    from src.loop_omni_v3 import LoopOmniV3Config, SlidingWindowMRoPEAttention
+    import src.legacy.loop_omni_v3 as v3
+    from src.legacy.loop_omni_v3 import LoopOmniV3Config, SlidingWindowMRoPEAttention
 
     dev = torch.device("cuda")
     torch.manual_seed(4404)
@@ -1500,7 +1502,7 @@ def test_round4_l1_bthd_wiring_smoke(monkeypatch):
 
 def test_slot_prepare_kv_gate_nonforced_cnt_exact_no_8x():
     """回归：全非强制 u_b > 0 时 fused_slot_prepare_kv_gate 的 step_nonforced_cnt == B*(T-boundary_cnt)（非 8x）。"""
-    from src.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc
+    from src.legacy.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc
 
     B, T, H, dh, d = 2, 16, 8, 64, 512
     boundary_cnt = 2  # t=0 与 t=8 文档切换
@@ -1546,7 +1548,7 @@ def test_slot_prepare_kv_gate_nonforced_cnt_exact_no_8x():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需 CUDA 环境")
 def test_slot_compress_kv_and_multiround_attend_cached_parity():
     """回归：slot_compress_kv + 多轮 slot_attend_cached (含全序列 None 与压实 query_indices) 前/反向与重复 slot_compress_and_attn 一致。"""
-    from src.slot_mha_nvrtc import (
+    from src.legacy.slot_mha_nvrtc import (
         slot_compress_kv,
         slot_attend_cached,
         slot_compress_and_attn,
@@ -1611,7 +1613,7 @@ def test_slot_compress_kv_and_multiround_attend_cached_parity():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需 CUDA 环境")
 def test_fused_slot_prepare_detach_gate_and_zero_spill():
     """回归：fused_slot_prepare_kv_gate_nvrtc (inv_sqrt_d, C=6.0, b_slot, detach_s_raw_inputs=True) 与 eager 对齐且 0 local spill。"""
-    from src.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc, get_slot_mha_kernel_info
+    from src.legacy.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc, get_slot_mha_kernel_info
 
     info = get_slot_mha_kernel_info(head_dim=64)
     assert info["local_spill_bytes"] == 0, f"slot_mha kernel local spill: {info}"

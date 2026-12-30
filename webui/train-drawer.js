@@ -79,11 +79,11 @@ const DEFAULT_LOOP_OMNI_V4 = {
   l2_page_size: 16,
   l2_top_pages: 16,
   enable_adaptive_l2_pages: true,
-  l2_page_max_slots: 64,
+  l2_page_max_slots: 32,
   page_target_rate: 0.0625,
   page_warmup_rate: 0.15,
   page_warmup_steps: 1000,
-  page_rand_open_prob: 0.02,
+  page_rand_open_prob: 0.005,
   page_dual_lr: 0.03,
   page_kp: 0.01,
   page_gate_bias_init: -0.15,
@@ -148,7 +148,7 @@ const DEFAULT_LOOP_OMNI_V4 = {
 };
 
 const LOOP_OMNI_V4_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI_V4));
-const LOOP_V4_VALID_CKPT_MODES = new Set(["none", "all", "deep3", "kda+deep3"]);
+const LOOP_V4_VALID_CKPT_MODES = new Set(["none", "kda", "all", "deep3", "kda+deep3"]);
 const ALLOWED_TRAIN_EXTRA_KEYS = [
   "lr_schedule",
   "wsd_decay_steps",
@@ -1048,7 +1048,7 @@ function buildLoopOmniV4Section() {
   ckptSel.id = "d-lov4-ckpt_mode";
   ckptSel.dataset.lov4Key = "ckpt_mode";
   ckptSel.dataset.lov4Type = "str";
-  for (const mode of ["none", "deep3", "kda+deep3", "all"]) {
+  for (const mode of ["none", "kda", "deep3", "kda+deep3", "all"]) {
     const op = document.createElement("option");
     op.value = mode;
     op.textContent = mode;
@@ -1815,7 +1815,7 @@ function readForm(body, state) {
     }
     if (!LOOP_V4_VALID_CKPT_MODES.has(lo4.ckpt_mode)) {
       throw makeFieldErr(
-        `ckpt_mode 仅支持 none / deep3 / kda+deep3 / all，得到 ${lo4.ckpt_mode}`,
+        `ckpt_mode 仅支持 none / kda / deep3 / kda+deep3 / all，得到 ${lo4.ckpt_mode}`,
         ckptEl || body.querySelector("#d-loop-v4-json"),
       );
     }

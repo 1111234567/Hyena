@@ -561,8 +561,9 @@ def test_kda_carry_state_all_ckpt_modes_parity_and_continuity(dtype: torch.dtype
 # 4. train.py Mixed Short+Long Token Conservation, ckpt Switch & Resume E2E
 # ===========================================================================
 
-def test_train_mixed_long_short_token_conservation_and_resume_gpu(tmp_path):
+def test_train_mixed_long_short_token_conservation_and_resume_gpu(tmp_path, monkeypatch):
     """验证 _LongShortTokenScheduler 守恒性与 train.py 短+长书混训、long_ckpt_mode 切回、4D Pareto 及断点续训。"""
+    monkeypatch.setattr(train_mod, "PROJECT_ROOT", tmp_path)
     # 1. _LongShortTokenScheduler 严格守恒单元测试
     sched = train_mod._LongShortTokenScheduler(
         local_step_tokens=16384 * 4,
@@ -609,7 +610,7 @@ def test_train_mixed_long_short_token_conservation_and_resume_gpu(tmp_path):
                 "l2_page_size": 4, "l2_page_max_slots": 16, "l2_top_pages": 4,
                 "enable_adaptive_l2_pages": True,
                 "page_target_rate": 0.0625, "page_warmup_rate": 0.15, "page_warmup_steps": 2,
-                "page_rand_open_prob": 0.02, "page_dual_lr": 0.03, "page_kp": 0.01, "page_gate_bias_init": -0.15,
+                "page_rand_open_prob": 0.005, "page_dual_lr": 0.03, "page_kp": 0.01, "page_gate_bias_init": -0.15,
                 "moe_shared_dim": 128, "moe_routed_pc": 4, "moe_routed_dim": 128, "moe_pc_topk": 2,
                 "moe_core_shared_dim": 256, "moe_routed_core": 8, "moe_core_routed_dim": 64, "moe_core_topk": 2,
                 "pkm_grid": 16, "pkm_key_dim": 32, "pkm_val_dim": 128, "pkm_topk": 4,
@@ -653,6 +654,7 @@ def test_train_mixed_long_short_token_conservation_and_resume_gpu(tmp_path):
 
     # Steps 1..3
     train_mod.main(["--config", str(cfg_path), "--run-dir", str(run_dir), "--device", "cuda", "--max-steps", "3"])
+    assert (tmp_path / "data" / "derived" / "short_corpus-byte-v1" / "train.npy").is_file()
     ck3_path = run_dir / "checkpoints" / "step_000003.pt"
     assert ck3_path.is_file()
     ck3 = load_checkpoint(ck3_path, device="cpu")
@@ -693,10 +695,10 @@ def test_v040_all_three_configs_200m_instantiation_and_ablation_arms():
 
     expected_plan_a = {
         "enable_adaptive_l2_pages": True,
-        "l2_page_max_slots": 64,
+        "l2_page_max_slots": 32,
         "page_target_rate": 0.0625,
         "page_warmup_rate": 0.15,
-        "page_rand_open_prob": 0.02,
+        "page_rand_open_prob": 0.005,
         "page_dual_lr": 0.03,
         "page_kp": 0.01,
         "page_gate_bias_init": -0.15,
@@ -740,9 +742,287 @@ def test_v040_all_three_configs_200m_instantiation_and_ablation_arms():
         args = cloud_abl.parse_args(["--arm", arm, "--steps", "20"])
         _, cfg_arm, _ = cloud_abl.build_arm_intent(args)
         assert cfg_arm.model.loop_omni_v4["enable_adaptive_l2_pages"] is exp_adapt
+        assert cfg_arm.model.loop_omni_v4["l2_page_max_slots"] == 32
+        assert cfg_arm.model.loop_omni_v4["page_rand_open_prob"] == pytest.approx(0.005)
         assert cfg_arm.train.long_book_ratio == pytest.approx(exp_ratio)
         assert cfg_arm.train.long_seq_len == exp_lseq
         assert cfg_arm.train.multi_lane_batch is True
         assert cfg_arm.train.kda_carry is True
         assert cfg_arm.train.init_vocab_stat_prior is True
         assert cfg_arm.train.init_copy_prior is True
+
+
+# ===========================================================================
+# 6. Regression Tests: evaluate_bpb, generate CLI, Pareto beta_hot, DDP Probes
+# ===========================================================================
+
+def test_evaluate_bpb_ignore_index_and_preserves_mode():
+    """验证 evaluate_bpb 屏蔽 y<0 (ignore_index=-100) 且退出时还原原 model.training 状态。"""
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from src.evaluate import evaluate_bpb
+
+    torch.manual_seed(2026)
+    V = 16
+    token_bytes = torch.arange(1, V + 1, dtype=torch.float32)
+
+    class _DummyLM(nn.Module):
+        def __init__(self, fused: bool) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(V, 8)
+            self.head = nn.Linear(8, V)
+            if fused:
+                self.ce_chunk_size = 8
+
+        def forward(self, x: torch.Tensor, targets: torch.Tensor | None = None):
+            logits = self.head(self.emb(x))
+            if targets is not None:
+                loss = F.cross_entropy(
+                    logits.float().reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                    ignore_index=-100,
+                )
+                return None, loss
+            return logits, None
+
+    x = torch.randint(0, V, (2, 6), dtype=torch.long)
+    y_valid = torch.randint(0, V, (2, 6), dtype=torch.long)
+    y_masked = y_valid.clone()
+    y_masked[0, 1] = -100
+    y_masked[1, 3] = -100
+    y_masked[1, 5] = -100
+    all_ignored = torch.full((2, 6), -100, dtype=torch.long)
+
+    for fused in (False, True):
+        m = _DummyLM(fused=fused)
+        # 1. 手工参考 bpb（仅计 y >= 0 位置）
+        m.eval()
+        with torch.no_grad():
+            logits_ref = m.head(m.emb(x)).float()
+            loss_all = F.cross_entropy(
+                logits_ref.reshape(-1, V), y_masked.reshape(-1), reduction="none", ignore_index=-100,
+            )
+            valid_mask = y_masked.reshape(-1) >= 0
+            ref_bpb = float(
+                loss_all[valid_mask].sum()
+                / (math.log(2.0) * token_bytes[y_masked.reshape(-1)[valid_mask]].sum())
+            )
+
+        # 2. eval 模式下调用 evaluate_bpb（含 -100 与全 -100 批次）必须保持 eval 模式
+        m.eval()
+        bpb_eval = evaluate_bpb(m, [(x, y_masked), (x, all_ignored)], token_bytes)
+        assert m.training is False
+        assert math.isfinite(bpb_eval)
+        assert bpb_eval == pytest.approx(ref_bpb, rel=1e-5)
+
+        # 3. train 模式下调用 evaluate_bpb 必须恢复 train 模式
+        m.train()
+        bpb_train = evaluate_bpb(m, [(x, y_masked)], token_bytes)
+        assert m.training is True
+        assert bpb_train == pytest.approx(ref_bpb, rel=1e-5)
+
+
+def test_generate_cli_v4_four_axis_budget_flags_and_compat():
+    """验证 generate.py 补齐 --beta-hot / --page-bias-offset / --beta-cold 并保持 --beta-s / --beta-storage 兼容。"""
+    import src.generate as gen_mod
+    from src.model import GPT, GPTConfig
+
+    parser = gen_mod._build_arg_parser()
+
+    # 1. 全四维 v0.4.0 CLI 解析与透传
+    args = parser.parse_args([
+        "--run-dir", "runs/dummy", "--prompt", "hi",
+        "--beta-compute", "0.5",
+        "--beta-cold", "0.6",
+        "--beta-hot", "0.75",
+        "--beta-bw", "0.8",
+        "--loop-bias-offset", "0.1",
+        "--slot-bias-offset", "-0.2",
+        "--page-bias-offset", "0.3",
+        "--bw-bias-offset", "-0.1",
+    ])
+    gen_mod._validate_args(args)
+    assert args.beta_cold == pytest.approx(0.6)
+    assert args.beta_hot == pytest.approx(0.75)
+    assert args.page_bias_offset == pytest.approx(0.3)
+
+    class _FakeV4:
+        def generate(
+            self, idx, max_new_tokens, temperature=1.0, top_k=None,
+            repetition_penalty=1.0, no_repeat_ngram_size=0,
+            beta_compute=1.0, beta_cold=None, beta_storage=None, beta_hot=1.0, beta_bw=1.0,
+            loop_bias_offset=None, slot_bias_offset=None, page_bias_offset=None, bw_bias_offset=None,
+        ):
+            return idx
+
+    kw = gen_mod._build_generate_kwargs(_FakeV4(), args)
+    assert kw["beta_compute"] == pytest.approx(0.5)
+    assert kw["beta_cold"] == pytest.approx(0.6)
+    assert kw["beta_hot"] == pytest.approx(0.75)
+    assert kw["beta_bw"] == pytest.approx(0.8)
+    assert kw["page_bias_offset"] == pytest.approx(0.3)
+
+    # 2. --beta-s 向后兼容别名映射至 beta_storage
+    args_alias = parser.parse_args(["--run-dir", "runs/dummy", "--prompt", "hi", "--beta-s", "0.4"])
+    gen_mod._validate_args(args_alias)
+    assert args_alias.beta_storage == pytest.approx(0.4)
+    kw_alias = gen_mod._build_generate_kwargs(_FakeV4(), args_alias)
+    assert kw_alias["beta_storage"] == pytest.approx(0.4)
+
+    # 3. 非法 beta_hot / beta_cold / page_bias_offset 必须报错退出
+    for bad_argv in (
+        ["--run-dir", "runs/dummy", "--prompt", "hi", "--beta-hot", "0.0"],
+        ["--run-dir", "runs/dummy", "--prompt", "hi", "--beta-cold", "-0.5"],
+        ["--run-dir", "runs/dummy", "--prompt", "hi", "--beta-hot", "nan"],
+        ["--run-dir", "runs/dummy", "--prompt", "hi", "--page-bias-offset", "inf"],
+    ):
+        with pytest.raises(SystemExit):
+            gen_mod._validate_args(parser.parse_args(bad_argv))
+
+    # 4. 非 v4 GPT 模型传入新四维参数明确报 SystemExit，且旧 dummy_args（无新属性）不抛 AttributeError
+    gpt_m = GPT(GPTConfig(sequence_len=32, vocab_size=257, n_layer=1, n_head=2, n_head_kv=2, n_embd=32, head_dim=16))
+    with pytest.raises(SystemExit, match="--beta-hot"):
+        gen_mod._build_generate_kwargs(gpt_m, args)
+
+    legacy_args = type("Args", (), {
+        "temperature": 0.8, "top_k": 50, "repetition_penalty": 1.0, "no_repeat_ngram_size": 0,
+        "beta_compute": None, "beta_storage": None, "beta_bw": None,
+        "loop_bias_offset": None, "slot_bias_offset": None, "bw_bias_offset": None,
+        "sleep_delta": None, "stream": False, "run_dir": "runs/dummy",
+    })()
+    kw_legacy = gen_mod._build_generate_kwargs(gpt_m, legacy_args)
+    assert kw_legacy["temperature"] == pytest.approx(0.8)
+
+
+def test_pareto_beta_hot_lower_bound_and_local_accum1_probe_freshness():
+    """验证 Pareto beta_hot >= 0.5 下界保护、对偶 PI 仅名义步更新，及 local_accum=1 命中 is_pareto 探针不卡滞。"""
+    assert train_mod._pareto_beta_hot_bounds(0.2, 2.0) == (0.5, 2.0)
+    assert train_mod._pareto_beta_hot_bounds(0.8, 2.0) == (0.8, 2.0)
+    assert train_mod._pareto_beta_hot_bounds(0.2, 0.4) == (0.5, 0.5)
+
+    # 1. 大量随机步采样：beta_hot 严格 >= 0.5，而 beta_compute/beta_cold/beta_bw 仍可探索 [0.2, 0.5)
+    saw_pareto = 0
+    saw_low_comp = False
+    for st in range(10, 410):
+        kw, is_p, reset_after = train_mod._plan_v4_microbatch_pareto(
+            seed=1234, step=st, mb_idx=0, total_mbs=2,
+            pareto_beta_prob=0.5, pareto_start_step=0,
+            pareto_beta_min=0.2, pareto_beta_max=2.0,
+            adaptive_l2_on=True, supports_beta_cold=True, supports_beta_hot=True,
+            is_log_step=False, need_health=False, log_every=10,
+            is_first_step=False, step_had_nominal=False,
+        )
+        if is_p:
+            saw_pareto += 1
+            assert kw["beta_hot"] >= 0.5 - 1e-12
+            assert kw["beta_hot"] <= 2.0 + 1e-12
+            assert kw["record_stats"] is False
+            assert reset_after is False
+            if kw["beta_compute"] < 0.45:
+                saw_low_comp = True
+    assert saw_pareto >= 100 and saw_low_comp
+
+    # 2. local_accum == 1 且 log_every > 1：日志步回落名义 beta=1.0 + record_stats=True，不卡滞也不污染对偶 PI
+    kw_log, is_p_log, reset_log = train_mod._plan_v4_microbatch_pareto(
+        seed=7, step=20, mb_idx=0, total_mbs=1,
+        pareto_beta_prob=0.99, pareto_start_step=0,
+        pareto_beta_min=0.2, pareto_beta_max=2.0,
+        adaptive_l2_on=True, supports_beta_cold=True, supports_beta_hot=True,
+        is_log_step=True, need_health=False, log_every=10,
+        is_first_step=False, step_had_nominal=False,
+    )
+    assert is_p_log is False and kw_log["record_stats"] is True and reset_log is False
+    assert kw_log["beta_hot"] == pytest.approx(1.0)
+
+    # 3. local_accum == 1 且 log_every == 1 命中 is_pareto：开启 record_stats=True 刷新探针，且 reset_dual_after=True 保护对偶 PI
+    kw_acc1, is_p_acc1, reset_acc1 = train_mod._plan_v4_microbatch_pareto(
+        seed=7, step=20, mb_idx=0, total_mbs=1,
+        pareto_beta_prob=1.0, pareto_start_step=0,
+        pareto_beta_min=0.2, pareto_beta_max=2.0,
+        adaptive_l2_on=True, supports_beta_cold=True, supports_beta_hot=True,
+        is_log_step=True, need_health=False, log_every=1,
+        is_first_step=False, step_had_nominal=False,
+    )
+    assert is_p_acc1 is True and kw_acc1["record_stats"] is True and reset_acc1 is True
+    assert kw_acc1["beta_hot"] >= 0.5 - 1e-12
+
+    # 4. _reset_v4_dual_step_counters 彻底清零四轴对偶缓冲，使 post_step 不修改 lambda_*
+    mc = _small_v4_model_cfg(
+        seq_len=32, vocab_size=128,
+        l2_page_size=4, l2_page_max_slots=16, l2_top_pages=4,
+        enable_l2_fetch_gate=True, enable_adaptive_l2_pages=True,
+    )
+    m = build_loop_omni_v4_model(mc, compute_dtype=torch.float32)
+    m._step_loop_depth_sum.fill_(10.0)
+    m._step_loop_tok_cnt.fill_(5.0)
+    for sm in m._slot_modules:
+        sm._step_nonforced_cnt.fill_(8.0)
+        sm._step_nonforced_hard.fill_(4.0)
+        sm._step_page_nonforced_cnt.fill_(8.0)
+        sm._step_page_nonforced_hard.fill_(4.0)
+        sm._step_fetch_cnt.fill_(8.0)
+        sm._step_fetch_hard.fill_(4.0)
+    lam_before = (
+        m.lambda_loop.clone(), m.lambda_slot.clone(), m.lambda_page.clone(), m.lambda_bw.clone()
+    )
+    train_mod._reset_v4_dual_step_counters(m)
+    m.post_step()
+    for before, after in zip(
+        lam_before, (m.lambda_loop, m.lambda_slot, m.lambda_page, m.lambda_bw)
+    ):
+        assert torch.equal(before, after)
+
+
+def test_ddp_count_probes_use_reduce_sum_and_train_dead_imports_cleaned(monkeypatch):
+    """验证 DDP 下计数探针走 reduce_sum_tensor、slot_overflow_count 告警不截断为 0，且 train.py 无死导入。"""
+    from src.ddp_utils import DistContext
+
+    for dead_sym in ("is_main_process", "unwrap_model", "lr_multiplier"):
+        assert not hasattr(train_mod, dead_sym), f"src.train 仍残留未用导入: {dead_sym}"
+
+    sum_keys: list[str] = []
+    mean_keys: list[str] = []
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.last_probes = {
+                "slot_overflow_count": torch.tensor(1.0),
+                "mm_skip_count": torch.tensor(2.0),
+                "mm_active_count": torch.tensor(3.0),
+                "slot_rate": torch.tensor(0.25),
+            }
+
+    # 用模拟分布式上下文拦截 reduce_sum_tensor / reduce_mean_tensor（模拟 8 卡仅 1 卡溢出）
+    monkeypatch.setattr(train_mod, "_all_reduce_min_int64", lambda val, _ctx: int(val))
+
+    def _spy_sum(t: torch.Tensor) -> torch.Tensor:
+        sum_keys.append(f"{float(t.item()):.1f}")
+        t.mul_(1.0)  # 保持总和（如 1 + 0*7 = 1）
+        return t
+
+    def _spy_mean(t: torch.Tensor) -> torch.Tensor:
+        mean_keys.append(f"{float(t.item()):.2f}")
+        t.div_(8.0)
+        return t
+
+    monkeypatch.setattr(train_mod, "reduce_sum_tensor", _spy_sum)
+    monkeypatch.setattr(train_mod, "reduce_mean_tensor", _spy_mean)
+
+    fake_ctx = DistContext(
+        distributed=True, rank=0, local_rank=0, world_size=8,
+        backend="gloo", device=torch.device("cpu"),
+    )
+    out = train_mod._extract_v3_probes(_DummyModel(), fake_ctx)
+    assert out["slot_overflow_count"] == pytest.approx(1.0)
+    assert out["mm_skip_count"] == pytest.approx(2.0)
+    assert out["mm_active_count"] == pytest.approx(3.0)
+    assert out["slot_rate"] == pytest.approx(0.25 / 8.0)
+    assert sorted(sum_keys) == ["1.0", "2.0", "3.0"]
+    assert mean_keys == ["0.25"]
+
+    verdict = train_mod.evaluate_v3_health_probe(
+        {"slot_overflow_count": 0.125},
+        step_done=10, warmup_steps=5, v3_cfg={}, loss_val=1.0, grad_norm_val=1.0,
+    )
+    assert verdict["warnings"] and "slot_overflow_count=1 > 0" in verdict["warnings"][0]

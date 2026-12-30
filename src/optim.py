@@ -1039,55 +1039,114 @@ def format_optimizer_ledger(optimizer: torch.optim.Optimizer) -> str:
     return f"参数清账 total={total_tensors}t/{total_params:,}p | " + " | ".join(parts)
 
 
+def _resolve_wsd_decay_steps(cfg: Any) -> int:
+    """解析 WSD 退火段总步数（优先显式 wsd_decay_steps/decay_steps/wsd_decay_ratio，回退 warmdown_ratio）。"""
+    num_steps = int(cfg.num_steps)
+    for attr in ("wsd_decay_steps", "decay_steps"):
+        val = getattr(cfg, attr, None)
+        if val is not None:
+            return max(0, int(val))
+    decay_ratio = getattr(cfg, "wsd_decay_ratio", None)
+    if decay_ratio is not None:
+        return max(0, int(round(num_steps * float(decay_ratio))))
+    stable_ratio = getattr(cfg, "wsd_stable_ratio", None)
+    if stable_ratio is not None:
+        warmup = max(0, int(cfg.warmup_steps))
+        stable_steps = int(round(num_steps * float(stable_ratio)))
+        return max(0, num_steps - warmup - stable_steps)
+    return max(0, int(round(num_steps * float(getattr(cfg, "warmdown_ratio", 0.0)))))
+
+
+def wsd_decay_start_step(cfg: Any) -> int:
+    """返回 WSD 恒定平台结束 / 余弦退火开始的步号（0 起；即平台期末步数 completed）。"""
+    num_steps = int(cfg.num_steps)
+    warmup_steps = max(0, int(cfg.warmup_steps))
+    decay_steps = _resolve_wsd_decay_steps(cfg)
+    if decay_steps <= 0:
+        return num_steps
+    return max(warmup_steps, min(num_steps, num_steps - decay_steps))
+
+
+def lr_phase(step: int, cfg: Any) -> str:
+    """返回第 step 步的学习率阶段标签：warmup / stable / decay。"""
+    if step < int(cfg.warmup_steps):
+        return "warmup"
+    sched = str(getattr(cfg, "lr_schedule", "linear")).lower()
+    if sched == "wsd":
+        return "stable" if step < wsd_decay_start_step(cfg) else "decay"
+    if sched == "cosine":
+        return "decay"
+    warmdown_steps = int(round(int(cfg.num_steps) * float(cfg.warmdown_ratio)))
+    warmdown_start = int(cfg.num_steps) - warmdown_steps
+    return "stable" if step < warmdown_start else "decay"
+
+
+def wsd_lr_multiplier(step: int, cfg: Any, start_frac: float = 0.0) -> float:
+    """WSD（Warmup -> 恒定平台 Stable -> 余弦退火 Cosine Decay）学习率倍率。"""
+    warmup_steps = int(cfg.warmup_steps)
+    if step < warmup_steps:
+        t = (step + 1) / max(warmup_steps, 1)
+        return float(start_frac) + (1.0 - float(start_frac)) * t
+
+    num_steps = int(cfg.num_steps)
+    decay_start = wsd_decay_start_step(cfg)
+    if step < decay_start or decay_start >= num_steps:
+        return 1.0
+
+    final_frac = float(cfg.final_lr_frac)
+    if step >= num_steps - 1:
+        return final_frac
+    t = (step - decay_start) / max(num_steps - 1 - decay_start, 1)
+    cosine_decay = 0.5 * (1.0 + math.cos(math.pi * t))
+    return final_frac + (1.0 - final_frac) * cosine_decay
+
+
+def cosine_lr_multiplier(step: int, cfg: Any, start_frac: float = 0.0) -> float:
+    """标准 Warmup + 余弦退火学习率倍率。"""
+    warmup_steps = int(cfg.warmup_steps)
+    if step < warmup_steps:
+        t = (step + 1) / max(warmup_steps, 1)
+        return float(start_frac) + (1.0 - float(start_frac)) * t
+    num_steps = int(cfg.num_steps)
+    final_frac = float(cfg.final_lr_frac)
+    if step >= num_steps - 1:
+        return final_frac
+    t = (step - warmup_steps) / max(num_steps - 1 - warmup_steps, 1)
+    cosine_decay = 0.5 * (1.0 + math.cos(math.pi * t))
+    return final_frac + (1.0 - final_frac) * cosine_decay
+
+
 def lr_multiplier(step: int, cfg: TrainConfig, start_frac: float = 0.0) -> float:
-    """第 step 步（0 起）的学习率倍率（乘在每组 base_lr 上）。
+    """第 step 步（0 起）的学习率倍率（乘在每组 base_lr 上；单一真源）。
 
     支持 linear（默认 v0.2.1 梯形线性）/ cosine / wsd（Warmup -> Stable -> Cosine Decay）。
     start_frac：warmup 的起始倍率（默认 0——从零预热；训练延长的接管段传入
     旧段终点倍率，使新旧段落衔接连续）。
     """
-    if step < cfg.warmup_steps:
-        t = (step + 1) / max(cfg.warmup_steps, 1)
-        return start_frac + (1.0 - start_frac) * t
-
     sched = str(getattr(cfg, "lr_schedule", "linear")).lower()
     if sched == "wsd":
-        num_steps = int(cfg.num_steps)
-        decay_steps = getattr(cfg, "wsd_decay_steps", None)
-        if decay_steps is not None:
-            d_steps = max(0, int(decay_steps))
-        elif getattr(cfg, "wsd_decay_ratio", None) is not None:
-            d_steps = max(0, int(round(num_steps * float(cfg.wsd_decay_ratio))))
-        elif getattr(cfg, "wsd_stable_ratio", None) is not None:
-            stable_steps = int(round(num_steps * float(cfg.wsd_stable_ratio)))
-            d_steps = max(0, num_steps - int(cfg.warmup_steps) - stable_steps)
-        else:
-            d_steps = max(0, int(round(num_steps * float(cfg.warmdown_ratio))))
-        decay_start = num_steps if d_steps <= 0 else max(int(cfg.warmup_steps), min(num_steps, num_steps - d_steps))
-        if step < decay_start or decay_start >= num_steps:
-            return 1.0
-        if step >= num_steps - 1:
-            return float(cfg.final_lr_frac)
-        t = (step - decay_start) / max(num_steps - 1 - decay_start, 1)
-        cos_d = 0.5 * (1.0 + math.cos(math.pi * t))
-        return float(cfg.final_lr_frac) + (1.0 - float(cfg.final_lr_frac)) * cos_d
-
+        return wsd_lr_multiplier(step, cfg, start_frac=start_frac)
     if sched == "cosine":
-        num_steps = int(cfg.num_steps)
-        if step >= num_steps - 1:
-            return float(cfg.final_lr_frac)
-        t = (step - int(cfg.warmup_steps)) / max(num_steps - 1 - int(cfg.warmup_steps), 1)
-        cos_d = 0.5 * (1.0 + math.cos(math.pi * t))
-        return float(cfg.final_lr_frac) + (1.0 - float(cfg.final_lr_frac)) * cos_d
+        return cosine_lr_multiplier(step, cfg, start_frac=start_frac)
 
-    warmdown_steps = int(round(cfg.num_steps * cfg.warmdown_ratio))
-    warmdown_start = cfg.num_steps - warmdown_steps
+    warmup_steps = int(cfg.warmup_steps)
+    if step < warmup_steps:
+        t = (step + 1) / max(warmup_steps, 1)
+        return float(start_frac) + (1.0 - float(start_frac)) * t
+
+    num_steps = int(cfg.num_steps)
+    warmdown_steps = int(round(num_steps * float(cfg.warmdown_ratio)))
+    warmdown_start = num_steps - warmdown_steps
     if step < warmdown_start:
         return 1.0
-    if step >= cfg.num_steps - 1:
-        return cfg.final_lr_frac
-    t = (step - warmdown_start) / max(cfg.num_steps - 1 - warmdown_start, 1)
-    return 1.0 - t * (1.0 - cfg.final_lr_frac)
+    final_frac = float(cfg.final_lr_frac)
+    if step >= num_steps - 1:
+        return final_frac
+    t = (step - warmdown_start) / max(num_steps - 1 - warmdown_start, 1)
+    return 1.0 - t * (1.0 - final_frac)
+
+
+compute_lr_multiplier = lr_multiplier
 
 
 def set_lr(optimizer: torch.optim.Optimizer, multiplier: float) -> float:

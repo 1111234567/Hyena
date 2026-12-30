@@ -130,11 +130,11 @@ DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "l2_page_size": 16,
     "l2_top_pages": 16,
     "enable_adaptive_l2_pages": True,
-    "l2_page_max_slots": 64,
+    "l2_page_max_slots": 32,
     "page_target_rate": 0.0625,
     "page_warmup_rate": 0.15,
     "page_warmup_steps": 1000,
-    "page_rand_open_prob": 0.02,
+    "page_rand_open_prob": 0.005,
     "page_dual_lr": 0.03,
     "page_kp": 0.01,
     "page_gate_bias_init": -0.15,
@@ -621,8 +621,8 @@ def _derive_loop_omni_v4(raw: object, depth: int, n_embd: int, head_dim: int) ->
         "model.loop_omni_v4",
     )
     _check(
-        merged["ckpt_mode"] in {"none", "all", "deep3", "kda+deep3"},
-        f"ckpt_mode 仅支持 none、all、deep3 或 kda+deep3，得到 {merged['ckpt_mode']!r}",
+        merged["ckpt_mode"] in {"none", "kda", "all", "deep3", "kda+deep3"},
+        f"ckpt_mode 仅支持 none、kda、all、deep3 或 kda+deep3，得到 {merged['ckpt_mode']!r}",
         "model.loop_omni_v4",
     )
     _check(merged["kda_rank"] >= 16 and merged["kda_rank"] % 16 == 0, "kda_rank 必须是 >=16 的 16 倍数", "model.loop_omni_v4")

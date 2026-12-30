@@ -679,3 +679,196 @@ def test_l2_and_slot_ultra_long_300k_grid_launch() -> None:
         assert t.grad is not None and torch.isfinite(t.grad).all(), f"300k grad {name} invalid"
     assert prob.grad[:S_used].abs().max().item() > 0.0
     torch.cuda.synchronize()
+
+
+def test_plan_a_f_linear_pagegate_parity_and_s_used_zero_boundary() -> None:
+    """6. 验证 Plan A F.linear+gather PageGate 与原索引写法前反向严格等价、CUDA Graph 0-sync 分支一致及 S_used==0 DDP 安全。"""
+    _require_cuda()
+    from src.loop_omni_v4 import LoopOmniV4Config, SlotPyramidAttentionV4
+
+    torch.manual_seed(8801)
+    dev = torch.device("cuda")
+    cfg = LoopOmniV4Config(
+        sequence_len=64, vocab_size=512, n_embd=256, n_head=4, head_dim=64,
+        l2_page_size=4, l2_top_pages=4,
+    )
+    assert cfg.l2_page_max_slots == 32
+    assert cfg.page_rand_open_prob == pytest.approx(0.005)
+    cfg.page_rand_open_prob = 0.0
+    cfg.slot_rand_open_prob = 0.0
+
+    sm = SlotPyramidAttentionV4(cfg).to(dev)
+    sm.train()
+    with torch.no_grad():
+        sm.b_slot.fill_(0.8)
+        torch.nn.init.normal_(sm.w_page_m, std=0.2)
+        torch.nn.init.normal_(sm.w_page_cos, std=0.2)
+
+    B, T, d, H, dh = 2, 48, cfg.n_embd, cfg.n_head, cfg.head_dim
+    x_kv = torch.randn(B, T, d, device=dev, dtype=torch.float32)
+    eta = torch.rand(B, T, H, device=dev, dtype=torch.float32)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    doc[:, 24:] = 1
+    mod = torch.zeros(B, T, dtype=torch.uint8, device=dev)
+
+    # 1. Non-capture [0:S_used] F.linear+gather vs legacy full-S_arena fancy-index reference
+    pb_fast = torch.tensor(-0.25, device=dev, dtype=torch.float32, requires_grad=True)
+    sm.zero_grad(set_to_none=True)
+    cache_fast = sm.prepare_kv_cache(
+        x_kv, eta_tilde=eta, doc_id=doc, modality_id=mod,
+        enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
+        record_stats=False, page_bias_tensor=pb_fast, precompress=True,
+    )
+    comp = cache_fast["compressed"]
+    slot_k = comp["K_slot"].detach()
+    slot_m = comp["M_slot"].detach()
+    slot_docs = comp["slot_docs"].detach()
+    head_offs = comp["head_offs"].detach()
+    S_arena = int(slot_k.size(0))
+    S_used = int(head_offs[-1].item())
+    assert 0 < S_used < S_arena
+
+    g_prob = torch.randn(S_arena, device=dev, dtype=torch.float32)
+    (cache_fast["page_open_prob"] * g_prob).sum().backward()
+    grads_fast = {
+        "w_page_k": sm.w_page_k.grad.detach().clone(),
+        "w_page_m": sm.w_page_m.grad.detach().clone(),
+        "w_page_cos": sm.w_page_cos.grad.detach().clone(),
+        "b_page": sm.b_page.grad.detach().clone(),
+        "pb": pb_fast.grad.detach().clone(),
+    }
+
+    # Reference legacy fancy-index formula over full S_arena
+    w_pk = sm.w_page_k.detach().clone().requires_grad_(True)
+    w_pm = sm.w_page_m.detach().clone().requires_grad_(True)
+    w_pc = sm.w_page_cos.detach().clone().requires_grad_(True)
+    b_p = sm.b_page.detach().clone().requires_grad_(True)
+    pb_ref = torch.tensor(-0.25, device=dev, dtype=torch.float32, requires_grad=True)
+    s_idx = torch.arange(S_arena, device=dev, dtype=torch.int32)
+    valid_slot = s_idx < head_offs[-1]
+    bh_of_s = torch.searchsorted(head_offs[1:], s_idx, right=True).clamp(0, max(0, B * H - 1))
+    h_of_s = (bh_of_s % H).to(torch.long)
+    is_bh_start = valid_slot & (s_idx == head_offs[bh_of_s.to(torch.long)])
+    prev_doc_eq = torch.cat([torch.zeros((1,), dtype=torch.bool, device=dev), slot_docs[1:] == slot_docs[:-1]], dim=0)
+    same_prev = valid_slot & (~is_bh_start) & prev_doc_eq
+    zero_f = slot_k.new_zeros((), dtype=torch.float32)
+    k_unit_s = F.normalize(torch.where(valid_slot.unsqueeze(-1), slot_k.float(), zero_f), dim=-1, eps=1e-6)
+    log_m_s = torch.log1p(torch.where(valid_slot, slot_m.float(), zero_f).clamp_min(0.0))
+    k_unit_prev = torch.cat([k_unit_s.new_zeros((1, dh)), k_unit_s[:-1]], dim=0)
+    cos_diff_s = torch.where(same_prev, 1.0 - (k_unit_s * k_unit_prev).sum(dim=-1), zero_f)
+    s_page_ref = (
+        (k_unit_s * w_pk[h_of_s]).sum(dim=-1) * (1.0 / (dh ** 0.5))
+        + w_pm[h_of_s] * log_m_s
+        + w_pc[h_of_s] * cos_diff_s
+        + b_p[h_of_s]
+    )
+    prob_ref = torch.where(valid_slot, torch.sigmoid(6.0 * torch.tanh(s_page_ref / 6.0) + pb_ref), zero_f)
+    (prob_ref * g_prob).sum().backward()
+
+    assert (cache_fast["page_open_prob"].detach() - prob_ref.detach()).abs().max().item() < 1e-5
+    assert torch.equal(cache_fast["page_nonforced"], same_prev)
+    assert torch.equal(cache_fast["page_forced_open"], ~same_prev)
+    for kname, g_ref in (
+        ("w_page_k", w_pk.grad),
+        ("w_page_m", w_pm.grad),
+        ("w_page_cos", w_pc.grad),
+        ("b_page", b_p.grad),
+        ("pb", pb_ref.grad),
+    ):
+        assert (grads_fast[kname] - g_ref).abs().max().item() < 1e-4, f"PageGate grad mismatch on {kname}"
+
+    # 2. Simulated CUDA Graph capturing branch (0-sync full S_arena) exact parity
+    orig_capturing = torch.cuda.is_current_stream_capturing
+    try:
+        torch.cuda.is_current_stream_capturing = lambda: True  # type: ignore[assignment]
+        pb_cap = torch.tensor(-0.25, device=dev, dtype=torch.float32, requires_grad=True)
+        sm.zero_grad(set_to_none=True)
+        cache_cap = sm.prepare_kv_cache(
+            x_kv, eta_tilde=eta, doc_id=doc, modality_id=mod,
+            enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
+            record_stats=False, page_bias_tensor=pb_cap, precompress=True,
+        )
+        (cache_cap["page_open_prob"] * g_prob).sum().backward()
+    finally:
+        torch.cuda.is_current_stream_capturing = orig_capturing  # type: ignore[assignment]
+
+    assert (cache_cap["page_open_prob"].detach() - prob_ref.detach()).abs().max().item() < 1e-5
+    assert torch.equal(cache_cap["page_nonforced"], same_prev)
+    assert (sm.w_page_k.grad - grads_fast["w_page_k"]).abs().max().item() < 1e-5
+    assert (pb_cap.grad - grads_fast["pb"]).abs().max().item() < 1e-5
+
+    # 3. S_used == 0 with S_arena > 0 (T=1 has 0 closed slots): finite, shape=(S_arena,), and DDP-safe zero grads
+    pb_z = torch.tensor(-0.1, device=dev, dtype=torch.float32, requires_grad=True)
+    sm.zero_grad(set_to_none=True)
+    cache_z = sm.prepare_kv_cache(
+        x_kv[:, :1], eta_tilde=eta[:, :1], doc_id=doc[:, :1], modality_id=mod[:, :1],
+        enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
+        record_stats=True, page_bias_tensor=pb_z, precompress=True,
+    )
+    assert int(cache_z["compressed"]["head_offs"][-1].item()) == 0
+    S_z = int(cache_z["compressed"]["K_slot"].size(0))
+    assert S_z > 0
+    assert cache_z["page_open_prob"].shape == (S_z,)
+    assert cache_z["page_open_prob"].abs().max().item() == 0.0
+    assert cache_z["page_forced_open"].all().item()
+    assert not cache_z["page_nonforced"].any().item()
+    cache_z["page_open_prob"].sum().backward()
+    for p_chk in (sm.w_page_k, sm.w_page_m, sm.w_page_cos, sm.b_page, pb_z):
+        assert p_chk.grad is not None and p_chk.grad.abs().max().item() == 0.0
+
+
+def test_plan_a_pagegate_pure_policy_rate_excludes_rand_open_and_cap_splits() -> None:
+    """7. P0-1 回归：验证 page_rand_open 与 G_2_max 硬切不污染 _step_page_nonforced_hard 与 _last_page_rate。"""
+    _require_cuda()
+    from src.loop_omni_v4 import LoopOmniV4Config, SlotPyramidAttentionV4
+
+    torch.manual_seed(8802)
+    dev = torch.device("cuda")
+    cfg = LoopOmniV4Config(
+        sequence_len=96, vocab_size=512, n_embd=256, n_head=4, head_dim=64,
+        l2_page_size=4, l2_page_max_slots=4, l2_top_pages=4,
+        page_rand_open_prob=0.5, slot_rand_open_prob=0.0,
+    )
+    sm = SlotPyramidAttentionV4(cfg).to(dev)
+    sm.train()
+    with torch.no_grad():
+        sm.b_slot.fill_(6.0)       # dense L1 slots -> forces many G_2_max=4 cap splits
+        sm.w_page_k.zero_()
+        sm.w_page_m.zero_()
+        sm.w_page_cos.zero_()
+        sm.b_page.fill_(-10.0)     # pure policy u_page < 0 everywhere (0% policy open)
+
+    B, T, d, H = 2, 96, cfg.n_embd, cfg.n_head
+    x_kv = torch.randn(B, T, d, device=dev, dtype=torch.float32)
+    eta = torch.rand(B, T, H, device=dev, dtype=torch.float32)
+    doc = torch.zeros(B, T, dtype=torch.int32, device=dev)
+    mod = torch.zeros(B, T, dtype=torch.uint8, device=dev)
+
+    sm._step_page_nonforced_cnt.zero_()
+    sm._step_page_nonforced_hard.zero_()
+    cache = sm.prepare_kv_cache(
+        x_kv, eta_tilde=eta, doc_id=doc, modality_id=mod,
+        enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
+        record_stats=True, precompress=True,
+    )
+    # Physical page_hard_open on nonforced slots is heavily > 0 due to page_rand_open=0.5 and G_2_max=4 cap hits
+    phys_nf_opens = int((cache["l2_pages"]["page_hard_open"].bool() & cache["page_nonforced"]).sum().item())
+    assert phys_nf_opens > 50, f"Expected heavy rand_open + cap splits, got {phys_nf_opens}"
+    assert sm._step_page_nonforced_cnt.item() > 100.0
+    # Pure policy PI counters & _last_page_rate MUST be strictly 0.0!
+    assert sm._step_page_nonforced_hard.item() == 0.0
+    assert sm._last_page_rate.item() == 0.0
+
+    # Flip pure policy to 100% open (b_page=+10.0) -> rate == 1.0
+    with torch.no_grad():
+        sm.b_page.fill_(10.0)
+    sm.page_rand_open_prob = 0.0
+    sm._step_page_nonforced_cnt.zero_()
+    sm._step_page_nonforced_hard.zero_()
+    sm.prepare_kv_cache(
+        x_kv, eta_tilde=eta, doc_id=doc, modality_id=mod,
+        enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
+        record_stats=True, precompress=True,
+    )
+    assert sm._last_page_rate.item() == pytest.approx(1.0)
+    assert sm._step_page_nonforced_hard.item() == pytest.approx(sm._step_page_nonforced_cnt.item())

@@ -615,3 +615,29 @@ def test_deterministic_seed_across_workers(tmp_path):
         a2 = np.load(out2 / f"shard_{s:03d}.npy")
         assert np.array_equal(a1, a2)
 
+
+def test_corpus_prep_module_eliminates_script_cross_imports():
+    """验证公共原语已抽入 src.corpus_prep，且 prepare_v030 / prepare_v040 不再互引 prepare_50m_mix。"""
+    import src.corpus_prep as cp
+
+    for sym in (
+        "DOMAIN_SPEC",
+        "BucketReservoir",
+        "prefilter_bucket_files",
+        "is_degenerate_text",
+        "split_long_doc_natural",
+        "audit_corpus_mix",
+        "_get_worker_tokenizer",
+        "_iter_bucket_chunks_for_shard",
+        "_weighted_choice",
+        "_compute_val_cut_from_metas",
+    ):
+        assert getattr(pm, sym) is getattr(cp, sym), f"重导出不一致: {sym}"
+
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("scripts/prepare_v030_50b_corpus.py", "scripts/prepare_v040_sleep_books.py"):
+        txt = (root / rel).read_text(encoding="utf-8")
+        assert "prepare_50m_mix" not in txt, f"{rel} 仍残留 prepare_50m_mix 脚本互引"
+        assert "corpus_prep" in txt, f"{rel} 未从 src.corpus_prep 导入"
+
+

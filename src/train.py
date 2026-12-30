@@ -47,12 +47,10 @@ from .ddp_utils import (
     extract_rank_data_state,
     gather_data_states,
     init_distributed,
-    is_main_process,
     lr_phase,
     reduce_mean_tensor,
     reduce_sum_tensor,
     sync_loop_steps,
-    unwrap_model,
     wrap_ddp_model,
     wsd_decay_start_step,
 )
@@ -68,7 +66,7 @@ from .evaluate import (
 )
 from .experiment import RunLogger, plan_run_dir
 from .model import build_model, enable_matmul_fp8
-from .optim import build_optimizer, format_optimizer_ledger, lr_multiplier, set_lr
+from .optim import build_optimizer, format_optimizer_ledger, set_lr
 from .tokenizer import load_tokenizer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -535,6 +533,131 @@ def _build_lr_schedule(
 
 VALID_CKPT_MODES: tuple[str, ...] = ("all", "kda", "deep3", "kda+deep3", "none")
 
+# Plan A 训练期 Pareto 采样中 beta_hot 下界保护（防止 beta_hot=0.2 触发爆页 58s 尖峰）
+PARETO_BETA_HOT_MIN: float = 0.5
+
+
+def _pareto_beta_hot_bounds(beta_min: float, beta_max: float) -> tuple[float, float]:
+    """返回训练期 Pareto 采样 beta_hot 安全上下界（下界强制 >= 0.5）。"""
+    lo = max(PARETO_BETA_HOT_MIN, float(beta_min))
+    hi = max(lo, float(beta_max))
+    return lo, hi
+
+
+@torch.no_grad()
+def _reset_v4_dual_step_counters(raw_model: torch.nn.Module) -> None:
+    """清零 v4 四轴对偶 PI 步内累计缓冲（纯 Pareto 步刷新日志探针后调用，确保对偶 PI 仅由名义步更新）。"""
+    for attr in ("_step_loop_depth_sum", "_step_loop_tok_cnt"):
+        buf = getattr(raw_model, attr, None)
+        if torch.is_tensor(buf):
+            buf.zero_()
+    for sm in getattr(raw_model, "_slot_modules", ()):
+        for attr in (
+            "_step_nonforced_cnt",
+            "_step_nonforced_hard",
+            "_step_page_nonforced_cnt",
+            "_step_page_nonforced_hard",
+            "_step_fetch_cnt",
+            "_step_fetch_hard",
+        ):
+            buf = getattr(sm, attr, None)
+            if torch.is_tensor(buf):
+                buf.zero_()
+
+
+def _plan_v4_microbatch_pareto(
+    *,
+    seed: int,
+    step: int,
+    mb_idx: int,
+    total_mbs: int,
+    pareto_beta_prob: float,
+    pareto_start_step: int,
+    pareto_beta_min: float,
+    pareto_beta_max: float,
+    adaptive_l2_on: bool,
+    supports_beta_cold: bool,
+    supports_beta_hot: bool,
+    is_log_step: bool,
+    need_health: bool,
+    log_every: int,
+    is_first_step: bool,
+    step_had_nominal: bool,
+) -> tuple[dict[str, Any], bool, bool]:
+    """构造 v4 单微批的 Pareto 预算参数，返回 `(extra_kw, is_pareto, reset_dual_after)`。
+
+    不变量：
+    1. `beta_hot` 下界强制钳制在 `>= PARETO_BETA_HOT_MIN (0.5)`，杜绝低 `beta_hot` 爆页长尾尖峰；
+    2. 对偶 PI 仅由非 Pareto 名义微批（`beta_* = 1.0`）累计更新；
+    3. 当 `local_accum == 1`（或整步全部微批均命中 `is_pareto`）落在日志/健康步时：
+       - 若允许保底名义微批（`pareto_beta_prob < 1.0` 且满足 `is_first_step / need_health` 或 `total_mbs > 1 / log_every > 1`），
+         在末微批回落名义 `beta=1.0`；
+       - 否则（如 `total_mbs == 1` 且 `log_every == 1`，或 `pareto_beta_prob >= 1.0`），仍执行 Pareto 采样但开启
+         `record_stats=True` 并置 `reset_dual_after=True`，在步末 `post_step` 前清零对偶 PI 累计，既刷新日志探针不卡滞，
+         又不污染对偶 PI。
+    """
+    pareto_rng = random.Random(
+        (int(seed) ^ (int(step) * 1000003 + int(mb_idx) * 9176)) & 0xFFFFFFFF
+    )
+    is_pareto = (
+        pareto_beta_prob > 0.0
+        and step >= pareto_start_step
+        and pareto_rng.random() < pareto_beta_prob
+    )
+    is_last_mb = (mb_idx == total_mbs - 1)
+    can_force_nominal = (pareto_beta_prob < 1.0)
+    need_nominal_for_probe = bool(
+        is_first_step
+        or need_health
+        or (is_log_step and (total_mbs > 1 or log_every > 1))
+    )
+    if (
+        is_pareto
+        and can_force_nominal
+        and is_last_mb
+        and (not step_had_nominal)
+        and need_nominal_for_probe
+    ):
+        is_pareto = False
+
+    cold_key = "beta_cold" if supports_beta_cold else "beta_storage"
+    if is_pareto:
+        log_min = math.log(max(float(pareto_beta_min), 1e-6))
+        log_max = math.log(max(float(pareto_beta_max), float(pareto_beta_min), 1e-6))
+        hot_min, hot_max = _pareto_beta_hot_bounds(pareto_beta_min, pareto_beta_max)
+        log_hot_min = math.log(hot_min)
+        log_hot_max = math.log(hot_max)
+        b_comp = math.exp(pareto_rng.uniform(log_min, log_max))
+        b_cold = math.exp(pareto_rng.uniform(log_min, log_max))
+        b_hot = (
+            math.exp(pareto_rng.uniform(log_hot_min, log_hot_max))
+            if adaptive_l2_on
+            else 1.0
+        )
+        b_bw = math.exp(pareto_rng.uniform(log_min, log_max))
+        refresh_probe_only = bool(
+            is_last_mb and (not step_had_nominal) and (is_log_step or need_health)
+        )
+        extra_kw: dict[str, Any] = {
+            "beta_compute": b_comp,
+            cold_key: b_cold,
+            "beta_bw": b_bw,
+            "record_stats": refresh_probe_only,
+        }
+        if supports_beta_hot:
+            extra_kw["beta_hot"] = b_hot
+        return extra_kw, True, refresh_probe_only
+
+    extra_kw = {
+        "beta_compute": 1.0,
+        cold_key: 1.0,
+        "beta_bw": 1.0,
+        "record_stats": True,
+    }
+    if supports_beta_hot:
+        extra_kw["beta_hot"] = 1.0
+    return extra_kw, False, False
+
 
 @torch.no_grad()
 def _compute_grad_norm(parameters) -> torch.Tensor:
@@ -605,11 +728,7 @@ def _resolve_ckpt_mode(
     if ckpt_mode is None:
         return _apply_grad_checkpoint_override(cfg, grad_checkpoint), None
     mode = str(ckpt_mode)
-    allowed_modes = (
-        ("none", "all", "deep3", "kda+deep3")
-        if cfg.model.arch == "loop_omni_v4"
-        else VALID_CKPT_MODES
-    )
+    allowed_modes = VALID_CKPT_MODES
     if mode not in allowed_modes:
         raise ValueError(
             f"--ckpt-mode={mode!r} 非法：仅支持 {', '.join(allowed_modes)}"
@@ -1016,7 +1135,7 @@ def _build_model_for_cfg(model_cfg, compute_dtype: torch.dtype | None = None) ->
         cls = getattr(_v4_mod, "LoopOmniV4Model")
         return cls(model_cfg, compute_dtype=compute_dtype)
     if arch == "loop_omni_v3":
-        from . import loop_omni_v3 as _v3_mod
+        from .legacy import loop_omni_v3 as _v3_mod
         factory = getattr(_v3_mod, "build_loop_omni_v3_model", None)
         if callable(factory):
             return factory(model_cfg, compute_dtype=compute_dtype)
@@ -1056,6 +1175,12 @@ _LOOP_DEPTH_MEAN_MOD_KEYS = (
     "loop_depth_mean_vis",
     "loop_depth_mean_aud",
 )
+
+_COUNT_PROBE_KEYS = frozenset({
+    "slot_overflow_count",
+    "mm_skip_count",
+    "mm_active_count",
+})
 
 
 @contextlib.contextmanager
@@ -1198,6 +1323,8 @@ def _extract_v3_probes(raw_model: torch.nn.Module, dist_ctx: DistContext) -> dic
                             t = t_dev.to(t.device)
                         else:
                             torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
+                    elif key in _COUNT_PROBE_KEYS or key.endswith("_count"):
+                        reduce_sum_tensor(t)
                     else:
                         reduce_mean_tensor(t)
             out[key] = _to_python_probe_value(t)
@@ -1252,7 +1379,7 @@ def evaluate_v3_health_probe(
 
     ovf_cnt = probes.get("slot_overflow_count")
     if isinstance(ovf_cnt, (int, float)) and math.isfinite(float(ovf_cnt)) and float(ovf_cnt) > 0:
-        warnings.append(f"slot_overflow_count={int(ovf_cnt)} > 0")
+        warnings.append(f"slot_overflow_count={max(1, int(round(float(ovf_cnt))))} > 0")
 
     if not in_warmup and v3_cfg.get("enable_core_skip", False):
         if "loop_depth_mean_vis" in probes or "loop_depth_mean_aud" in probes:
@@ -1410,8 +1537,10 @@ def _open_mm_v3_streams(
             train_tok = int(m.get("train_tokens", max(0, total_tok - val_tok)))
             meta_info["train_tokens"] = train_tok
             meta_info["val_tokens"] = val_tok
-        except Exception:
-            pass
+        except Exception as exc:
+            run.log_line(
+                f"[mm_v3][warn] 读取/解析 {manifest_path} 元数据失败 ({type(exc).__name__}: {exc})，token 统计回退为 0"
+            )
     run.log_line(
         f"[mm_v3] 挂载多模态分片目录 {corpus_path.name} "
         f"(rank={dist_ctx.rank}/{dist_ctx.world_size}, train={meta_info['train_tokens']:,}, val={meta_info['val_tokens']:,})"
@@ -1653,7 +1782,7 @@ def _run_v3_eval_checks(
                     future_diff = 0.0
                     kernel_tol = 1e-4
                     try:
-                        from .slot_mha_nvrtc import raw_mqa_micro_attn
+                        from .legacy.slot_mha_nvrtc import raw_mqa_micro_attn
 
                         sm0 = slot_mods[0]
                         doc_k = sub["doc_id"][:1].to(dtype=torch.int32)
@@ -2199,11 +2328,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             else:
                 effective_ckpt_mode = "none"
     if effective_ckpt_mode is not None:
-        allowed_modes = (
-            ("none", "all", "deep3", "kda+deep3")
-            if cfg.model.arch == "loop_omni_v4"
-            else VALID_CKPT_MODES
-        )
+        allowed_modes = VALID_CKPT_MODES
         if effective_ckpt_mode not in allowed_modes:
             raise ValueError(
                 f"ckpt_mode={effective_ckpt_mode!r} 非法：仅支持 {', '.join(allowed_modes)}"
@@ -2279,7 +2404,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     # ---- KDA / KDA+ / Slot-MHA NVRTC 核自检（零溢出门禁）----
     if cfg.model.arch == "loop_omni" and device.type == "cuda" and cfg.model.head_dim in (64, 128):
         try:
-            from .kda_nvrtc import get_kda_kernel_info
+            from .legacy.kda_nvrtc import get_kda_kernel_info
             kda_info = get_kda_kernel_info(
                 cfg.model.head_dim,
                 ckpt_step=getattr(raw_model, "kda_ckpt_step", None),
@@ -2572,8 +2697,9 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     pareto_beta_prob = float(getattr(cfg.train, "pareto_beta_prob", 0.20))
     pareto_beta_min = float(getattr(cfg.train, "pareto_beta_min", 0.2))
     pareto_beta_max = float(getattr(cfg.train, "pareto_beta_max", 2.0))
-    log_pareto_beta_min = math.log(max(pareto_beta_min, 1e-6))
-    log_pareto_beta_max = math.log(max(pareto_beta_max, pareto_beta_min, 1e-6))
+    pareto_beta_hot_min, pareto_beta_hot_max = _pareto_beta_hot_bounds(
+        pareto_beta_min, pareto_beta_max
+    )
     pareto_start_step = (
         min(500, max(1, int(cfg.train.warmup_steps) // 2))
         if total_steps > 50
@@ -2626,7 +2752,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             run.log_line(
                 f"[{cfg.model.arch}] 原生逐词自适应深度 R∈[0, {loop_max_steps_val}] "
                 f"(target={loop_target_depth_val}, warmup={loop_warmup_depth_val}->{loop_target_depth_val}/{loop_warmup_steps_val}s) "
-                f"| Pareto β∈[{pareto_beta_min}, {pareto_beta_max}] prob={pareto_beta_prob:.2f} start_step={pareto_start_step}"
+                f"| Pareto β∈[{pareto_beta_min}, {pareto_beta_max}] β_hot∈[{pareto_beta_hot_min}, {pareto_beta_hot_max}] "
+                f"prob={pareto_beta_prob:.2f} start_step={pareto_start_step}"
             )
         elif v3_native_adaptive:
             run.log_line(
@@ -3232,10 +3359,11 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
         except (TypeError, ValueError):
             supports_reduce_fn = False
             supports_lr_mult = False
+        post_step_reduce_fn = reduce_sum_tensor if is_v4_arch else reduce_mean_tensor
         if supports_reduce_fn and dist_ctx.distributed and supports_lr_mult:
-            post_step_fn = lambda: raw_post_step(reduce_fn=reduce_mean_tensor, lr_mult=cur_lr_mult_ref[0])
+            post_step_fn = lambda: raw_post_step(reduce_fn=post_step_reduce_fn, lr_mult=cur_lr_mult_ref[0])
         elif supports_reduce_fn and dist_ctx.distributed:
-            post_step_fn = lambda: raw_post_step(reduce_fn=reduce_mean_tensor)
+            post_step_fn = lambda: raw_post_step(reduce_fn=post_step_reduce_fn)
         elif supports_lr_mult:
             post_step_fn = lambda: raw_post_step(lr_mult=cur_lr_mult_ref[0])
         else:
@@ -3511,6 +3639,12 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 else [("short", short_mb_toks)] * local_accum
             )
             total_mbs = len(mb_plan)
+            completed_cur = step + 1
+            is_log_step_cur = (step % cfg.train.log_every == 0 or step == total_steps - 1)
+            need_eval_cur = (completed_cur % cfg.eval.eval_every == 0 or step == total_steps - 1)
+            is_warmup_probe_cur = (cfg.train.warmup_steps > 0 and completed_cur == cfg.train.warmup_steps)
+            need_health_cur = bool((has_diag or has_adaptive_probes) and (need_eval_cur or is_warmup_probe_cur))
+            step_had_nominal = False
 
             for mb_idx, (mb_kind, mb_tokens) in enumerate(mb_plan):
                 mb_grad_scale = float(mb_tokens) / float(local_step_toks)
@@ -3557,6 +3691,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 else:
                     mb_r = step_loop_steps
                     mb_extra_kw: dict[str, Any] = {}
+                    reset_dual_after = False
                     if is_v4_arch:
                         if v4_native_adaptive:
                             mb_r = None
@@ -3564,41 +3699,27 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                             mb_r = loop_steps_val
                         if mb_r is not None:
                             step_r_list.append(int(mb_r))
-                        pareto_rng = random.Random(
-                            (int(cfg.train.seed) ^ (int(step) * 1000003 + int(mb_idx) * 9176)) & 0xFFFFFFFF
+                        pareto_kw, mb_is_pareto, reset_dual_after = _plan_v4_microbatch_pareto(
+                            seed=cfg.train.seed,
+                            step=step,
+                            mb_idx=mb_idx,
+                            total_mbs=total_mbs,
+                            pareto_beta_prob=pareto_beta_prob,
+                            pareto_start_step=pareto_start_step,
+                            pareto_beta_min=pareto_beta_min,
+                            pareto_beta_max=pareto_beta_max,
+                            adaptive_l2_on=adaptive_l2_on,
+                            supports_beta_cold=supports_beta_cold,
+                            supports_beta_hot=supports_beta_hot,
+                            is_log_step=is_log_step_cur,
+                            need_health=need_health_cur,
+                            log_every=cfg.train.log_every,
+                            is_first_step=(step == start_step),
+                            step_had_nominal=step_had_nominal,
                         )
-                        is_pareto = (
-                            pareto_beta_prob > 0.0
-                            and step >= pareto_start_step
-                            and pareto_rng.random() < pareto_beta_prob
-                        )
-                        cold_key = "beta_cold" if supports_beta_cold else "beta_storage"
-                        if is_pareto:
-                            b_comp = math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
-                            b_cold = math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
-                            b_hot = (
-                                math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
-                                if adaptive_l2_on
-                                else 1.0
-                            )
-                            b_bw = math.exp(pareto_rng.uniform(log_pareto_beta_min, log_pareto_beta_max))
-                            mb_extra_kw.update({
-                                "beta_compute": b_comp,
-                                cold_key: b_cold,
-                                "beta_bw": b_bw,
-                                "record_stats": False,
-                            })
-                            if supports_beta_hot:
-                                mb_extra_kw["beta_hot"] = b_hot
-                        else:
-                            mb_extra_kw.update({
-                                "beta_compute": 1.0,
-                                cold_key: 1.0,
-                                "beta_bw": 1.0,
-                                "record_stats": True,
-                            })
-                            if supports_beta_hot:
-                                mb_extra_kw["beta_hot"] = 1.0
+                        if not mb_is_pareto:
+                            step_had_nominal = True
+                        mb_extra_kw.update(pareto_kw)
                     elif is_v3_arch:
                         if v3_native_adaptive:
                             mb_r = None
@@ -3716,6 +3837,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                                 mb_loss.backward()
                             else:
                                 (mb_loss * mb_grad_scale).backward()
+                        if reset_dual_after:
+                            _reset_v4_dual_step_counters(raw_model)
                         if use_kda_carry:
                             if mb_kind == "long":
                                 long_kda_carry = new_carry

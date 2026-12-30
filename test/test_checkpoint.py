@@ -400,7 +400,7 @@ def test_assert_matches_loop_omni_added_defaults_and_rejects_mismatch():
     if ckpt_6400.is_file():
         real_payload = load_checkpoint(ckpt_6400)
         tok_64k = load_tokenizer("bpe", root / "assets" / "tokenizer" / "superbpe-64k")
-        cfg_base = load_config(root / "configs" / "loop-omni-50m.json")
+        cfg_base = load_config(root / "archived" / "configs" / "loop-omni-50m.json")
         cfg_base.model.vocab_size = tok_64k.vocab_size
         with pytest.raises(ValueError, match="不一致"):
             assert_matches(real_payload, cfg=cfg_base, tokenizer=tok_64k)

@@ -2,8 +2,8 @@
 """独立后训工具：在冻结主干 LoopOmniModel 上离线校准无阈值 VoI 决策头。
 
 用法示例：
-    .venv\\Scripts\\python.exe scripts/calibrate_voi.py --checkpoint runs/<run>/checkpoints/step_006400.pt
-    .venv\\Scripts\\python.exe scripts/calibrate_voi.py --checkpoint ckpt.pt --data-shard val.npy --steps 200 --max-r 8
+    .venv\\Scripts\\python.exe archived/scripts/calibrate_voi.py --checkpoint runs/<run>/checkpoints/step_006400.pt
+    .venv\\Scripts\\python.exe archived/scripts/calibrate_voi.py --checkpoint ckpt.pt --data-shard val.npy --steps 200 --max-r 8
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -27,7 +27,7 @@ from src.common import pick_compute_dtype, pick_device
 from src.config import DataConfig, ModelConfig
 from src.dataloader import TokenStream
 from src.dataset import prepare_corpus
-from src.loop_omni import LoopOmniModel, _build_doc_causal_mask
+from src.legacy.loop_omni import LoopOmniModel, _build_doc_causal_mask
 from src.model import build_model
 from src.tokenizer import load_tokenizer
 

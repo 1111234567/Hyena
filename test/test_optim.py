@@ -385,3 +385,40 @@ def test_muon_preserves_cautious_weight_decay(dev_name: str):
     # 有 CWD 时：diag_neg = 2.0 + lr * u，diag_pos = 2.0 - lr * wd * 2.0 - lr * u，二者之和 = 4.0 - lr * wd * 2.0
     assert diag_neg > 2.0
     assert abs((diag_neg + diag_pos) - (4.0 - lr * wd * 2.0)) < 1e-4
+
+
+def test_lr_multiplier_single_source_and_ddp_dead_function_removed():
+    """验证 optim.lr_multiplier 与 ddp_utils.compute_lr_multiplier 共享单一真源，且死函数 get_local_rank 已删除。"""
+    import src.ddp_utils as ddp_utils
+
+    assert not hasattr(ddp_utils, "get_local_rank")
+    assert optim_mod.lr_multiplier is ddp_utils.compute_lr_multiplier
+    assert optim_mod.compute_lr_multiplier is optim_mod.lr_multiplier
+    assert optim_mod.wsd_lr_multiplier is ddp_utils.wsd_lr_multiplier
+    assert optim_mod.cosine_lr_multiplier is ddp_utils.cosine_lr_multiplier
+    assert optim_mod.wsd_decay_start_step is ddp_utils.wsd_decay_start_step
+    assert optim_mod.lr_phase is ddp_utils.lr_phase
+
+    for sched, extra in (
+        ("linear", {"warmdown_ratio": 0.5}),
+        ("cosine", {"warmdown_ratio": 0.0}),
+        ("wsd", {"warmdown_ratio": 0.25}),
+        ("wsd", {"wsd_decay_steps": 4}),
+        ("wsd", {"wsd_decay_ratio": 0.3}),
+        ("wsd", {"wsd_stable_ratio": 0.5}),
+    ):
+        cfg = TrainConfig(
+            total_tokens=20 * 256, batch_tokens=256, micro_batch_size=2,
+            lr=1e-3, warmup_steps=4, warmdown_ratio=extra.get("warmdown_ratio", 0.25),
+            final_lr_frac=0.1, grad_clip=1.0, weight_decay=0.1, log_every=1,
+            seed=0, compute="bf16", num_steps=20, rows_per_batch=8,
+            grad_accum_steps=4, optimizer="adamw", lr_schedule=sched,
+            wsd_decay_steps=extra.get("wsd_decay_steps"),
+            wsd_decay_ratio=extra.get("wsd_decay_ratio"),
+            wsd_stable_ratio=extra.get("wsd_stable_ratio"),
+        )
+        for s in range(20):
+            assert optim_mod.lr_multiplier(s, cfg, start_frac=0.2) == pytest.approx(
+                ddp_utils.compute_lr_multiplier(s, cfg, start_frac=0.2)
+            )
+        assert optim_mod.lr_multiplier(19, cfg) == pytest.approx(0.1)

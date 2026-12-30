@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Loop-Omni v0.3.0 (200M / 50B) 全原生多模态离线预处理与二进制分片管线。
 
-严格遵循 docs/loop_omni_v0.3.0_spec.md §3.1 / §3.6 / §5.1 与契约 C：
+严格遵循 archived/docs/loop_omni_v0.3.0_spec.md §3.1 / §3.6 / §5.1 与契约 C：
 1. 六域 20 桶均衡配比（58% 文本/代码/数学 + 27% 视觉/OCR/事件视频 + 15% 音频/音画对齐）：
-   - 文本/代码/数学 16 桶直接复用 scripts/prepare_50m_mix.py 的 Arrow Schema 预检、
+   - 文本/代码/数学 16 桶直接复用 src/corpus_prep.py 的 Arrow Schema 预检、
      纯机械退化过滤、自然边界切块与 SuperBPE-64k 分词流；
    - 视觉 OCR（vision_finevision_ocr）：保留原生宽高比 + max_pixels 护栏（如 512×512），
      右/下 pad 至 16 的倍数，切为 [N_patch, 3, 16, 16] uint8 并记录 (h_pos, w_pos) 与
@@ -46,7 +46,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts import prepare_50m_mix as pm  # noqa: E402
+from src import corpus_prep as cp  # noqa: E402
 from src.evaluate import EVAL_BATCH_ROWS  # noqa: E402
 from src.mm_dataloader import (  # noqa: E402
     AUD_PLACEHOLDER_ID,
@@ -93,19 +93,19 @@ DEFAULT_TOKENIZER = PROJECT_ROOT / "assets" / "tokenizer" / "superbpe-64k"
 MM_DOMAIN_SPEC: dict[str, dict[str, object]] = {
     "zh": {
         "ratio": 0.232,
-        "buckets": dict(pm.DOMAIN_SPEC["zh"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["zh"]["buckets"]),  # type: ignore[arg-type]
     },
     "en": {
         "ratio": 0.174,
-        "buckets": dict(pm.DOMAIN_SPEC["en"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["en"]["buckets"]),  # type: ignore[arg-type]
     },
     "code": {
         "ratio": 0.1044,
-        "buckets": dict(pm.DOMAIN_SPEC["code"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["code"]["buckets"]),  # type: ignore[arg-type]
     },
     "math": {
         "ratio": 0.0696,
-        "buckets": dict(pm.DOMAIN_SPEC["math"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["math"]["buckets"]),  # type: ignore[arg-type]
     },
     "vision": {
         "ratio": 0.27,
@@ -128,11 +128,11 @@ MM_DOMAIN_SPEC: dict[str, dict[str, object]] = {
 MM_DOMAIN_SPEC_V040_BOOKS: dict[str, dict[str, object]] = {
     "zh": {
         "ratio": 0.2030,
-        "buckets": dict(pm.DOMAIN_SPEC["zh"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["zh"]["buckets"]),  # type: ignore[arg-type]
     },
     "en": {
         "ratio": 0.1160,
-        "buckets": dict(pm.DOMAIN_SPEC["en"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["en"]["buckets"]),  # type: ignore[arg-type]
     },
     "books": {
         "ratio": 0.1044,
@@ -148,11 +148,11 @@ MM_DOMAIN_SPEC_V040_BOOKS: dict[str, dict[str, object]] = {
     },
     "code": {
         "ratio": 0.0928,
-        "buckets": dict(pm.DOMAIN_SPEC["code"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["code"]["buckets"]),  # type: ignore[arg-type]
     },
     "math": {
         "ratio": 0.0638,
-        "buckets": dict(pm.DOMAIN_SPEC["math"]["buckets"]),  # type: ignore[arg-type]
+        "buckets": dict(cp.DOMAIN_SPEC["math"]["buckets"]),  # type: ignore[arg-type]
     },
     "vision": {
         "ratio": 0.2700,
@@ -1239,7 +1239,7 @@ def prefilter_mm_bucket_files(
     domain_spec: dict[str, dict[str, object]] | None = None,
     max_workers: int = 8,
 ) -> tuple[dict[str, list[str]], list[str]]:
-    """扫描 20 桶语料文件，文本 16 桶复用 prepare_50m_mix Schema 预检，视听桶做列/格式预检。"""
+    """扫描 20 桶语料文件，文本 16 桶复用 src.corpus_prep Schema 预检，视听桶做列/格式预检。"""
     if domain_spec is None:
         domain_spec = MM_DOMAIN_SPEC
     raw_root = Path(raw_root)
@@ -1249,7 +1249,7 @@ def prefilter_mm_bucket_files(
         d: spec for d, spec in domain_spec.items() if d in text_doms
     }
     bucket_files, skipped = (
-        pm.prefilter_bucket_files(raw_root, domain_spec=text_spec, max_workers=max_workers)
+        cp.prefilter_bucket_files(raw_root, domain_spec=text_spec, max_workers=max_workers)
         if text_spec
         else ({}, [])
     )
@@ -1893,7 +1893,7 @@ def _build_one_mm_shard(
             "dt_s": time.perf_counter() - t0,
         }
 
-    tok = pm._get_worker_tokenizer(tok_kind, tok_dir)
+    tok = cp._get_worker_tokenizer(tok_kind, tok_dir)
     bos_id = int(tok.bos_id)
     if max_chunk_tokens < 16:
         raise ValueError(f"max_chunk_tokens 必须 >= 16，收到 {max_chunk_tokens}")
@@ -1910,7 +1910,7 @@ def _build_one_mm_shard(
     dom_ratios = {d: float(domain_spec[d]["ratio"]) / ratio_sum for d in dom_names}
 
     active_buckets: dict[str, dict[str, float]] = {}
-    reservoirs: dict[str, pm.BucketReservoir] = {}
+    reservoirs: dict[str, cp.BucketReservoir] = {}
     bucket_done: dict[str, int] = {}
     domain_done: dict[str, int] = {d: 0 for d in dom_names}
 
@@ -1967,7 +1967,7 @@ def _build_one_mm_shard(
                 cap = mm_reservoir_size
             else:
                 bkt_max_chunks = max(int(max_chunks_per_doc), 32) if b.startswith("books_") else int(max_chunks_per_doc)
-                it = pm._iter_bucket_chunks_for_shard(
+                it = cp._iter_bucket_chunks_for_shard(
                     bucket_files[b],
                     shard_id=assign_idx,
                     num_shards=assign_n,
@@ -1977,7 +1977,7 @@ def _build_one_mm_shard(
                     filter_counts=filter_counts,
                 )
                 cap = reservoir_size
-            reservoirs[b] = pm.BucketReservoir(it, capacity=cap)
+            reservoirs[b] = cp.BucketReservoir(it, capacity=cap)
 
     writer = _ShardBinWriter(
         tmp_dir,
@@ -2000,7 +2000,7 @@ def _build_one_mm_shard(
                 pos_doms = dom_names
                 pos_weights = [dom_ratios[d] for d in dom_names]
 
-            dom = pm._weighted_choice(rng, pos_doms, pos_weights)
+            dom = cp._weighted_choice(rng, pos_doms, pos_weights)
             dom_id = dom_to_id[dom]
 
             wrote_doc = False
@@ -2021,7 +2021,7 @@ def _build_one_mm_shard(
                     b_pos = b_names
                     b_weights = [b_map[b] / w_sum for b in b_names]
 
-                bkt = pm._weighted_choice(rng, b_pos, b_weights)
+                bkt = cp._weighted_choice(rng, b_pos, b_weights)
                 item = reservoirs[bkt].pop_random(rng)
                 if item is None:
                     del active_buckets[dom][bkt]
@@ -2373,7 +2373,7 @@ def _compute_pool_val_cut(
         raise ValueError(f"模态池文档数过少无法切分验证集 (docs={total_docs}, tokens={total_tokens})")
 
     val_target = max(1, min(total_tokens - 1, int(round(total_tokens * float(val_fraction)))))
-    cut = pm._compute_val_cut_from_metas(sorted_res, float(val_target) / float(total_tokens))
+    cut = cp._compute_val_cut_from_metas(sorted_res, float(val_target) / float(total_tokens))
     split_f = int(cut["shard_idx"])
     val_start_doc_global = int(cut["val_start_doc"])
 
@@ -2483,7 +2483,7 @@ def _audit_v2_independent_pools(
             p_info["passed"] = bool(p_info["passed"] and b_ok)
         pool_audit[pname] = p_info
 
-    # 文本池复用 prepare_50m_mix 五道门禁审计（40:30:18:12）
+    # 文本池复用 src.corpus_prep 五道门禁审计（40:30:18:12）
     text_audit: dict[str, Any] | None = None
     if by_pool["text"]:
         t_sum = max(1e-9, sum(float(domain_spec[d]["ratio"]) for d in text_doms))
@@ -2491,7 +2491,7 @@ def _audit_v2_independent_pools(
             d: {"ratio": float(domain_spec[d]["ratio"]) / t_sum, "buckets": dict(domain_spec[d]["buckets"])}  # type: ignore[arg-type]
             for d in text_doms
         }
-        _, text_audit = pm.audit_corpus_mix(
+        _, text_audit = cp.audit_corpus_mix(
             by_pool["text"],
             domain_spec=text_spec_norm,
             max_chunk_tokens=int(max_chunk_tokens),
@@ -2537,7 +2537,7 @@ def _audit_v2_independent_pools(
     gate1_passed = (
         pool_sizes_ok
         and bucket_balance_ok
-        and (global_max_diff <= pm.GATE1_GLOBAL_MAX_DIFF)
+        and (global_max_diff <= cp.GATE1_GLOBAL_MAX_DIFF)
         and (text_audit is None or bool(text_audit["global_domain"]["passed"]))
     )
 
@@ -2548,7 +2548,7 @@ def _audit_v2_independent_pools(
     text_val_ok = True
     if text_audit is not None and int(text_audit["val_split"]["total_tokens"]) >= 20_000:
         text_val_ok = bool(text_audit["val_split"]["passed"])
-    gate2_passed = all_vals_nonempty and (val_max_diff <= pm.GATE2_VAL_SPLIT_MAX_DIFF) and text_val_ok
+    gate2_passed = all_vals_nonempty and (val_max_diff <= cp.GATE2_VAL_SPLIT_MAX_DIFF) and text_val_ok
 
     # Gate 3: 评估窗门禁（将文本评估窗按 58/27/15 采样权重投影到全 6 域，<= ±4.0% 且无域 < 0.5*target）
     eff_eval_ratios: dict[str, float] = {}
@@ -2576,12 +2576,12 @@ def _audit_v2_independent_pools(
             eff131["audio"] = sampling_ratios["audio"]
         d131 = max(abs(eff131.get(d, 0.0) - target_ratios[d]) for d in dom_names)
         r131 = min((eff131.get(d, 0.0) / target_ratios[d]) if target_ratios[d] > 0 else 1.0 for d in dom_names)
-        eval_131k_ok = (d131 <= pm.GATE3_EVAL_WIN_MAX_DIFF) and (r131 >= pm.GATE3_EVAL_WIN_MIN_RATIO_OF_TARGET)
+        eval_131k_ok = (d131 <= cp.GATE3_EVAL_WIN_MAX_DIFF) and (r131 >= cp.GATE3_EVAL_WIN_MIN_RATIO_OF_TARGET)
 
     gate3_passed = (
         all_vals_nonempty
-        and (eval_max_diff <= pm.GATE3_EVAL_WIN_MAX_DIFF)
-        and (eval_min_rot >= pm.GATE3_EVAL_WIN_MIN_RATIO_OF_TARGET)
+        and (eval_max_diff <= cp.GATE3_EVAL_WIN_MAX_DIFF)
+        and (eval_min_rot >= cp.GATE3_EVAL_WIN_MIN_RATIO_OF_TARGET)
         and eval_131k_ok
     )
 
@@ -2643,7 +2643,7 @@ def _audit_v2_independent_pools(
             "pool_sizes_ok": bool(pool_sizes_ok),
             "bucket_balance_ok": bool(bucket_balance_ok),
             "max_abs_diff": round(float(global_max_diff), 6),
-            "threshold": pm.GATE1_GLOBAL_MAX_DIFF,
+            "threshold": cp.GATE1_GLOBAL_MAX_DIFF,
             "ratios": {d: round(float(eff_global_ratios.get(d, 0.0)), 6) for d in dom_names},
             "pct": {d: round(100.0 * float(eff_global_ratios.get(d, 0.0)), 2) for d in dom_names},
             "abs_diffs": {d: round(float(global_diffs.get(d, 0.0)), 6) for d in dom_names},
@@ -2653,7 +2653,7 @@ def _audit_v2_independent_pools(
             "passed": bool(gate2_passed),
             "total_tokens": int(total_val_tokens),
             "max_abs_diff": round(float(val_max_diff), 6),
-            "threshold": pm.GATE2_VAL_SPLIT_MAX_DIFF,
+            "threshold": cp.GATE2_VAL_SPLIT_MAX_DIFF,
             "ratios": {d: round(float(eff_val_ratios.get(d, 0.0)), 6) for d in dom_names},
             "pct": {d: round(100.0 * float(eff_val_ratios.get(d, 0.0)), 2) for d in dom_names},
             "abs_diffs": {d: round(float(val_diffs.get(d, 0.0)), 6) for d in dom_names},
@@ -2664,9 +2664,9 @@ def _audit_v2_independent_pools(
                 "window_tokens": int(text_audit["eval_window"]["window_tokens"]),
                 "actual_tokens": int(total_val_tokens),
                 "max_abs_diff": round(float(eval_max_diff), 6),
-                "threshold": pm.GATE3_EVAL_WIN_MAX_DIFF,
+                "threshold": cp.GATE3_EVAL_WIN_MAX_DIFF,
                 "min_ratio_of_target": round(float(eval_min_rot), 6),
-                "min_ratio_floor": pm.GATE3_EVAL_WIN_MIN_RATIO_OF_TARGET,
+                "min_ratio_floor": cp.GATE3_EVAL_WIN_MIN_RATIO_OF_TARGET,
                 "ratios": {d: round(float(eff_eval_ratios.get(d, 0.0)), 6) for d in dom_names},
                 "pct": {d: round(100.0 * float(eff_eval_ratios.get(d, 0.0)), 2) for d in dom_names},
                 "abs_diffs": {d: round(float(eval_diffs.get(d, 0.0)), 6) for d in dom_names},
@@ -2981,7 +2981,7 @@ def build_mm_corpus(
             filtered_by_reason=filtered_by_reason,
         )
     else:
-        gate_passed, audit = pm.audit_corpus_mix(
+        gate_passed, audit = cp.audit_corpus_mix(
             results,
             domain_spec=domain_spec,
             max_chunk_tokens=eff_max_chunk_tokens,

@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from src.config import ConfigError, DEFAULT_LOOP_OMNI_V3_PARAMS, ModelConfig, TrainConfig, derive, load_config
 from src.ddp_utils import compute_lr_multiplier
-from src.loop_omni_v3 import (
+from src.legacy.loop_omni_v3 import (
     LoopOmniV3Config,
     LoopOmniV3Model,
     build_loop_omni_v3_model,
@@ -109,7 +109,7 @@ def _train_cfg(optimizer: str = "normuon", lr: float = 0.008) -> TrainConfig:
 
 def test_200m_exact_param_ledger_and_optim_groups():
     """硬断言 200M v0.3.0 模型精确唯一参数 == 198,976,886（非嵌入 165,422,454 + 嵌入 33,554,432）及优化器分组全覆盖。"""
-    cfg = load_config(ROOT / "configs" / "loop-omni-200m-v0.3.0-50b.json")
+    cfg = load_config(ROOT / "archived" / "configs" / "loop-omni-200m-v0.3.0-50b.json")
     cfg.model.vocab_size = 65536
     model = build_loop_omni_v3_model(cfg.model, compute_dtype=torch.float32)
 
@@ -189,7 +189,7 @@ def test_all_v030_configs_load_and_wsd_schedule():
         "loop-omni-200m-v0.3.0-50b.json",
         "loop-omni-200m-v0.3.0-50b-fp8.json",
     ]
-    cfgs = {n: load_config(ROOT / "configs" / n) for n in names}
+    cfgs = {n: load_config(ROOT / "archived" / "configs" / n) for n in names}
 
     new_loop_keys = {
         "loop_max_steps", "loop_target_depth", "loop_warmup_depth",
@@ -240,7 +240,7 @@ def test_all_v030_configs_load_and_wsd_schedule():
     assert lr_multiplier(7, tc) == pytest.approx(tc.final_lr_frac)
 
     # 校验非法 v3 配置（含旧 core_* 字段与非法 loop_* 边界值）被拒
-    bad_cfg_path = ROOT / "configs" / "loop-omni-200m-v0.3.0-p1a.json"
+    bad_cfg_path = ROOT / "archived" / "configs" / "loop-omni-200m-v0.3.0-p1a.json"
     import json
     raw = json.loads(bad_cfg_path.read_text(encoding="utf-8"))
     bad = copy.deepcopy(raw)
@@ -703,7 +703,7 @@ def test_cuda_real_smoke_mm_batch_fwd_bwd():
         pytest.skip("smoke-mm 数据集尚未生成")
     from src.mm_dataloader import MMBatchPrefetcher
 
-    cfg = load_config(ROOT / "configs" / "loop-omni-200m-v0.3.0-smoke.json")
+    cfg = load_config(ROOT / "archived" / "configs" / "loop-omni-200m-v0.3.0-smoke.json")
     cfg.model.vocab_size = 65536
     # 缩至轻量测试宽度，保证在 8GB 显卡瞬间完成单测
     mc = _small_v3_model_cfg(seq_len=cfg.model.sequence_len, vocab_size=65536)
@@ -754,7 +754,7 @@ def test_last_token_only_generate_and_selective_fp8_odd_dims():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA 验证 _SDPASinkFn 与 D=512/K=192 PKM NVRTC")
 def test_sdpa_sink_lse_exact_parity_cuda():
     """验证 SlidingWindowMRoPEAttention LSE-gated _SDPASinkFn 与参考 k_sink/v_sink 前反向严格等价。"""
-    from src.loop_omni_v3 import _SDPASinkFn
+    from src.layers_common import _SDPASinkFn
 
     torch.manual_seed(53)
     B, H, T, D = 2, 4, 64, 32
@@ -956,7 +956,7 @@ def test_core_skip_softcap_prevents_bias_hijack_and_r1_infi_grad():
 
 def test_bug1_slot_nonforced_cnt_and_unified_lambda_slot():
     """回归 1：NVRTC CUDA + Eager 双路径 100% 非强制开槽率 == 1.0，C=6.0/1/sqrt(d) 软限幅不锁死，乘性 lambda_slot 收敛无钳位卡死。"""
-    from src.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc
+    from src.legacy.slot_mha_nvrtc import fused_slot_prepare_kv_gate_nvrtc
 
     B, T, H, dh, d = 2, 16, 8, 64, 512
     expected_nf = float(B * (T - 1))  # 仅 t=0 为边界强制位

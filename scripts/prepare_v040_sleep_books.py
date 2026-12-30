@@ -30,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts import prepare_50m_mix as pm  # noqa: E402
+from src.corpus_prep import _get_worker_tokenizer, is_degenerate_text  # noqa: E402
 from src.mm_dataloader import BOS_ID, EOS_ID  # noqa: E402
 from src.sleep_books import (  # noqa: E402
     SLEEP_BOOK_INDEX_DTYPE,
@@ -75,7 +75,7 @@ def _encode_one_source_file(
     t0 = time.perf_counter()
     fp = Path(file_path_str)
     tmp_bin = Path(tmp_bin_str)
-    tok = pm._get_worker_tokenizer(tok_kind, tok_dir)
+    tok = _get_worker_tokenizer(tok_kind, tok_dir)
     bos_id = int(tok.bos_id)
     eos_id = int(EOS_ID) if tok_kind == "bpe" else int(tok.bos_id)
     src_id = SLEEP_BOOK_SOURCE_TO_ID[source_name]
@@ -122,7 +122,7 @@ def _encode_one_source_file(
                 break
             work = txt[:max_chars_cap] if len(txt) > max_chars_cap else txt
             # 首段快速退化过滤（避免把整本扫描乱码混进睡眠训练集）
-            if pm.is_degenerate_text(work[:16384], "en") is not None:
+            if is_degenerate_text(work[:16384], "en") is not None:
                 skipped_degen += 1
                 continue
             bh = _book_hash64(work)

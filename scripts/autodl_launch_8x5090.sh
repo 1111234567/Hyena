@@ -12,7 +12,7 @@
 #
 # WSD 扩窗续训示例 (4k -> 16k/32k -> 5B):
 #   1) 4k 主训（WSD 平台期自动保存 plateau_step_XXXXXX.pt 与周期 step_XXXXXX.pt）:
-#      bash scripts/autodl_launch_8x5090.sh --config configs/loop-omni-200m-v0.3.0-50b.json
+#      bash scripts/autodl_launch_8x5090.sh --config archived/configs/loop-omni-200m-v0.3.0-50b.json
 #   2) 断点续训（保持原配置继续，或延长 total_tokens 进退火段）:
 #      bash scripts/autodl_launch_8x5090.sh --resume --run-dir /root/autodl-tmp/runs/loop-omni-200m-v0.3.0-50b-xxxx
 #   3) WSD 平台期扩窗 (4k -> 16k/32k): 修改 run_dir/intent.json 中 sequence_len/total_tokens
@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-CONFIG_PATH="configs/loop-omni-200m-v0.3.0-50b.json"
+CONFIG_PATH="archived/configs/loop-omni-200m-v0.3.0-50b.json"
 RESUME=0
 RUN_DIR=""
 if [[ -d "/root/autodl-tmp" ]]; then
@@ -46,7 +46,7 @@ usage() {
 用法: bash scripts/autodl_launch_8x5090.sh [选项] [-- 透传给 src.train 的额外参数]
 
 选项:
-  --config PATH            训练配置 JSON (默认: configs/loop-omni-200m-v0.3.0-50b.json)
+  --config PATH            训练配置 JSON (默认: archived/configs/loop-omni-200m-v0.3.0-50b.json)
   --resume                 从 --run-dir 最新检查点断点续训 (与 --config 互斥)
   --run-dir DIR            显式指定 run 目录 (--resume 时必填)
   --runs-dir DIR           run 根目录 (默认优先 /root/autodl-tmp/runs)
@@ -255,14 +255,14 @@ major, minor = torch.cuda.get_device_capability(0)
 print(f"[precompile] 探测 GPU0 算力: sm_{major}{minor} ({torch.cuda.get_device_name(0)})")
 
 try:
-    from src.kda_plus_nvrtc import compile_kda_plus_offline
+    from src.legacy.kda_plus_nvrtc import compile_kda_plus_offline
     rep_kda = compile_kda_plus_offline(arch=f"sm_{major}{minor}") if "arch" in compile_kda_plus_offline.__code__.co_varnames else compile_kda_plus_offline()
     print(f"[precompile] kda_plus_nvrtc: {type(rep_kda).__name__} ok")
 except Exception as exc:
     print(f"[precompile][warn] kda_plus_nvrtc 预编译跳过/回退: {exc!r}")
 
 try:
-    from src.slot_mha_nvrtc import compile_slot_mha_offline
+    from src.legacy.slot_mha_nvrtc import compile_slot_mha_offline
     rep_slot = compile_slot_mha_offline(arch=f"sm_{major}{minor}") if "arch" in compile_slot_mha_offline.__code__.co_varnames else compile_slot_mha_offline()
     print(f"[precompile] slot_mha_nvrtc: {type(rep_slot).__name__} ok")
 except Exception as exc:
