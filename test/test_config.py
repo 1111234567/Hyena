@@ -165,66 +165,6 @@ def test_dashboard_and_loop_omni_config_do_not_import_torch():
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"
 
 
-def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
-    """校验 v0.4.0 默认值收紧 (32/0.005)、ckpt_mode='kda' 全链路放行，以及 WebUI 表单同步。"""
-    import src.train as train_mod
-
-    assert DEFAULT_LOOP_OMNI_V4_PARAMS["l2_page_max_slots"] == 32
-    assert DEFAULT_LOOP_OMNI_V4_PARAMS["page_rand_open_prob"] == pytest.approx(0.005)
-
-    def _v4_intent(ckpt_mode: str = "none") -> dict:
-        intent = _intent()
-        intent["model"] = {
-            "arch": "loop_omni_v4",
-            "depth": 8,
-            "sequence_len": 128,
-            "aspect_ratio": 32,
-            "head_dim": 64,
-            "n_kv_heads": None,
-            "loop_omni_v4": {
-                "prelude_layers": 2,
-                "core_layers": 4,
-                "coda_layers": 2,
-                "ckpt_mode": ckpt_mode,
-            },
-        }
-        return intent
-
-    cfg_default = derive(_v4_intent())
-    assert cfg_default.model.loop_omni_v4["l2_page_max_slots"] == 32
-    assert cfg_default.model.loop_omni_v4["page_rand_open_prob"] == pytest.approx(0.005)
-
-    for mode in ("none", "kda", "all", "deep3", "kda+deep3"):
-        c = derive(_v4_intent(mode))
-        assert c.model.loop_omni_v4["ckpt_mode"] == mode
-
-    with pytest.raises(ConfigError, match="ckpt_mode"):
-        derive(_v4_intent("invalid_mode"))
-
-    # train._resolve_ckpt_mode 放行 loop_omni_v4 + ckpt_mode="kda"
-    cfg_kda, resolved_mode = train_mod._resolve_ckpt_mode(cfg_default, None, "kda")
-    assert resolved_mode == "kda"
-    assert cfg_kda.model.loop_omni_v4["ckpt_mode"] == "kda"
-    assert cfg_kda.model.loop_omni_v4["grad_checkpoint"] is True
-
-    # WebUI DEFAULT_LOOP_OMNI_V4 与后端白名单、默认值及 ckpt_mode='kda' 完全同步
-    root = Path(__file__).resolve().parents[1]
-    drawer_js = (root / "webui" / "train-drawer.js").read_text(encoding="utf-8")
-    start_marker = "const DEFAULT_LOOP_OMNI_V4 = {"
-    s_idx = drawer_js.index(start_marker) + len(start_marker)
-    e_idx = drawer_js.index("};", s_idx)
-    block = drawer_js[s_idx:e_idx]
-    js_keys = {
-        ln.split(":", 1)[0].strip()
-        for ln in block.splitlines()
-        if ":" in ln and not ln.strip().startswith("//")
-    }
-    assert js_keys == set(DEFAULT_LOOP_OMNI_V4_PARAMS)
-    assert "l2_page_max_slots: 32," in block
-    assert "page_rand_open_prob: 0.005," in block
-    assert '"kda"' in drawer_js[drawer_js.index("LOOP_V4_VALID_CKPT_MODES"):drawer_js.index("LOOP_V4_VALID_CKPT_MODES") + 120]
-
-
 def test_loop_omni_v2_config_whitelist_and_boundary_validation():
     """校验 DEFAULT_LOOP_OMNI_PARAMS (32 项)、50M/v0.2.1 配置、WebUI 同步与全部 32 项边界校验。"""
     expected_keys = {
@@ -449,11 +389,13 @@ def test_platform_version_independent_from_loop_omni_model_version():
 
 
 def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
-    """校验 v0.4.0 默认值收紧 (32/0.005)、ckpt_mode='kda' 全链路放行，以及 WebUI 表单同步。"""
+    """校验 v0.4.0 默认值（含对数 PI kp=1.0 与 32/0.005）、3 份配置 JSON、ckpt_mode='kda' 及 WebUI 表单同步。"""
     import src.train as train_mod
 
     assert DEFAULT_LOOP_OMNI_V4_PARAMS["l2_page_max_slots"] == 32
     assert DEFAULT_LOOP_OMNI_V4_PARAMS["page_rand_open_prob"] == pytest.approx(0.005)
+    for kp_key in ("loop_kp", "slot_kp", "page_kp", "bw_kp"):
+        assert DEFAULT_LOOP_OMNI_V4_PARAMS[kp_key] == pytest.approx(1.0)
 
     def _v4_intent(ckpt_mode: str = "none") -> dict:
         intent = _intent()
@@ -476,6 +418,8 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
     cfg_default = derive(_v4_intent())
     assert cfg_default.model.loop_omni_v4["l2_page_max_slots"] == 32
     assert cfg_default.model.loop_omni_v4["page_rand_open_prob"] == pytest.approx(0.005)
+    for kp_key in ("loop_kp", "slot_kp", "page_kp", "bw_kp"):
+        assert cfg_default.model.loop_omni_v4[kp_key] == pytest.approx(1.0)
 
     for mode in ("none", "kda", "all", "deep3", "kda+deep3"):
         c = derive(_v4_intent(mode))
@@ -484,6 +428,17 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
     with pytest.raises(ConfigError, match="ckpt_mode"):
         derive(_v4_intent("invalid_mode"))
 
+    # 3 份现役 v0.4.0 JSON 配置均同步新对数 PI 默认 kp=1.0
+    root = Path(__file__).resolve().parents[1]
+    for cfg_name in (
+        "loop-omni-200m-v0.4.0-20b.json",
+        "loop-omni-200m-v0.4.0-smoke.json",
+        "loop-omni-50m-v0.4.0-local.json",
+    ):
+        c_file = load_config(root / "configs" / cfg_name)
+        for kp_key in ("loop_kp", "slot_kp", "page_kp", "bw_kp"):
+            assert c_file.model.loop_omni_v4[kp_key] == pytest.approx(1.0), f"{cfg_name}: {kp_key}"
+
     # train._resolve_ckpt_mode 放行 loop_omni_v4 + ckpt_mode="kda"
     cfg_kda, resolved_mode = train_mod._resolve_ckpt_mode(cfg_default, None, "kda")
     assert resolved_mode == "kda"
@@ -491,7 +446,6 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
     assert cfg_kda.model.loop_omni_v4["grad_checkpoint"] is True
 
     # WebUI DEFAULT_LOOP_OMNI_V4 与后端白名单、默认值及 ckpt_mode='kda' 完全同步
-    root = Path(__file__).resolve().parents[1]
     drawer_js = (root / "webui" / "train-drawer.js").read_text(encoding="utf-8")
     start_marker = "const DEFAULT_LOOP_OMNI_V4 = {"
     s_idx = drawer_js.index(start_marker) + len(start_marker)
@@ -505,4 +459,6 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
     assert js_keys == set(DEFAULT_LOOP_OMNI_V4_PARAMS)
     assert "l2_page_max_slots: 32," in block
     assert "page_rand_open_prob: 0.005," in block
+    for kp_key in ("loop_kp", "slot_kp", "page_kp", "bw_kp"):
+        assert f"{kp_key}: 1.0," in block
     assert '"kda"' in drawer_js[drawer_js.index("LOOP_V4_VALID_CKPT_MODES"):drawer_js.index("LOOP_V4_VALID_CKPT_MODES") + 120]

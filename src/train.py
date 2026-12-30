@@ -547,6 +547,10 @@ def _pareto_beta_hot_bounds(beta_min: float, beta_max: float) -> tuple[float, fl
 @torch.no_grad()
 def _reset_v4_dual_step_counters(raw_model: torch.nn.Module) -> None:
     """清零 v4 四轴对偶 PI 步内累计缓冲（纯 Pareto 步刷新日志探针后调用，确保对偶 PI 仅由名义步更新）。"""
+    reset_fn = getattr(raw_model, "reset_dual_step_counters", None)
+    if callable(reset_fn):
+        reset_fn()
+        return
     for attr in ("_step_loop_depth_sum", "_step_loop_tok_cnt"):
         buf = getattr(raw_model, attr, None)
         if torch.is_tensor(buf):
@@ -557,8 +561,11 @@ def _reset_v4_dual_step_counters(raw_model: torch.nn.Module) -> None:
             "_step_nonforced_hard",
             "_step_page_nonforced_cnt",
             "_step_page_nonforced_hard",
+            "_step_page_tok_cnt",
             "_step_fetch_cnt",
             "_step_fetch_hard",
+            "_step_bw_slots_sum",
+            "_step_bw_tok_cnt",
         ):
             buf = getattr(sm, attr, None)
             if torch.is_tensor(buf):
@@ -1447,6 +1454,7 @@ def evaluate_v4_health_probe(
         "lambda_loop_eff", "lambda_slot_eff", "lambda_page_eff", "lambda_bw_eff",
         "w_beta_loop", "w_beta_slot", "w_beta_page", "w_beta_bw",
         "page_rate", "avg_page_slots",
+        "hot_pages_per_tok", "bw_slots_per_tok",
     ):
         v = probes.get(scalar_key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)):
@@ -3111,8 +3119,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                 f"[health-v4] step {step_done} | status={verdict['status']} | "
                 f"depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', 'n/a'))} | "
                 f"slot={v4_probes.get('slot_rate', 'n/a')} | "
-                f"page={v4_probes.get('page_rate', 'n/a')}(slots={v4_probes.get('avg_page_slots', 'n/a')}) | "
-                f"fetch={v4_probes.get('fetch_rate', 'n/a')} | "
+                f"page={v4_probes.get('page_rate', 'n/a')}(s={v4_probes.get('avg_page_slots', 'n/a')},hot={v4_probes.get('hot_pages_per_tok', 'n/a')}) | "
+                f"fetch={v4_probes.get('fetch_rate', 'n/a')}(bw={v4_probes.get('bw_slots_per_tok', 'n/a')}) | "
                 f"lam(l/s/p/bw)={v4_probes.get('lambda_loop', 'n/a')}/"
                 f"{v4_probes.get('lambda_slot', 'n/a')}/"
                 f"{v4_probes.get('lambda_page', 'n/a')}/"
@@ -3516,7 +3524,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                     f" | depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', '-'))}"
                     f" slot={v4_probes.get('slot_rate', '-')}"
                     f" page={v4_probes.get('page_rate', '-')}(s={v4_probes.get('avg_page_slots', '-')})"
-                    f" fetch={v4_probes.get('fetch_rate', '-')}"
+                    f" hot={v4_probes.get('hot_pages_per_tok', '-')}"
+                    f" fetch={v4_probes.get('fetch_rate', '-')}(bw={v4_probes.get('bw_slots_per_tok', '-')})"
                     f" lam(l/s/p/bw)={v4_probes.get('lambda_loop', '-')}/"
                     f"{v4_probes.get('lambda_slot', '-')}/"
                     f"{v4_probes.get('lambda_page', '-')}/"

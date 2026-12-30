@@ -481,8 +481,10 @@ def _eval_one_long_len(
         "depth_mean": [],
         "slot_rate": [],
         "page_rate": [],
+        "hot_pages_per_tok": [],
         "avg_page_slots": [],
         "fetch_rate": [],
+        "bw_slots_per_tok": [],
     }
     captured_h: list[torch.Tensor] = []
 
@@ -550,7 +552,8 @@ def _eval_one_long_len(
         }
         for pk, vals in probe_acc.items():
             if vals:
-                res[pk] = _round_opt(sum(vals) / len(vals), 5)
+                nd = 6 if pk == "hot_pages_per_tok" else 5
+                res[pk] = _round_opt(sum(vals) / len(vals), nd)
         return res
     finally:
         hook.remove()
@@ -773,8 +776,10 @@ def _eval_pareto_4d_sweep(
                     "depth_mean": _round_opt(_probe_scalar(lp, "depth_mean", "loop_depth_mean"), 5),
                     "slot_rate": _round_opt(_probe_scalar(lp, "slot_rate"), 5),
                     "page_rate": _round_opt(_probe_scalar(lp, "page_rate"), 5),
+                    "hot_pages_per_tok": _round_opt(_probe_scalar(lp, "hot_pages_per_tok"), 6),
                     "avg_page_slots": _round_opt(_probe_scalar(lp, "avg_page_slots"), 3),
                     "fetch_rate": _round_opt(_probe_scalar(lp, "fetch_rate"), 5),
+                    "bw_slots_per_tok": _round_opt(_probe_scalar(lp, "bw_slots_per_tok"), 4),
                 }
 
             v05 = axis_rows["0.5"].get(primary_metric)

@@ -610,7 +610,7 @@ def test_train_mixed_long_short_token_conservation_and_resume_gpu(tmp_path, monk
                 "l2_page_size": 4, "l2_page_max_slots": 16, "l2_top_pages": 4,
                 "enable_adaptive_l2_pages": True,
                 "page_target_rate": 0.0625, "page_warmup_rate": 0.15, "page_warmup_steps": 2,
-                "page_rand_open_prob": 0.005, "page_dual_lr": 0.03, "page_kp": 0.01, "page_gate_bias_init": -0.15,
+                "page_rand_open_prob": 0.005, "page_dual_lr": 0.03, "page_kp": 1.0, "page_gate_bias_init": -0.15,
                 "moe_shared_dim": 128, "moe_routed_pc": 4, "moe_routed_dim": 128, "moe_pc_topk": 2,
                 "moe_core_shared_dim": 256, "moe_routed_core": 8, "moe_core_routed_dim": 64, "moe_core_topk": 2,
                 "pkm_grid": 16, "pkm_key_dim": 32, "pkm_val_dim": 128, "pkm_topk": 4,
@@ -700,7 +700,10 @@ def test_v040_all_three_configs_200m_instantiation_and_ablation_arms():
         "page_warmup_rate": 0.15,
         "page_rand_open_prob": 0.005,
         "page_dual_lr": 0.03,
-        "page_kp": 0.01,
+        "page_kp": 1.0,
+        "loop_kp": 1.0,
+        "slot_kp": 1.0,
+        "bw_kp": 1.0,
         "page_gate_bias_init": -0.15,
     }
     cfgs = {
@@ -962,15 +965,163 @@ def test_pareto_beta_hot_lower_bound_and_local_accum1_probe_freshness():
         sm._step_page_nonforced_hard.fill_(4.0)
         sm._step_fetch_cnt.fill_(8.0)
         sm._step_fetch_hard.fill_(4.0)
+        for extra_attr in ("_step_page_tok_cnt", "_step_bw_slots_sum", "_step_bw_tok_cnt"):
+            extra_buf = getattr(sm, extra_attr, None)
+            if torch.is_tensor(extra_buf):
+                extra_buf.fill_(6.0)
     lam_before = (
         m.lambda_loop.clone(), m.lambda_slot.clone(), m.lambda_page.clone(), m.lambda_bw.clone()
     )
     train_mod._reset_v4_dual_step_counters(m)
+    for sm in m._slot_modules:
+        for extra_attr in ("_step_page_tok_cnt", "_step_bw_slots_sum", "_step_bw_tok_cnt"):
+            extra_buf = getattr(sm, extra_attr, None)
+            if torch.is_tensor(extra_buf):
+                assert float(extra_buf.item()) == 0.0
     m.post_step()
     for before, after in zip(
         lam_before, (m.lambda_loop, m.lambda_slot, m.lambda_page, m.lambda_bw)
     ):
         assert torch.equal(before, after)
+
+
+def test_reset_v4_dual_step_counters_compat_and_physical_budget_probes():
+    """验证 _reset_v4_dual_step_counters 优先委派与 fallback 新缓冲清零、新物理总量探针透传及 Pareto 4D 记录。"""
+    import scripts.run_v040_cloud_ablation as cloud_abl
+    from src.ddp_utils import DistContext
+
+    # 1. 优先调用模型原生 reset_dual_step_counters()
+    called = {"n": 0}
+
+    class _WithReset(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._step_loop_depth_sum = torch.tensor(5.0)
+
+        def reset_dual_step_counters(self) -> None:
+            called["n"] += 1
+            self._step_loop_depth_sum.zero_()
+
+    m_with = _WithReset()
+    train_mod._reset_v4_dual_step_counters(m_with)
+    assert called["n"] == 1
+    assert float(m_with._step_loop_depth_sum.item()) == 0.0
+
+    # 2. Fallback 路径清零全部四轴缓冲（含新 _step_page_tok_cnt / _step_bw_slots_sum / _step_bw_tok_cnt）
+    class _FakeSlot(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for attr in (
+                "_step_nonforced_cnt",
+                "_step_nonforced_hard",
+                "_step_page_nonforced_cnt",
+                "_step_page_nonforced_hard",
+                "_step_page_tok_cnt",
+                "_step_fetch_cnt",
+                "_step_fetch_hard",
+                "_step_bw_slots_sum",
+                "_step_bw_tok_cnt",
+            ):
+                setattr(self, attr, torch.tensor(3.5))
+
+    class _FallbackModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._step_loop_depth_sum = torch.tensor(7.0)
+            self._step_loop_tok_cnt = torch.tensor(2.0)
+            self._slot_modules = [_FakeSlot(), _FakeSlot()]
+
+    m_fb = _FallbackModel()
+    train_mod._reset_v4_dual_step_counters(m_fb)
+    assert float(m_fb._step_loop_depth_sum.item()) == 0.0
+    assert float(m_fb._step_loop_tok_cnt.item()) == 0.0
+    for sm in m_fb._slot_modules:
+        for attr in (
+            "_step_nonforced_cnt", "_step_nonforced_hard",
+            "_step_page_nonforced_cnt", "_step_page_nonforced_hard",
+            "_step_page_tok_cnt", "_step_fetch_cnt", "_step_fetch_hard",
+            "_step_bw_slots_sum", "_step_bw_tok_cnt",
+        ):
+            assert float(getattr(sm, attr).item()) == 0.0
+
+    # 3. _extract_v3_probes & _fill_missing_v4_page_metrics 完整保留 10 个物理总量/目标新探针键
+    new_probe_vals = {
+        "hot_pages_per_tok": 0.007812,
+        "hot_pages_per_tok_l2": 0.0081,
+        "hot_pages_per_tok_l6": 0.007525,
+        "bw_slots_per_tok": 17.85,
+        "bw_slots_per_tok_l2": 22.1,
+        "bw_slots_per_tok_l6": 13.6,
+        "target_comp": 2.5,
+        "target_cold": 0.125,
+        "target_hot": 0.007812,
+        "target_bw": 17.85,
+    }
+
+    class _ProbeModel(torch.nn.Module):
+        def __init__(self, include_phys: bool) -> None:
+            super().__init__()
+            self.include_phys = include_phys
+            self.lambda_page = torch.tensor(0.02)
+            self.last_probes: dict[str, torch.Tensor] = {}
+
+        def w_beta_page(self) -> torch.Tensor:
+            return torch.tensor(1.0)
+
+        def forward(
+            self,
+            x,
+            y=None,
+            *,
+            reset_mask=None,
+            doc_id=None,
+            beta_compute=1.0,
+            beta_cold=1.0,
+            beta_hot=1.0,
+            beta_bw=1.0,
+            record_stats=True,
+        ):
+            _ = (reset_mask, doc_id, record_stats)
+            self.last_probes = {
+                "depth_mean": torch.tensor(2.5 / beta_compute),
+                "slot_rate": torch.tensor(0.125 / beta_cold),
+                "page_rate": torch.tensor(0.0625 / beta_hot),
+                "avg_page_slots": torch.tensor(16.0 * beta_hot),
+                "fetch_rate": torch.tensor(0.15 / beta_bw),
+            }
+            if self.include_phys:
+                for k, v in new_probe_vals.items():
+                    self.last_probes[k] = torch.tensor(v)
+            return None, torch.tensor(2.5)
+
+    single_ctx = DistContext(
+        distributed=False, rank=0, local_rank=0, world_size=1,
+        backend=None, device=torch.device("cpu"),
+    )
+    pm = _ProbeModel(include_phys=True)
+    pm(torch.zeros((1, 8), dtype=torch.long), torch.zeros((1, 8), dtype=torch.long))
+    extracted = train_mod._extract_v3_probes(pm, single_ctx)
+    train_mod._fill_missing_v4_page_metrics(pm, extracted)
+    for k, v in new_probe_vals.items():
+        assert extracted[k] == pytest.approx(v, rel=1e-5)
+    assert extracted["lambda_page"] == pytest.approx(0.02)
+    assert extracted["w_beta_page"] == pytest.approx(1.0)
+
+    # 4. _eval_pareto_4d_sweep 记录 hot_pages_per_tok & bw_slots_per_tok 且缺失时容错为 None
+    px = torch.zeros((1, 8), dtype=torch.long)
+    py = torch.zeros((1, 8), dtype=torch.long)
+    sw_with = cloud_abl._eval_pareto_4d_sweep(_ProbeModel(include_phys=True), px, py, torch.device("cpu"))
+    sw_without = cloud_abl._eval_pareto_4d_sweep(_ProbeModel(include_phys=False), px, py, torch.device("cpu"))
+    for axis in ("beta_compute", "beta_cold", "beta_hot", "beta_bw"):
+        assert sw_with[axis]["supported"] is True
+        assert sw_with[axis]["monotonic_non_increasing"] is True
+        for pt in ("0.5", "1.0", "2.0"):
+            row_w = sw_with[axis]["points"][pt]
+            row_wo = sw_without[axis]["points"][pt]
+            assert row_w["hot_pages_per_tok"] == pytest.approx(0.007812, rel=1e-4)
+            assert row_w["bw_slots_per_tok"] == pytest.approx(17.85, rel=1e-4)
+            assert row_wo["hot_pages_per_tok"] is None
+            assert row_wo["bw_slots_per_tok"] is None
 
 
 def test_ddp_count_probes_use_reduce_sum_and_train_dead_imports_cleaned(monkeypatch):

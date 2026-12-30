@@ -2,6 +2,16 @@
 
 > 版本历程（倒序、只追加）。
 
+## 2026-12-30 · `tier1_32k_plan_a_v2` 复赛归档与三大深层病灶根治（全四门控余弦投影 · 四维统一物理总量预算 · 纯对数乘性 PI）
+
+- **`tier1_32k_plan_a_v2`（`80b5c45`）500M 复赛实测归档（`runs/v040_ablation_500m/tier1_32k_plan_a_v2/`）**：
+  - RTX 5090 单卡完成 `step 1907`（`499.91M tok`），总耗时由初版 `7.05 h` 压至 **`5.00 h`（`17,996 s`，稳态步耗 `8.28 s` / 中位 `8.67 s`，提速 `-29.1%`，峰值显存 `17.99 GiB` 持平 `fixed_l2`）**；验证集 `val_bpb = 1.2649`，未见 `64k` 长书 `1.1824`（`32k..64k` 桶 `1.1717`，较初版 `1.1888` 降 `-0.0064`），四轴 Pareto 全单调。
+  - 复赛日志精确定位出三大深层病灶：① 无界内积引发门控权重膨胀与 `tanh` 饱和（`fetch` 饱和 `26.5%` / `fixed_l2` 峰 `79.4%`、`loop` `20.0%`）；② 热存按 `P/S` 错账让 `L6` 虚高惩罚将 `L2` 压死至 `page_rate_l2 = 0.0`（8k 诊断 `avg_page_slots = 31.98`、`recall@4 = 0.1113`），且带宽按 `mean(f_q)` 错账令 32 槽肥页逃逸搬运成本；③ 加性线性 PI 在小 `λ` 尺度失衡并多次跌破 `0`（`lambda_slot_eff` 26 次负值），违背 KKT `λ ≥ 0`。
+- **三大架构与控制器根治升级（精确零新增参数，总参恒为 `212,137,791` / 清醒 `200,321,329` / 睡眠 `11,816,462`）**：
+  - **全四门控单位球面余弦投影**：[`src/loop_omni_v4.py`](src/loop_omni_v4.py) `LoopGate`、`SlotGate`、`PageGate`、`FetchGate` 的批前向与流式路径统一切换至 `_cosine_linear(x, W; scale=3.0) = 3.0·<x_hat, W_hat>`（保留 `6·tanh(s/6)` 极端安全护栏与 `PageGate` `108×` cuBLAS GEMM + `gather` 结构）。
+  - **四维统一物理硬件总量预算 `C_k / T_k`**：算力 `C_compute / T_comp`（加每圈 `L2` 带宽联动梯度）、冷存 `C_cold / T_cold`、热存 `C_hot / T_hot`（物理页量 `P_nonforced / (2·B·T·H)` 对齐 `T_hot = T_cold · T_page_rate = 1/128`）、跨层带宽 `C_bw / T_bw`（真实搬运冷槽当量 `w_L0 = 0.125`，200M 稳态 `T_bw = 17.85`，三方联合梯度流向 `FetchGate`、`PageGate` 连续保守拆合势 `g_int / g_bnd` 及 `LoopGate`）；Pareto 热页偏置同步升级为 `pb = -w_beta_page · log(beta_hot / beta_bw)`；新增 `reset_dual_step_counters()` 与 `hot_pages_per_tok*` / `bw_slots_per_tok*` / `target_*` 物理总量探针键。
+  - **纯对数空间乘性 PI 控制器与全栈配置/日志/评测/文档同步**：四轴切换为 5 步短 EMA（`0.8/0.2`）与严格正乘性 PI（`lambda_eff ∈ [1e-5, 4.0]`，严守 KKT `λ > 0` 无负补贴）；同步将 [`src/config.py`](src/config.py)、3 份现役 `configs/loop-omni-*-v0.4.0-*.json` 与 [`webui/train-drawer.js`](webui/train-drawer.js) 的 `loop_kp / slot_kp / page_kp / bw_kp` 默认值统一更新为无量纲 `1.0`；[`src/train.py`](src/train.py) 更新 `_reset_v4_dual_step_counters`（优先调 `reset_dual_step_counters()` 且 fallback 补齐新缓冲）与训练/健康日志新增 `hot=` / `bw=` 展示；[`scripts/run_v040_cloud_ablation.py`](scripts/run_v040_cloud_ablation.py) 在 `_eval_pareto_4d_sweep`（及长书评测）补记 `hot_pages_per_tok` 与 `bw_slots_per_tok`；同步更新 [`docs/loop_omni_v0.4.0_spec.md`](docs/loop_omni_v0.4.0_spec.md)、[`README.md`](README.md)、[`test/test_config.py`](test/test_config.py) 与 [`test/test_tier1_longctx.py`](test/test_tier1_longctx.py)。
+
 ## 2026-12-30 · 深度架构解耦、NVRTC 公共运行时收敛、语料公共库抽离与选项 A 二级磁盘清理
 
 - **彻底解耦 `v0.4.0` 与旧代架构（[`src/layers_common.py`](src/layers_common.py) + `src/legacy/`）**：

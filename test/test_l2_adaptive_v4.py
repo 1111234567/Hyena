@@ -756,8 +756,9 @@ def test_plan_a_f_linear_pagegate_parity_and_s_used_zero_boundary() -> None:
     log_m_s = torch.log1p(torch.where(valid_slot, slot_m.float(), zero_f).clamp_min(0.0))
     k_unit_prev = torch.cat([k_unit_s.new_zeros((1, dh)), k_unit_s[:-1]], dim=0)
     cos_diff_s = torch.where(same_prev, 1.0 - (k_unit_s * k_unit_prev).sum(dim=-1), zero_f)
+    w_pk_u = F.normalize(w_pk.float(), dim=-1, eps=1e-6)
     s_page_ref = (
-        (k_unit_s * w_pk[h_of_s]).sum(dim=-1) * (1.0 / (dh ** 0.5))
+        (k_unit_s * w_pk_u[h_of_s]).sum(dim=-1) * 3.0
         + w_pm[h_of_s] * log_m_s
         + w_pc[h_of_s] * cos_diff_s
         + b_p[h_of_s]
@@ -846,6 +847,7 @@ def test_plan_a_pagegate_pure_policy_rate_excludes_rand_open_and_cap_splits() ->
 
     sm._step_page_nonforced_cnt.zero_()
     sm._step_page_nonforced_hard.zero_()
+    sm._step_page_tok_cnt.zero_()
     cache = sm.prepare_kv_cache(
         x_kv, eta_tilde=eta, doc_id=doc, modality_id=mod,
         enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
@@ -855,16 +857,19 @@ def test_plan_a_pagegate_pure_policy_rate_excludes_rand_open_and_cap_splits() ->
     phys_nf_opens = int((cache["l2_pages"]["page_hard_open"].bool() & cache["page_nonforced"]).sum().item())
     assert phys_nf_opens > 50, f"Expected heavy rand_open + cap splits, got {phys_nf_opens}"
     assert sm._step_page_nonforced_cnt.item() > 100.0
-    # Pure policy PI counters & _last_page_rate MUST be strictly 0.0!
+    assert sm._step_page_tok_cnt.item() == pytest.approx(float(B * T * H))
+    # Pure policy PI counters & _last_page_rate & _last_hot_pages_per_tok MUST be strictly 0.0!
     assert sm._step_page_nonforced_hard.item() == 0.0
     assert sm._last_page_rate.item() == 0.0
+    assert sm._last_hot_pages_per_tok.item() == 0.0
 
-    # Flip pure policy to 100% open (b_page=+10.0) -> rate == 1.0
+    # Flip pure policy to 100% open (b_page=+10.0) -> rate == 1.0 & hot_pages_per_tok == nf_cnt / (B*T*H)
     with torch.no_grad():
         sm.b_page.fill_(10.0)
     sm.page_rand_open_prob = 0.0
     sm._step_page_nonforced_cnt.zero_()
     sm._step_page_nonforced_hard.zero_()
+    sm._step_page_tok_cnt.zero_()
     sm.prepare_kv_cache(
         x_kv, eta_tilde=eta, doc_id=doc, modality_id=mod,
         enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
@@ -872,3 +877,94 @@ def test_plan_a_pagegate_pure_policy_rate_excludes_rand_open_and_cap_splits() ->
     )
     assert sm._last_page_rate.item() == pytest.approx(1.0)
     assert sm._step_page_nonforced_hard.item() == pytest.approx(sm._step_page_nonforced_cnt.item())
+    assert sm._step_page_tok_cnt.item() == pytest.approx(float(B * T * H))
+    assert sm._last_hot_pages_per_tok.item() == pytest.approx(
+        sm._step_page_nonforced_cnt.item() / float(B * T * H), rel=1e-5
+    )
+
+
+def test_bw_page_surrogate_conservative_continuity_and_hot_vs_cold_push() -> None:
+    """8. 验证 _compute_bw_page_surrogate 的 g_int == g_bnd 连续恒等性及热肥页开页推力 vs 冷页合并推力。"""
+    from src.loop_omni_v4 import _compute_bw_page_surrogate
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    eff_lam_b = torch.tensor(0.25, device=dev, dtype=torch.float32)
+    T_bw = torch.tensor(17.85, device=dev, dtype=torch.float32)
+    denom_2bth = 1024.0
+
+    # 1. Continuity identity: splitting page of size c = L + R at s=L with H_prev = H*L/c, H_cur = H*R/c
+    # MUST yield exact g_int == g_bnd!
+    L, R = 5, 11
+    c = L + R
+    H_tot = 12.0
+    same_prev = torch.ones((c,), dtype=torch.bool, device=dev)
+    same_prev[0] = False
+
+    # Case A: unsplit single page [0, c) with hit weight H_tot -> slot s=L is interior (g_int)
+    prob_a = torch.full((c,), 0.4, device=dev, dtype=torch.float32, requires_grad=True)
+    sc_a = {
+        "l2_pages": {
+            "page_slot_start": torch.tensor([0], dtype=torch.int32, device=dev),
+            "page_slot_cnt": torch.tensor([c], dtype=torch.int32, device=dev),
+        },
+        "page_S_eff": c,
+        "page_same_prev_eff": same_prev,
+        "page_prob_eff": prob_a,
+    }
+    surr_a = _compute_bw_page_surrogate(sc_a, torch.tensor([H_tot], device=dev), eff_lam_b, denom_2bth, T_bw)
+    assert surr_a.item() == 0.0, "Surrogate must have exact 0 forward bias"
+    surr_a.backward()
+    g_int_at_L = float(prob_a.grad[L].item())
+
+    # Case B: split into two pages [0, L) and [L, c) with proportional hits H*L/c and H*R/c -> slot s=L is boundary (g_bnd)
+    prob_b = torch.full((c,), 0.6, device=dev, dtype=torch.float32, requires_grad=True)
+    sc_b = {
+        "l2_pages": {
+            "page_slot_start": torch.tensor([0, L], dtype=torch.int32, device=dev),
+            "page_slot_cnt": torch.tensor([L, R], dtype=torch.int32, device=dev),
+        },
+        "page_S_eff": c,
+        "page_same_prev_eff": same_prev,
+        "page_prob_eff": prob_b,
+    }
+    H_split = torch.tensor([H_tot * L / c, H_tot * R / c], device=dev, dtype=torch.float32)
+    surr_b = _compute_bw_page_surrogate(sc_b, H_split, eff_lam_b, denom_2bth, T_bw)
+    assert surr_b.item() == 0.0
+    surr_b.backward()
+    g_bnd_at_L = float(prob_b.grad[L].item())
+
+    expected_grad = -float(eff_lam_b.item()) * (H_tot * (2.0 * L * R / float(c))) / (denom_2bth * float(T_bw.item()))
+    assert g_int_at_L == pytest.approx(expected_grad, rel=1e-5)
+    assert g_bnd_at_L == pytest.approx(expected_grad, rel=1e-5)
+    assert abs(g_int_at_L - g_bnd_at_L) < 1e-8
+    assert prob_a.grad[0].item() == 0.0  # forced head start gets exact 0
+
+    # 2. Hot fat page vs cold page combined with C_hot penalty:
+    # Hot page (H_p = 200.0 -> g_int = 200*32/8 = 800, 0.25*800/17.85 = 11.2 > 0.05/0.0078125 = 6.4)
+    # receives negative total loss grad (pushes prob UP to split);
+    # Cold page (H_p = 0.0) receives positive total loss grad (pushes prob DOWN to merge).
+    eff_lam_p = torch.tensor(0.05, device=dev, dtype=torch.float32)
+    T_hot = torch.tensor(0.0078125, device=dev, dtype=torch.float32)
+    # Two pages of 8 slots each: page 0 hot (H=200), page 1 cold (H=0), different docs so boundary is forced
+    same_prev2 = torch.ones((16,), dtype=torch.bool, device=dev)
+    same_prev2[0] = False
+    same_prev2[8] = False
+    prob_hc = torch.full((16,), 0.3, device=dev, dtype=torch.float32, requires_grad=True)
+    sc_hc = {
+        "l2_pages": {
+            "page_slot_start": torch.tensor([0, 8], dtype=torch.int32, device=dev),
+            "page_slot_cnt": torch.tensor([8, 8], dtype=torch.int32, device=dev),
+        },
+        "page_S_eff": 16,
+        "page_same_prev_eff": same_prev2,
+        "page_prob_eff": prob_hc,
+    }
+    hot_pen = (eff_lam_p * prob_hc * same_prev2.float()).sum() / (denom_2bth * T_hot)
+    bw_surr = _compute_bw_page_surrogate(
+        sc_hc, torch.tensor([200.0, 0.0], device=dev), eff_lam_b, denom_2bth, T_bw
+    )
+    (hot_pen + bw_surr).backward()
+    # Midpoint of hot page (s=4, L=R=4 -> g_int = 200 * 32 / 8 = 800): net grad < 0 -> pushes prob UP!
+    assert prob_hc.grad[4].item() < -1e-4
+    # Midpoint of cold page (s=12, H=0 -> g_int = 0): net grad > 0 -> pushes prob DOWN!
+    assert prob_hc.grad[12].item() > 1e-4
