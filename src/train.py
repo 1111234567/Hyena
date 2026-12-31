@@ -1508,7 +1508,7 @@ def evaluate_v4_health_probe(
         "page_rate", "avg_page_slots", "hot_pages_per_tok",
         "fetch_rate", "bw_slots_per_tok",
         "tau_cold", "tau_hot", "tau_bw",
-        "b_ctrl_loop", "b_loop", "alpha_loop",
+        "b_ctrl_loop", "b_loop", "alpha_loop", "loop_w_depth", "loop_b_r0",
         "lambda_loop", "lambda_loop_kkt",
         "w_beta_loop",
         # 向后兼容旧版探针键（缺失时不误报）

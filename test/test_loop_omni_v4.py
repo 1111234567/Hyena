@@ -83,22 +83,22 @@ def test_v040_spec_cleanliness_and_ledger():
             row_nums.append(val)
 
     assert len(row_nums) == 10, f"Expected 10 ledger rows, got {len(row_nums)}: {row_nums}"
-    assert sum(row_nums) == 211_830_212
-    assert total_row_num == 211_830_212
+    assert sum(row_nums) == 211_830_213
+    assert total_row_num == 211_830_213
     assert row_nums[0] == 33_554_432  # tied wte/lm_head
     assert row_nums[3] == 9_254_168   # 7L KDA+
     assert row_nums[4] == 1_677_424   # 1L geometric SlotMHA (0 learned mem gates) + W_raw
     assert row_nums[8] == 11_816_462  # sleep dual-wing (Phase 3A 6-group teacher heads)
-    assert row_nums[9] == 20_484      # Norms + LoopGate (w_loop + w_loop_meta + raw_alpha_loop) + raw_w_beta_loop
-    assert total_row_num - row_nums[0] == 178_275_780  # non-emb
-    assert total_row_num - row_nums[8] == 200_013_750  # waking (single-pyramid)
-    assert "211,830,212" in sec21
-    assert "178,275,780" in sec21
-    assert "200,013,750" in sec21
+    assert row_nums[9] == 20_485      # Norms + LoopGate (w_loop + w_loop_meta[3] + raw_alpha_loop) + raw_w_beta_loop
+    assert total_row_num - row_nums[0] == 178_275_781  # non-emb
+    assert total_row_num - row_nums[8] == 200_013_751  # waking (single-pyramid)
+    assert "211,830,213" in sec21
+    assert "178,275,781" in sec21
+    assert "200,013,751" in sec21
     assert "11,816,462" in sec21
     assert "9,254,168" in sec21
     assert "1,677,424" in sec21
-    assert "20,484" in sec21
+    assert "20,485" in sec21
 
 
 # ===========================================================================
@@ -845,12 +845,12 @@ def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
     model = build_loop_omni_v4_model(cfg.model, compute_dtype=torch.float32)
 
     ledger = model.param_ledger()
-    assert model.num_params() == 211_830_212
-    assert model.num_scaling_params() == 178_275_780
+    assert model.num_params() == 211_830_213
+    assert model.num_scaling_params() == 178_275_781
     assert ledger == {
-        "total": 211_830_212,
-        "non_emb": 178_275_780,
-        "waking": 200_013_750,
+        "total": 211_830_213,
+        "non_emb": 178_275_781,
+        "waking": 200_013_751,
         "sleep": 11_816_462,
         "emb": 33_554_432,
         "vision": 2_416_424,
@@ -860,7 +860,7 @@ def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
         "pc_moe": 22_036_480,
         "core_moe": 110_362_624,
         "dyn_pkm": 19_711_490,
-        "norms_and_loop": 20_484,
+        "norms_and_loop": 20_485,
     }
 
     # Verify anchor_orth_decay == 0.0 locked (reject non-zero) & coda_layers >= 1 allowed
@@ -1583,7 +1583,7 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
     model = build_loop_omni_v4_model(c200_20b.model, compute_dtype=torch.float32)
     name_by_id = {id(p): n for n, p in model.named_parameters()}
 
-    for sleep_flag, expected_trainable in ((False, 200_013_750), (True, 211_830_212)):
+    for sleep_flag, expected_trainable in ((False, 200_013_751), (True, 211_830_213)):
         model.set_stage_flags(enable_sleep=sleep_flag)
         opt = build_optimizer(model, c200_20b.train)
         rows = optimizer_group_ledger(opt)
@@ -1597,12 +1597,12 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
             assert by_name["muon_core"]["params"] == 115_638_272
             assert by_name["adamw_embed"]["params"] == 33_554_432
             assert by_name["adamw_ctrl"]["params"] == 1_181_952
-            assert by_name["adamw_nodcy"]["params"] == 1_863_350
+            assert by_name["adamw_nodcy"]["params"] == 1_863_351
             assert by_name["adamw_mem_table"]["params"] == 18_874_368
         else:
             assert by_name["muon_pc"]["params"] == 40_435_712
             assert by_name["adamw_ctrl"]["params"] == 1_451_264
-            assert by_name["adamw_nodcy"]["params"] == 1_876_164
+            assert by_name["adamw_nodcy"]["params"] == 1_876_165
 
         muon_names: list[str] = []
         ctrl_names: set[str] = set()
@@ -4148,7 +4148,7 @@ def test_geo_physical_probes_and_ckpt_all_vs_none_parity():
         "hot_pages_per_tok", "hot_pages_per_tok_l2",
         "bw_slots_per_tok", "bw_slots_per_tok_l2",
         "target_comp", "target_cold", "target_hot", "target_bw",
-        "b_ctrl_loop", "b_loop", "alpha_loop", "tau_cold", "tau_hot", "tau_bw",
+        "b_ctrl_loop", "b_loop", "alpha_loop", "loop_w_depth", "loop_b_r0", "tau_cold", "tau_hot", "tau_bw",
         "lambda_loop", "lambda_loop_kkt", "w_beta_loop",
     ):
         assert pk in model.last_probes, f"Missing probe {pk}"
@@ -4235,12 +4235,13 @@ def test_geo_physical_probes_and_ckpt_all_vs_none_parity():
 # ===========================================================================
 
 def test_plan_a_loop_gate_step1_no_u_shape_split_r0_vs_rge1_and_rmax1_ddp():
-    """Verify Plan A LoopGate:
-    1) Step-1 default init (alpha_loop=0.35, w_loop_meta=[-1.2, 0.3], b_ctrl_loop=+1.8):
-       healthy unimodal depth ~3.9, R=0 < 5%, R=8 < 5% (zero startup blackout, zero U-shape bimodal collapse);
-    2) R in [0, 8] still allows tokens to exit at R=0 when b_ctrl_loop shifts lower;
-    3) Strict r=0 vs r>=1 EMA independence (R_max=1 never touches dh/rel/zr EMAs & leaves 0 unused params for DDP;
-       perturbing dh/rel/zr EMAs leaves r=0 logits bit-identical)."""
+    """Verify Plan A LoopGate (outside-tanh bounded linear depth + independent bounded r=0 intercept):
+    1) Step-1 default init (alpha_loop=0.35, w_loop_meta=[0.0, 0.3, 0.65] -> w_depth=-0.60, b_r0=+0.628, b_ctrl_loop=+1.6):
+       healthy unimodal depth ~4.1, R=0 < 5%, R=8 < 5% (zero startup blackout, zero U-shape bimodal collapse);
+    2) R in [0, 8] still allows tokens to exit at R=0 when b_ctrl_loop shifts lower (or beta_compute rises);
+    3) Strict outside-tanh depth invariance (extreme w_loop_meta[0] keeps w_depth in (-1.2, 0) & sat == 0)
+       and strict r=0 vs r>=1 decoupling (b_r0 never affects r>=1, w_depth/dh/rel/zr never affect r=0;
+       R_max=1 leaves 0 unused params for DDP)."""
     _require_cuda()
     from src.loop_omni_v4 import build_loop_omni_v4_model
 
@@ -4260,10 +4261,14 @@ def test_plan_a_loop_gate_step1_no_u_shape_split_r0_vs_rge1_and_rmax1_ddp():
     model.init_weights()
 
     # Check exact initial scalar values
+    assert model.w_loop_meta.shape == (3,)
     assert model.alpha_loop().item() == pytest.approx(0.35, rel=1e-5)
-    assert model.w_loop_meta[0].item() == pytest.approx(-1.2, rel=1e-6)
+    assert model.w_loop_meta[0].item() == pytest.approx(0.0, abs=1e-6)
     assert model.w_loop_meta[1].item() == pytest.approx(0.3, rel=1e-6)
-    assert model.b_ctrl_loop.item() == pytest.approx(1.8, rel=1e-6)
+    assert model.w_loop_meta[2].item() == pytest.approx(0.65, rel=1e-6)
+    assert model.loop_depth_slope().item() == pytest.approx(-0.60, rel=1e-5)
+    assert model.loop_r0_bias().item() == pytest.approx(2.0 * math.tanh(0.65 / 2.0), rel=1e-5)
+    assert model.b_ctrl_loop.item() == pytest.approx(1.6, rel=1e-6)
     assert model.w_beta_loop().item() == pytest.approx(1.0, rel=1e-5)
     assert model.tau_cold.item() == pytest.approx(1.0, rel=1e-6)
     assert model.tau_hot.item() == pytest.approx(1.0, rel=1e-6)
@@ -4319,28 +4324,58 @@ def test_plan_a_loop_gate_step1_no_u_shape_split_r0_vs_rge1_and_rmax1_ddp():
     # 2. R=0 remains reachable when b_ctrl_loop is lowered (tokens can skip Core completely to save compute)
     with torch.no_grad():
         b_orig = model.b_ctrl_loop.clone()
-        model.b_ctrl_loop.fill_(-0.3)
+        model.b_ctrl_loop.fill_(-0.7)
         model.last_probes = {}
         _, _ = model(idx, record_stats=True)
         r0_low = float(model.last_probes["loop_depth_hist"][0].item())
         model.b_ctrl_loop.copy_(b_orig)
-    assert r0_low > 0.15, f"R=0 not reachable when b_ctrl_loop lowered: r0_frac={r0_low}"
+    assert r0_low > 0.30, f"R=0 not reachable when b_ctrl_loop lowered: r0_frac={r0_low}"
 
-    # 3. Strict r=0 vs r>=1 independence:
-    # (a) Perturbing loop_dh_mean_ema / loop_rel_mean_ema / loop_zr_mean_ema / loop_zr_var_ema MUST NOT change r=0!
+    # 3. Outside-tanh depth boundedness + strict r=0 vs r>=1 decoupling:
+    # (a) Extreme w_loop_meta[0] stays strictly in (-1.2, 0.0), NEVER pushes s_raw into tanh saturation,
+    #     AND perturbing w_loop_meta[0], w_loop_meta[1], or dh/rel/zr EMAs MUST NOT change r=0!
     with torch.no_grad():
-        model.b_ctrl_loop.fill_(0.0)
+        wm_orig = model.w_loop_meta.clone()
+        model.w_loop_meta[0] = 50.0
+        assert model.loop_depth_slope().item() == pytest.approx(-1.2, abs=1e-5)
+        model.last_probes = {}
+        _, _ = model(idx, loop_steps=8, record_stats=True)
+        assert model.last_probes["loop_gate_tanh_saturation_frac"].item() == 0.0, (
+            "Depth term leaked inside tanh and caused saturation!"
+        )
+        model.w_loop_meta[0] = -50.0
+        assert model.loop_depth_slope().item() == pytest.approx(0.0, abs=1e-5)
+        model.w_loop_meta[2] = 50.0
+        assert model.loop_r0_bias().item() == pytest.approx(2.0, abs=1e-5)
+        model.w_loop_meta[2] = -50.0
+        assert model.loop_r0_bias().item() == pytest.approx(-2.0, abs=1e-5)
+        model.w_loop_meta.copy_(wm_orig)
+
+        model.b_ctrl_loop.fill_(-0.6)
         l_r0_base, _ = model(idx, loop_steps=1, record_stats=False)
+        model.w_loop_meta[0] = 25.0
+        model.w_loop_meta[1] = -9.0
         model.loop_dh_mean_ema.fill_(9.5)
         model.loop_rel_mean_ema.fill_(3.7)
         model.loop_zr_mean_ema.fill_(-4.2)
         model.loop_zr_var_ema.fill_(25.0)
         l_r0_pert, _ = model(idx, loop_steps=1, record_stats=False)
-        assert torch.equal(l_r0_base, l_r0_pert), "r>=1 EMAs leaked into r=0 LoopGate!"
+        assert torch.equal(l_r0_base, l_r0_pert), "r>=1 params/EMAs leaked into r=0 LoopGate!"
+
+        # (b) Conversely, perturbing w_loop_meta[2] (b_r0) while keeping all tokens entering Core at r=0
+        #     MUST NOT alter r>=1 gating decisions at all!
+        model.w_loop_meta.copy_(wm_orig)
         model.loop_dh_mean_ema.zero_()
         model.loop_rel_mean_ema.zero_()
         model.loop_zr_mean_ema.zero_()
         model.loop_zr_var_ema.fill_(1.0)
+        model.b_ctrl_loop.fill_(2.2)
+        model.w_loop_meta[2] = 0.2   # b_r0 ~ +0.2 -> u_0 ~ +2.4 -> 100% enter r=0
+        l_ge1_a, _ = model(idx, loop_steps=6, record_stats=False)
+        model.w_loop_meta[2] = 4.0   # b_r0 ~ +1.93 -> u_0 ~ +4.13 -> still 100% enter r=0
+        l_ge1_b, _ = model(idx, loop_steps=6, record_stats=False)
+        assert torch.equal(l_ge1_a, l_ge1_b), "w_loop_meta[2] (b_r0) leaked into r>=1 LoopGate!"
+        model.w_loop_meta.copy_(wm_orig)
         model.b_ctrl_loop.copy_(b_orig)
 
     # (b) Training with R_max=1: updates h & z0 EMAs ONLY, leaves dh/rel/zr EMAs untouched, AND 0 unused params (DDP safe!)
@@ -4475,8 +4510,9 @@ def test_plan_a_step_variance_l1_l2_and_single_pyramid_streaming_r0_skip_mm(dtyp
     # 2. Single-pyramid streaming equivalence covering R=0 AND multimodal skip_mm across prefill & decode!
     model.eval()
     with torch.no_grad():
-        # Bias b_ctrl_loop near 0 so a healthy mix of tokens hit R=0 AND R>=1 (both during prefill and decode!)
-        model.b_ctrl_loop.fill_(0.0)
+        # Non-trivial w_loop_meta[0,1,2] + b_ctrl_loop so a healthy mix of tokens hit R=0 AND R>=1 in prefill & decode!
+        model.w_loop_meta.copy_(torch.tensor([0.7, -0.25, -0.4], device=dev))
+        model.b_ctrl_loop.fill_(0.35)
         model.tau_cold.fill_(0.65)
         model.tau_hot.fill_(0.85)
         model.tau_bw.fill_(-3.5)

@@ -756,13 +756,13 @@ def test_v040_all_three_configs_200m_instantiation_and_ablation_arms():
     c200.model.vocab_size = 65536
     m200 = build_loop_omni_v4_model(c200.model, compute_dtype=torch.float32)
     assert len(m200._slot_modules) == 1
-    assert m200.num_params() == 211_830_212
-    assert m200.num_scaling_params() == 178_275_780
+    assert m200.num_params() == 211_830_213
+    assert m200.num_scaling_params() == 178_275_781
     ledger = m200.param_ledger()
-    assert ledger["waking"] == 200_013_750
+    assert ledger["waking"] == 200_013_751
     assert ledger["kda"] == 9_254_168
     assert ledger["slot_and_raw"] == 1_677_424
-    assert ledger["norms_and_loop"] == 20_484
+    assert ledger["norms_and_loop"] == 20_485
 
     # 4 臂云端消融意图校验
     for arm, exp_adapt, exp_ratio, exp_lseq in (

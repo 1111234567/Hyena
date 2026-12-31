@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 r"""Loop-Omni v0.4.0（`3+4+1` 单金字塔 · 步进方差全几何三级记忆 · 拆分 `r=0/r>=1` 球面 LoopGate + 可学 `alpha_loop` · 6 组全网睡眠教师）主模型实现。
 
-严格对齐 `docs/loop_omni_v0.4.0_spec.md` 与 `211,830,212` 精确唯一参数账本（`3+4+1` 单金字塔 `7 KDA+ : 1 SlotMHA` + 可学 `raw_alpha_loop`）：
-- 总唯一参数：`211,830,212`（非嵌入 `178,275,780` + 绑定词表 `wte/lm_head` `33,554,432`）
-- 清醒路径：`200,013,750`（`VisionFrontendV4` `2,416,424` + `AudioConvStem` `980,224` +
+严格对齐 `docs/loop_omni_v0.4.0_spec.md` 与 `211,830,213` 精确唯一参数账本（`3+4+1` 单金字塔 `7 KDA+ : 1 SlotMHA` + 可学 `raw_alpha_loop` + `w_loop_meta[3]` 外置有界线性深度项与独立 `r=0` 截距）：
+- 总唯一参数：`211,830,213`（非嵌入 `178,275,781` + 绑定词表 `wte/lm_head` `33,554,432`）
+- 清醒路径：`200,013,751`（`VisionFrontendV4` `2,416,424` + `AudioConvStem` `980,224` +
   `7L KDA+` `9,254,168` + `1L SlotMHA(步进方差几何L1/L2+VOI)+W_raw` `1,677,424` + `4L PC MoE` `22,036,480` +
-  `4L Core MoE` `110,362,624` + `DynPKM` `19,711,490` + `Norms+LoopGate+alpha_loop+w_beta_loop` `20,484` + `wte`）
+  `4L Core MoE` `110,362,624` + `DynPKM` `19,711,490` + `Norms+LoopGate+alpha_loop+w_beta_loop` `20,485` + `wte`）
 - 睡眠双翼：`11,816,462`（`SleepPrelude 2L` `5,773,312` + `SleepCoda 2L` `5,773,312` + `norm_sleep` `512` +
   5 个全网睡眠教师控制头 `sleep_w_teach/obs/distill/plast/decay` `269,326`），清醒期 **0 FLOPs**。
 
@@ -16,8 +16,8 @@ r"""Loop-Omni v0.4.0（`3+4+1` 单金字塔 · 步进方差全几何三级记忆
    - **L1 冷存几何凝聚**：同段相邻词步进方差因果 EMA `k_var_ema [H]`（初值 `2*dh`）产出 `σ_{k,h}`，归一化 `||k_t - k̄_open||_2 / σ_{k,h} > τ_cold`（初值 `1.0`，平滑无 STE `w_eff = sigmoid(w_w(x_norm))`），推理 `β_cold` 直接 `τ_cold * β_cold^0.5`；
    - **L2 热存几何凝聚 + `GaussMax`**：同头同文档相邻闭合槽步进方差因果 EMA `slot_var_ema [H]`（初值 `2*dh`）产出 `σ_{slot,h}`，归一化 `||k_s - k̄_page||_2 / σ_{slot,h} > τ_hot`（初值 `1.0`，`c ∈ [4, 32]`）；每页单标量 `page_disp`（`σ_p`），`score_GM = q·k̄_p + (||q||/√dh)·σ_p·√(2 ln c_p)`，推理 `β_hot` 直接 `τ_hot * β_hot^0.5`；
    - **冷→热带宽精确 `VOI`**：`VOI = lse_needle - lse_hot > τ_bw`（训练与推理统一按需跳过冷核），单金字塔目标 `T_bw = T_comp · T_fetch · slots_per_fetch_ref`（200M 稳态 `25.5`），推理 `β_bw` 直接 `τ_bw + log(β_bw)`。
-3. **全网唯一学习型标量门控 `LoopGate`（保留 `R ∈ [0, 8]`，严格拆分 `r=0/r>=1` 因果 EMA + 可学 `alpha_loop` + 一阶牛顿 + 包络 KKT）**：
-   - `r == 0` 仅用 `h_c` 与独立 `(loop_z0_mean_ema, loop_z0_var_ema)`；`r >= 1` 独立统计 `(loop_dh_mean_ema, loop_rel_mean_ema, loop_zr_mean_ema, loop_zr_var_ema)`；可学正标量 `alpha_loop = softplus(raw_alpha_loop)`（初值 `0.35`）+ `w_loop_meta=[-1.2, 0.3]` + `b_ctrl_loop=+1.8`（步 1 期望深度 `~3.9`、零开局黑屏、零 U 型双峰）；
+3. **全网唯一学习型标量门控 `LoopGate`（保留 `R ∈ [0, 8]`，严格拆分 `r=0/r>=1` 因果 EMA + 可学 `alpha_loop` + `tanh` 外有界线性深度斜率与独立 `b_r0` + 一阶牛顿 + 包络 KKT）**：
+   - `r == 0` 仅用 `h_c`、独立 `(loop_z0_mean_ema, loop_z0_var_ema)` 与 `tanh` 外有界独立截距 `b_r0 = 2·tanh(w_loop_meta[2]/2) ∈ (-2, +2)`；`r >= 1` 独立统计 `(loop_dh_mean_ema, loop_rel_mean_ema, loop_zr_mean_ema, loop_zr_var_ema)` 与 `tanh` 外有界非正线性深度斜率 `w_depth = -1.2·sigmoid(w_loop_meta[0]) ∈ (-1.2, 0)`（按 `w_depth·(r - 1)` 施加于 `4·tanh(α·z_std/4)` 之外，永不推偏 `tanh` 工作点、外推 `R→16` 必然停机）；初值 `alpha_loop = 0.35`, `w_loop_meta = [0.0, 0.3, 0.65]`（`w_depth=-0.60, b_r0=+0.628`）, `b_ctrl_loop = +1.6`（步 1 期望深度 `~4.1`、零开局黑屏、零 U 型双峰、稳态 `b_ctrl_loop` 恒低稳）；
    - `ε = 0.05` 对称梯形探针 STE + Horvitz-Thompson `(1-ε)^(-r)` 生存加权；
    - 一阶灵敏度归一化牛顿阈值 `b_ctrl_loop`（完全解耦于 `lr_mult`）+ 名义微批纯 CE hook 包络 KKT 影子价 `lambda_loop` + 单自校准 `w_beta_loop`；
    - `post_step()` 合并全部步内统计为单次融合 DDP `all_reduce`。
@@ -84,7 +84,7 @@ from .layers_common import (
 
 LOOP_OMNI_V4_VERSION = "0.4.0"
 
-# 默认 200M 参考档参数字典（总唯一参数严格 = 211,830,212；清醒 200,013,750 + 睡眠双翼 11,816,462）
+# 默认 200M 参考档参数字典（总唯一参数严格 = 211,830,213；清醒 200,013,751 + 睡眠双翼 11,816,462）
 DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "prelude_layers": 3,
     "core_layers": 4,
@@ -2924,7 +2924,7 @@ class LoopOmniV4State:
 # ---------------------------------------------------------------------------
 
 class LoopOmniV4Model(nn.Module):
-    """Loop-Omni v0.4.0 完整主模型（211,830,212 唯一参数 @ 200M 3+4+1 单金字塔；清醒 200.01M + 睡眠双翼 11.82M）。"""
+    """Loop-Omni v0.4.0 完整主模型（211,830,213 唯一参数 @ 200M 3+4+1 单金字塔；清醒 200.01M + 睡眠双翼 11.82M）。"""
 
     _is_loop_omni_v4: bool = True
 
@@ -2966,10 +2966,14 @@ class LoopOmniV4Model(nn.Module):
         self.w_raw_mqa = BF16Linear(d, d_raw, bias=False)
         self.k_raw_norm = AnchorRMSNorm(d_raw // 2, init_scale=1.0)
 
-        # 4. 全网唯一学习型标量门控 LoopGate（拆分 r=0/r>=1 因果 EMA 球面标准化 + 可学 alpha_loop + 一阶牛顿 + 包络 KKT）
+        # 4. 全网唯一学习型标量门控 LoopGate（拆分 r=0/r>=1 因果 EMA 球面标准化 + 可学 alpha_loop + tanh 外有界线性深度项/独立 b_r0 + 一阶牛顿 + 包络 KKT）
         self.skip_norm = AnchorRMSNorm(d, init_scale=1.0)
         self.w_loop = BF16Linear(2 * d, 1, bias=False)
-        self.w_loop_meta = nn.Parameter(torch.tensor([-1.2, 0.3], dtype=torch.float32))
+        # w_loop_meta = [raw_w_depth, w_rel_dh, raw_b_r0]:
+        #   w_depth = -1.2 * sigmoid(w_loop_meta[0]) in (-1.2, 0.0), init -0.60/step (outside tanh -> zero saturation & guaranteed sleep halt)
+        #   w_rel_dh = w_loop_meta[1], init +0.30
+        #   b_r0 = 2.0 * tanh(w_loop_meta[2] / 2.0) in (-2.0, +2.0), init +0.628 (decoupled r=0 intercept outside tanh)
+        self.w_loop_meta = nn.Parameter(torch.tensor([0.0, 0.3, 0.65], dtype=torch.float32))
         init_raw_alpha = math.log(math.exp(0.35) - 1.0)  # softplus(init_raw_alpha) == 0.35
         self.raw_alpha_loop = nn.Parameter(torch.tensor(init_raw_alpha, dtype=torch.float32))
 
@@ -2977,7 +2981,7 @@ class LoopOmniV4Model(nn.Module):
         self.raw_w_beta_loop = nn.Parameter(torch.tensor(init_raw_wb, dtype=torch.float32))
 
         # 一阶无振荡持久化控制器与因果 EMA 缓冲（全随 checkpoint 保存/恢复，零 PI、完全解耦于 lr_mult）
-        self.register_buffer("b_ctrl_loop", torch.full((), 1.8, dtype=torch.float32))
+        self.register_buffer("b_ctrl_loop", torch.full((), 1.6, dtype=torch.float32))
         self.register_buffer("tau_cold", torch.full((), 1.0, dtype=torch.float32))
         self.register_buffer("tau_hot", torch.full((), 1.0, dtype=torch.float32))
         self.register_buffer("tau_bw", torch.full((), -1.5, dtype=torch.float32))
@@ -3123,6 +3127,14 @@ class LoopOmniV4Model(nn.Module):
 
     def alpha_loop(self) -> torch.Tensor:
         return F.softplus(self.raw_alpha_loop)
+
+    def loop_depth_slope(self) -> torch.Tensor:
+        """有界非正线性深度衰减斜率 w_depth ∈ (-1.2, 0.0)（置于 4·tanh(·/4) 之外，确保外推 R→16 必然停机且永不推偏 tanh）。"""
+        return -1.2 * torch.sigmoid(self.w_loop_meta[0])
+
+    def loop_r0_bias(self) -> torch.Tensor:
+        """有界独立 r=0 首次入核截距 b_r0 ∈ (-2.0, +2.0)（解耦 r=0 与 r>=1，避免高 b_ctrl_loop 绑死模态入核）。"""
+        return 2.0 * torch.tanh(self.w_loop_meta[2] / 2.0)
 
     def w_beta_loop(self) -> torch.Tensor:
         return F.softplus(self.raw_w_beta_loop)
@@ -3301,12 +3313,13 @@ class LoopOmniV4Model(nn.Module):
         with torch.no_grad():
             init_raw_alpha = math.log(math.exp(0.35) - 1.0)
             nn.init.normal_(self.w_loop.weight, mean=0.0, std=0.5)
-            self.w_loop_meta[0] = -1.2
+            self.w_loop_meta[0] = 0.0
             self.w_loop_meta[1] = 0.3
+            self.w_loop_meta[2] = 0.65
             self.raw_alpha_loop.fill_(init_raw_alpha)
             self.raw_w_beta_loop.fill_(init_raw_wb)
 
-            self.b_ctrl_loop.fill_(1.8)
+            self.b_ctrl_loop.fill_(1.6)
             self.tau_cold.fill_(1.0)
             self.tau_hot.fill_(1.0)
             self.tau_bw.fill_(-1.5)
@@ -3358,7 +3371,7 @@ class LoopOmniV4Model(nn.Module):
         return sum(p.numel() for n, p in self.named_parameters() if n != "wte.weight")
 
     def param_ledger(self) -> dict[str, int]:
-        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 211,830,212）。"""
+        """按规格书 §2.1 口径精确汇总各模块唯一参数量（用于自动校验 211,830,213）。"""
         seen: set[int] = set()
 
         def _cnt(*mods_or_params: nn.Module | nn.Parameter | None) -> int:
@@ -4294,6 +4307,8 @@ class LoopOmniV4Model(nn.Module):
         used_loop_meta = False
         sqrt_d = math.sqrt(float(d))
         alpha_l = self.alpha_loop()
+        w_depth = self.loop_depth_slope()
+        b_r0 = self.loop_r0_bias()
         w_h_unit = F.normalize(self.w_loop.weight[:, :d].float(), dim=-1, eps=1e-6)
         w_dh_unit = F.normalize(self.w_loop.weight[:, d:].float(), dim=-1, eps=1e-6)
         z0_std_inv = torch.rsqrt(self.loop_z0_var_ema.clamp_min(1e-4))
@@ -4310,6 +4325,7 @@ class LoopOmniV4Model(nn.Module):
                     z_raw = proj_h
                     z_std = (z_raw - self.loop_z0_mean_ema) * z0_std_inv
                     s_raw = alpha_l * z_std
+                    u_r = 4.0 * torch.tanh(s_raw / 4.0) + b_r0 + self.b_ctrl_loop + lb_tensor
                 else:
                     used_loop_meta = True
                     dh_n = fused_soft_floor_norm_nvrtc(dh_alive.detach(), None, floor=_DELTA_H_SOFT_FLOOR_SQ).to(dtype=h_n.dtype)
@@ -4322,9 +4338,9 @@ class LoopOmniV4Model(nn.Module):
                     proj_dh = sqrt_d * F.linear(F.normalize(dh_c, dim=-1, eps=1e-6), w_dh_unit).squeeze(-1)
                     z_raw = proj_h + proj_dh + self.w_loop_meta[1] * rel_c
                     z_std = (z_raw - self.loop_zr_mean_ema) * zr_std_inv
-                    s_raw = alpha_l * z_std + self.w_loop_meta[0] * math.log1p(float(r))
+                    s_raw = alpha_l * z_std
+                    u_r = 4.0 * torch.tanh(s_raw / 4.0) + w_depth * float(r - 1) + self.b_ctrl_loop + lb_tensor
 
-                u_r = 4.0 * torch.tanh(s_raw / 4.0) + self.b_ctrl_loop + lb_tensor
                 p_r_bud = torch.sigmoid(u_r)
 
                 ht_w = (1.0 / ((1.0 - eps_probe) ** r)) if (in_train_grad and eps_probe > 0.0) else 1.0
@@ -5368,6 +5384,8 @@ class LoopOmniV4Model(nn.Module):
                     "lambda_loop": self.lambda_loop.detach().clone(),
                     "lambda_loop_kkt": self.lambda_loop.detach().clone(),
                     "alpha_loop": self.alpha_loop().detach().clone(),
+                    "loop_w_depth": self.loop_depth_slope().detach().clone(),
+                    "loop_b_r0": self.loop_r0_bias().detach().clone(),
                     "w_beta_loop": self.w_beta_loop().detach().clone(),
                     "b_ctrl_loop": self.b_ctrl_loop.detach().clone(),
                     "b_loop": self.b_ctrl_loop.detach().clone(),
@@ -6043,6 +6061,8 @@ class LoopOmniV4Model(nn.Module):
         eta_l5_last = eta_l1.clone()
         sqrt_d = math.sqrt(float(d))
         alpha_l = self.alpha_loop()
+        w_depth = self.loop_depth_slope()
+        b_r0 = self.loop_r0_bias()
         w_h_unit = F.normalize(self.w_loop.weight[:, :d].float(), dim=-1, eps=1e-6)
         w_dh_unit = F.normalize(self.w_loop.weight[:, d:].float(), dim=-1, eps=1e-6)
         z0_std_inv = torch.rsqrt(self.loop_z0_var_ema.clamp_min(1e-4))
@@ -6059,6 +6079,7 @@ class LoopOmniV4Model(nn.Module):
                     z_raw = proj_h
                     z_std = (z_raw - self.loop_z0_mean_ema) * z0_std_inv
                     s_raw = alpha_l * z_std
+                    u_r = 4.0 * torch.tanh(s_raw / 4.0) + b_r0 + self.b_ctrl_loop + lb_f
                 else:
                     dh_n = fused_soft_floor_norm_nvrtc(dh_cur, None, floor=_DELTA_H_SOFT_FLOOR_SQ).to(dtype=h_n.dtype)
                     dh_c = dh_n.float() - self.loop_dh_mean_ema
@@ -6070,8 +6091,8 @@ class LoopOmniV4Model(nn.Module):
                     proj_dh = sqrt_d * F.linear(F.normalize(dh_c, dim=-1, eps=1e-6), w_dh_unit).squeeze(-1)
                     z_raw = proj_h + proj_dh + self.w_loop_meta[1] * rel_c
                     z_std = (z_raw - self.loop_zr_mean_ema) * zr_std_inv
-                    s_raw = alpha_l * z_std + self.w_loop_meta[0] * math.log1p(float(r))
-                u_r = 4.0 * torch.tanh(s_raw / 4.0) + self.b_ctrl_loop + lb_f
+                    s_raw = alpha_l * z_std
+                    u_r = 4.0 * torch.tanh(s_raw / 4.0) + w_depth * float(r - 1) + self.b_ctrl_loop + lb_f
                 want = (torch.sigmoid(u_r[:, 0]) >= 0.5) & alive
             else:
                 want = alive
