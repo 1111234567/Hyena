@@ -64,6 +64,7 @@ from src.train import (
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "configs" / "loop-omni-200m-v0.4.0-20b.json"
 DEFAULT_LONG_BOOKS_DIR = PROJECT_ROOT / "data" / "derived" / "loop-omni-v0.4.0-sleep-books"
 
+PLAN_A_DEFAULT_L2_PAGE_MIN_SLOTS = 4
 PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS = 32
 PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB = 0.005
 
@@ -73,6 +74,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.0,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": False,
+        "l2_page_min_slots": PLAN_A_DEFAULT_L2_PAGE_MIN_SLOTS,
         "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
         "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
@@ -83,6 +85,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.25,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": False,
+        "l2_page_min_slots": PLAN_A_DEFAULT_L2_PAGE_MIN_SLOTS,
         "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
         "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
@@ -93,6 +96,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.25,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": True,
+        "l2_page_min_slots": PLAN_A_DEFAULT_L2_PAGE_MIN_SLOTS,
         "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
         "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
@@ -103,6 +107,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "long_book_ratio": 0.25,
         "long_ckpt_mode": "all",
         "enable_adaptive_l2_pages": True,
+        "l2_page_min_slots": PLAN_A_DEFAULT_L2_PAGE_MIN_SLOTS,
         "l2_page_max_slots": PLAN_A_DEFAULT_L2_PAGE_MAX_SLOTS,
         "page_rand_open_prob": PLAN_A_DEFAULT_PAGE_RAND_OPEN_PROB,
         "multi_lane_batch": True,
@@ -200,6 +205,11 @@ def build_arm_intent(args: argparse.Namespace) -> tuple[dict[str, Any], Config, 
         raise ValueError(f"本脚本仅支持 arch=loop_omni_v4，收到 {model_d.get('arch')!r}")
     v4_d = dict(model_d.get("loop_omni_v4") or {})
     v4_d["enable_adaptive_l2_pages"] = bool(spec["enable_adaptive_l2_pages"])
+    v4_d["l2_page_min_slots"] = int(
+        args.l2_page_min_slots
+        if getattr(args, "l2_page_min_slots", None) is not None
+        else spec.get("l2_page_min_slots", PLAN_A_DEFAULT_L2_PAGE_MIN_SLOTS)
+    )
     v4_d["l2_page_max_slots"] = int(
         args.l2_page_max_slots
         if getattr(args, "l2_page_max_slots", None) is not None
@@ -480,11 +490,18 @@ def _eval_one_long_len(
     probe_acc: dict[str, list[float]] = {
         "depth_mean": [],
         "slot_rate": [],
+        "slot_min_head_rate": [],
+        "slot_max_head_rate": [],
         "page_rate": [],
         "hot_pages_per_tok": [],
         "avg_page_slots": [],
         "fetch_rate": [],
         "bw_slots_per_tok": [],
+        "tau_cold": [],
+        "tau_hot": [],
+        "tau_bw": [],
+        "b_ctrl_loop": [],
+        "lambda_loop": [],
     }
     captured_h: list[torch.Tensor] = []
 
@@ -570,7 +587,7 @@ def _eval_l2_diagnostics(
     *,
     max_diag_len: int = 8192,
 ) -> dict[str, Any]:
-    """L2 检索诊断：page_rate、avg_page_slots、L2 包围盒 recall@4 / recall@8 与 tightness_gap。"""
+    """L2 检索诊断：page_rate、avg_page_slots、GaussMax（兼容旧 AABB）recall@4/8、tightness_gap 与多头活跃度。"""
     if not books or not hasattr(model, "core") or not hasattr(model, "forward_waking_prelude"):
         return {}
     was_training = model.training
@@ -580,12 +597,22 @@ def _eval_l2_diagnostics(
         l2_sm = model.core[0].attn
         H = int(l2_sm.n_head)
         dh = int(l2_sm.head_dim)
+        inv_sqrt_dh = 1.0 / math.sqrt(float(dh))
+        try:
+            prep_params = set(inspect.signature(l2_sm.prepare_kv_cache).parameters)
+        except (TypeError, ValueError):
+            prep_params = set()
+
         rec4_list: list[float] = []
         rec8_list: list[float] = []
         gap_list: list[float] = []
         page_rates: list[float] = []
         avg_slots_list: list[float] = []
         pages_per_head: list[float] = []
+        active_heads_list: list[float] = []
+        slot_min_head_rates: list[float] = []
+        slot_max_head_rates: list[float] = []
+        scorer_used: str | None = None
 
         for xb_cpu, _ in books[:4]:
             L = min(int(max_diag_len), int(xb_cpu.size(1)))
@@ -600,16 +627,22 @@ def _eval_l2_diagnostics(
                 x, doc_id=doc, reset_mask=rst, enable_multimodal=False, record_stats=False
             )
             xn2 = model.core[0].pre_attn_norm(pre["e_anchor"])
-            kv_c = l2_sm.prepare_kv_cache(
-                xn2,
-                eta_tilde=pre["eta_l1"],
-                doc_id=doc,
-                modality_id=pre["modality_id"],
-                enable_slot_compression=True,
-                enable_l2_pages=True,
-                record_stats=False,
-                precompress=True,
-            )
+            prep_kw: dict[str, Any] = {
+                "eta_tilde": pre["eta_l1"],
+                "doc_id": doc,
+                "modality_id": pre["modality_id"],
+                "enable_slot_compression": True,
+                "enable_l2_pages": True,
+                "record_stats": False,
+                "precompress": True,
+            }
+            if "tau_cold" in prep_params and hasattr(model, "tau_cold"):
+                prep_kw["tau_cold"] = model.tau_cold
+            if "tau_hot" in prep_params and hasattr(model, "tau_hot"):
+                prep_kw["tau_hot"] = (
+                    model.tau_hot if getattr(l2_sm, "enable_adaptive_l2_pages", True) else None
+                )
+            kv_c = l2_sm.prepare_kv_cache(xn2, **prep_kw)
             comp = kv_c.get("compressed")
             l2p = kv_c.get("l2_pages")
             if comp is None or l2p is None:
@@ -617,8 +650,23 @@ def _eval_l2_diagnostics(
 
             slot_k = comp["K_slot"].float()         # [S_arena, dh]
             s_offs = comp.get("head_offs")          # [H+1]
-            p_kmin = l2p["page_k_min"].float()      # [P_tot, dh]
-            p_kmax = l2p["page_k_max"].float()      # [P_tot, dh]
+            use_gaussmax = (
+                "page_k_mean" in l2p
+                and "page_disp" in l2p
+                and torch.is_tensor(l2p["page_k_mean"])
+                and torch.is_tensor(l2p["page_disp"])
+            )
+            if use_gaussmax:
+                p_kmean = l2p["page_k_mean"].float()    # [P_tot, dh]
+                p_disp = l2p["page_disp"].float()       # [P_tot]
+                scorer_used = "gaussmax"
+            elif "page_k_min" in l2p and "page_k_max" in l2p:
+                p_kmin = l2p["page_k_min"].float()      # [P_tot, dh]
+                p_kmax = l2p["page_k_max"].float()      # [P_tot, dh]
+                scorer_used = scorer_used or "aabb"
+            else:
+                continue
+
             p_st = l2p["page_slot_start"]           # [P_tot]
             p_cnt = l2p["page_slot_cnt"]            # [P_tot]
             p_offs = l2p["page_head_offs"]          # [H+1]
@@ -634,6 +682,15 @@ def _eval_l2_diagnostics(
                 if (torch.is_tensor(p_offs) and p_offs.numel() > 0)
                 else int(p_cnt.numel())
             )
+            if torch.is_tensor(s_offs) and s_offs.numel() >= H + 1:
+                denom_tok = float(max(L - 1, 1))
+                head_rates = [
+                    float(int(s_offs[h + 1].item()) - int(s_offs[h].item())) / denom_tok
+                    for h in range(H)
+                ]
+                slot_min_head_rates.append(min(head_rates))
+                slot_max_head_rates.append(max(head_rates))
+
             if used_p > 0:
                 avg_slots_list.append(float(p_cnt[:used_p].float().mean().item()))
             if "page_hard_open" in l2p and torch.is_tensor(l2p["page_hard_open"]) and used_s > 0:
@@ -646,19 +703,30 @@ def _eval_l2_diagnostics(
             q_in = xn2[:, q_pos, :]  # [1, Q, d]
             q_all = l2_sm.q_norm(l2_sm.wq(q_in).view(1, -1, H, dh))[0].float()  # [Q, H, dh]
 
+            book_active_heads = 0
             for h in range(H):
                 p0, p1 = int(p_offs[h].item()), int(p_offs[h + 1].item())
                 n_p = p1 - p0
                 pages_per_head.append(float(n_p))
                 if n_p < 2:
                     continue
+                book_active_heads += 1
                 qh = q_all[:, h, :]                   # [Q, dh]
-                kmin_h = p_kmin[p0:p1]                # [P, dh]
-                kmax_h = p_kmax[p0:p1]                # [P, dh]
-                bbox_sc = torch.maximum(
-                    qh.unsqueeze(1) * kmin_h.unsqueeze(0),
-                    qh.unsqueeze(1) * kmax_h.unsqueeze(0),
-                ).sum(dim=-1)  # [Q, P]
+                if use_gaussmax:
+                    kmean_h = p_kmean[p0:p1]          # [P, dh]
+                    disp_h = p_disp[p0:p1]            # [P]
+                    cnt_h = p_cnt[p0:p1].float().clamp_min(1.0)
+                    q_norm = qh.norm(dim=-1, keepdim=True)  # [Q, 1]
+                    pred_sc = (qh @ kmean_h.T) + (q_norm * inv_sqrt_dh) * (
+                        disp_h * torch.sqrt(2.0 * torch.log(cnt_h))
+                    ).unsqueeze(0)                    # [Q, P]
+                else:
+                    kmin_h = p_kmin[p0:p1]            # [P, dh]
+                    kmax_h = p_kmax[p0:p1]            # [P, dh]
+                    pred_sc = torch.maximum(
+                        qh.unsqueeze(1) * kmin_h.unsqueeze(0),
+                        qh.unsqueeze(1) * kmax_h.unsqueeze(0),
+                    ).sum(dim=-1)                     # [Q, P]
 
                 true_sc = torch.full((qh.size(0), n_p), -1e9, dtype=torch.float32, device=device)
                 for pi in range(n_p):
@@ -681,25 +749,33 @@ def _eval_l2_diagnostics(
                 if not bool(keep_q.any().item()):
                     continue
 
-                bbox_m = bbox_sc[keep_q].masked_fill(~causal_valid[keep_q], -1e9)
+                pred_m = pred_sc[keep_q].masked_fill(~causal_valid[keep_q], -1e9)
                 true_m = true_sc[keep_q].masked_fill(~causal_valid[keep_q], -1e9)
                 oracle_p = true_m.argmax(dim=-1)  # [Q']
                 k8 = min(8, n_p)
                 k4 = min(4, n_p)
-                top8 = bbox_m.topk(k8, dim=-1).indices
+                top8 = pred_m.topk(k8, dim=-1).indices
                 top4 = top8[:, :k4]
                 rec4_list.append(float((top4 == oracle_p.unsqueeze(-1)).any(dim=-1).float().mean().item()))
                 rec8_list.append(float((top8 == oracle_p.unsqueeze(-1)).any(dim=-1).float().mean().item()))
                 cv_k = causal_valid[keep_q]
-                gap_vals = (bbox_sc[keep_q] - true_sc[keep_q]).clamp_min(0.0)[cv_k]
+                if use_gaussmax:
+                    gap_vals = (pred_sc[keep_q] - true_sc[keep_q]).abs()[cv_k]
+                else:
+                    gap_vals = (pred_sc[keep_q] - true_sc[keep_q]).clamp_min(0.0)[cv_k]
                 if gap_vals.numel() > 0:
                     gap_list.append(float(gap_vals.mean().item()))
 
+            active_heads_list.append(float(book_active_heads))
             del x, rst, doc, pre, xn2, kv_c
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
         return {
+            "scorer": scorer_used,
+            "active_heads": _round_opt(sum(active_heads_list) / len(active_heads_list), 2) if active_heads_list else None,
+            "slot_min_head_rate": _round_opt(sum(slot_min_head_rates) / len(slot_min_head_rates), 5) if slot_min_head_rates else None,
+            "slot_max_head_rate": _round_opt(sum(slot_max_head_rates) / len(slot_max_head_rates), 5) if slot_max_head_rates else None,
             "page_rate": _round_opt(sum(page_rates) / len(page_rates), 5) if page_rates else None,
             "avg_page_slots": _round_opt(sum(avg_slots_list) / len(avg_slots_list), 3) if avg_slots_list else None,
             "pages_per_head_mean": _round_opt(sum(pages_per_head) / len(pages_per_head), 2) if pages_per_head else None,
@@ -775,6 +851,8 @@ def _eval_pareto_4d_sweep(
                     "loss": _round_opt(float(loss_t.detach().float().item())) if loss_t is not None else None,
                     "depth_mean": _round_opt(_probe_scalar(lp, "depth_mean", "loop_depth_mean"), 5),
                     "slot_rate": _round_opt(_probe_scalar(lp, "slot_rate"), 5),
+                    "slot_min_head_rate": _round_opt(_probe_scalar(lp, "slot_min_head_rate"), 5),
+                    "slot_max_head_rate": _round_opt(_probe_scalar(lp, "slot_max_head_rate"), 5),
                     "page_rate": _round_opt(_probe_scalar(lp, "page_rate"), 5),
                     "hot_pages_per_tok": _round_opt(_probe_scalar(lp, "hot_pages_per_tok"), 6),
                     "avg_page_slots": _round_opt(_probe_scalar(lp, "avg_page_slots"), 3),
@@ -847,6 +925,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="覆盖长书微批激活重算模式",
     )
     parser.add_argument(
+        "--l2-page-min-slots",
+        type=int,
+        default=None,
+        help="覆盖 L2 几何凝聚最小页槽数 l2_page_min_slots（默认 4）",
+    )
+    parser.add_argument(
         "--l2-page-max-slots",
         type=int,
         default=None,
@@ -914,8 +998,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 f"batch_tokens={cfg.train.batch_tokens:,} | short_seq={cfg.model.sequence_len} | "
                 f"long_seq={cfg.train.long_seq_len} (ratio={cfg.train.long_book_ratio:.2f}) | "
                 f"adaptive_l2={cfg.model.loop_omni_v4['enable_adaptive_l2_pages']} "
-                f"(g2max={cfg.model.loop_omni_v4['l2_page_max_slots']}, "
-                f"rand_p={cfg.model.loop_omni_v4['page_rand_open_prob']}, "
+                f"(g2=[{cfg.model.loop_omni_v4['l2_page_min_slots']},{cfg.model.loop_omni_v4['l2_page_max_slots']}], "
                 f"beta_hot=[{hot_lo},{hot_hi}])"
             )
             train_result = run_training(
@@ -1025,6 +1108,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "multi_lane_batch": bool(cfg.train.multi_lane_batch),
             "kda_carry": bool(cfg.train.kda_carry),
             "enable_adaptive_l2_pages": bool(cfg.model.loop_omni_v4["enable_adaptive_l2_pages"]),
+            "l2_page_min_slots": int(cfg.model.loop_omni_v4["l2_page_min_slots"]),
             "l2_page_max_slots": int(cfg.model.loop_omni_v4["l2_page_max_slots"]),
             "page_rand_open_prob": float(cfg.model.loop_omni_v4["page_rand_open_prob"]),
             "pareto_beta_hot_bounds": list(

@@ -4,7 +4,7 @@
 
 ## 状态与实证总表
 
-已完成 `d12-10b` 基线 GPT、`50M v0.1.0–v0.2.1` 探针、`200M v0.3.0` 全原生多模态 **20B 完训收官**，并已合入 **`Loop-Omni v0.4.0`** 全栈架构（正版 Kimi Linear `KDA+` + `A0_stat`/`A0_copy` 冷启动先验 + 真 5 步 Polar Express + 方案 A 自适应 `L2` `PageGate` 与四维正交硬件预算 + Tier-1 `32k/64k` 整本长书不断梯混训 + `sm_120` 全核 `0B` spill + **Phase 3A 6 功能组全网睡眠教师与零 OOM 隐态 Clairaut-JVP 引擎** + 27 桶长书多模态 & 整本跨章睡眠语料管线），并已完成 **4×RTX 5090 500M 四臂消融实测** 与深度排雷收敛定版：
+已完成 `d12-10b` 基线 GPT、`50M v0.1.0–v0.2.1` 探针、`200M v0.3.0` 全原生多模态 **20B 完训收官**，并已合入 **`Loop-Omni v0.4.0`** 全栈架构（正版 Kimi Linear `KDA+` + `A0_stat`/`A0_copy` 冷启动先验 + 真 5 步 Polar Express + **全三级内存金字塔几何统一〔L1/L2 零参在线几何凝聚 + 单标量 `page_disp` `GaussMax` 选页 + 精确 `VOI` 冷回查〕与全网唯一学习型标量 `LoopGate`〔因果 EMA 球面标准化 + 一阶牛顿 `b_ctrl_loop` + 包络 KKT 影子价〕** + Tier-1 `32k/64k` 整本长书不断梯混训 + `sm_89`/`sm_120` 全核 `0B` spill + **Phase 3A 6 功能组全网睡眠教师与零 OOM 隐态 Clairaut-JVP 引擎** + 27 桶长书多模态 & 整本跨章睡眠语料管线），并已完成 **RTX 5090 500M 六臂消融实测** 与四路深度审计终极收敛定版：
 
 | 阶段 / 模型 | 参数量（清醒 / 总参） | 训练预算 / 步数 | 耗时 / 硬件 | 验证集 `val_bpb` | 核心实证结论 |
 |---|---|---|---|---|---|
@@ -12,21 +12,23 @@
 | `Loop-Omni 50M v0.1.0–v0.2.0` | 51.5M (34.7M 非词表) | 0.21B / 6,400 步 | 3.24h / 1×4060 Ti | `1.3334` / `1.3489` | Arm 7b 极简纯核外推稳 74×；定位正交膨胀与浅层怠速 |
 | `Loop-Omni 50M v0.2.1 @ 1.5B` | 47.89M (31.11M 非词表) | 1.507B / 46,000 步 | 18.71h / 1×4060 Ti | `1.2071` (旧50M) / `1.2278` (1.5B) | `R1→4 = +0.0302`；`DynPKM` 消融实锤 `+0.0169 bpb`；50M 收官 |
 | **`Loop-Omni 200M v0.3.0 @ 20B`** | **198.98M (~36M 激活)** | **20.0B / 40,690 步** | **18.33h / 5×RTX 5090** | **`0.8921` (全模态)** | **纯 BF16 + 原生三模态完训；`R1→4` 降 `-0.29 bpb`；定位耦合步长与滑窗拐杖** |
-| **`Loop-Omni 200M v0.4.0` (现行)** | **`212,137,791` (`212.14M` = 清醒 `200.32M` + 睡眠双翼 `11.82M`)** | **4×5090 500M 四臂消融 + `plan_a_v2` 复赛 + Phase 0/3A 实证就绪（待 20B/50B 预训）** | **4×RTX 5090 4.03–5.00h / 1–8 卡 DDP 自由续训** | **`ctrl_4k`: `1.2293` (64k长书 `1.3307`)<br>`tier1_32k_fixed_l2`: `1.2609` (64k长书 `1.1778`)<br>`tier1_32k_plan_a_v2`: `1.2649` (64k长书 `1.1824`)** | **Tier-1 `32k` 混训仅 `+4%` 耗时使 64k 长书暴降 `-0.1529 bpb`；`plan_a_v2` (`80b5c45`) 耗时由 `7.05h → 5.00h` (`8.28s`/步) 并定位出 3 大深层病灶；本轮已根治升级为全四门控单位球面余弦投影 (`α=3.0`) + 四维统一物理总量预算 (`C_k/T_k`, 带宽三方联动) + 纯对数乘性 PI (`kp=1.0`, KKT `λ>0`, 零增参)；Phase 3A 反事实 `40.6%` vs 基线 `0.0%`** |
+| **`Loop-Omni 200M v0.4.0` (现行)** | **`212,120,011` (`212.12M` = 清醒 `200.30M` + 睡眠双翼 `11.82M`)** | **RTX 5090 500M 六臂消融（含 `plan_a_v2/v3`）+ Phase 0/3A 实证就绪（待 20B/50B 预训）** | **RTX 5090 4.00–5.00h / 1–8 卡 DDP 自由续训** | **`ctrl_4k`: `1.2293` (64k `1.3307`)<br>`tier1_32k_fixed_l2`: `1.2609` (64k `1.1778`)<br>`tier1_32k_plan_a_v2`: `1.2649` (64k `1.1824`)<br>`tier1_32k_plan_a_v3`: `1.2768` (64k `1.1907`)** | **Tier-1 `32k` 混训使 64k 长书暴降 `-0.1529 bpb`；`plan_a_v3` (`10bb2ce`, `4.00h`) 四路深度审计挖出 4 条根子病灶（`1/8`&`3/8` 死头塌缩、AdamW+Log-PI 极限环、`3/√d` 球面坍缩、64D AABB 尺寸劫持）；本轮彻底重构为全几何三级记忆金字塔（0 记忆门控参、0 记忆 STE、0 PI、`GaussMax` 热显存近减半 + 精确 `VOI`）+ 全网唯一学习型 `LoopGate`（因果 EMA 球面标准化 + 一阶牛顿 `b_ctrl_loop` + 包络 KKT，净删 `17,780` 参）；Phase 3A 反事实 `40.6%` vs 基线 `0.0%`** |
 
 ### `Loop-Omni v0.4.0` 核心架构与近期进展（[`docs/loop_omni_v0.4.0_spec.md`](docs/loop_omni_v0.4.0_spec.md)）
 
-- **纯残差自适应循环 + 正版 KDA+ + 方案 A 四维正交预算（[`src/loop_omni_v4.py`](src/loop_omni_v4.py)、[`src/init_priors.py`](src/init_priors.py)、[`src/optim.py`](src/optim.py)）**：
-  - 精确总唯一参数 **`212,137,791`**（`212.14M`：非嵌入 `178.58M` + 绑定词表 `33.55M`；其中清醒路径 `200,321,329` / `200.32M`，睡眠双翼 `11,816,462` / `11.82M`，清醒期零睡眠 FLOPs）。
-  - `L2/L6` 先查后想对称骨干（`6 KDA+ : 2 三级 SlotMHA`，零独立滑窗）、`anchor_orth_decay=0.0` 纯残差、对称梯形探针 STE、临界阻尼 PI-on-Output 与单调自校准 `+4` 标量 `w_β`；
+- **纯残差自适应循环 + 正版 KDA+ + 全几何三级内存金字塔（[`src/loop_omni_v4.py`](src/loop_omni_v4.py)、[`src/init_priors.py`](src/init_priors.py)、[`src/optim.py`](src/optim.py)）**：
+  - 精确总唯一参数 **`212,120,011`**（`212.12M`：非嵌入 `178.57M` + 绑定词表 `33.55M`；其中清醒路径 `200,303,549` / `200.30M`，睡眠双翼 `11,816,462` / `11.82M`，净删 `17,780` 个脆弱学习型记忆门控参，清醒期零睡眠 FLOPs）。
+  - `L2/L6` 先查后想对称骨干（`6 KDA+ : 2 三级 SlotMHA`，零独立滑窗）、`anchor_orth_decay=0.0` 纯残差、对称梯形探针 STE；
   - **正版 Kimi Linear `KDA+`（`b5d413f`）**：无跨度上限 Mamba2/KDA 衰减门控、连续词零额外扣血 `dn_extra`、耦合 `β ∈ (0,1)` 保恒等不动点及 `c_t=0` 幽灵探针词完全状态不变性；
   - **冷启动先验与优化器（`9dffa8b`）**：内置 `A0_stat` 词频先验与 `A0_copy` 抄写先验（含 lag-1 `k_conv` 修正）及 `NorMuon` 真 5 步 Polar Express 正交化；
-  - **方案 A 自适应 `L2` `PageGate`、全四门控单位球面余弦投影与四维统一物理硬件总量预算（`d77a508` → `80b5c45` → 本轮三大根治升级）**：`PageGate`（每层仅 `536` 参、L1 同构无偏 Merge-STE、严格因果 `page_close_pos`、零嵌套 STE / 零 Routing KL、`F.linear + gather` 零原子提速 `31×–108×`、`l2_page_max_slots=32` / `page_rand_open_prob=0.005` / `β_hot ≥ 0.5`）。基于 `tier1_32k_plan_a_v2` 复赛诊断，本轮完成三大架构级根治（**零新增参数，精确保持 `212,137,791`**）：① **全四门控单位球面余弦投影**（`_cosine_linear(x, W; scale=3.0)` 覆盖 `Loop/Slot/Page/Fetch` 批前向与流式路径，根除权重膨胀与 `tanh` 饱和死区）；② **四维统一物理硬件总量预算 `C_k / T_k`**（热存修正为物理页量 `C_hot = P_nonforced / (2BTH)` 对齐 `T_hot = 1/128`；跨层带宽修正为真实搬运冷槽当量 `C_bw / T_bw`〔200M 稳态 `17.85`〕，建立 `FetchGate` + `PageGate` 连续保守拆合势 + `LoopGate` 每圈 `L2` 带宽联动三方梯度；Pareto 偏置 `pb = -w_β_hot · log(β_hot / β_bw)`）；③ **纯对数空间乘性 PI 控制器**（5 步短 EMA `0.8/0.2`、无量纲默认 `loop/slot/page/bw_kp = 1.0`、严守 KKT `λ_eff > 0` 无负补贴）。
-- **Tier-1 `32k/64k` 整本长书不断梯混训与 4×5090 500M 消融/复赛总结（[`scripts/run_v040_cloud_ablation.py`](scripts/run_v040_cloud_ablation.py)）**：
+  - **全三级内存金字塔几何统一与全网唯一学习型 `LoopGate`（本轮基于 `tier1_32k_plan_a_v3` 四路深度审计重构）**：
+    - **0 学习型记忆门控参、0 记忆 STE、0 PI**：① **L1 冷存**：每头本征键散布因果 EMA `σ_{k,h}` 归一化在线几何凝聚封槽（`||k_t - k̄_open||_2 / σ_{k,h} > τ_cold`，保留平滑 `w_eff = σ(w_w(x_norm))`，8 头全活彻底消灭 `1/8` 塌缩）；② **L2 热存 + `GaussMax`**：同源几何凝聚切页（`c ∈ [4, 32]`，`l2_page_min_slots=4`，删除 `[k_min, k_max]` 与 Merge-STE，每页仅存单标量 `page_disp (σ_p)` 令热显存与 HBM 读流量近减半，以 `score_GM = q·k̄_p + (||q||/√dh)·σ_p·√(2 ln c_p)` 根治 64D AABB 尺寸劫持）；③ **冷→热带宽 `VOI`**：精确信息价值 `VOI = logsumexp(lgt_needle) - lse_hot > τ_bw`（含未闭合多词 L1 细槽同构项，零探索浪涌，训练与推理按需跳过冷核，彻底消灭 `3/8` 死头塌缩）。三轴分别以 1 个不乘 `lr_mult` 的全网标量一阶稳控，推理期零训练直接通过 `τ_cold·β_cold^0.5`、`τ_hot·β_hot^0.5`、`τ_bw + log(β_bw)` 单调响应！
+    - **全网唯一学习型标量门控 `LoopGate`**：因果 EMA 去中心方差标准化球面投影（`d=256..4096` 宽不变 `mean=0, std=1`）+ 外置深度项 `w_loop_meta[0]·log(1+r)` + `4·tanh(·/4)` 外一阶灵敏度归一化牛顿阈值 `b_ctrl_loop`（移出 AdamW、不乘 `lr_mult`）+ 名义微批 hook 包络定理 Ratio-of-EMAs KKT 影子价 `λ_loop` + `w_beta_loop`（训练期 Pareto 采样仅扰动 `β_compute`，保持 `β_cold=β_hot=β_bw=1.0`）。
+- **Tier-1 `32k/64k` 整本长书不断梯混训与 RTX 5090 500M 六臂消融总结（[`scripts/run_v040_cloud_ablation.py`](scripts/run_v040_cloud_ablation.py)）**：
   - 多路去相关流（`multi_lane_batch`）+ 原生零同步 `kda_carry_state`（兼容 5 档 `ckpt_mode`）+ 整本长书精确 BPTT 混训（`LongBookLaneStream` + `_LongShortTokenScheduler`，长书微批临时切 `long_ckpt_mode="all"`）+ `grid.x/y` 互换解除 `256k` 核上限。
-  - **4×RTX 5090 500M 四臂消融 + 复赛（`step 1907`, `runs/v040_ablation_500m/`）**：`ctrl_4k`（4.03h, `val_bpb=1.2293`, 64k 长书 `1.3307`）vs `tier1_32k_fixed_l2`（4.19h 仅 `+4%`, `val_bpb=1.2609`, 64k 长书 **`1.1778`** 净降 **`-0.1529 bpb`**）；复赛 **`tier1_32k_plan_a_v2`**（`80b5c45`）将耗时从初版 `7.05h` 压至 **`5.00h`（稳态 `8.28s`/步，`17.99 GiB` 持平 `fixed_l2`）**、`val_bpb=1.2649`、64k 长书 **`1.1824`**（`32k..64k` 桶 `1.1717`），并由此精确定位出无界内积 `tanh` 饱和、`P/S` 与 `mean(f_q)` 错账致 `L2 page_rate=0.0` 及加性 PI 负乘子 3 大深层病灶，均已于本轮彻底根治。
+  - **RTX 5090 500M 六臂消融实测（`step 1907`, `runs/v040_ablation_500m/`）**：`ctrl_4k`（4.03h, `val_bpb=1.2293`, 64k `1.3307`）vs `tier1_32k_fixed_l2`（4.19h, `val_bpb=1.2609`, 64k **`1.1778`** 净降 **`-0.1529 bpb`**）vs `tier1_32k_plan_a_v2`（5.00h, `val_bpb=1.2649`, 64k `1.1824`）vs **`tier1_32k_plan_a_v3`**（`10bb2ce`, **`4.00h`**, `val_bpb=1.2768`, 64k `1.1907`, `aps=12.12`, `gap=45.75 (-39%)`, `recall@4=0.0713`）；四路只读审计交叉定位出 `1/8`&`3/8` 多头塌缩、AdamW+Log-PI 极限环、`3/√d` 球面坍缩与 64D AABB 尺寸劫持 4 条结构病灶，已于本轮全部从第一性原理根除，且 `_eval_l2_diagnostics` 同步升级至 `GaussMax` 与多头活跃度追踪。
 - **Phase 3A 6 功能组全网睡眠教师与零 OOM 隐态 Clairaut-JVP（[`src/sleep_v4.py`](src/sleep_v4.py)）**：
-  - 全网 135 张 `>=2D` 清醒矩阵（`196,838,400` / `196.84M` 参：`dyn_pkm 7 / embed 1 / mixers 71 / routed_moe 24 / routers 8 / shared_ffn 24`）分 6 功能组按 `1/fan_in` μP 尺度不变更新（严剔 1D 标量/Norm/Conv 与 STE 预算控制器）；零初始化隐态残差教师头统一温度 `T=1.0`（step-0 `KL=0.00`）、分块 `C=512` 解析 Softmax + `uint16` 按需重算锚定池（212.14M / `V=65,536` `T=1024` 峰值仅 `5.18 GiB`）；零漏题反事实单次出现准确率达 **`40.6%`**（No-Sleep / 旧 L5-Only / Naive NTP 均为 `0.0%`），真实 65k BPE 长文档单晚净记忆增益 `+0.5019 nats`。支持 [`src/generate.py`](src/generate.py) `--sleep-delta` 可逆挂载与四维预算旋钮。
+  - 全网 135 张 `>=2D` 清醒矩阵（`196,838,400` / `196.84M` 参：`dyn_pkm 7 / embed 1 / mixers 71 / routed_moe 24 / routers 8 / shared_ffn 24`）分 6 功能组按 `1/fan_in` μP 尺度不变更新（严剔 1D 标量/Norm/Conv 与 `LoopGate`）；零初始化隐态残差教师头统一温度 `T=1.0`（step-0 `KL=0.00`）、分块 `C=512` 解析 Softmax + `uint16` 按需重算锚定池（212.12M / `V=65,536` `T=1024` 峰值仅 `5.18 GiB`）；零漏题反事实单次出现准确率达 **`40.6%`**（No-Sleep / 旧 L5-Only / Naive NTP 均为 `0.0%`），真实 65k BPE 长文档单晚净记忆增益 `+0.5019 nats`。支持 [`src/generate.py`](src/generate.py) `--sleep-delta` 可逆挂载与四维预算旋钮。
 - **零外依 NVRTC 内核（`sm_89` + `sm_120` 全核 `0B` spill）与 1–8 卡 DDP 底座**：
   - [`src/kda_plus_v4_nvrtc.py`](src/kda_plus_v4_nvrtc.py) 与 [`src/slot_mha_v4_nvrtc.py`](src/slot_mha_v4_nvrtc.py) 通过 `c24e194`/`438c228` `__launch_bounds__` 优化达成 RTX 4060 Ti (`sm_89`) 与 RTX 5090 (`sm_120`) 双架构全核 **`0B` local spill**；支持 `1–8` 卡自由切换续训与三模态游标重分片（[`src/ddp_utils.py`](src/ddp_utils.py)、[`src/mm_dataloader.py`](src/mm_dataloader.py)）及 `--ckpt-mode deep3` / `kda` 等选择性激活重算。
 - **全原生多模态 27 桶长书与 Phase 3A 跨章睡眠语料管线**：
@@ -71,7 +73,7 @@ $env:RUN_GPU_TESTS = "1"; .venv\Scripts\python -m pytest -q
 
 # 训练（可选运行态开关：--micro-batch-size <N> / --ckpt-mode {all,kda,deep3,kda+deep3,none} / --grad-checkpoint / --no-cuda-graph）
 .venv\Scripts\python -m src.train --config configs/smoke-d4.json
-# Loop-Omni v0.4.0（212.14M = 清醒 200.32M + 睡眠双翼 11.82M，正版 KDA+ + 方案 A PageGate + Tier-1 长书混训）
+# Loop-Omni v0.4.0（212.12M = 清醒 200.30M + 睡眠双翼 11.82M，正版 KDA+ + 全几何三级金字塔 + 唯一学习型 LoopGate + Tier-1 长书混训）
 .venv\Scripts\python -m src.train --config configs/loop-omni-200m-v0.4.0-smoke.json
 .venv\Scripts\python -m src.train --config configs/loop-omni-200m-v0.4.0-20b.json --ckpt-mode deep3
 

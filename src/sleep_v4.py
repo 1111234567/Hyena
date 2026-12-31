@@ -2,7 +2,7 @@
 
 核心设计（经本机 RTX 4060 Ti 4 项零漏题实测与 212M/65k 显存压测验明）：
   1. 拓扑无关 6 功能组矩阵分区（`routed_moe`, `dyn_pkm`, `mixers`, `shared_ffn`, `routers`, `embed`）：
-     - 严格剔除全部 STE 硬件预算控制器（`LoopGate / SlotGate / FetchGate / raw_w_beta_*`）；
+     - 严格剔除唯一学习型 STE 硬件预算控制器（`LoopGate / raw_w_beta_loop`）；
      - 严格剔除全部 1D 标量/温度/Norm/偏置（`p.ndim < 2`，如 `ssmax_gamma`）及 1D 深度卷积核（`q_conv/k_conv/v_conv`）；
      - 严格剔除睡眠双翼与多模态前端，采用精确 `1 / fan_in` μP 尺度不变步长，50M → 200M → 8.3B 零改代码泛化。
   2. 零初始化隐态残差教师头（`sleep_w_teach [d, d]`）：
@@ -17,7 +17,7 @@
      - MoE 路由专家按 `sum g_{t,e} * eta_t`、DynPKM 槽按 `sum w_{t,s} * eta_t`、输入词表行按 `sum_{x_t=v} eta_t` 衰减；
      - 未命中单元严格零衰减、零废话稀释，预训练基座 `phi_0` 永不衰减。
   5. 精确隐态 Clairaut-Swap JVP 元反向：
-     - 冻结全部离散路由/门控掩码（MoE top-k、DynPKM top-k、SlotGate、L2 top-pages、STE）跑 2 遍 FP32 `no_grad` 隐态探针；
+     - 冻结全部离散路由/门控掩码（MoE top-k、DynPKM top-k、几何 L1/L2 封槽封页、L2 top-pages、VOI 与 LoopGate STE）跑 2 遍 FP32 `no_grad` 隐态探针；
      - 严格遵循乘积法则 `dz = dh @ W_lm^T + h_mid @ V_lm^T` 与精确 `L_anchor` 标量 Clairaut 项 `-anchor_weight * s_chunk * c_anc`；
      - 全程通过 `torch.autograd.grad` 计算内部梯度，绝不清空或污染清醒主干已有 `.grad`（100% 兼容梯度累积与 DDP）。
 """
@@ -46,18 +46,6 @@ SLEEP_FUNC_GROUPS: tuple[str, ...] = (
 SLEEP_GROUP_TO_IDX: dict[str, int] = {g: i for i, g in enumerate(SLEEP_FUNC_GROUPS)}
 
 _FROZEN_GATE_SUFFIXES: tuple[str, ...] = (
-    ".w_b.weight",
-    ".w_eta0.weight",
-    ".w_eta1.weight",
-    ".w_s",
-    ".b_slot",
-    ".w_page_k",
-    ".w_page_m",
-    ".w_page_cos",
-    ".b_page",
-    ".w_fetch.weight",
-    ".w_ent",
-    ".b_fetch",
     ".theta_raw",
     ".beta0",
     ".beta1",
@@ -72,7 +60,6 @@ _FROZEN_PREFIXES: tuple[str, ...] = (
     "vis_norm.",
     "aud_norm.",
     "w_loop",
-    "b_loop",
     "skip_norm.",
     "raw_w_beta_",
     "norm_f.",
@@ -166,7 +153,7 @@ def sleep_trainable_parameters(model: "LoopOmniV4Model") -> list[nn.Parameter]:
 
 
 def _sleep_budget_controller_parameters(model: "LoopOmniV4Model") -> list[nn.Parameter]:
-    """收集在睡眠 Core 前向中接收 `sleep_budget_loss` 梯度的 STE 硬件预算控制器参数。"""
+    """收集在睡眠 Core 前向中接收 `sleep_budget_loss` 梯度的全网唯一学习型预算门控 `LoopGate` 参数。"""
     ps: list[nn.Parameter] = []
     seen: set[int] = set()
 
@@ -184,20 +171,9 @@ def _sleep_budget_controller_parameters(model: "LoopOmniV4Model") -> list[nn.Par
     for obj in (
         model.w_loop,
         model.w_loop_meta,
-        model.b_loop,
         model.raw_w_beta_loop,
-        model.raw_w_beta_slot,
-        model.raw_w_beta_page,
-        model.raw_w_beta_bw,
     ):
         _add(obj)
-    for sm in model._slot_modules:
-        for obj in (
-            sm.w_b, sm.w_eta0, sm.w_eta1, sm.w_s, sm.b_slot,
-            sm.w_page_k, sm.w_page_m, sm.w_page_cos, sm.b_page,
-            sm.w_fetch, sm.w_ent, sm.b_fetch,
-        ):
-            _add(obj)
     return ps
 
 
@@ -477,25 +453,84 @@ def forward_waking_hidden_v4(
             orig_l2_pack = _slot4.l2_pack_pages_v4
             pack_ctr = [0]
 
-            def _wrap_l2_pack(*args, **kwargs):
+            def _wrap_l2_pack(slot_k, slot_v, slot_m, slot_docs, head_offs, *args, **kwargs):
                 kk = f"l2_pack:{pack_ctr[0]}"
                 pack_ctr[0] += 1
                 if frozen_masks is not None and kk in frozen_masks:
-                    fp = frozen_masks[kk]
-                    kw2 = dict(kwargs)
-                    if kw2.get("page_open_prob") is not None:
-                        kw2["page_open_prob"] = torch.where(
-                            fp,
-                            torch.ones_like(kw2["page_open_prob"]),
-                            torch.zeros_like(kw2["page_open_prob"]),
-                        )
-                        kw2["page_forced_open"] = fp
-                        if kw2.get("page_rand_open") is not None:
-                            kw2["page_rand_open"] = torch.zeros_like(kw2["page_rand_open"])
-                    return orig_l2_pack(*args, **kw2)
-                res = orig_l2_pack(*args, **kwargs)
-                if record_masks is not None and "page_hard_open" in res:
-                    record_masks[kk] = res["page_hard_open"].detach().to(torch.bool).clone()
+                    fm = frozen_masks[kk]
+                    p_st = fm["page_slot_start"]
+                    p_cnt = fm["page_slot_cnt"]
+                    P_tot = int(p_cnt.numel())
+                    dh = int(slot_k.shape[-1])
+                    dev = slot_k.device
+                    if P_tot > 0:
+                        cnt_l = p_cnt.to(device=dev, dtype=torch.long)
+                        st_l = p_st.to(device=dev, dtype=torch.long)
+                        p_idx = torch.repeat_interleave(torch.arange(P_tot, device=dev, dtype=torch.long), cnt_l)
+                        n_ent = int(p_idx.numel())
+                        cum_cnt = cnt_l.cumsum(0) - cnt_l
+                        local_off = torch.arange(n_ent, device=dev, dtype=torch.long) - torch.repeat_interleave(cum_cnt, cnt_l)
+                        s_idx = torch.repeat_interleave(st_l, cnt_l) + local_off
+                        sk_f = slot_k.index_select(0, s_idx).float()
+                        sv_f = slot_v.index_select(0, s_idx).float()
+                        sm_f = slot_m.index_select(0, s_idx).float().clamp_min(1e-6)
+                        pm = torch.zeros((P_tot,), dtype=torch.float32, device=dev)
+                        pm.index_add_(0, p_idx, sm_f)
+                        inv_pm = 1.0 / pm.clamp_min(1e-12)
+                        pkm = torch.zeros((P_tot, dh), dtype=torch.float32, device=dev)
+                        pkm.index_add_(0, p_idx, sm_f.unsqueeze(-1) * sk_f)
+                        pkm = pkm * inv_pm.unsqueeze(-1)
+                        pvm = torch.zeros((P_tot, dh), dtype=torch.float32, device=dev)
+                        pvm.index_add_(0, p_idx, sm_f.unsqueeze(-1) * sv_f)
+                        pvm = pvm * inv_pm.unsqueeze(-1)
+                        diff_k = sk_f - pkm.index_select(0, p_idx)
+                        pvar = torch.zeros((P_tot,), dtype=torch.float32, device=dev)
+                        pvar.index_add_(0, p_idx, sm_f * (diff_k * diff_k).sum(dim=-1))
+                        pdisp = (pvar * inv_pm).clamp_min(0.0).sqrt()
+                        plogm = torch.log(pm.clamp_min(1e-12))
+                    else:
+                        pkm = torch.empty((0, dh), dtype=torch.float32, device=dev)
+                        pvm = torch.empty((0, dh), dtype=torch.float32, device=dev)
+                        pm = torch.empty((0,), dtype=torch.float32, device=dev)
+                        plogm = torch.empty((0,), dtype=torch.float32, device=dev)
+                        pdisp = torch.empty((0,), dtype=torch.float32, device=dev)
+                    out_p: dict[str, Any] = {
+                        "page_k_mean": pkm,
+                        "page_v_mean": pvm,
+                        "page_m": pm,
+                        "page_log_m": plogm,
+                        "page_disp": pdisp,
+                        "page_docs": fm["page_docs"].to(device=dev),
+                        "page_slot_start": p_st.to(device=dev),
+                        "page_slot_cnt": p_cnt.to(device=dev),
+                        "page_head_offs": fm["page_head_offs"].to(device=dev),
+                        "page_bh": fm["page_bh"].to(device=dev),
+                        "page_size": fm["page_size"],
+                        "page_max_slots": fm["page_max_slots"],
+                        "page_min_slots": fm["page_min_slots"],
+                        "adaptive_pages": fm["adaptive_pages"],
+                        "page_hard_open": fm["page_hard_open"].to(device=dev),
+                    }
+                    if "page_close_pos" in fm:
+                        out_p["page_close_pos"] = fm["page_close_pos"].to(device=dev)
+                    return out_p
+                res = orig_l2_pack(slot_k, slot_v, slot_m, slot_docs, head_offs, *args, **kwargs)
+                if record_masks is not None:
+                    snap: dict[str, Any] = {
+                        "page_docs": res["page_docs"].detach().clone(),
+                        "page_slot_start": res["page_slot_start"].detach().clone(),
+                        "page_slot_cnt": res["page_slot_cnt"].detach().clone(),
+                        "page_head_offs": res["page_head_offs"].detach().clone(),
+                        "page_bh": res["page_bh"].detach().clone(),
+                        "page_size": int(res.get("page_size", 16)),
+                        "page_max_slots": int(res.get("page_max_slots", 32)),
+                        "page_min_slots": int(res.get("page_min_slots", 4)),
+                        "adaptive_pages": bool(res.get("adaptive_pages", False)),
+                        "page_hard_open": res["page_hard_open"].detach().clone(),
+                    }
+                    if "page_close_pos" in res:
+                        snap["page_close_pos"] = res["page_close_pos"].detach().clone()
+                    record_masks[kk] = snap
                 return res
 
             _patch(_slot4, "l2_pack_pages_v4", _wrap_l2_pack)
@@ -506,12 +541,13 @@ def forward_waking_hidden_v4(
             def _wrap_hot(*args, **kwargs):
                 kk = f"l2_hot:{hot_ctr[0]}"
                 hot_ctr[0] += 1
-                o_hot, ent, top_p = orig_hot(*args, **kwargs)
+                o_hot, voi, top_p = orig_hot(*args, **kwargs)
                 if frozen_masks is not None and kk in frozen_masks:
-                    return o_hot, ent, frozen_masks[kk]
+                    f_voi, f_top = frozen_masks[kk]
+                    return o_hot, f_voi, f_top
                 if record_masks is not None:
-                    record_masks[kk] = top_p.detach().clone()
-                return o_hot, ent, top_p
+                    record_masks[kk] = (voi.detach().clone(), top_p.detach().clone())
+                return o_hot, voi, top_p
 
             _patch(_slot4, "l2_hot_read_v4", _wrap_hot)
 
@@ -582,14 +618,13 @@ def run_sleep_wings_hidden(
 
     log_bs = math.log(max(beta_s, 1e-6))
     lb_s = -model.w_beta_loop() * log_bs
-    sb_s = -model.w_beta_slot() * log_bs
-    pb_s = -model.w_beta_page() * log_bs
-    bb_s = -model.w_beta_bw() * log_bs
     if not return_budget_and_stats:
         lb_s = lb_s.detach()
-        sb_s = sb_s.detach()
-        pb_s = pb_s.detach()
-        bb_s = bb_s.detach()
+    tau_cold_s, tau_hot_s, tau_bw_s = model._resolve_geo_thresholds(
+        eff_beta_cold=beta_s,
+        beta_hot=beta_s,
+        beta_bw=beta_s,
+    )
 
     use_adaptive_l2 = bool(getattr(model.cfg, "enable_adaptive_l2_pages", True))
     core_res = model._run_core(
@@ -614,9 +649,9 @@ def run_sleep_wings_hidden(
         beta_hot=beta_s,
         beta_bw=beta_s,
         lb_tensor=lb_s,
-        sb_tensor=sb_s,
-        pb_tensor=pb_s,
-        bb_tensor=bb_s,
+        tau_cold_tensor=tau_cold_s,
+        tau_hot_tensor=tau_hot_s,
+        tau_bw_tensor=tau_bw_s,
         record_stats=False,
     )
 
@@ -630,25 +665,8 @@ def run_sleep_wings_hidden(
 
     in_train_grad = bool(model.training and torch.is_grad_enabled())
     sleep_budget_loss = e_sleep.new_zeros((), dtype=torch.float32)
-    if in_train_grad:
-        if model.cfg.enable_core_skip:
-            sleep_budget_loss = sleep_budget_loss + core_res["loop_budget_acc"] / float(max(1, B * T))
-        if model.cfg.enable_slot_compression:
-            sc_sleep = core_res["core_slot_cache"]
-            if sc_sleep is not None:
-                eff_lam_s = float(beta_s) * model.lambda_slot_eff.clamp_min(0.0) + model.lambda_slot_eff.clamp_max(0.0)
-                nf = (~sc_sleep["forced_open"]).float()
-                p_b = torch.sigmoid(sc_sleep["u_b"].float())
-                sleep_budget_loss = sleep_budget_loss + (eff_lam_s * p_b * nf).sum() / nf.sum().clamp_min(1.0)
-        if use_l2_fetch and use_adaptive_l2:
-            sc_sleep = core_res["core_slot_cache"]
-            if sc_sleep is not None and "page_open_prob" in sc_sleep and "page_nonforced" in sc_sleep:
-                eff_lam_p = float(beta_s) * model.lambda_page_eff.clamp_min(0.0) + model.lambda_page_eff.clamp_max(0.0)
-                pnf = sc_sleep["page_nonforced"].float()
-                pp = sc_sleep["page_open_prob"].float()
-                sleep_budget_loss = sleep_budget_loss + (eff_lam_p * pp * pnf).sum() / pnf.sum().clamp_min(1.0)
-        if use_l2_fetch:
-            sleep_budget_loss = sleep_budget_loss + core_res["bw_budget_acc"] / core_res["bw_budget_den"].clamp_min(1.0)
+    if in_train_grad and model.cfg.enable_core_skip:
+        sleep_budget_loss = sleep_budget_loss + core_res["loop_budget_acc"] / float(max(1, B * T))
 
     extra = {
         "sleep_budget_loss": sleep_budget_loss,

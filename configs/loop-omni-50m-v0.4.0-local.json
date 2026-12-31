@@ -23,6 +23,7 @@
       "raw_lambda_route": 0.1,
       "l2_page_size": 16,
       "l2_top_pages": 4,
+      "l2_page_min_slots": 4,
       "l2_page_max_slots": 32,
       "moe_shared": 1,
       "moe_shared_dim": 256,

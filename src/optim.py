@@ -73,6 +73,7 @@ _V4_FORBIDDEN_MUON_SEGMENTS: frozenset[str] = frozenset({
     "raw_w_beta_page",
     "raw_w_beta_bw",
     "b_loop",
+    "b_ctrl_loop",
     "b_slot",
     "b_page",
     "b_fetch",
@@ -80,6 +81,11 @@ _V4_FORBIDDEN_MUON_SEGMENTS: frozenset[str] = frozenset({
     "w_page_m",
     "w_page_cos",
     "w_loop_meta",
+    "sink_sigma",
+    "ssmax_gamma",
+    "theta_raw",
+    "beta0",
+    "beta1",
 })
 
 

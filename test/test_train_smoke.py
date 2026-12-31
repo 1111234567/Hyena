@@ -771,3 +771,53 @@ def test_health_probe_calls_diagnostic_stats_before_clearing_mla_window(tmp_path
     d_idx = events_order.index("diagnostic_stats")
     assert events_order[d_idx:d_idx + 2] == ["diagnostic_stats", "clear_mla_window"], events_order
 
+
+def test_evaluate_v4_health_probe_and_format_summary():
+    """验证 v0.4.0 新全几何探针健康判定（移除旧 lambda_slot/page/bw 零误报）与紧凑摘要缺失回退 '-'。"""
+    probes_new = {
+        "depth_mean": 2.48,
+        "slot_rate": 0.126,
+        "slot_min_head_rate": 0.105,
+        "slot_max_head_rate": 0.148,
+        "page_rate": 0.064,
+        "avg_page_slots": 15.6,
+        "hot_pages_per_tok": 0.00806,
+        "fetch_rate": 0.152,
+        "bw_slots_per_tok": 17.6,
+        "tau_cold": 1.24,
+        "tau_hot": 1.36,
+        "tau_bw": -1.48,
+        "b_ctrl_loop": 0.08,
+        "lambda_loop": 0.0042,
+        "lambda_loop_kkt": 0.0042,
+        "w_beta_loop": 0.94,
+        "loop_gate_tanh_saturation_frac": 0.0,
+    }
+    verdict = train_mod.evaluate_v4_health_probe(
+        probes_new, step_done=200, warmup_steps=50, v4_cfg={}, loss_val=2.3, grad_norm_val=0.7,
+    )
+    assert verdict["status"] == "ok" and not verdict["warnings"] and not verdict["redlines"] and not verdict["criticals"]
+
+    line = train_mod._format_v4_probe_summary(probes_new)
+    assert "depth=2.48" in line
+    assert "slot=0.126(0.105/0.148)" in line
+    assert "page=0.064(s=15.6)" in line
+    assert "hot=0.00806" in line
+    assert "fetch=0.152(bw=17.6)" in line
+    assert "tau(c/h/b)=1.24/1.36/-1.48" in line
+    assert "b_l=0.08" in line
+    assert "lam_l=0.0042" in line
+    assert "w_beta_l=0.94" in line
+
+    # 缺失旧/新键时统一回退 '-'，绝不抛出 KeyError
+    empty_line = train_mod._format_v4_probe_summary({})
+    assert "depth=-" in empty_line and "slot=-(-/-)" in empty_line and "tau(c/h/b)=-/-/-" in empty_line
+
+    # 新阈值 NaN/Inf 必须触发 critical
+    bad = train_mod.evaluate_v4_health_probe(
+        {**probes_new, "tau_cold": float("nan")},
+        step_done=200, warmup_steps=50, v4_cfg={}, loss_val=2.3, grad_norm_val=0.7,
+    )
+    assert bad["status"] == "critical" and any("tau_cold" in c for c in bad["criticals"])
+
+

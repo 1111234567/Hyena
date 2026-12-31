@@ -130,6 +130,7 @@ DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
     "l2_page_size": 16,
     "l2_top_pages": 16,
     "enable_adaptive_l2_pages": True,
+    "l2_page_min_slots": 4,
     "l2_page_max_slots": 32,
     "page_target_rate": 0.0625,
     "page_warmup_rate": 0.15,
@@ -636,7 +637,13 @@ def _derive_loop_omni_v4(raw: object, depth: int, n_embd: int, head_dim: int) ->
     _check(merged["raw_lambda_route"] >= 0.0, "raw_lambda_route 必须 >= 0", "model.loop_omni_v4")
     _check(merged["l2_page_size"] >= 1, "l2_page_size 必须 >= 1", "model.loop_omni_v4")
     _check(merged["l2_top_pages"] >= 1, "l2_top_pages 必须 >= 1", "model.loop_omni_v4")
+    _check(merged["l2_page_min_slots"] >= 1, "l2_page_min_slots 必须 >= 1", "model.loop_omni_v4")
     _check(merged["l2_page_max_slots"] >= 1, "l2_page_max_slots 必须 >= 1", "model.loop_omni_v4")
+    _check(
+        merged["l2_page_min_slots"] <= merged["l2_page_max_slots"],
+        "l2_page_min_slots 不能大于 l2_page_max_slots",
+        "model.loop_omni_v4",
+    )
     _check(
         0.0 < merged["page_target_rate"] <= 1.0 and 0.0 < merged["page_warmup_rate"] <= 1.0,
         "page_target_rate / page_warmup_rate 必须在 (0, 1] 范围内",

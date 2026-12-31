@@ -422,3 +422,123 @@ def test_lr_multiplier_single_source_and_ddp_dead_function_removed():
                 ddp_utils.compute_lr_multiplier(s, cfg, start_frac=0.2)
             )
         assert optim_mod.lr_multiplier(19, cfg) == pytest.approx(0.1)
+
+
+def test_v4_geometric_param_grouping_and_whitelist():
+    """验证 Loop-Omni v0.4.0 全几何金字塔剩余参数（w_loop/w_loop_meta/raw_w_beta_loop/w_w/sink_sigma/ssmax_gamma/theta_raw/beta0/beta1 等）精确落入对应 NorMuon/AdamW 参数组。"""
+
+    class _MockSlotAttn(nn.Module):
+        def __init__(self, d: int = 32, h: int = 4, dh: int = 8) -> None:
+            super().__init__()
+            self.wq = nn.Linear(d, d, bias=False)
+            self.wk = nn.Linear(d, d, bias=False)
+            self.wv = nn.Linear(d, d, bias=False)
+            self.wo = nn.Linear(d, d, bias=False)
+            self.w_gate = nn.Linear(d, d, bias=False)
+            self.w_w = nn.Linear(d, h, bias=True)
+            self.sink_sigma = nn.Parameter(torch.full((h,), -2.0))
+            self.ssmax_gamma = nn.Parameter(torch.zeros(h))
+            self.q_raw_proj = nn.Parameter(torch.randn(h, dh, dh))
+            self.g_raw = nn.Linear(d, d, bias=True)
+            self.theta_raw = nn.Parameter(torch.full((h,), -2.0))
+            self.beta0 = nn.Parameter(torch.ones(h))
+            self.beta1 = nn.Parameter(torch.ones(h))
+
+    class _MockKdaAttn(nn.Module):
+        def __init__(self, d: int = 32, h: int = 4) -> None:
+            super().__init__()
+            self.wq = nn.Linear(d, d, bias=False)
+            self.w_beta = nn.Linear(d, h, bias=True)
+            self.q_conv = nn.Conv1d(d, d, kernel_size=4, groups=d, bias=False)
+            self.a_log = nn.Parameter(torch.zeros(h))
+
+    class _MockBlock(nn.Module):
+        def __init__(self, attn: nn.Module) -> None:
+            super().__init__()
+            self.attn = attn
+            self.norm = nn.LayerNorm(32)
+
+    class _MockDynPKM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.values = nn.Linear(16, 32, bias=False)
+            self.k_proj = nn.Linear(32, 16, bias=False)
+
+    class _MockV4Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._is_loop_omni_v4 = True
+            self.wte = nn.Embedding(64, 32)
+            self.prelude = nn.ModuleList([_MockBlock(_MockKdaAttn())])
+            self.core = nn.ModuleList([_MockBlock(_MockSlotAttn()), _MockBlock(_MockKdaAttn())])
+            self.coda = nn.ModuleList([_MockBlock(_MockSlotAttn())])
+            self.w_raw_mqa = nn.Linear(32, 16, bias=False)
+            self.dyn_pkm = _MockDynPKM()
+            self.w_loop = nn.Linear(64, 1, bias=False)
+            self.w_loop_meta = nn.Parameter(torch.zeros(2))
+            self.raw_w_beta_loop = nn.Parameter(torch.tensor(0.5413))
+            self.sleep_w_teach = nn.Linear(32, 32, bias=False)
+            self.coord_mlp = nn.Linear(4, 32, bias=True)
+            # 一阶控制阈值均为 buffer，绝不进入优化器
+            self.register_buffer("b_ctrl_loop", torch.zeros(()))
+            self.register_buffer("tau_cold", torch.tensor(1.25))
+            self.register_buffer("tau_hot", torch.tensor(1.35))
+            self.register_buffer("tau_bw", torch.tensor(-1.5))
+
+    m = _MockV4Model()
+    opt = build_optimizer(m, _train_cfg(optimizer="normuon", lr=0.008))
+    id_to_group = {
+        id(p): g["name"]
+        for g in opt.param_groups
+        for p in g["params"]
+    }
+    by_name = {n: id_to_group[id(p)] for n, p in m.named_parameters() if p.requires_grad}
+
+    assert by_name["wte.weight"] == "adamw_embed"
+    assert by_name["dyn_pkm.values.weight"] == "adamw_mem_table"
+    assert by_name["dyn_pkm.k_proj.weight"] == "adamw_ctrl"
+
+    # 骨干矩阵入 muon_pc / muon_core
+    assert by_name["prelude.0.attn.wq.weight"] == "muon_pc"
+    assert by_name["core.0.attn.wq.weight"] == "muon_core"
+    assert by_name["core.0.attn.w_gate.weight"] == "muon_core"
+    assert by_name["core.0.attn.q_raw_proj"] == "muon_core"
+    assert by_name["core.0.attn.g_raw.weight"] == "muon_core"
+    assert by_name["coda.0.attn.q_raw_proj"] == "muon_pc"
+    assert by_name["w_raw_mqa.weight"] == "muon_pc"
+
+    # 2D 控制头入 adamw_ctrl (wd=0.01)
+    for ctrl_2d in (
+        "w_loop.weight",
+        "core.0.attn.w_w.weight",
+        "coda.0.attn.w_w.weight",
+        "prelude.0.attn.w_beta.weight",
+        "core.1.attn.w_beta.weight",
+        "sleep_w_teach.weight",
+        "coord_mlp.weight",
+    ):
+        assert by_name[ctrl_2d] == "adamw_ctrl", f"{ctrl_2d} -> {by_name[ctrl_2d]}"
+
+    # 0D/1D 标量、偏置、Norm、Conv 入 adamw_nodcy (wd=0.0)
+    for nodcy_p in (
+        "w_loop_meta",
+        "raw_w_beta_loop",
+        "core.0.attn.w_w.bias",
+        "core.0.attn.g_raw.bias",
+        "core.0.attn.sink_sigma",
+        "core.0.attn.ssmax_gamma",
+        "core.0.attn.theta_raw",
+        "core.0.attn.beta0",
+        "core.0.attn.beta1",
+        "coda.0.attn.sink_sigma",
+        "coda.0.attn.ssmax_gamma",
+        "coda.0.attn.theta_raw",
+        "coda.0.attn.beta0",
+        "coda.0.attn.beta1",
+        "prelude.0.attn.w_beta.bias",
+        "prelude.0.attn.q_conv.weight",
+        "prelude.0.attn.a_log",
+        "coord_mlp.bias",
+    ):
+        assert by_name[nodcy_p] == "adamw_nodcy", f"{nodcy_p} -> {by_name[nodcy_p]}"
+

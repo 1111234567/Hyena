@@ -546,17 +546,32 @@ def _pareto_beta_hot_bounds(beta_min: float, beta_max: float) -> tuple[float, fl
 
 @torch.no_grad()
 def _reset_v4_dual_step_counters(raw_model: torch.nn.Module) -> None:
-    """清零 v4 四轴对偶 PI 步内累计缓冲（纯 Pareto 步刷新日志探针后调用，确保对偶 PI 仅由名义步更新）。"""
+    """清零 v4 步内统计缓冲（纯 Pareto 步刷新日志探针后调用，确保阈值与 KKT 影子价仅由名义步更新）。"""
     reset_fn = getattr(raw_model, "reset_dual_step_counters", None)
     if callable(reset_fn):
         reset_fn()
         return
-    for attr in ("_step_loop_depth_sum", "_step_loop_tok_cnt"):
+    for attr in (
+        "_step_loop_depth_sum",
+        "_step_loop_tok_cnt",
+        "_step_loop_x_sum",
+        "_step_loop_rel_sum",
+        "_step_loop_z_sum",
+        "_step_loop_z_sq_sum",
+        "_step_loop_stat_cnt",
+        "_step_loop_g_ce_sum",
+        "_step_loop_gc_w_sum",
+        "_step_loop_gc_num",
+        "_step_loop_gc_den",
+    ):
         buf = getattr(raw_model, attr, None)
         if torch.is_tensor(buf):
             buf.zero_()
     for sm in getattr(raw_model, "_slot_modules", ()):
         for attr in (
+            "_step_k_sum",
+            "_step_k_sq_sum",
+            "_step_k_cnt",
             "_step_nonforced_cnt",
             "_step_nonforced_hard",
             "_step_page_nonforced_cnt",
@@ -594,15 +609,17 @@ def _plan_v4_microbatch_pareto(
     """构造 v4 单微批的 Pareto 预算参数，返回 `(extra_kw, is_pareto, reset_dual_after)`。
 
     不变量：
-    1. `beta_hot` 下界强制钳制在 `>= PARETO_BETA_HOT_MIN (0.5)`，杜绝低 `beta_hot` 爆页长尾尖峰；
-    2. 对偶 PI 仅由非 Pareto 名义微批（`beta_* = 1.0`）累计更新；
+    1. `beta_cold / beta_hot / beta_bw` 现为零训练几何/VOI 阈值，训练期一律保持名义 `1.0`，
+       Pareto 采样仅对全网唯一学习型门控 `LoopGate` 随机采样 `beta_compute ∈ [pareto_beta_min, pareto_beta_max]`；
+    2. 步内名义统计（`b_ctrl_loop`、KKT `lambda_loop`、因果 EMA 与 `tau_cold/hot/bw`）仅由名义微批（`beta_compute = 1.0`）更新；
     3. 当 `local_accum == 1`（或整步全部微批均命中 `is_pareto`）落在日志/健康步时：
        - 若允许保底名义微批（`pareto_beta_prob < 1.0` 且满足 `is_first_step / need_health` 或 `total_mbs > 1 / log_every > 1`），
          在末微批回落名义 `beta=1.0`；
        - 否则（如 `total_mbs == 1` 且 `log_every == 1`，或 `pareto_beta_prob >= 1.0`），仍执行 Pareto 采样但开启
-         `record_stats=True` 并置 `reset_dual_after=True`，在步末 `post_step` 前清零对偶 PI 累计，既刷新日志探针不卡滞，
-         又不污染对偶 PI。
+         `record_stats=True` 并置 `reset_dual_after=True`，在步末 `post_step` 前清零步内统计，既刷新日志探针不卡滞，
+         又不污染名义控制器。
     """
+    _ = adaptive_l2_on
     pareto_rng = random.Random(
         (int(seed) ^ (int(step) * 1000003 + int(mb_idx) * 9176)) & 0xFFFFFFFF
     )
@@ -631,28 +648,18 @@ def _plan_v4_microbatch_pareto(
     if is_pareto:
         log_min = math.log(max(float(pareto_beta_min), 1e-6))
         log_max = math.log(max(float(pareto_beta_max), float(pareto_beta_min), 1e-6))
-        hot_min, hot_max = _pareto_beta_hot_bounds(pareto_beta_min, pareto_beta_max)
-        log_hot_min = math.log(hot_min)
-        log_hot_max = math.log(hot_max)
         b_comp = math.exp(pareto_rng.uniform(log_min, log_max))
-        b_cold = math.exp(pareto_rng.uniform(log_min, log_max))
-        b_hot = (
-            math.exp(pareto_rng.uniform(log_hot_min, log_hot_max))
-            if adaptive_l2_on
-            else 1.0
-        )
-        b_bw = math.exp(pareto_rng.uniform(log_min, log_max))
         refresh_probe_only = bool(
             is_last_mb and (not step_had_nominal) and (is_log_step or need_health)
         )
         extra_kw: dict[str, Any] = {
             "beta_compute": b_comp,
-            cold_key: b_cold,
-            "beta_bw": b_bw,
+            cold_key: 1.0,
+            "beta_bw": 1.0,
             "record_stats": refresh_probe_only,
         }
         if supports_beta_hot:
-            extra_kw["beta_hot"] = b_hot
+            extra_kw["beta_hot"] = 1.0
         return extra_kw, True, refresh_probe_only
 
     extra_kw = {
@@ -1418,6 +1425,36 @@ def evaluate_v3_health_probe(
     return {"status": status, "warnings": warnings, "redlines": redlines, "criticals": criticals}
 
 
+def _format_v4_probe_summary(probes: dict[str, Any]) -> str:
+    """格式化 Loop-Omni v0.4.0 紧凑单行探针摘要（兼容新旧探针键，缺失回退 '-'）。"""
+    depth = probes.get("depth_mean", probes.get("loop_depth_mean", "-"))
+    slot = probes.get("slot_rate", "-")
+    s_min = probes.get("slot_min_head_rate", "-")
+    s_max = probes.get("slot_max_head_rate", "-")
+    page = probes.get("page_rate", "-")
+    aps = probes.get("avg_page_slots", "-")
+    hot = probes.get("hot_pages_per_tok", "-")
+    fetch = probes.get("fetch_rate", "-")
+    bw = probes.get("bw_slots_per_tok", "-")
+    tau_c = probes.get("tau_cold", "-")
+    tau_h = probes.get("tau_hot", "-")
+    tau_b = probes.get("tau_bw", "-")
+    b_l = probes.get("b_ctrl_loop", probes.get("b_loop", "-"))
+    lam_l = probes.get("lambda_loop_kkt", probes.get("lambda_loop", "-"))
+    w_beta_l = probes.get("w_beta_loop", "-")
+    return (
+        f"depth={depth} "
+        f"slot={slot}({s_min}/{s_max}) "
+        f"page={page}(s={aps}) "
+        f"hot={hot} "
+        f"fetch={fetch}(bw={bw}) "
+        f"tau(c/h/b)={tau_c}/{tau_h}/{tau_b} "
+        f"b_l={b_l} "
+        f"lam_l={lam_l} "
+        f"w_beta_l={w_beta_l}"
+    )
+
+
 def evaluate_v4_health_probe(
     probes: dict[str, Any],
     *,
@@ -1427,7 +1464,7 @@ def evaluate_v4_health_probe(
     loss_val: float,
     grad_norm_val: float,
 ) -> dict[str, Any]:
-    """按 Loop-Omni v0.4.0 生死监控探针判定健康状态。"""
+    """按 Loop-Omni v0.4.0 生死监控探针判定健康状态（兼容新全几何探针与旧键缺失）。"""
     _ = v4_cfg
     warnings: list[str] = []
     redlines: list[str] = []
@@ -1450,11 +1487,18 @@ def evaluate_v4_health_probe(
 
     for scalar_key in (
         "kda_beta_e_max",
-        "lambda_loop", "lambda_slot", "lambda_page", "lambda_bw",
+        "depth_mean",
+        "slot_rate", "slot_min_head_rate", "slot_max_head_rate",
+        "page_rate", "avg_page_slots", "hot_pages_per_tok",
+        "fetch_rate", "bw_slots_per_tok",
+        "tau_cold", "tau_hot", "tau_bw",
+        "b_ctrl_loop", "b_loop",
+        "lambda_loop", "lambda_loop_kkt",
+        "w_beta_loop",
+        # 向后兼容旧版探针键（缺失时不误报）
+        "lambda_slot", "lambda_page", "lambda_bw",
         "lambda_loop_eff", "lambda_slot_eff", "lambda_page_eff", "lambda_bw_eff",
-        "w_beta_loop", "w_beta_slot", "w_beta_page", "w_beta_bw",
-        "page_rate", "avg_page_slots",
-        "hot_pages_per_tok", "bw_slots_per_tok",
+        "w_beta_slot", "w_beta_page", "w_beta_bw",
     ):
         v = probes.get(scalar_key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)):
@@ -1462,9 +1506,9 @@ def evaluate_v4_health_probe(
 
     in_warmup = warmup_steps > 0 and step_done <= warmup_steps
     for sat_key in (
+        "loop_gate_tanh_saturation_frac",
         "slot_gate_tanh_saturation_frac",
         "page_gate_tanh_saturation_frac",
-        "loop_gate_tanh_saturation_frac",
         "fetch_gate_tanh_saturation_frac",
     ):
         sat_val = probes.get(sat_key)
@@ -2204,11 +2248,18 @@ class _LongShortTokenScheduler:
 
 @torch.no_grad()
 def _fill_missing_v4_page_metrics(raw_model: torch.nn.Module, probes: dict[str, Any]) -> None:
-    """补齐方案 A 热页门控标量（若模型已写入 last_probes 则保持原值不变）。"""
-    if "lambda_page" not in probes and hasattr(raw_model, "lambda_page"):
-        lp_buf = getattr(raw_model, "lambda_page")
-        if torch.is_tensor(lp_buf) and lp_buf.numel() == 1:
-            probes["lambda_page"] = _to_python_probe_value(lp_buf)
+    """补齐 v0.4.0 几何阈值、LoopGate 控制量与兼容旧版标量（若模型已写入 last_probes 则保持原值不变）。"""
+    for attr in ("b_ctrl_loop", "tau_cold", "tau_hot", "tau_bw", "lambda_loop", "lambda_page"):
+        if attr not in probes and hasattr(raw_model, attr):
+            buf = getattr(raw_model, attr)
+            if torch.is_tensor(buf) and buf.numel() == 1:
+                probes[attr] = _to_python_probe_value(buf)
+    if "lambda_loop_kkt" not in probes and "lambda_loop" in probes:
+        probes["lambda_loop_kkt"] = probes["lambda_loop"]
+    if "b_loop" not in probes and "b_ctrl_loop" in probes:
+        probes["b_loop"] = probes["b_ctrl_loop"]
+    if "w_beta_loop" not in probes and hasattr(raw_model, "w_beta_loop") and callable(raw_model.w_beta_loop):
+        probes["w_beta_loop"] = _to_python_probe_value(raw_model.w_beta_loop())
     if "w_beta_page" not in probes and hasattr(raw_model, "w_beta_page") and callable(raw_model.w_beta_page):
         probes["w_beta_page"] = _to_python_probe_value(raw_model.w_beta_page())
 
@@ -2760,7 +2811,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             run.log_line(
                 f"[{cfg.model.arch}] 原生逐词自适应深度 R∈[0, {loop_max_steps_val}] "
                 f"(target={loop_target_depth_val}, warmup={loop_warmup_depth_val}->{loop_target_depth_val}/{loop_warmup_steps_val}s) "
-                f"| Pareto β∈[{pareto_beta_min}, {pareto_beta_max}] β_hot∈[{pareto_beta_hot_min}, {pareto_beta_hot_max}] "
+                f"| Pareto β_compute∈[{pareto_beta_min}, {pareto_beta_max}] (β_cold/hot/bw=1.0 几何零训练) "
                 f"prob={pareto_beta_prob:.2f} start_step={pareto_start_step}"
             )
         elif v3_native_adaptive:
@@ -3117,19 +3168,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
             run.log_metrics(record)
             run.log_line(
                 f"[health-v4] step {step_done} | status={verdict['status']} | "
-                f"depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', 'n/a'))} | "
-                f"slot={v4_probes.get('slot_rate', 'n/a')} | "
-                f"page={v4_probes.get('page_rate', 'n/a')}(s={v4_probes.get('avg_page_slots', 'n/a')},hot={v4_probes.get('hot_pages_per_tok', 'n/a')}) | "
-                f"fetch={v4_probes.get('fetch_rate', 'n/a')}(bw={v4_probes.get('bw_slots_per_tok', 'n/a')}) | "
-                f"lam(l/s/p/bw)={v4_probes.get('lambda_loop', 'n/a')}/"
-                f"{v4_probes.get('lambda_slot', 'n/a')}/"
-                f"{v4_probes.get('lambda_page', 'n/a')}/"
-                f"{v4_probes.get('lambda_bw', 'n/a')} | "
-                f"w_beta(l/s/p/bw)={v4_probes.get('w_beta_loop', 'n/a')}/"
-                f"{v4_probes.get('w_beta_slot', 'n/a')}/"
-                f"{v4_probes.get('w_beta_page', 'n/a')}/"
-                f"{v4_probes.get('w_beta_bw', 'n/a')} | "
-                f"kda_be_max={v4_probes.get('kda_beta_e_max', 'n/a')}"
+                f"{_format_v4_probe_summary(v4_probes)} | "
+                f"kda_be_max={v4_probes.get('kda_beta_e_max', '-')}"
             )
             if verdict["criticals"]:
                 abort_with_checkpoint(step_done, verdict["criticals"], record)
@@ -3520,22 +3560,7 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
                         last_adaptive_r = int(round(float(ld_m)))
                         step_record["loop_steps"] = last_adaptive_r
                         eff_layers = prelude_layers_val + core_layers_val * last_adaptive_r + coda_layers_val
-                v3_probe_str = (
-                    f" | depth={v4_probes.get('depth_mean', v4_probes.get('loop_depth_mean', '-'))}"
-                    f" slot={v4_probes.get('slot_rate', '-')}"
-                    f" page={v4_probes.get('page_rate', '-')}(s={v4_probes.get('avg_page_slots', '-')})"
-                    f" hot={v4_probes.get('hot_pages_per_tok', '-')}"
-                    f" fetch={v4_probes.get('fetch_rate', '-')}(bw={v4_probes.get('bw_slots_per_tok', '-')})"
-                    f" lam(l/s/p/bw)={v4_probes.get('lambda_loop', '-')}/"
-                    f"{v4_probes.get('lambda_slot', '-')}/"
-                    f"{v4_probes.get('lambda_page', '-')}/"
-                    f"{v4_probes.get('lambda_bw', '-')}"
-                    f" w_beta(l/s/p/bw)={v4_probes.get('w_beta_loop', '-')}/"
-                    f"{v4_probes.get('w_beta_slot', '-')}/"
-                    f"{v4_probes.get('w_beta_page', '-')}/"
-                    f"{v4_probes.get('w_beta_bw', '-')}"
-                    f" kda_be_max={v4_probes.get('kda_beta_e_max', '-')}"
-                )
+                v3_probe_str = f" | {_format_v4_probe_summary(v4_probes)}"
         elif is_log_m and has_v3_probes:
             v3_probes = _extract_v3_probes(raw_model, dist_ctx)
             if v3_probes:

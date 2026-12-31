@@ -61,7 +61,7 @@ const DEFAULT_LOOP_OMNI = {
 
 const LOOP_OMNI_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI));
 
-// 与 src/config.py DEFAULT_LOOP_OMNI_V4_PARAMS 严格对齐（82 项白名单）
+// 与 src/config.py DEFAULT_LOOP_OMNI_V4_PARAMS 严格对齐（83 项白名单）
 const DEFAULT_LOOP_OMNI_V4 = {
   prelude_layers: 2,
   core_layers: 4,
@@ -79,6 +79,7 @@ const DEFAULT_LOOP_OMNI_V4 = {
   l2_page_size: 16,
   l2_top_pages: 16,
   enable_adaptive_l2_pages: true,
+  l2_page_min_slots: 4,
   l2_page_max_slots: 32,
   page_target_rate: 0.0625,
   page_warmup_rate: 0.15,
@@ -179,6 +180,7 @@ const LOOP_V4_CORE_NUM_FIELDS = [
   { key: "page_target_rate", label: "目标热页率 (page_target_rate)", type: "float", min: 0.001, max: 1, step: 0.005 },
   { key: "bw_target_rate", label: "目标回查带宽率 (bw_target_rate)", type: "float", min: 0.001, max: 1, step: 0.01 },
   { key: "l2_page_size", label: "L2 页大小 (l2_page_size)", type: "int", min: 1 },
+  { key: "l2_page_min_slots", label: "L2 最小章页槽数 (l2_page_min_slots)", type: "int", min: 1 },
   { key: "l2_page_max_slots", label: "L2 最大章页槽数 (l2_page_max_slots)", type: "int", min: 1 },
   { key: "l2_top_pages", label: "L2 展开页数 (l2_top_pages)", type: "int", min: 1 },
   { key: "max_raw_tokens", label: "L0 原文上限 (max_raw_tokens)", type: "int", min: 1 },
@@ -1080,7 +1082,7 @@ function buildLoopOmniV4Section() {
   const adv = document.createElement("details");
   adv.id = "d-loop-v4-adv";
   const sum = document.createElement("summary");
-  sum.textContent = "Loop-Omni v0.4.0 完整参数 JSON（82 项白名单）";
+  sum.textContent = "Loop-Omni v0.4.0 完整参数 JSON（83 项白名单）";
   adv.appendChild(sum);
 
   const tools = document.createElement("div");
@@ -1826,6 +1828,12 @@ function readForm(body, state) {
       throw makeFieldErr(
         `loop_omni_v4 要求 d_raw (${lo4.d_raw}) 等于 2 * head_dim (${2 * intent.model.head_dim})`,
         body.querySelector("#d-loop-v4-json"),
+      );
+    }
+    if (lo4.l2_page_min_slots > lo4.l2_page_max_slots) {
+      throw makeFieldErr(
+        `l2_page_min_slots (${lo4.l2_page_min_slots}) 不能大于 l2_page_max_slots (${lo4.l2_page_max_slots})`,
+        body.querySelector("#d-lov4-l2_page_min_slots"),
       );
     }
     if (lo4.loop_target_depth <= 0 || lo4.loop_target_depth > lo4.loop_max_steps) {
