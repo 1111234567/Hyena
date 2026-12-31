@@ -554,8 +554,18 @@ def _reset_v4_dual_step_counters(raw_model: torch.nn.Module) -> None:
     for attr in (
         "_step_loop_depth_sum",
         "_step_loop_tok_cnt",
-        "_step_loop_x_sum",
+        "_step_loop_h_sum",
+        "_step_loop_h_cnt",
+        "_step_loop_dh_sum",
         "_step_loop_rel_sum",
+        "_step_loop_dh_cnt",
+        "_step_loop_z0_sum",
+        "_step_loop_z0_sq_sum",
+        "_step_loop_z0_cnt",
+        "_step_loop_zr_sum",
+        "_step_loop_zr_sq_sum",
+        "_step_loop_zr_cnt",
+        "_step_loop_x_sum",
         "_step_loop_z_sum",
         "_step_loop_z_sq_sum",
         "_step_loop_stat_cnt",
@@ -569,6 +579,10 @@ def _reset_v4_dual_step_counters(raw_model: torch.nn.Module) -> None:
             buf.zero_()
     for sm in getattr(raw_model, "_slot_modules", ()):
         for attr in (
+            "_step_k_step_sq_sum",
+            "_step_k_step_cnt",
+            "_step_slot_step_sq_sum",
+            "_step_slot_step_cnt",
             "_step_k_sum",
             "_step_k_sq_sum",
             "_step_k_cnt",
@@ -1440,6 +1454,7 @@ def _format_v4_probe_summary(probes: dict[str, Any]) -> str:
     tau_h = probes.get("tau_hot", "-")
     tau_b = probes.get("tau_bw", "-")
     b_l = probes.get("b_ctrl_loop", probes.get("b_loop", "-"))
+    alpha_l = probes.get("alpha_loop", "-")
     lam_l = probes.get("lambda_loop_kkt", probes.get("lambda_loop", "-"))
     w_beta_l = probes.get("w_beta_loop", "-")
     return (
@@ -1450,6 +1465,7 @@ def _format_v4_probe_summary(probes: dict[str, Any]) -> str:
         f"fetch={fetch}(bw={bw}) "
         f"tau(c/h/b)={tau_c}/{tau_h}/{tau_b} "
         f"b_l={b_l} "
+        f"alpha_l={alpha_l} "
         f"lam_l={lam_l} "
         f"w_beta_l={w_beta_l}"
     )
@@ -1492,7 +1508,7 @@ def evaluate_v4_health_probe(
         "page_rate", "avg_page_slots", "hot_pages_per_tok",
         "fetch_rate", "bw_slots_per_tok",
         "tau_cold", "tau_hot", "tau_bw",
-        "b_ctrl_loop", "b_loop",
+        "b_ctrl_loop", "b_loop", "alpha_loop",
         "lambda_loop", "lambda_loop_kkt",
         "w_beta_loop",
         # 向后兼容旧版探针键（缺失时不误报）
@@ -2260,6 +2276,12 @@ def _fill_missing_v4_page_metrics(raw_model: torch.nn.Module, probes: dict[str, 
         probes["b_loop"] = probes["b_ctrl_loop"]
     if "w_beta_loop" not in probes and hasattr(raw_model, "w_beta_loop") and callable(raw_model.w_beta_loop):
         probes["w_beta_loop"] = _to_python_probe_value(raw_model.w_beta_loop())
+    if "alpha_loop" not in probes and hasattr(raw_model, "alpha_loop"):
+        al_attr = getattr(raw_model, "alpha_loop")
+        if callable(al_attr):
+            probes["alpha_loop"] = _to_python_probe_value(al_attr())
+        elif torch.is_tensor(al_attr) and al_attr.numel() == 1:
+            probes["alpha_loop"] = _to_python_probe_value(al_attr)
     if "w_beta_page" not in probes and hasattr(raw_model, "w_beta_page") and callable(raw_model.w_beta_page):
         probes["w_beta_page"] = _to_python_probe_value(raw_model.w_beta_page())
 
@@ -2770,8 +2792,8 @@ def run_training(cfg: Config, run: RunLogger, device: torch.device | None = None
     loop_warmup_steps_val = int(loop_omni_cfg.get("loop_warmup_steps", 1000))
     loop_min_mod_depth_val = float(loop_omni_cfg.get("loop_min_mod_depth", 0.15))
     last_adaptive_r = int(round(loop_target_depth_val))
-    default_pre_l = 2 if (is_v3_arch or is_v4_arch) else 4
-    default_coda_l = 2 if (is_v3_arch or is_v4_arch) else 4
+    default_pre_l = 3 if is_v4_arch else (2 if is_v3_arch else 4)
+    default_coda_l = 1 if is_v4_arch else (2 if is_v3_arch else 4)
     bias_clamp_val = float(getattr(getattr(raw_model, "cfg", None), "bias_clamp", 2.0))
     prelude_layers_val = int(loop_omni_cfg.get("prelude_layers", default_pre_l))
     core_layers_val = int(loop_omni_cfg.get("core_layers", 4))

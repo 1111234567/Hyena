@@ -69,6 +69,7 @@ _V4_CTRL_EXACT_SEGMENTS: frozenset[str] = _V3_CTRL_EXACT_SEGMENTS | frozenset({
 })
 _V4_FORBIDDEN_MUON_SEGMENTS: frozenset[str] = frozenset({
     "raw_w_beta_loop",
+    "raw_alpha_loop",
     "raw_w_beta_slot",
     "raw_w_beta_page",
     "raw_w_beta_bw",

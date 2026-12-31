@@ -8,9 +8,9 @@
     "head_dim": 64,
     "n_kv_heads": null,
     "loop_omni_v4": {
-      "prelude_layers": 2,
+      "prelude_layers": 3,
       "core_layers": 4,
-      "coda_layers": 2,
+      "coda_layers": 1,
       "loop_steps": 4,
       "anchor_orth_decay": 0.0,
       "kda_rank": 64,

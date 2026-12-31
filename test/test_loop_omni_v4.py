@@ -83,20 +83,22 @@ def test_v040_spec_cleanliness_and_ledger():
             row_nums.append(val)
 
     assert len(row_nums) == 10, f"Expected 10 ledger rows, got {len(row_nums)}: {row_nums}"
-    assert sum(row_nums) == 212_120_011
-    assert total_row_num == 212_120_011
+    assert sum(row_nums) == 211_830_212
+    assert total_row_num == 211_830_212
     assert row_nums[0] == 33_554_432  # tied wte/lm_head
-    assert row_nums[4] == 3_289_248   # 2L geometric SlotMHA (0 learned mem gates) + W_raw
+    assert row_nums[3] == 9_254_168   # 7L KDA+
+    assert row_nums[4] == 1_677_424   # 1L geometric SlotMHA (0 learned mem gates) + W_raw
     assert row_nums[8] == 11_816_462  # sleep dual-wing (Phase 3A 6-group teacher heads)
-    assert row_nums[9] == 20_483      # Norms + LoopGate (w_loop + w_loop_meta) + raw_w_beta_loop
-    assert total_row_num - row_nums[0] == 178_565_579  # non-emb
-    assert total_row_num - row_nums[8] == 200_303_549  # waking (geometric pyramid)
-    assert "212,120,011" in sec21
-    assert "178,565,579" in sec21
-    assert "200,303,549" in sec21
+    assert row_nums[9] == 20_484      # Norms + LoopGate (w_loop + w_loop_meta + raw_alpha_loop) + raw_w_beta_loop
+    assert total_row_num - row_nums[0] == 178_275_780  # non-emb
+    assert total_row_num - row_nums[8] == 200_013_750  # waking (single-pyramid)
+    assert "211,830,212" in sec21
+    assert "178,275,780" in sec21
+    assert "200,013,750" in sec21
     assert "11,816,462" in sec21
-    assert "3,289,248" in sec21
-    assert "20,483" in sec21
+    assert "9,254,168" in sec21
+    assert "1,677,424" in sec21
+    assert "20,484" in sec21
 
 
 # ===========================================================================
@@ -782,6 +784,9 @@ def _small_v4_model_cfg(seq_len: int = 96, vocab_size: int = 512, **overrides):
 
     params = dict(DEFAULT_LOOP_OMNI_V4_PARAMS)
     params.update({
+        "prelude_layers": 3,
+        "core_layers": 4,
+        "coda_layers": 1,
         "kda_rank": 64,
         "d_raw": 128,
         "moe_shared_dim": 128,
@@ -840,42 +845,45 @@ def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
     model = build_loop_omni_v4_model(cfg.model, compute_dtype=torch.float32)
 
     ledger = model.param_ledger()
-    assert model.num_params() == 212_120_011
-    assert model.num_scaling_params() == 178_565_579
+    assert model.num_params() == 211_830_212
+    assert model.num_scaling_params() == 178_275_780
     assert ledger == {
-        "total": 212_120_011,
-        "non_emb": 178_565_579,
-        "waking": 200_303_549,
+        "total": 211_830_212,
+        "non_emb": 178_275_780,
+        "waking": 200_013_750,
         "sleep": 11_816_462,
         "emb": 33_554_432,
         "vision": 2_416_424,
         "audio": 980_224,
-        "kda": 7_932_144,
-        "slot_and_raw": 3_289_248,
+        "kda": 9_254_168,
+        "slot_and_raw": 1_677_424,
         "pc_moe": 22_036_480,
         "core_moe": 110_362_624,
         "dyn_pkm": 19_711_490,
-        "norms_and_loop": 20_483,
+        "norms_and_loop": 20_484,
     }
 
-    # Verify anchor_orth_decay == 0.0 locked (reject non-zero)
+    # Verify anchor_orth_decay == 0.0 locked (reject non-zero) & coda_layers >= 1 allowed
     assert model.cfg.anchor_orth_decay == 0.0
     with pytest.raises(ValueError, match="anchor_orth_decay"):
         LoopOmniV4Config(sequence_len=64, vocab_size=512, n_embd=256, n_head=4, head_dim=64, anchor_orth_decay=0.25)
+    with pytest.raises(ValueError, match="coda"):
+        LoopOmniV4Config(sequence_len=64, vocab_size=512, n_embd=256, n_head=4, head_dim=64, coda_layers=0)
 
-    # Verify exact 6 KDA+ : 2 SlotMHA waking layout (zero L1 sliding window!)
+    # Verify exact 3+4+1 (7 KDA+ : 1 SlotMHA) single-pyramid waking layout
+    assert len(model.prelude) == 3 and len(model.core) == 4 and len(model.coda) == 1
     assert isinstance(model.prelude[0].attn, KDAPlusAttentionV4)
     assert isinstance(model.prelude[1].attn, KDAPlusAttentionV4)
+    assert isinstance(model.prelude[2].attn, KDAPlusAttentionV4)
     assert isinstance(model.core[0].attn, SlotPyramidAttentionV4)
     assert isinstance(model.core[1].attn, KDAPlusAttentionV4)
     assert isinstance(model.core[2].attn, KDAPlusAttentionV4)
     assert isinstance(model.core[3].attn, KDAPlusAttentionV4)
-    assert isinstance(model.coda[0].attn, SlotPyramidAttentionV4)
-    assert isinstance(model.coda[1].attn, KDAPlusAttentionV4)
-    assert len(model._kda_modules) == 6
-    assert len(model._slot_modules) == 2
+    assert isinstance(model.coda[0].attn, KDAPlusAttentionV4)
+    assert len(model._kda_modules) == 7
+    assert len(model._slot_modules) == 1
 
-    # Verify zero forbidden legacy components & deleted learned memory gates / PI buffers
+    # Verify zero forbidden legacy components & deleted mixed EMAs / learned memory gates / PI buffers
     all_names = (
         [n for n, _ in model.named_modules()]
         + [n for n, _ in model.named_parameters()]
@@ -889,14 +897,15 @@ def test_v040_200m_exact_param_ledger_matches_spec_and_cleanliness():
         "w_fetch", "w_ent", "b_fetch",
         "b_loop", "raw_w_beta_slot", "raw_w_beta_page", "raw_w_beta_bw",
         "lambda_slot", "lambda_page", "lambda_bw", "lambda_loop_eff",
+        "loop_x_mean_ema", "loop_z_mean_ema", "loop_z_var_ema", "k_mean_ema",
     ):
         assert forbidden not in all_segs, f"Forbidden legacy symbol found: {forbidden}"
     assert not any("e_ema_" in n for n in all_names), "Forbidden PI buffer e_ema_* found"
-    # Verify exact 6-group sleep matrices remain untouched (135 matrices, 196,838,400 params)
+    # Verify exact 6-group sleep matrices in 3+4+1 (136 matrices, 196,543,488 params)
     from src.sleep_v4 import sleep_waking_group_map
     gmap_200m = sleep_waking_group_map(model)
-    assert len(gmap_200m) == 135
-    assert sum(model.get_parameter(n).numel() for n in gmap_200m) == 196_838_400
+    assert len(gmap_200m) == 136
+    assert sum(model.get_parameter(n).numel() for n in gmap_200m) == 196_543_488
     v4_src = (ROOT / "src" / "loop_omni_v4.py").read_text(encoding="utf-8")
     assert "2.0 * p_r - 1.0" not in v4_src and "2 * p_r - 1" not in v4_src
 
@@ -953,12 +962,11 @@ def test_trapezoidal_probe_ste_exactness_and_beta_gradients():
 
     for pname, param in (
         ("raw_w_beta_loop", model.raw_w_beta_loop),
+        ("raw_alpha_loop", model.raw_alpha_loop),
         ("w_loop.weight", model.w_loop.weight),
         ("w_loop_meta", model.w_loop_meta),
-        ("L2.w_w.weight", model._slot_modules[0].w_w.weight),
-        ("L2.w_w.bias", model._slot_modules[0].w_w.bias),
-        ("L6.w_w.weight", model._slot_modules[1].w_w.weight),
-        ("L6.w_w.bias", model._slot_modules[1].w_w.bias),
+        ("L3.w_w.weight", model._slot_modules[0].w_w.weight),
+        ("L3.w_w.bias", model._slot_modules[0].w_w.bias),
     ):
         assert param.grad is not None, f"Missing grad on {pname}"
         assert torch.isfinite(param.grad).all().item(), f"Non-finite grad on {pname}"
@@ -1012,15 +1020,19 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
             "tau_h": model.tau_hot.clone(),
             "tau_b": model.tau_bw.clone(),
             "lam_l": model.lambda_loop.clone(),
-            "x_ema": model.loop_x_mean_ema.clone(),
-            "z_var": model.loop_z_var_ema.clone(),
+            "h_ema": model.loop_h_mean_ema.clone(),
+            "dh_ema": model.loop_dh_mean_ema.clone(),
+            "z0_var": model.loop_z0_var_ema.clone(),
+            "zr_var": model.loop_zr_var_ema.clone(),
             "g_ce": model.loop_g_ce_ema.clone(),
             "g_c": model.loop_g_c_ema.clone(),
             "step_l": model._step_loop_tok_cnt.clone(),
             "step_gce": model._step_loop_g_ce_sum.clone(),
             "step_gcn": model._step_loop_gc_num.clone(),
             "k_var": [sm.k_var_ema.clone() for sm in model._slot_modules],
-            "step_k": [sm._step_k_cnt.clone() for sm in model._slot_modules],
+            "sl_var": [sm.slot_var_ema.clone() for sm in model._slot_modules],
+            "step_k": [sm._step_k_step_cnt.clone() for sm in model._slot_modules],
+            "step_sl": [sm._step_slot_step_cnt.clone() for sm in model._slot_modules],
             "step_s": [sm._step_nonforced_cnt.clone() for sm in model._slot_modules],
             "step_p": [sm._step_page_nonforced_cnt.clone() for sm in model._slot_modules],
             "step_pt": [sm._step_page_tok_cnt.clone() for sm in model._slot_modules],
@@ -1039,19 +1051,21 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
     _, loss_nr = model(idx, tgt, beta_compute=0.4, beta_cold=1.5, beta_hot=0.5, beta_bw=0.3, record_stats=False)
     loss_nr.backward()
     snap1 = _snapshot()
-    for k in ("b_ctrl", "tau_c", "tau_h", "tau_b", "lam_l", "x_ema", "z_var", "g_ce", "g_c", "step_l", "step_gce", "step_gcn"):
+    for k in ("b_ctrl", "tau_c", "tau_h", "tau_b", "lam_l", "h_ema", "dh_ema", "z0_var", "zr_var", "g_ce", "g_c", "step_l", "step_gce", "step_gcn"):
         assert torch.equal(snap0[k], snap1[k]), f"record_stats=False mutated {k}"
-    for k in ("k_var", "step_k", "step_s", "step_p", "step_pt", "step_f", "step_bws", "step_bwt", "moe_b", "moe_c", "pkm_b", "pkm_c"):
+    for k in ("k_var", "sl_var", "step_k", "step_sl", "step_s", "step_p", "step_pt", "step_f", "step_bws", "step_bwt", "moe_b", "moe_c", "pkm_b", "pkm_c"):
         for a, b in zip(snap0[k], snap1[k]):
             assert torch.equal(a, b), f"record_stats=False mutated {k}"
 
     # post_step() when ALL microbatches had record_stats=False must leave thresholds & EMAs untouched!
     model.post_step(reduce_fn=None, lr_mult=1.0)
     snap2 = _snapshot()
-    for k in ("b_ctrl", "tau_c", "tau_h", "tau_b", "lam_l", "x_ema", "z_var", "g_ce", "g_c"):
+    for k in ("b_ctrl", "tau_c", "tau_h", "tau_b", "lam_l", "h_ema", "dh_ema", "z0_var", "zr_var", "g_ce", "g_c"):
         assert torch.equal(snap0[k], snap2[k]), f"empty post_step mutated {k}"
     for a, b in zip(snap0["k_var"], snap2["k_var"]):
         assert torch.equal(a, b), "empty post_step mutated k_var_ema"
+    for a, b in zip(snap0["sl_var"], snap2["sl_var"]):
+        assert torch.equal(a, b), "empty post_step mutated slot_var_ema"
 
     # 2. record_stats=True + post_step(reduce_fn=...) invokes reduce_fn EXACTLY ONCE and updates all controllers smoothly
     reduce_calls = [0]
@@ -1068,6 +1082,7 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
         model.lambda_loop.item(),
     )
     prev_kvar = [sm.k_var_ema.clone() for sm in model._slot_modules]
+    prev_slvar = [sm.slot_var_ema.clone() for sm in model._slot_modules]
     for step_i in range(5):
         model.zero_grad(set_to_none=True)
         _, loss_r = model(idx, tgt, record_stats=True)
@@ -1077,7 +1092,9 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
         assert reduce_calls[0] == step_i + 1, f"Expected 1 fused reduce_fn call per step, got {reduce_calls[0]}"
         for buf in (
             model.b_ctrl_loop, model.tau_cold, model.tau_hot, model.tau_bw,
-            model.lambda_loop, model.loop_x_mean_ema, model.loop_z_mean_ema, model.loop_z_var_ema,
+            model.lambda_loop, model.loop_h_mean_ema, model.loop_dh_mean_ema,
+            model.loop_z0_mean_ema, model.loop_z0_var_ema,
+            model.loop_zr_mean_ema, model.loop_zr_var_ema,
             model.loop_g_ce_ema, model.loop_g_c_ema,
         ):
             assert torch.isfinite(buf).all().item()
@@ -1099,6 +1116,7 @@ def test_post_step_damped_pi_single_ddp_reduce_and_record_stats_isolation():
     assert -10.0 <= cur_ctrl[3] <= 10.0
     assert 0.0 <= cur_ctrl[4] <= 2.0
     assert any(not torch.equal(sm.k_var_ema, pv) for sm, pv in zip(model._slot_modules, prev_kvar))
+    assert any(not torch.equal(sm.slot_var_ema, pv) for sm, pv in zip(model._slot_modules, prev_slvar))
 
     # 3. With enable_adaptive_l2_pages=False, tau_hot MUST remain frozen
     model.set_stage_flags(enable_adaptive_l2_pages=False)
@@ -1224,6 +1242,8 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
             assert p.requires_grad is False, f"{sname}.{pn} should be frozen when enable_sleep=False"
 
     # 2. Matrix-only 6-group partition strictly excludes 1D scalars (ssmax_gamma), depthwise convs, & STE gates
+    from src.sleep_v4 import classify_sleep_param_6grp
+    assert classify_sleep_param_6grp("raw_alpha_loop", None) is None
     gmap = sleep_waking_group_map(model)
     assert set(gmap.values()) == set(SLEEP_FUNC_GROUPS)
     for name in gmap:
@@ -1231,7 +1251,7 @@ def test_butterfly_sleep_freeze_identity_and_phase3_meta_e2e():
         assert p.ndim >= 2, f"1D scalar/norm leaked into sleep delta: {name} {tuple(p.shape)}"
         assert not (p.ndim == 3 and p.shape[1] == 1), f"Depthwise 1D conv leaked into sleep delta: {name}"
         for forbidden in (
-            "ssmax_gamma", "w_loop", "raw_w_beta", "sleep_",
+            "ssmax_gamma", "w_loop", "raw_alpha_loop", "raw_w_beta", "sleep_",
         ):
             assert forbidden not in name, f"Protected param leaked into sleep delta: {name}"
 
@@ -1563,7 +1583,7 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
     model = build_loop_omni_v4_model(c200_20b.model, compute_dtype=torch.float32)
     name_by_id = {id(p): n for n, p in model.named_parameters()}
 
-    for sleep_flag, expected_trainable in ((False, 200_303_549), (True, 212_120_011)):
+    for sleep_flag, expected_trainable in ((False, 200_013_750), (True, 211_830_212)):
         model.set_stage_flags(enable_sleep=sleep_flag)
         opt = build_optimizer(model, c200_20b.train)
         rows = optimizer_group_ledger(opt)
@@ -1573,16 +1593,16 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
         }
         assert sum(r["params"] for r in rows) == expected_trainable
         if not sleep_flag:
-            assert by_name["muon_pc"]["params"] == 29_196_288
+            assert by_name["muon_pc"]["params"] == 28_901_376
             assert by_name["muon_core"]["params"] == 115_638_272
             assert by_name["adamw_embed"]["params"] == 33_554_432
             assert by_name["adamw_ctrl"]["params"] == 1_181_952
-            assert by_name["adamw_nodcy"]["params"] == 1_858_237
+            assert by_name["adamw_nodcy"]["params"] == 1_863_350
             assert by_name["adamw_mem_table"]["params"] == 18_874_368
         else:
-            assert by_name["muon_pc"]["params"] == 40_730_624
+            assert by_name["muon_pc"]["params"] == 40_435_712
             assert by_name["adamw_ctrl"]["params"] == 1_451_264
-            assert by_name["adamw_nodcy"]["params"] == 1_871_051
+            assert by_name["adamw_nodcy"]["params"] == 1_876_164
 
         muon_names: list[str] = []
         ctrl_names: set[str] = set()
@@ -1599,7 +1619,7 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
                     assert leaf in V4_MUON_ALLOWED_LEAVES, f"Unlisted leaf in NorMuon: {pn}"
                     assert not (set(parts) & set(_V4_FORBIDDEN_MUON_SEGMENTS)), f"Forbidden segment in NorMuon: {pn}"
                     for bad in (
-                        "bias", "norm", "conv", "raw_w_beta", "coord_mlp", "router", "w_loop", "w_w", "gamma_logit",
+                        "bias", "norm", "conv", "raw_alpha_loop", "raw_w_beta", "coord_mlp", "router", "w_loop", "w_w", "gamma_logit",
                     ):
                         assert bad not in pn, f"Control/bias/norm/conv leaked into NorMuon: {pn}"
                 elif gname == "adamw_ctrl":
@@ -1614,7 +1634,7 @@ def test_v040_optimizer_audit_configs_and_v030_regression():
         assert any("w_beta.weight" in n for n in ctrl_names)
         assert any("coord_mlp.fc1.weight" in n for n in ctrl_names)
         # 0D/1D control scalars explicitly in adamw_nodcy (wd=0)
-        for req_nodcy in ("raw_w_beta_loop", "w_loop_meta"):
+        for req_nodcy in ("raw_alpha_loop", "raw_w_beta_loop", "w_loop_meta"):
             assert req_nodcy in nodcy_names, f"{req_nodcy} missing from adamw_nodcy"
         assert any("a_log" in n for n in nodcy_names)
         assert any("a_bias" in n for n in nodcy_names)
@@ -1687,8 +1707,11 @@ def test_v040_e2e_local_gpu_train_resume_pareto_and_generate(tmp_path, capsys):
     payload3 = torch.load(ckpt3, map_location="cpu", weights_only=True)
     for req_key in (
         "b_ctrl_loop", "tau_cold", "tau_hot", "tau_bw", "lambda_loop",
-        "raw_w_beta_loop", "loop_x_mean_ema", "loop_z_var_ema", "loop_g_ce_ema", "loop_g_c_ema",
-        "core.0.attn.k_mean_ema", "core.0.attn.k_var_ema",
+        "raw_alpha_loop", "raw_w_beta_loop",
+        "loop_h_mean_ema", "loop_dh_mean_ema", "loop_rel_mean_ema",
+        "loop_z0_mean_ema", "loop_z0_var_ema", "loop_zr_mean_ema", "loop_zr_var_ema",
+        "loop_g_ce_ema", "loop_g_c_ema",
+        "core.0.attn.k_var_ema", "core.0.attn.slot_var_ema",
     ):
         assert req_key in payload3["model"], f"Missing v4 state key in checkpoint: {req_key}"
 
@@ -1713,7 +1736,7 @@ def test_v040_e2e_local_gpu_train_resume_pareto_and_generate(tmp_path, capsys):
         assert math.isfinite(se["loss"])
         for probe_k in (
             "depth_mean", "slot_rate", "page_rate", "avg_page_slots", "fetch_rate",
-            "b_ctrl_loop", "tau_cold", "tau_hot", "tau_bw",
+            "b_ctrl_loop", "alpha_loop", "tau_cold", "tau_hot", "tau_bw",
             "lambda_loop", "lambda_loop_kkt", "w_beta_loop", "kda_beta_e_max",
         ):
             assert probe_k in se and math.isfinite(se[probe_k]), f"Missing/non-finite v4 probe {probe_k} in {se}"
@@ -2539,6 +2562,7 @@ def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
     for pname, param in (
         ("w_loop.weight", model.w_loop.weight),
         ("w_loop_meta", model.w_loop_meta),
+        ("raw_alpha_loop", model.raw_alpha_loop),
         ("raw_w_beta_loop", model.raw_w_beta_loop),
     ):
         assert param.grad is not None, f"sleep_budget_loss missing grad on {pname}"
@@ -2558,6 +2582,7 @@ def test_p0_phase3_sleep_budget_loss_differentiable_and_wired():
     for pname, param in (
         ("w_loop.weight", model.w_loop.weight),
         ("w_loop_meta", model.w_loop_meta),
+        ("raw_alpha_loop", model.raw_alpha_loop),
         ("raw_w_beta_loop", model.raw_w_beta_loop),
     ):
         assert param.grad is not None and param.grad.abs().sum().item() > 0.0, (
@@ -2714,7 +2739,7 @@ def test_p1_generate_delta_e_cli_and_stream(tmp_path, capsys):
             "head_dim": 64,
             "n_kv_heads": None,
             "loop_omni_v4": {
-                "prelude_layers": 2, "core_layers": 4, "coda_layers": 2,
+                "prelude_layers": 3, "core_layers": 4, "coda_layers": 1,
                 "loop_steps": 2, "kda_rank": 64, "d_raw": 128,
                 "l2_page_size": 4, "l2_top_pages": 4,
                 "moe_shared_dim": 128, "moe_routed_pc": 4, "moe_routed_dim": 128, "moe_pc_topk": 2,
@@ -3311,7 +3336,8 @@ def test_v040_init_priors_a0_stat_a0_copy_and_polar_express(tmp_path):
     c_info = apply_copy_induction_prior(m)
     assert m.num_params() == n_before
     assert c_info["lag1_conv_kernel"] == [0.0, 0.0, 0.99, 0.05]
-    assert c_info["slot_induction_chain"] == "prelude.0:h1 -> core.0:h1 + coda.0:h1"
+    assert c_info["kda_induction_layers"] == ["prelude.2:h0", "coda.0:h0"]
+    assert c_info["slot_induction_chain"] == "prelude.0:h1 -> core.0:h1"
 
     m.train()
     torch.manual_seed(0)
@@ -3364,8 +3390,8 @@ def test_geo_4d_budget_monotonicity_beta_storage_alias_8head_survival_and_ddp_co
 
     with torch.no_grad():
         model.b_ctrl_loop.fill_(0.0)
-        model.tau_cold.fill_(1.15)
-        model.tau_hot.fill_(1.10)
+        model.tau_cold.fill_(0.90)
+        model.tau_hot.fill_(0.85)
         model.tau_bw.fill_(-1.5)
 
     # 1. beta_storage backward-compat alias: beta_storage=0.4 == beta_cold=0.4; beta_cold takes priority if both passed
@@ -3442,13 +3468,25 @@ def test_geo_4d_budget_monotonicity_beta_storage_alias_8head_survival_and_ddp_co
     mc8.n_head_kv = 8
     model8 = build_loop_omni_v4_model(mc8, compute_dtype=torch.bfloat16).to(dev)
     model8.init_weights()
-    # (a) Standard init: all 8 heads alive immediately at step 0 and after 10 steps of 1st-order tau_cold control
+    # (a) Standard init: all 8 heads non-collapsed at step 0 and balanced under 1st-order tau_cold control
     model8.eval()
     with torch.no_grad():
         model8.last_probes = {}
         model8(idx, doc_id=doc_id, record_stats=True)
-    assert float(model8.last_probes["slot_min_head_rate"].item()) > 0.05
+    assert float(model8.last_probes["slot_min_head_rate"].item()) > 0.0
     assert float(model8.last_probes["slot_max_head_rate"].item()) < 0.99
+    model8.train()
+    for _ in range(15):
+        model8.zero_grad(set_to_none=True)
+        _, _ = model8(idx, tgt, doc_id=doc_id, loop_steps=1, record_stats=True)
+        model8.post_step(reduce_fn=None, lr_mult=1.0)
+    model8.eval()
+    with torch.no_grad():
+        model8.last_probes = {}
+        model8(idx, doc_id=doc_id, record_stats=True)
+    assert float(model8.last_probes["slot_min_head_rate"].item()) > 0.02
+    assert float(model8.last_probes["slot_max_head_rate"].item()) < 0.99
+    assert 0.04 < float(model8.last_probes["slot_rate"].item()) < 0.35
 
     # (b) Deliberately scale k_norm weight 4x asymmetrically across the 8 heads (0.5x..2.0x -> 16x variance gap)
     #     and let causal EMA k_var_ema + 1st-order tau_cold settle -> per-head sigma_k tracks the 4x scale gap
@@ -3542,7 +3580,7 @@ def test_plan_a_adaptive_l2_streaming_step_decode_strict_equivalence(dtype: torc
             loop_kw = {"loop_steps": 2} if dtype == torch.bfloat16 else {}
             l_full, _ = model(idx, doc_id=doc_id, **loop_kw, **kw)
             l_pre, st = model.prefill(idx[:, :split], doc_id=doc_id[:, :split], **loop_kw, **kw)
-            assert st.pyramid[0].adaptive_pages is True and st.pyramid[1].adaptive_pages is True
+            assert len(st.pyramid) == 1 and st.pyramid[0].adaptive_pages is True
             # Verify adaptive pages actually formed with non-trivial variable counts (including >1 page)
             n_pages_l2 = sum(len(st.pyramid[0].heads[b][h].page_slot_cnt) for b in range(B) for h in range(mc.n_head))
             assert n_pages_l2 >= 4, f"Too few adaptive L2 pages formed during prefill: {n_pages_l2}"
@@ -3777,13 +3815,14 @@ def test_p1_1_and_p1_4_slotgate_eval_fallback_and_step_decode_dynamic_r_max():
         logits_full, _ = model(idx[:, :12], doc_id=doc[:, :12], loop_steps=5, record_stats=False)
         l_pre, st = model.prefill(idx[:, :10], doc_id=doc[:, :10], loop_steps=2)
         assert st.r_max == 2
-        assert len(st.kda_states) == 3 + 3 * 2
+        assert len(st.pyramid) == 1
+        assert len(st.kda_states) == 4 + 3 * 2
         # Step with loop_steps=5 must dynamically grow state.r_max to 5 without IndexError
         l_step1, st = model.step_decode(idx[:, 10:11], st, doc_id=doc[:, 10:11], loop_steps=5)
         l_step2, st = model.step_decode(idx[:, 11:12], st, doc_id=doc[:, 11:12], loop_steps=5)
         assert st.r_max == 5
-        assert len(st.kda_states) == 3 + 3 * 5
-        assert len(st.dwconv_buf) == 3 + 3 * 5
+        assert len(st.kda_states) == 4 + 3 * 5
+        assert len(st.dwconv_buf) == 4 + 3 * 5
         assert len(st.last_active_pos) == 5
         assert torch.isfinite(l_step1).all().item() and torch.isfinite(l_step2).all().item()
 
@@ -3814,8 +3853,9 @@ def test_spherical_loop_gate_width_invariance_100x_scale_and_zero_saturation():
     idx = torch.randint(1, 512, (B, T), device=dev)
     tgt = torch.randint(1, 512, (B, T), device=dev)
 
-    # 1. Cross-width invariance: d = 128, 256, 512 all converge to O(1) z_var_ema & non-degenerate LoopGate spread
-    z_stds: list[float] = []
+    # 1. Cross-width invariance: d = 128, 256, 512 all converge to O(1) z0/zr std & non-degenerate LoopGate spread
+    z0_stds: list[float] = []
+    zr_stds: list[float] = []
     for d_w in (128, 256, 512):
         mc_w = _small_v4_model_cfg(
             seq_len=T, vocab_size=512, l2_page_size=4, l2_page_min_slots=2, l2_page_max_slots=8,
@@ -3832,13 +3872,17 @@ def test_spherical_loop_gate_width_invariance_100x_scale_and_zero_saturation():
             _, lw = m_w(idx, tgt, loop_steps=2, record_stats=True)
             lw.backward()
             m_w.post_step(reduce_fn=None, lr_mult=1.0)
-        z_std_w = math.sqrt(max(float(m_w.loop_z_var_ema.item()), 1e-8))
-        z_stds.append(z_std_w)
-        assert 0.3 <= z_std_w <= 4.0, f"LoopGate z_std collapsed or exploded at d={d_w}: {z_std_w}"
+        z0_std_w = math.sqrt(max(float(m_w.loop_z0_var_ema.item()), 1e-8))
+        zr_std_w = math.sqrt(max(float(m_w.loop_zr_var_ema.item()), 1e-8))
+        z0_stds.append(z0_std_w)
+        zr_stds.append(zr_std_w)
+        assert 0.3 <= z0_std_w <= 4.0, f"LoopGate z0_std collapsed or exploded at d={d_w}: {z0_std_w}"
+        assert 0.3 <= zr_std_w <= 5.0, f"LoopGate zr_std collapsed or exploded at d={d_w}: {zr_std_w}"
         assert m_w.last_probes["loop_gate_tanh_saturation_frac"].item() < 0.05
 
-    # Ratio of z_std between d=128 and d=512 must stay O(1) (naive unscaled cosine would shrink by 2x+)
-    assert max(z_stds) / min(z_stds) < 2.2, f"LoopGate z_std not width-invariant across d=128..512: {z_stds}"
+    # Ratio of z0/zr std between d=128 and d=512 must stay O(1) (naive unscaled cosine would shrink by 2x+)
+    assert max(z0_stds) / min(z0_stds) < 2.2, f"LoopGate z0_std not width-invariant across d=128..512: {z0_stds}"
+    assert max(zr_stds) / min(zr_stds) < 2.2, f"LoopGate zr_std not width-invariant across d=128..512: {zr_stds}"
 
     # 2. Exact 100x weight-scale invariance & live non-zero grads on LoopGate
     mc = _small_v4_model_cfg(
@@ -3866,6 +3910,7 @@ def test_spherical_loop_gate_width_invariance_100x_scale_and_zero_saturation():
     for pname, param in (
         ("w_loop.weight", model.w_loop.weight),
         ("w_loop_meta", model.w_loop_meta),
+        ("raw_alpha_loop", model.raw_alpha_loop),
     ):
         assert param.grad is not None and torch.isfinite(param.grad).all().item(), f"Invalid grad on {pname}"
         assert param.grad.abs().sum().item() > 0.0, f"Zero grad on {pname} at 100x weight scale"
@@ -3895,7 +3940,7 @@ def test_first_order_newton_b_ctrl_kkt_isolation_and_lr_mult_invariance():
     assert t_comp.item() == pytest.approx(2.5, rel=1e-6)
     assert t_cold.item() == pytest.approx(0.125, rel=1e-6)
     assert t_hot.item() == pytest.approx(0.0078125, rel=1e-6)
-    assert t_bw.item() == pytest.approx(17.85, rel=1e-6)
+    assert t_bw.item() == pytest.approx(25.5, rel=1e-6)
 
     # 2. Monotonic zero-oscillation 1st-order Newton & geometric updates + exact lr_mult=0.01 invariance
     mc = _small_v4_model_cfg(
@@ -3992,19 +4037,25 @@ def test_first_order_newton_b_ctrl_kkt_isolation_and_lr_mult_invariance():
     with torch.no_grad():
         mg._step_loop_depth_sum.fill_(5.0)
         mg._step_loop_tok_cnt.fill_(2.0)
-        mg._step_loop_x_sum.fill_(1.0)
+        mg._step_loop_h_sum.fill_(1.0)
+        mg._step_loop_h_cnt.fill_(1.0)
+        mg._step_loop_dh_sum.fill_(1.0)
         mg._step_loop_rel_sum.fill_(1.0)
-        mg._step_loop_z_sum.fill_(1.0)
-        mg._step_loop_z_sq_sum.fill_(1.0)
-        mg._step_loop_stat_cnt.fill_(1.0)
+        mg._step_loop_z0_sum.fill_(1.0)
+        mg._step_loop_z0_sq_sum.fill_(1.0)
+        mg._step_loop_z0_cnt.fill_(1.0)
+        mg._step_loop_zr_sum.fill_(1.0)
+        mg._step_loop_zr_sq_sum.fill_(1.0)
+        mg._step_loop_zr_cnt.fill_(1.0)
         mg._step_loop_g_ce_sum.fill_(1.0)
         mg._step_loop_gc_w_sum.fill_(1.0)
         mg._step_loop_gc_num.fill_(1.0)
         mg._step_loop_gc_den.fill_(1.0)
         for sm in mg._slot_modules:
-            sm._step_k_sum.fill_(1.0)
-            sm._step_k_sq_sum.fill_(1.0)
-            sm._step_k_cnt.fill_(1.0)
+            sm._step_k_step_sq_sum.fill_(1.0)
+            sm._step_k_step_cnt.fill_(1.0)
+            sm._step_slot_step_sq_sum.fill_(1.0)
+            sm._step_slot_step_cnt.fill_(1.0)
             sm._step_nonforced_cnt.fill_(3.0)
             sm._step_nonforced_hard.fill_(1.0)
             sm._step_page_nonforced_cnt.fill_(4.0)
@@ -4016,14 +4067,17 @@ def test_first_order_newton_b_ctrl_kkt_isolation_and_lr_mult_invariance():
             sm._step_bw_tok_cnt.fill_(16.0)
     mg.reset_dual_step_counters()
     for bname in (
-        "_step_loop_depth_sum", "_step_loop_tok_cnt", "_step_loop_x_sum", "_step_loop_rel_sum",
-        "_step_loop_z_sum", "_step_loop_z_sq_sum", "_step_loop_stat_cnt",
+        "_step_loop_depth_sum", "_step_loop_tok_cnt",
+        "_step_loop_h_sum", "_step_loop_h_cnt", "_step_loop_dh_sum", "_step_loop_rel_sum",
+        "_step_loop_z0_sum", "_step_loop_z0_sq_sum", "_step_loop_z0_cnt",
+        "_step_loop_zr_sum", "_step_loop_zr_sq_sum", "_step_loop_zr_cnt",
         "_step_loop_g_ce_sum", "_step_loop_gc_w_sum", "_step_loop_gc_num", "_step_loop_gc_den",
     ):
         assert getattr(mg, bname).abs().max().item() == 0.0, f"reset_dual_step_counters missed {bname}"
     for sm in mg._slot_modules:
         for bname in (
-            "_step_k_sum", "_step_k_sq_sum", "_step_k_cnt",
+            "_step_k_step_sq_sum", "_step_k_step_cnt",
+            "_step_slot_step_sq_sum", "_step_slot_step_cnt",
             "_step_nonforced_cnt", "_step_nonforced_hard",
             "_step_page_nonforced_cnt", "_step_page_nonforced_hard", "_step_page_tok_cnt",
             "_step_fetch_cnt", "_step_fetch_hard", "_step_bw_slots_sum", "_step_bw_tok_cnt",
@@ -4038,7 +4092,7 @@ def test_first_order_newton_b_ctrl_kkt_isolation_and_lr_mult_invariance():
 
     with torch.no_grad():
         mg._opt_step.fill_(100)  # past warmup so T_h / T_b stay steady across _opt_step += 1 inside post_step
-        mg.tau_hot.fill_(1.35)
+        mg.tau_hot.fill_(1.0)
         mg.tau_bw.fill_(-1.5)
         T_c, T_s, T_h, T_b = mg._budget_targets()
         for sm in mg._slot_modules:
@@ -4048,15 +4102,15 @@ def test_first_order_newton_b_ctrl_kkt_isolation_and_lr_mult_invariance():
             sm._step_bw_slots_sum.fill_(200.0 * 2.0 * T_b.item())
     mg.post_step(reduce_fn=_ddp_sum2, lr_mult=1.0)
     assert n_red[0] == 1
-    assert mg.tau_hot.item() == pytest.approx(1.35 * math.exp(0.05 * 1.0), rel=1e-5)
+    assert mg.tau_hot.item() == pytest.approx(1.0 * math.exp(0.05 * 1.0), rel=1e-5)
     assert mg.tau_bw.item() == pytest.approx(-1.5 + 0.15 * 1.0, rel=1e-5)
 
 
 def test_geo_physical_probes_and_ckpt_all_vs_none_parity():
     """Verify:
-    1) All physical & geometric probes (hot_pages_per_tok*, bw_slots_per_tok*, target_*, b_ctrl_loop, tau_*, lambda_loop_kkt);
+    1) All single-pyramid physical & geometric probes (incl. alpha_loop, *_l2 alias, NO *_l6);
     2) ckpt_mode='all' vs 'none' exact gradient parity on LoopGate + SlotPyramid params AND zero double-counting
-       on ALL step counters (LoopGate hook/EMA/Newton + SlotPyramid k_cnt/page_tok/bw_tok/bw_slots)."""
+       on ALL step counters (split LoopGate + step-variance k/slot + page_tok/bw_tok/bw_slots)."""
     _require_cuda()
     from src.loop_omni_v4 import build_loop_omni_v4_model
 
@@ -4085,38 +4139,41 @@ def test_geo_physical_probes_and_ckpt_all_vs_none_parity():
     doc_id = torch.zeros((B, T), dtype=torch.int32, device=dev)
     doc_id[:, 40:] = 1
 
-    # 1. Verify all physical & geometric probes emit cleanly with exact consistency
+    # 1. Verify all single-pyramid physical & geometric probes emit cleanly with exact consistency (no *_l6)
     model.train()
     model.zero_grad(set_to_none=True)
     _, loss_p = model(idx, tgt, doc_id=doc_id, loop_steps=2, record_stats=True)
     assert torch.isfinite(loss_p).item()
     for pk in (
-        "hot_pages_per_tok", "hot_pages_per_tok_l2", "hot_pages_per_tok_l6",
-        "bw_slots_per_tok", "bw_slots_per_tok_l2", "bw_slots_per_tok_l6",
+        "hot_pages_per_tok", "hot_pages_per_tok_l2",
+        "bw_slots_per_tok", "bw_slots_per_tok_l2",
         "target_comp", "target_cold", "target_hot", "target_bw",
-        "b_ctrl_loop", "b_loop", "tau_cold", "tau_hot", "tau_bw",
+        "b_ctrl_loop", "b_loop", "alpha_loop", "tau_cold", "tau_hot", "tau_bw",
         "lambda_loop", "lambda_loop_kkt", "w_beta_loop",
     ):
         assert pk in model.last_probes, f"Missing probe {pk}"
         assert torch.isfinite(model.last_probes[pk]).all().item(), f"Non-finite probe {pk}"
+    for absent_l6 in (
+        "slot_hard_rate_l6", "page_rate_l6", "hot_pages_per_tok_l6",
+        "avg_page_slots_l6", "fetch_rate_l6", "bw_slots_per_tok_l6",
+    ):
+        assert absent_l6 not in model.last_probes, f"Unexpected L6 probe in single-pyramid 3+4+1: {absent_l6}"
     assert model.last_probes["hot_pages_per_tok"].item() == pytest.approx(
-        0.5 * (model.last_probes["hot_pages_per_tok_l2"].item() + model.last_probes["hot_pages_per_tok_l6"].item()),
-        rel=1e-5,
+        model.last_probes["hot_pages_per_tok_l2"].item(), rel=1e-6,
     )
     assert model.last_probes["bw_slots_per_tok"].item() == pytest.approx(
-        0.5 * (model.last_probes["bw_slots_per_tok_l2"].item() + model.last_probes["bw_slots_per_tok_l6"].item()),
-        rel=1e-5,
+        model.last_probes["bw_slots_per_tok_l2"].item(), rel=1e-6,
     )
     assert model.last_probes["target_hot"].item() == pytest.approx(T_hot.item(), rel=1e-6)
     assert model.last_probes["target_bw"].item() == pytest.approx(T_bw.item(), rel=1e-6)
+    assert model.last_probes["alpha_loop"].item() == pytest.approx(0.35, rel=1e-5)
     assert torch.equal(model.last_probes["b_loop"], model.last_probes["b_ctrl_loop"])
     assert torch.equal(model.last_probes["lambda_loop_kkt"], model.last_probes["lambda_loop"])
 
     # 2. ckpt_mode="all" vs ckpt_mode="none": exact gradient parity & zero double-count on ALL step counters!
     checked_param_names = (
-        "w_loop.weight", "w_loop_meta", "raw_w_beta_loop",
+        "w_loop.weight", "w_loop_meta", "raw_alpha_loop", "raw_w_beta_loop",
         "core.0.attn.w_w.weight", "core.0.attn.w_w.bias", "core.0.attn.beta0", "core.0.attn.ssmax_gamma",
-        "coda.0.attn.w_w.weight", "coda.0.attn.w_w.bias", "coda.0.attn.beta0", "coda.0.attn.ssmax_gamma",
     )
 
     def _run_mode(mode: str):
@@ -4131,19 +4188,19 @@ def test_geo_physical_probes_and_ckpt_all_vs_none_parity():
         )
         loss.backward()
         grads = {n: model.get_parameter(n).grad.detach().clone() for n in checked_param_names}
+        sm0 = model._slot_modules[0]
         counters = {
             "loop_g_ce": model._step_loop_g_ce_sum.item(),
             "loop_gc_num": model._step_loop_gc_num.item(),
             "loop_gc_den": model._step_loop_gc_den.item(),
-            "loop_stat_cnt": model._step_loop_stat_cnt.item(),
-            "l2_k_cnt": model._slot_modules[0]._step_k_cnt.item(),
-            "l6_k_cnt": model._slot_modules[1]._step_k_cnt.item(),
-            "l2_bw_slots": model._slot_modules[0]._step_bw_slots_sum.item(),
-            "l2_bw_tok": model._slot_modules[0]._step_bw_tok_cnt.item(),
-            "l6_bw_slots": model._slot_modules[1]._step_bw_slots_sum.item(),
-            "l6_bw_tok": model._slot_modules[1]._step_bw_tok_cnt.item(),
-            "l2_page_tok": model._slot_modules[0]._step_page_tok_cnt.item(),
-            "l6_page_tok": model._slot_modules[1]._step_page_tok_cnt.item(),
+            "loop_h_cnt": model._step_loop_h_cnt.item(),
+            "loop_z0_cnt": model._step_loop_z0_cnt.item(),
+            "loop_zr_cnt": model._step_loop_zr_cnt.item(),
+            "l3_k_step_cnt": sm0._step_k_step_cnt.item(),
+            "l3_slot_step_cnt": sm0._step_slot_step_cnt.sum().item(),
+            "l3_bw_slots": sm0._step_bw_slots_sum.item(),
+            "l3_bw_tok": sm0._step_bw_tok_cnt.item(),
+            "l3_page_tok": sm0._step_page_tok_cnt.item(),
         }
         return loss.item(), grads, counters
 
@@ -4151,20 +4208,19 @@ def test_geo_physical_probes_and_ckpt_all_vs_none_parity():
     loss_all, grads_all, cnt_all = _run_mode("all")
 
     assert abs(loss_all - loss_none) < 1e-6
-    assert cnt_none["l2_bw_tok"] == pytest.approx(float(B * T * H))
-    assert cnt_all["l2_bw_tok"] == pytest.approx(float(B * T * H))
-    assert cnt_none["l6_bw_tok"] == pytest.approx(float(B * T * H))
-    assert cnt_all["l6_bw_tok"] == pytest.approx(float(B * T * H))
-    assert cnt_all["l2_page_tok"] == pytest.approx(float(B * T * H))
-    assert cnt_all["l6_page_tok"] == pytest.approx(float(B * T * H))
-    assert cnt_all["l2_k_cnt"] == pytest.approx(float(B * T))
-    assert cnt_all["l6_k_cnt"] == pytest.approx(float(B * T))
-    assert cnt_all["l2_bw_slots"] == pytest.approx(cnt_none["l2_bw_slots"], rel=1e-5)
-    assert cnt_all["l6_bw_slots"] == pytest.approx(cnt_none["l6_bw_slots"], rel=1e-5)
+    assert cnt_none["l3_bw_tok"] == pytest.approx(float(B * T * H))
+    assert cnt_all["l3_bw_tok"] == pytest.approx(float(B * T * H))
+    assert cnt_all["l3_page_tok"] == pytest.approx(float(B * T * H))
+    # B=2, T=80 with 1 doc boundary at t=40 per row -> 2 * (79 - 1) = 156 same-doc adjacent pairs
+    assert cnt_all["l3_k_step_cnt"] == pytest.approx(float(B * (T - 2)))
+    assert cnt_all["l3_slot_step_cnt"] == pytest.approx(cnt_none["l3_slot_step_cnt"], rel=1e-5)
+    assert cnt_all["l3_bw_slots"] == pytest.approx(cnt_none["l3_bw_slots"], rel=1e-5)
     assert cnt_all["loop_g_ce"] == pytest.approx(cnt_none["loop_g_ce"], rel=1e-5, abs=1e-6)
     assert cnt_all["loop_gc_num"] == pytest.approx(cnt_none["loop_gc_num"], rel=1e-5)
     assert cnt_all["loop_gc_den"] == pytest.approx(cnt_none["loop_gc_den"], rel=1e-5)
-    assert cnt_all["loop_stat_cnt"] == pytest.approx(cnt_none["loop_stat_cnt"], rel=1e-5)
+    assert cnt_all["loop_h_cnt"] == pytest.approx(cnt_none["loop_h_cnt"], rel=1e-5)
+    assert cnt_all["loop_z0_cnt"] == pytest.approx(float(B * T))
+    assert cnt_all["loop_zr_cnt"] == pytest.approx(cnt_none["loop_zr_cnt"], rel=1e-5)
 
     for n in checked_param_names:
         assert torch.isfinite(grads_all[n]).all().item(), f"ckpt_mode='all' non-finite grad on {n}"
@@ -4172,6 +4228,301 @@ def test_geo_physical_probes_and_ckpt_all_vs_none_parity():
             f"ckpt_mode='all' vs 'none' grad mismatch on {n}: "
             f"max_diff={(grads_all[n] - grads_none[n]).abs().max().item()}"
         )
+
+
+# ===========================================================================
+# 9. Plan A Verification: Split r=0/r>=1 LoopGate + Step Variance + Single-Pyramid R=0/skip_mm Streaming
+# ===========================================================================
+
+def test_plan_a_loop_gate_step1_no_u_shape_split_r0_vs_rge1_and_rmax1_ddp():
+    """Verify Plan A LoopGate:
+    1) Step-1 default init (alpha_loop=0.35, w_loop_meta=[-1.2, 0.3], b_ctrl_loop=+1.8):
+       healthy unimodal depth ~3.9, R=0 < 5%, R=8 < 5% (zero startup blackout, zero U-shape bimodal collapse);
+    2) R in [0, 8] still allows tokens to exit at R=0 when b_ctrl_loop shifts lower;
+    3) Strict r=0 vs r>=1 EMA independence (R_max=1 never touches dh/rel/zr EMAs & leaves 0 unused params for DDP;
+       perturbing dh/rel/zr EMAs leaves r=0 logits bit-identical)."""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(9201)
+    dev = torch.device("cuda")
+    B, T = 4, 128
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512,
+        loop_max_steps=8, l2_page_size=4, l2_page_min_slots=2, l2_page_max_slots=8, l2_top_pages=4,
+        enable_l2_fetch_gate=True, enable_adaptive_l2_pages=True,
+        loop_explore_prob=0.05, raw_drop_prob=0.0,
+    )
+    mc.n_embd = 512
+    mc.n_head = 8
+    mc.n_head_kv = 8
+    model = build_loop_omni_v4_model(mc, compute_dtype=torch.float32).to(dev)
+    model.init_weights()
+
+    # Check exact initial scalar values
+    assert model.alpha_loop().item() == pytest.approx(0.35, rel=1e-5)
+    assert model.w_loop_meta[0].item() == pytest.approx(-1.2, rel=1e-6)
+    assert model.w_loop_meta[1].item() == pytest.approx(0.3, rel=1e-6)
+    assert model.b_ctrl_loop.item() == pytest.approx(1.8, rel=1e-6)
+    assert model.w_beta_loop().item() == pytest.approx(1.0, rel=1e-5)
+    assert model.tau_cold.item() == pytest.approx(1.0, rel=1e-6)
+    assert model.tau_hot.item() == pytest.approx(1.0, rel=1e-6)
+
+    idx = torch.randint(1, 512, (B, T), device=dev)
+    tgt = torch.randint(1, 512, (B, T), device=dev)
+
+    # 1. Step-0 & EMA-calibrated distribution: healthy middle depth ~3.9-4.5, zero startup blackout, zero U-shape collapse
+    model.eval()
+    with torch.no_grad():
+        model.last_probes = {}
+        _, _ = model(idx, record_stats=True)
+    hist0 = model.last_probes["loop_depth_hist"]
+    d_mean0 = float(model.last_probes["depth_mean"].item())
+    assert 2.5 <= d_mean0 <= 5.5, f"Unexpected step-0 mean depth: {d_mean0} (hist={hist0.tolist()})"
+    assert hist0[0].item() < 0.05, f"Step-0 startup blackout (R=0 too high): {hist0.tolist()}"
+    assert hist0[8].item() < 0.20, f"Step-0 U-shape collapse (R=8 too high): {hist0.tolist()}"
+    assert hist0[2:7].sum().item() > 0.65, f"Step-0 depth not concentrated in middle range: {hist0.tolist()}"
+
+    # Warm up causal LoopGate EMAs (no optimizer step) -> z0_var stays ~1.0, zr_var calibrates to ~2.0, bell curve sharpens!
+    b_init = model.b_ctrl_loop.clone()
+    lam_init = model.lambda_loop.clone()
+    model.train()
+    for _ in range(30):
+        model.zero_grad(set_to_none=True)
+        _, _ = model(idx, tgt, record_stats=True)
+        model.post_step(reduce_fn=None, lr_mult=1.0)
+    assert 0.5 < float(model.loop_z0_var_ema.item()) < 1.6, f"Unexpected z0_var_ema: {model.loop_z0_var_ema.item()}"
+    assert float(model.loop_zr_var_ema.item()) > 1.5, f"Expected zr_var_ema > 1.5 (h+dh+rel), got {model.loop_zr_var_ema.item()}"
+    model.eval()
+    with torch.no_grad():
+        model.b_ctrl_loop.copy_(b_init)
+        model.lambda_loop.copy_(lam_init)
+        model.last_probes = {}
+        _, _ = model(idx, record_stats=True)
+    hist = model.last_probes["loop_depth_hist"]
+    d_mean = float(model.last_probes["depth_mean"].item())
+    assert 3.0 <= d_mean <= 5.0, f"Unexpected EMA-calibrated mean depth: {d_mean} (hist={hist.tolist()})"
+    assert hist[0].item() < 0.05, f"EMA-calibrated startup blackout (R=0 too high): {hist.tolist()}"
+    assert hist[8].item() < 0.05, f"EMA-calibrated U-shape collapse (R=8 too high): {hist.tolist()}"
+    assert hist[2:7].sum().item() > 0.85, f"EMA-calibrated depth not concentrated in middle range: {hist.tolist()}"
+
+    # Reset LoopGate EMAs back to fresh init before checking exact r=0 vs r>=1 isolation below
+    with torch.no_grad():
+        model.loop_h_mean_ema.zero_()
+        model.loop_dh_mean_ema.zero_()
+        model.loop_rel_mean_ema.zero_()
+        model.loop_z0_mean_ema.zero_()
+        model.loop_z0_var_ema.fill_(1.0)
+        model.loop_zr_mean_ema.zero_()
+        model.loop_zr_var_ema.fill_(1.0)
+
+    # 2. R=0 remains reachable when b_ctrl_loop is lowered (tokens can skip Core completely to save compute)
+    with torch.no_grad():
+        b_orig = model.b_ctrl_loop.clone()
+        model.b_ctrl_loop.fill_(-0.3)
+        model.last_probes = {}
+        _, _ = model(idx, record_stats=True)
+        r0_low = float(model.last_probes["loop_depth_hist"][0].item())
+        model.b_ctrl_loop.copy_(b_orig)
+    assert r0_low > 0.15, f"R=0 not reachable when b_ctrl_loop lowered: r0_frac={r0_low}"
+
+    # 3. Strict r=0 vs r>=1 independence:
+    # (a) Perturbing loop_dh_mean_ema / loop_rel_mean_ema / loop_zr_mean_ema / loop_zr_var_ema MUST NOT change r=0!
+    with torch.no_grad():
+        model.b_ctrl_loop.fill_(0.0)
+        l_r0_base, _ = model(idx, loop_steps=1, record_stats=False)
+        model.loop_dh_mean_ema.fill_(9.5)
+        model.loop_rel_mean_ema.fill_(3.7)
+        model.loop_zr_mean_ema.fill_(-4.2)
+        model.loop_zr_var_ema.fill_(25.0)
+        l_r0_pert, _ = model(idx, loop_steps=1, record_stats=False)
+        assert torch.equal(l_r0_base, l_r0_pert), "r>=1 EMAs leaked into r=0 LoopGate!"
+        model.loop_dh_mean_ema.zero_()
+        model.loop_rel_mean_ema.zero_()
+        model.loop_zr_mean_ema.zero_()
+        model.loop_zr_var_ema.fill_(1.0)
+        model.b_ctrl_loop.copy_(b_orig)
+
+    # (b) Training with R_max=1: updates h & z0 EMAs ONLY, leaves dh/rel/zr EMAs untouched, AND 0 unused params (DDP safe!)
+    model.train()
+    model.reset_dual_step_counters()
+    model.zero_grad(set_to_none=True)
+    _, loss_r1 = model(idx, tgt, loop_steps=1, record_stats=True)
+    assert torch.isfinite(loss_r1).item()
+    loss_r1.backward()
+    missing_r1 = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing_r1, f"R_max=1 left unused trainable params (DDP unsafe): {missing_r1}"
+    assert model.w_loop_meta.grad is not None and torch.isfinite(model.w_loop_meta.grad).all().item()
+
+    h_before = model.loop_h_mean_ema.clone()
+    z0_m_before = model.loop_z0_mean_ema.clone()
+    z0_v_before = model.loop_z0_var_ema.clone()
+    dh_before = model.loop_dh_mean_ema.clone()
+    rel_before = model.loop_rel_mean_ema.clone()
+    zr_m_before = model.loop_zr_mean_ema.clone()
+    zr_v_before = model.loop_zr_var_ema.clone()
+    model.post_step(reduce_fn=None, lr_mult=1.0)
+    assert not torch.equal(model.loop_h_mean_ema, h_before), "R_max=1 failed to update loop_h_mean_ema"
+    assert not torch.equal(model.loop_z0_mean_ema, z0_m_before), "R_max=1 failed to update loop_z0_mean_ema"
+    assert not torch.equal(model.loop_z0_var_ema, z0_v_before), "R_max=1 failed to update loop_z0_var_ema"
+    assert torch.equal(model.loop_dh_mean_ema, dh_before), "R_max=1 contaminated loop_dh_mean_ema"
+    assert torch.equal(model.loop_rel_mean_ema, rel_before), "R_max=1 contaminated loop_rel_mean_ema"
+    assert torch.equal(model.loop_zr_mean_ema, zr_m_before), "R_max=1 contaminated loop_zr_mean_ema"
+    assert torch.equal(model.loop_zr_var_ema, zr_v_before), "R_max=1 contaminated loop_zr_var_ema"
+
+    # (c) Training with R_max=3 updates BOTH z0 and dh/rel/zr EMAs independently
+    model.reset_dual_step_counters()
+    model.zero_grad(set_to_none=True)
+    _, loss_r3 = model(idx, tgt, loop_steps=3, record_stats=True)
+    loss_r3.backward()
+    model.post_step(reduce_fn=None, lr_mult=1.0)
+    assert not torch.equal(model.loop_dh_mean_ema, dh_before)
+    assert not torch.equal(model.loop_rel_mean_ema, rel_before)
+    assert not torch.equal(model.loop_zr_mean_ema, zr_m_before)
+    assert not torch.equal(model.loop_zr_var_ema, zr_v_before)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_plan_a_step_variance_l1_l2_and_single_pyramid_streaming_r0_skip_mm(dtype: torch.dtype):
+    """Verify:
+    1) Exact L1 adjacent-token step variance k_var_ema (respecting doc & modality boundaries) and
+       exact L2 adjacent-closed-slot step variance slot_var_ema (per-head [H], respecting head & doc boundaries);
+    2) Decoupled sigma_slot() drives L2 page cohesion independently of sigma_k();
+    3) Single-pyramid streaming prefill + T=1 step_decode strict equivalence (FP32 < 1e-4 & BF16)
+       covering BOTH R=0 tokens and multimodal skip_mm tokens across prefill & decode!"""
+    _require_cuda()
+    from src.loop_omni_v4 import build_loop_omni_v4_model
+
+    torch.manual_seed(9202 + (1 if dtype == torch.bfloat16 else 0))
+    dev = torch.device("cuda")
+    B, T = 2, 72
+    mc = _small_v4_model_cfg(
+        seq_len=T, vocab_size=512,
+        l2_page_size=4, l2_page_min_slots=2, l2_page_max_slots=8, l2_top_pages=4,
+        enable_l2_fetch_gate=True, enable_adaptive_l2_pages=True,
+        enable_multimodal=False, loop_explore_prob=0.0, raw_drop_prob=0.0,
+    )
+    model = build_loop_omni_v4_model(mc, compute_dtype=dtype).to(dev)
+    model.init_weights()
+    sm = model._slot_modules[0]
+    H, dh = sm.n_head, sm.head_dim
+
+    # 1. Exact L1 & L2 step-variance formula verification (FP32)
+    if dtype == torch.float32:
+        assert torch.allclose(sm.k_var_ema, torch.full((H,), float(2 * dh), device=dev))
+        assert torch.allclose(sm.slot_var_ema, torch.full((H,), float(2 * dh), device=dev))
+
+        model.train()
+        model.reset_dual_step_counters()
+        x_kv = torch.randn(B, T, mc.n_embd, device=dev, dtype=torch.float32, requires_grad=True)
+        doc_m = torch.zeros((B, T), dtype=torch.int32, device=dev)
+        doc_m[:, 36:] = 1
+        mod_m = torch.zeros((B, T), dtype=torch.uint8, device=dev)
+        mod_m[0, 12:20] = 1  # modality segment boundary inside doc 0!
+        mod_m[1, 48:56] = 2
+
+        cache = sm.prepare_kv_cache(
+            x_kv, doc_id=doc_m, modality_id=mod_m,
+            enable_slot_compression=True, enable_l2_pages=True, enable_adaptive_l2=True,
+            record_stats=True, tau_cold=0.5, tau_hot=0.8, precompress=True,
+        )
+        # Manual L1 step variance: E[||k_t - k_{t-1}||^2 | same_doc & same_mod]
+        kf = cache["k"].detach().float()
+        same_seg = (doc_m[:, 1:] == doc_m[:, :-1]) & (mod_m[:, 1:] == mod_m[:, :-1])
+        exp_k_cnt = same_seg.float().sum()
+        exp_k_sq = (((kf[:, 1:] - kf[:, :-1]).pow(2).sum(dim=-1)) * same_seg.float().unsqueeze(-1)).sum(dim=(0, 1))
+        assert sm._step_k_step_cnt.item() == pytest.approx(exp_k_cnt.item(), abs=1e-5)
+        assert torch.allclose(sm._step_k_step_sq_sum, exp_k_sq, atol=1e-4, rtol=1e-5)
+
+        # Manual L2 closed-slot step variance per head h: E[||k_s - k_{s-1}||^2 | same_bh & same_doc]
+        comp = cache["compressed"]
+        ho = comp["head_offs"].cpu().tolist()
+        sk = comp["K_slot"].detach().float()
+        sdoc = comp["slot_docs"].cpu().tolist()
+        exp_sl_sq = torch.zeros(H, dtype=torch.float32, device=dev)
+        exp_sl_cnt = torch.zeros(H, dtype=torch.float32, device=dev)
+        for bh in range(B * H):
+            h_i = bh % H
+            s0, s1 = ho[bh], ho[bh + 1]
+            for s in range(s0 + 1, s1):
+                if sdoc[s] == sdoc[s - 1]:
+                    exp_sl_sq[h_i] += (sk[s] - sk[s - 1]).pow(2).sum()
+                    exp_sl_cnt[h_i] += 1.0
+        assert (exp_sl_cnt > 0).all().item(), f"Expected closed-slot pairs on all heads, got {exp_sl_cnt.tolist()}"
+        assert torch.allclose(sm._step_slot_step_cnt, exp_sl_cnt, atol=1e-5)
+        assert torch.allclose(sm._step_slot_step_sq_sum, exp_sl_sq, atol=1e-4, rtol=1e-5)
+
+        # Decoupling check: scaling slot_var_ema changes L2 page_rate with ZERO change to L1 slot_rate!
+        model.eval()
+        idx_c = torch.randint(1, 512, (B, T), device=dev)
+        with torch.no_grad():
+            model.tau_cold.fill_(0.55)
+            model.tau_hot.fill_(0.85)
+            sm.slot_var_ema.fill_(float(0.5 * dh))
+            model.last_probes = {}
+            model(idx_c, doc_id=doc_m, record_stats=True)
+            sr_a = model.last_probes["slot_rate"].item()
+            pr_a = model.last_probes["page_rate"].item()
+
+            sm.slot_var_ema.fill_(float(8.0 * dh))
+            model.last_probes = {}
+            model(idx_c, doc_id=doc_m, record_stats=True)
+            sr_b = model.last_probes["slot_rate"].item()
+            pr_b = model.last_probes["page_rate"].item()
+        assert sr_a == pytest.approx(sr_b, abs=1e-7), f"slot_var_ema leaked into L1 slot_rate: {sr_a} vs {sr_b}"
+        assert pr_a > pr_b, f"slot_var_ema did not control L2 page_rate: {pr_a} vs {pr_b}"
+
+    # 2. Single-pyramid streaming equivalence covering R=0 AND multimodal skip_mm across prefill & decode!
+    model.eval()
+    with torch.no_grad():
+        # Bias b_ctrl_loop near 0 so a healthy mix of tokens hit R=0 AND R>=1 (both during prefill and decode!)
+        model.b_ctrl_loop.fill_(0.0)
+        model.tau_cold.fill_(0.65)
+        model.tau_hot.fill_(0.85)
+        model.tau_bw.fill_(-3.5)
+        # Distinct k_var_ema vs slot_var_ema per head to test both sigmas in streaming simultaneously
+        sm.k_var_ema.copy_(torch.linspace(float(dh), float(3 * dh), H, device=dev))
+        sm.slot_var_ema.copy_(torch.linspace(float(2.5 * dh), float(0.8 * dh), H, device=dev))
+
+    idx = torch.randint(1, 512, (B, T), device=dev)
+    doc_id = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    doc_id[:, 34:] = 1
+    doc_id[1, T - 3:] = 2
+    mod_id = torch.zeros((B, T), dtype=torch.uint8, device=dev)
+    # Place non-zero modality segments in BOTH prefill and the last 6 decoded tokens (so skip_mm fires in both!)
+    mod_id[0, 10:22] = 1
+    mod_id[0, T - 6 : T - 2] = 1
+    mod_id[1, 40:52] = 2
+    mod_id[1, T - 4 :] = 2
+
+    split = T - 6
+    with torch.no_grad():
+        model.last_probes = {}
+        l_full, _ = model(idx, doc_id=doc_id, modality_id=mod_id, record_stats=True)
+        assert model.last_probes["loop_depth_hist"][0].item() > 0.05, "Test must exercise R=0 tokens!"
+        assert model.last_probes["mm_skip_count"].item() > 0, "Test must exercise skip_mm tokens!"
+
+        l_pre, st = model.prefill(
+            idx[:, :split], doc_id=doc_id[:, :split], modality_id=mod_id[:, :split],
+        )
+        assert len(st.pyramid) == 1
+        assert len(st.kda_states) == 4 + 3 * st.r_max
+        outs = [l_pre]
+        for t in range(split, T):
+            lt, st = model.step_decode(
+                idx[:, t : t + 1], st,
+                doc_id=doc_id[:, t : t + 1],
+                modality_id=mod_id[:, t : t + 1],
+            )
+            outs.append(lt)
+        l_stream = torch.cat(outs, dim=1)
+        diff = (l_stream.float() - l_full.float()).abs()
+        if dtype == torch.float32:
+            assert diff.max().item() < 1e-4, f"FP32 R=0/skip_mm streaming max_err={diff.max().item()}"
+        else:
+            assert diff.mean().item() < 0.02, f"BF16 R=0/skip_mm streaming mean_err={diff.mean().item()}"
+            assert diff[:, split:].mean().item() < 0.02, f"BF16 R=0/skip_mm decode mean_err={diff[:, split:].mean().item()}"
+
 
 
 

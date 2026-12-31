@@ -469,20 +469,21 @@ def test_v4_geometric_param_grouping_and_whitelist():
             super().__init__()
             self._is_loop_omni_v4 = True
             self.wte = nn.Embedding(64, 32)
-            self.prelude = nn.ModuleList([_MockBlock(_MockKdaAttn())])
+            self.prelude = nn.ModuleList([_MockBlock(_MockKdaAttn()), _MockBlock(_MockKdaAttn()), _MockBlock(_MockKdaAttn())])
             self.core = nn.ModuleList([_MockBlock(_MockSlotAttn()), _MockBlock(_MockKdaAttn())])
-            self.coda = nn.ModuleList([_MockBlock(_MockSlotAttn())])
+            self.coda = nn.ModuleList([_MockBlock(_MockKdaAttn())])
             self.w_raw_mqa = nn.Linear(32, 16, bias=False)
             self.dyn_pkm = _MockDynPKM()
             self.w_loop = nn.Linear(64, 1, bias=False)
             self.w_loop_meta = nn.Parameter(torch.zeros(2))
+            self.raw_alpha_loop = nn.Parameter(torch.tensor(math.log(math.exp(0.35) - 1.0)))
             self.raw_w_beta_loop = nn.Parameter(torch.tensor(0.5413))
             self.sleep_w_teach = nn.Linear(32, 32, bias=False)
             self.coord_mlp = nn.Linear(4, 32, bias=True)
             # 一阶控制阈值均为 buffer，绝不进入优化器
-            self.register_buffer("b_ctrl_loop", torch.zeros(()))
-            self.register_buffer("tau_cold", torch.tensor(1.25))
-            self.register_buffer("tau_hot", torch.tensor(1.35))
+            self.register_buffer("b_ctrl_loop", torch.tensor(1.8))
+            self.register_buffer("tau_cold", torch.tensor(1.0))
+            self.register_buffer("tau_hot", torch.tensor(1.0))
             self.register_buffer("tau_bw", torch.tensor(-1.5))
 
     m = _MockV4Model()
@@ -498,22 +499,23 @@ def test_v4_geometric_param_grouping_and_whitelist():
     assert by_name["dyn_pkm.values.weight"] == "adamw_mem_table"
     assert by_name["dyn_pkm.k_proj.weight"] == "adamw_ctrl"
 
+    assert "raw_alpha_loop" in optim_mod._V4_FORBIDDEN_MUON_SEGMENTS
     # 骨干矩阵入 muon_pc / muon_core
     assert by_name["prelude.0.attn.wq.weight"] == "muon_pc"
     assert by_name["core.0.attn.wq.weight"] == "muon_core"
     assert by_name["core.0.attn.w_gate.weight"] == "muon_core"
     assert by_name["core.0.attn.q_raw_proj"] == "muon_core"
     assert by_name["core.0.attn.g_raw.weight"] == "muon_core"
-    assert by_name["coda.0.attn.q_raw_proj"] == "muon_pc"
+    assert by_name["coda.0.attn.wq.weight"] == "muon_pc"
     assert by_name["w_raw_mqa.weight"] == "muon_pc"
 
     # 2D 控制头入 adamw_ctrl (wd=0.01)
     for ctrl_2d in (
         "w_loop.weight",
         "core.0.attn.w_w.weight",
-        "coda.0.attn.w_w.weight",
         "prelude.0.attn.w_beta.weight",
         "core.1.attn.w_beta.weight",
+        "coda.0.attn.w_beta.weight",
         "sleep_w_teach.weight",
         "coord_mlp.weight",
     ):
@@ -522,6 +524,7 @@ def test_v4_geometric_param_grouping_and_whitelist():
     # 0D/1D 标量、偏置、Norm、Conv 入 adamw_nodcy (wd=0.0)
     for nodcy_p in (
         "w_loop_meta",
+        "raw_alpha_loop",
         "raw_w_beta_loop",
         "core.0.attn.w_w.bias",
         "core.0.attn.g_raw.bias",
@@ -530,14 +533,10 @@ def test_v4_geometric_param_grouping_and_whitelist():
         "core.0.attn.theta_raw",
         "core.0.attn.beta0",
         "core.0.attn.beta1",
-        "coda.0.attn.sink_sigma",
-        "coda.0.attn.ssmax_gamma",
-        "coda.0.attn.theta_raw",
-        "coda.0.attn.beta0",
-        "coda.0.attn.beta1",
         "prelude.0.attn.w_beta.bias",
         "prelude.0.attn.q_conv.weight",
         "prelude.0.attn.a_log",
+        "coda.0.attn.a_log",
         "coord_mlp.bias",
     ):
         assert by_name[nodcy_p] == "adamw_nodcy", f"{nodcy_p} -> {by_name[nodcy_p]}"

@@ -63,9 +63,9 @@ const LOOP_OMNI_ALLOWED_KEYS = new Set(Object.keys(DEFAULT_LOOP_OMNI));
 
 // 与 src/config.py DEFAULT_LOOP_OMNI_V4_PARAMS 严格对齐（83 项白名单）
 const DEFAULT_LOOP_OMNI_V4 = {
-  prelude_layers: 2,
+  prelude_layers: 3,
   core_layers: 4,
-  coda_layers: 2,
+  coda_layers: 1,
   loop_steps: 4,
   anchor_orth_decay: 0.0,
   kda_rank: 128,
@@ -172,7 +172,7 @@ const ALLOWED_TRAIN_EXTRA_KEYS = [
 const LOOP_V4_CORE_NUM_FIELDS = [
   { key: "prelude_layers", label: "前置层数 (prelude_layers)", type: "int", min: 2 },
   { key: "core_layers", label: "循环核心层 (core_layers)", type: "int", min: 2 },
-  { key: "coda_layers", label: "后置层数 (coda_layers)", type: "int", min: 2 },
+  { key: "coda_layers", label: "后置层数 (coda_layers)", type: "int", min: 1 },
   { key: "loop_steps", label: "基准循环步数 (loop_steps)", type: "int", min: 1 },
   { key: "loop_max_steps", label: "最大自适应深度 (loop_max_steps)", type: "int", min: 1 },
   { key: "loop_target_depth", label: "目标均深 (loop_target_depth)", type: "float", min: 0.01, step: 0.1 },

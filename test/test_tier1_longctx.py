@@ -421,7 +421,7 @@ def test_v4_forward_exceeds_sequence_len_and_long_context_cuda():
     model.zero_grad(set_to_none=True)
     _, loss, carry = model(idx, tgt, return_kda_carry=True)
     assert torch.isfinite(loss).item()
-    assert carry is not None and set(carry.keys()) == {"prelude.0", "prelude.1", "core.1", "core.2", "core.3", "coda.1"}
+    assert carry is not None and set(carry.keys()) == {"prelude.0", "prelude.1", "prelude.2", "core.1", "core.2", "core.3", "coda.0"}
     loss.backward()
     grad_ok = sum(1 for p in model.parameters() if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all())
     assert grad_ok == sum(1 for p in model.parameters() if p.requires_grad)
@@ -516,7 +516,7 @@ def test_kda_carry_state_all_ckpt_modes_parity_and_continuity(dtype: torch.dtype
                 else:
                     rel = (cur_grads[n].float() - g_ref.float()).norm().item() / (g_ref.float().norm().item() + 1e-4)
                     assert rel < 0.03, f"ckpt_mode={mode} BF16 grad mismatch on {n}: rel={rel:.4f}"
-            for lk in ("prelude.0", "prelude.1", "core.1", "core.2", "core.3", "coda.1"):
+            for lk in ("prelude.0", "prelude.1", "prelude.2", "core.1", "core.2", "core.3", "coda.0"):
                 assert (carry_m[lk]["S"] - ref_carry[lk]["S"]).abs().max().item() < l_tol
                 assert (carry_m[lk]["dwconv"].float() - ref_carry[lk]["dwconv"].float()).abs().max().item() < l_tol
 
@@ -610,7 +610,7 @@ def test_train_mixed_long_short_token_conservation_and_resume_gpu(tmp_path, monk
             "head_dim": 64,
             "n_kv_heads": None,
             "loop_omni_v4": {
-                "prelude_layers": 2, "core_layers": 4, "coda_layers": 2,
+                "prelude_layers": 3, "core_layers": 4, "coda_layers": 1,
                 "loop_steps": 2, "kda_rank": 64, "d_raw": 128,
                 "l2_page_size": 4, "l2_page_max_slots": 16, "l2_top_pages": 4,
                 "enable_adaptive_l2_pages": True,
@@ -700,6 +700,7 @@ def test_train_mixed_long_short_token_conservation_and_resume_gpu(tmp_path, monk
             "tau_hot",
             "tau_bw",
             "b_ctrl_loop",
+            "alpha_loop",
             "lambda_loop",
             "w_beta_loop",
         ):
@@ -715,6 +716,9 @@ def test_v040_all_three_configs_200m_instantiation_and_ablation_arms():
     import scripts.run_v040_cloud_ablation as cloud_abl
 
     expected_plan_a = {
+        "prelude_layers": 3,
+        "core_layers": 4,
+        "coda_layers": 1,
         "enable_adaptive_l2_pages": True,
         "l2_page_min_slots": 4,
         "l2_page_max_slots": 32,
@@ -747,15 +751,18 @@ def test_v040_all_three_configs_200m_instantiation_and_ablation_arms():
     assert cfgs["200m_20b"].train.long_seq_len == 32768
     assert cfgs["200m_20b"].train.long_book_ratio == pytest.approx(0.25)
 
-    # 200M 实例化精确参数核对（全几何统一净删 17,780 脆弱记忆门控参，保留 w_w/ssmax_gamma 与睡眠双翼）
+    # 200M 实例化精确参数核对（3+4+1 单金字塔 7 KDA+ : 1 SlotMHA + 可学 alpha_loop）
     c200 = cfgs["200m_20b"]
     c200.model.vocab_size = 65536
     m200 = build_loop_omni_v4_model(c200.model, compute_dtype=torch.float32)
-    assert m200.num_params() == 212_120_011
-    assert m200.num_scaling_params() == 178_565_579
-    assert m200.param_ledger()["waking"] == 200_303_549
-    assert m200.param_ledger()["slot_and_raw"] == 3_289_248
-    assert m200.param_ledger()["norms_and_loop"] == 20_483
+    assert len(m200._slot_modules) == 1
+    assert m200.num_params() == 211_830_212
+    assert m200.num_scaling_params() == 178_275_780
+    ledger = m200.param_ledger()
+    assert ledger["waking"] == 200_013_750
+    assert ledger["kda"] == 9_254_168
+    assert ledger["slot_and_raw"] == 1_677_424
+    assert ledger["norms_and_loop"] == 20_484
 
     # 4 臂云端消融意图校验
     for arm, exp_adapt, exp_ratio, exp_lseq in (
@@ -992,9 +999,12 @@ def test_pareto_beta_hot_lower_bound_and_local_accum1_probe_freshness():
     m = build_loop_omni_v4_model(mc, compute_dtype=torch.float32)
     for attr in (
         "_step_loop_depth_sum", "_step_loop_tok_cnt",
+        "_step_loop_h_sum", "_step_loop_h_cnt",
+        "_step_loop_dh_sum", "_step_loop_rel_sum",
+        "_step_loop_z0_sum", "_step_loop_z0_sq_sum", "_step_loop_z0_cnt",
+        "_step_loop_zr_sum", "_step_loop_zr_sq_sum", "_step_loop_zr_cnt",
         "_step_loop_g_ce_sum", "_step_loop_gc_w_sum",
         "_step_loop_gc_num", "_step_loop_gc_den",
-        "_step_loop_stat_cnt",
     ):
         buf = getattr(m, attr, None)
         if torch.is_tensor(buf):
@@ -1005,7 +1015,8 @@ def test_pareto_beta_hot_lower_bound_and_local_accum1_probe_freshness():
             "_step_page_nonforced_cnt", "_step_page_nonforced_hard",
             "_step_page_tok_cnt", "_step_fetch_cnt", "_step_fetch_hard",
             "_step_bw_slots_sum", "_step_bw_tok_cnt",
-            "_step_k_sum", "_step_k_sq_sum", "_step_k_cnt",
+            "_step_k_step_sq_sum", "_step_k_step_cnt",
+            "_step_slot_step_sq_sum", "_step_slot_step_cnt",
         ):
             buf = getattr(sm, attr, None)
             if torch.is_tensor(buf):
@@ -1018,10 +1029,13 @@ def test_pareto_beta_hot_lower_bound_and_local_accum1_probe_freshness():
     before_vals = [getattr(m, nm).clone() for nm in ctrl_names]
     train_mod._reset_v4_dual_step_counters(m)
     for sm in m._slot_modules:
-        for extra_attr in ("_step_page_tok_cnt", "_step_bw_slots_sum", "_step_bw_tok_cnt", "_step_k_cnt"):
+        for extra_attr in (
+            "_step_page_tok_cnt", "_step_bw_slots_sum", "_step_bw_tok_cnt",
+            "_step_k_step_cnt", "_step_slot_step_cnt",
+        ):
             extra_buf = getattr(sm, extra_attr, None)
             if torch.is_tensor(extra_buf):
-                assert float(extra_buf.item()) == 0.0
+                assert float(extra_buf.abs().max().item()) == 0.0
     m.post_step()
     for nm, before in zip(ctrl_names, before_vals):
         assert torch.equal(before, getattr(m, nm)), f"{nm} changed after reset + post_step"
@@ -1049,14 +1063,15 @@ def test_reset_v4_dual_step_counters_compat_and_physical_budget_probes():
     assert called["n"] == 1
     assert float(m_with._step_loop_depth_sum.item()) == 0.0
 
-    # 2. Fallback 路径清零全部步内缓冲（含新 LoopGate KKT/EMA 缓冲与 SlotPyramid k_sum 缓冲）
+    # 2. Fallback 路径清零全部步内缓冲（含新拆分 r=0/r>=1 LoopGate 与步进方差 SlotPyramid 缓冲）
     class _FakeSlot(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
             for attr in (
-                "_step_k_sum",
-                "_step_k_sq_sum",
-                "_step_k_cnt",
+                "_step_k_step_sq_sum",
+                "_step_k_step_cnt",
+                "_step_slot_step_sq_sum",
+                "_step_slot_step_cnt",
                 "_step_nonforced_cnt",
                 "_step_nonforced_hard",
                 "_step_page_nonforced_cnt",
@@ -1075,30 +1090,40 @@ def test_reset_v4_dual_step_counters_compat_and_physical_budget_probes():
             for attr in (
                 "_step_loop_depth_sum",
                 "_step_loop_tok_cnt",
-                "_step_loop_x_sum",
+                "_step_loop_h_sum",
+                "_step_loop_h_cnt",
+                "_step_loop_dh_sum",
                 "_step_loop_rel_sum",
-                "_step_loop_z_sum",
-                "_step_loop_z_sq_sum",
-                "_step_loop_stat_cnt",
+                "_step_loop_z0_sum",
+                "_step_loop_z0_sq_sum",
+                "_step_loop_z0_cnt",
+                "_step_loop_zr_sum",
+                "_step_loop_zr_sq_sum",
+                "_step_loop_zr_cnt",
                 "_step_loop_g_ce_sum",
                 "_step_loop_gc_w_sum",
                 "_step_loop_gc_num",
                 "_step_loop_gc_den",
             ):
                 setattr(self, attr, torch.tensor(7.0))
-            self._slot_modules = [_FakeSlot(), _FakeSlot()]
+            self._slot_modules = [_FakeSlot()]
 
     m_fb = _FallbackModel()
     train_mod._reset_v4_dual_step_counters(m_fb)
     for attr in (
         "_step_loop_depth_sum", "_step_loop_tok_cnt",
-        "_step_loop_x_sum", "_step_loop_g_ce_sum", "_step_loop_gc_w_sum",
+        "_step_loop_h_sum", "_step_loop_h_cnt",
+        "_step_loop_dh_sum", "_step_loop_rel_sum",
+        "_step_loop_z0_sum", "_step_loop_z0_sq_sum", "_step_loop_z0_cnt",
+        "_step_loop_zr_sum", "_step_loop_zr_sq_sum", "_step_loop_zr_cnt",
+        "_step_loop_g_ce_sum", "_step_loop_gc_w_sum",
         "_step_loop_gc_num", "_step_loop_gc_den",
     ):
         assert float(getattr(m_fb, attr).item()) == 0.0
     for sm in m_fb._slot_modules:
         for attr in (
-            "_step_k_sum", "_step_k_sq_sum", "_step_k_cnt",
+            "_step_k_step_sq_sum", "_step_k_step_cnt",
+            "_step_slot_step_sq_sum", "_step_slot_step_cnt",
             "_step_nonforced_cnt", "_step_nonforced_hard",
             "_step_page_nonforced_cnt", "_step_page_nonforced_hard",
             "_step_page_tok_cnt", "_step_fetch_cnt", "_step_fetch_hard",
@@ -1106,23 +1131,22 @@ def test_reset_v4_dual_step_counters_compat_and_physical_budget_probes():
         ):
             assert float(getattr(sm, attr).item()) == 0.0
 
-    # 3. _extract_v3_probes & _fill_missing_v4_page_metrics 完整保留新几何/KKT 探针键，且 evaluate_v4_health_probe 不因缺失旧 lambda_slot/page/bw 误报
+    # 3. _extract_v3_probes & _fill_missing_v4_page_metrics 完整保留单金字塔几何/KKT/alpha_loop 探针（无 *_l6）
     new_probe_vals = {
         "slot_min_head_rate": 0.11,
         "slot_max_head_rate": 0.14,
         "hot_pages_per_tok": 0.007812,
-        "hot_pages_per_tok_l2": 0.0081,
-        "hot_pages_per_tok_l6": 0.007525,
-        "bw_slots_per_tok": 17.85,
-        "bw_slots_per_tok_l2": 22.1,
-        "bw_slots_per_tok_l6": 13.6,
+        "hot_pages_per_tok_l2": 0.007812,
+        "bw_slots_per_tok": 25.5,
+        "bw_slots_per_tok_l2": 25.5,
         "target_comp": 2.5,
         "target_cold": 0.125,
         "target_hot": 0.007812,
-        "target_bw": 17.85,
-        "b_ctrl_loop": 0.12,
-        "tau_cold": 1.25,
-        "tau_hot": 1.35,
+        "target_bw": 25.5,
+        "b_ctrl_loop": 1.8,
+        "alpha_loop": 0.35,
+        "tau_cold": 1.0,
+        "tau_hot": 1.0,
         "tau_bw": -1.5,
         "lambda_loop": 0.005,
         "lambda_loop_kkt": 0.005,
@@ -1133,15 +1157,18 @@ def test_reset_v4_dual_step_counters_compat_and_physical_budget_probes():
         def __init__(self, include_phys: bool) -> None:
             super().__init__()
             self.include_phys = include_phys
-            self.b_ctrl_loop = torch.tensor(0.12)
-            self.tau_cold = torch.tensor(1.25)
-            self.tau_hot = torch.tensor(1.35)
+            self.b_ctrl_loop = torch.tensor(1.8)
+            self.tau_cold = torch.tensor(1.0)
+            self.tau_hot = torch.tensor(1.0)
             self.tau_bw = torch.tensor(-1.5)
             self.lambda_loop = torch.tensor(0.005)
             self.last_probes: dict[str, torch.Tensor] = {}
 
         def w_beta_loop(self) -> torch.Tensor:
             return torch.tensor(0.95)
+
+        def alpha_loop(self) -> torch.Tensor:
+            return torch.tensor(0.35)
 
         def forward(
             self,
@@ -1185,8 +1212,13 @@ def test_reset_v4_dual_step_counters_compat_and_physical_budget_probes():
     )
     assert verdict_ok["status"] == "ok"
     summary_str = train_mod._format_v4_probe_summary(extracted)
-    for tok in ("depth=", "slot=", "page=", "hot=", "fetch=", "tau(c/h/b)=", "b_l=", "lam_l=", "w_beta_l="):
+    for tok in ("depth=", "slot=", "page=", "hot=", "fetch=", "tau(c/h/b)=", "b_l=", "alpha_l=", "lam_l=", "w_beta_l="):
         assert tok in summary_str
+    # 校验 _fill_missing_v4_page_metrics 可在 last_probes 缺失 alpha_loop 时从 model.alpha_loop() 回填
+    missing_al = dict(extracted)
+    missing_al.pop("alpha_loop", None)
+    train_mod._fill_missing_v4_page_metrics(pm, missing_al)
+    assert missing_al["alpha_loop"] == pytest.approx(0.35, rel=1e-5)
 
     # 4. _eval_pareto_4d_sweep 记录 hot_pages_per_tok & bw_slots_per_tok 且缺失时容错为 None
     px = torch.zeros((1, 8), dtype=torch.long)
@@ -1200,7 +1232,7 @@ def test_reset_v4_dual_step_counters_compat_and_physical_budget_probes():
             row_w = sw_with[axis]["points"][pt]
             row_wo = sw_without[axis]["points"][pt]
             assert row_w["hot_pages_per_tok"] == pytest.approx(0.007812, rel=1e-4)
-            assert row_w["bw_slots_per_tok"] == pytest.approx(17.85, rel=1e-4)
+            assert row_w["bw_slots_per_tok"] == pytest.approx(25.5, rel=1e-4)
             assert row_wo["hot_pages_per_tok"] is None
             assert row_wo["bw_slots_per_tok"] is None
 

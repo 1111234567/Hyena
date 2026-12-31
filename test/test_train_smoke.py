@@ -783,11 +783,12 @@ def test_evaluate_v4_health_probe_and_format_summary():
         "avg_page_slots": 15.6,
         "hot_pages_per_tok": 0.00806,
         "fetch_rate": 0.152,
-        "bw_slots_per_tok": 17.6,
-        "tau_cold": 1.24,
-        "tau_hot": 1.36,
+        "bw_slots_per_tok": 25.5,
+        "tau_cold": 1.0,
+        "tau_hot": 1.0,
         "tau_bw": -1.48,
-        "b_ctrl_loop": 0.08,
+        "b_ctrl_loop": 1.8,
+        "alpha_loop": 0.35,
         "lambda_loop": 0.0042,
         "lambda_loop_kkt": 0.0042,
         "w_beta_loop": 0.94,
@@ -803,21 +804,28 @@ def test_evaluate_v4_health_probe_and_format_summary():
     assert "slot=0.126(0.105/0.148)" in line
     assert "page=0.064(s=15.6)" in line
     assert "hot=0.00806" in line
-    assert "fetch=0.152(bw=17.6)" in line
-    assert "tau(c/h/b)=1.24/1.36/-1.48" in line
-    assert "b_l=0.08" in line
+    assert "fetch=0.152(bw=25.5)" in line
+    assert "tau(c/h/b)=1.0/1.0/-1.48" in line
+    assert "b_l=1.8" in line
+    assert "alpha_l=0.35" in line
     assert "lam_l=0.0042" in line
     assert "w_beta_l=0.94" in line
 
     # 缺失旧/新键时统一回退 '-'，绝不抛出 KeyError
     empty_line = train_mod._format_v4_probe_summary({})
     assert "depth=-" in empty_line and "slot=-(-/-)" in empty_line and "tau(c/h/b)=-/-/-" in empty_line
+    assert "alpha_l=-" in empty_line
 
-    # 新阈值 NaN/Inf 必须触发 critical
+    # 新阈值及 alpha_loop NaN/Inf 必须触发 critical
     bad = train_mod.evaluate_v4_health_probe(
         {**probes_new, "tau_cold": float("nan")},
         step_done=200, warmup_steps=50, v4_cfg={}, loss_val=2.3, grad_norm_val=0.7,
     )
     assert bad["status"] == "critical" and any("tau_cold" in c for c in bad["criticals"])
+    bad_alpha = train_mod.evaluate_v4_health_probe(
+        {**probes_new, "alpha_loop": float("inf")},
+        step_done=200, warmup_steps=50, v4_cfg={}, loss_val=2.3, grad_norm_val=0.7,
+    )
+    assert bad_alpha["status"] == "critical" and any("alpha_loop" in c for c in bad_alpha["criticals"])
 
 

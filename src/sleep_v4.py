@@ -2,7 +2,7 @@
 
 核心设计（经本机 RTX 4060 Ti 4 项零漏题实测与 212M/65k 显存压测验明）：
   1. 拓扑无关 6 功能组矩阵分区（`routed_moe`, `dyn_pkm`, `mixers`, `shared_ffn`, `routers`, `embed`）：
-     - 严格剔除唯一学习型 STE 硬件预算控制器（`LoopGate / raw_w_beta_loop`）；
+     - 严格剔除唯一学习型 STE 硬件预算控制器（`LoopGate / raw_alpha_loop / raw_w_beta_loop`）；
      - 严格剔除全部 1D 标量/温度/Norm/偏置（`p.ndim < 2`，如 `ssmax_gamma`）及 1D 深度卷积核（`q_conv/k_conv/v_conv`）；
      - 严格剔除睡眠双翼与多模态前端，采用精确 `1 / fan_in` μP 尺度不变步长，50M → 200M → 8.3B 零改代码泛化。
   2. 零初始化隐态残差教师头（`sleep_w_teach [d, d]`）：
@@ -61,6 +61,7 @@ _FROZEN_PREFIXES: tuple[str, ...] = (
     "aud_norm.",
     "w_loop",
     "skip_norm.",
+    "raw_alpha_loop",
     "raw_w_beta_",
     "norm_f.",
     "norm_e.",
@@ -171,6 +172,7 @@ def _sleep_budget_controller_parameters(model: "LoopOmniV4Model") -> list[nn.Par
     for obj in (
         model.w_loop,
         model.w_loop_meta,
+        model.raw_alpha_loop,
         model.raw_w_beta_loop,
     ):
         _add(obj)
@@ -411,17 +413,20 @@ def forward_waking_hidden_v4(
                     H_p, N_p, _ = q1.shape
                     K_g = k1.shape[1]
                     kph = c_slots.shape[1] // H_p
-                    k1_n = F.normalize(k1.float(), dim=-1, eps=1e-6)
-                    k2_n = F.normalize(k2.float(), dim=-1, eps=1e-6)
+                    eps_p = float(kwargs.get("eps", 1e-6))
+                    k1_n = F.normalize(k1.float(), dim=-1, eps=eps_p)
+                    k2_n = F.normalize(k2.float(), dim=-1, eps=eps_p)
                     s1 = torch.bmm(q1.float(), k1_n.transpose(1, 2))
                     s2 = torch.bmm(q2.float(), k2_n.transpose(1, 2))
-                    sc = log_scale.exp().float()
+                    sc = log_scale.float().clamp(0.0, math.log(12.0)).exp()
                     sl_h = c_slots.view(N_p, H_p, kph).transpose(0, 1)
                     i1 = torch.div(sl_h, K_g, rounding_mode="floor")
                     i2 = sl_h - i1 * K_g
-                    comb = (s1.gather(-1, i1) + s2.gather(-1, i2)) * sc
-                    w_h = F.softmax(comb, dim=-1)
-                    return c_slots, w_h.transpose(0, 1).reshape(N_p, H_p * kph)
+                    u1 = torch.sigmoid(s1.gather(-1, i1) * sc)
+                    u2 = torch.sigmoid(s2.gather(-1, i2) * sc)
+                    top_u = (u1 * u2).transpose(0, 1).reshape(N_p, H_p * kph)
+                    attn_w = top_u / (top_u.sum(dim=-1, keepdim=True) + eps_p)
+                    return c_slots, attn_w
                 top_idx, attn_w = orig_pkm_route(q1, q2, k1, k2, log_scale, bias1, bias2, slot_bias, *args, **kwargs)
                 if record_masks is not None:
                     record_masks[kk] = top_idx.detach().clone()
@@ -444,8 +449,17 @@ def forward_waking_hidden_v4(
                         k, v, torch.full_like(u_b, -100.0), w_raw, cb, torch.zeros_like(rand_open), *args, **kwargs
                     )
                 res = orig_comp(k, v, u_b, w_raw, forced_open, rand_open, *args, **kwargs)
-                if record_masks is not None and "b_flags" in res:
-                    record_masks[kk] = res["b_flags"].detach().to(torch.bool).clone()
+                if record_masks is not None:
+                    B_c, T_c, H_c = k.shape[:3]
+                    if "b_flags" in res:
+                        cb = ((res["b_flags"].detach() & 8) != 0).view(B_c, H_c, T_c).transpose(1, 2).contiguous()
+                    else:
+                        cb = (
+                            forced_open.detach().to(torch.bool)
+                            | (u_b.detach() >= 0.0)
+                            | rand_open.detach().to(torch.bool)
+                        ).contiguous()
+                    record_masks[kk] = cb
                 return res
 
             _patch(_slot4, "slot_compress_kv_v4", _wrap_comp)

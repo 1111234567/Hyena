@@ -11,9 +11,9 @@
    - DDP 下仅 `rank 0` 计算并写入，随后 `broadcast` 至全卡，杜绝 SVD 特征向量翻号分歧。
 
 2. `apply_copy_induction_prior` (`A0_copy`):
-   旋转不变双通道归纳/复制头先验（严格适配正版 Kimi Linear KDA `a_log + w_beta`）。
-   - `L1:h0` / `L7:h0`：单层 KDA+ Delta-Rule 归纳头（`a_log=0, a_bias=-6.9 -> hl≈693 tok`, `beta≈0.88`）；
-   - `L0:h1 -> L2:h1, L6:h1`：跨层 SlotMHA 任意距离归纳链（需 `n_head >= 3`，`L0:h1` 快遗忘 1 步移位）；
+   旋转不变双通道归纳/复制头先验（严格适配正版 Kimi Linear KDA `a_log + w_beta` 与 `3+4+1` 单金字塔）。
+   - `prelude[-1]:h0`（`L2:h0`）与 `coda[-1]:h0`（`L7:h0`）：单层 KDA+ Delta-Rule 归纳头（`a_log=0, a_bias=-6.9 -> hl≈693 tok`, `beta≈0.88`）；
+   - `prelude[0]:h1`（`L0:h1`）→ `model._slot_modules`（`L3:h1`）：跨层 SlotMHA 任意距离归纳链（需 `n_head >= 3`，`L0:h1` 快遗忘 1 步移位）；
    - lag-1 深度卷积核采用 `[0, 0, 0.99, 0.05]`（避免 `[0, 0, 1, 0]` 在 `t=0` 处 `||k_0|| = 0`
      触发 post-conv L2-norm `1/eps` 梯度尖峰，实测将 step-1 梯度范数从 `503` 压回 `~1.9`）；
    - 仅在冷启动（`not resume`）调用，0 额外参数、0 额外 FLOPs、与 Phase 3A 全网睡眠完全兼容。
@@ -347,8 +347,10 @@ def apply_copy_induction_prior(
     has_slot_chain = (H >= 3 and d >= 3 * dh)
 
     # 收集会被写入的参数以便 DDP 下由 rank 0 广播，确保全卡逐位一致
+    kda_targets = [model.prelude[-1].attn, model.coda[-1].attn]
+    slot_targets = list(model._slot_modules)
     touched_params: list[torch.nn.Parameter] = []
-    for kda in (model.prelude[1].attn, model.coda[1].attn):
+    for kda in kda_targets:
         if isinstance(kda, KDAPlusAttentionV4):
             touched_params.extend([
                 kda.wq.weight, kda.wk.weight, kda.wv.weight, kda.wo.weight,
@@ -367,7 +369,7 @@ def apply_copy_induction_prior(
             ])
             if l0.w_beta.bias is not None:
                 touched_params.append(l0.w_beta.bias)
-        for sm in (model.core[0].attn, model.coda[0].attn):
+        for sm in slot_targets:
             if isinstance(sm, SlotPyramidAttentionV4):
                 touched_params.extend([sm.wq.weight, sm.wk.weight, sm.wv.weight, sm.wo.weight])
 
@@ -382,9 +384,9 @@ def apply_copy_induction_prior(
         lag1_safe = torch.tensor([0.0, 0.0, 0.99, 0.05], device=dev, dtype=torch.float32)
 
         with torch.no_grad():
-            # 1) 单层 KDA+ Delta-Rule 归纳头：L1:h0 & L7:h0
+            # 1) 单层 KDA+ Delta-Rule 归纳头：prelude[-1]:h0 (L2:h0) & coda[-1]:h0 (L7:h0)
             s0 = slice(0, dh)
-            for kda in (model.prelude[1].attn, model.coda[1].attn):
+            for kda in kda_targets:
                 assert isinstance(kda, KDAPlusAttentionV4)
                 kda.wq.weight[s0, :].copy_((c_q * P0).to(dtype=kda.wq.weight.dtype))
                 kda.wk.weight[s0, :].copy_((c_q * P0).to(dtype=kda.wk.weight.dtype))
@@ -399,7 +401,7 @@ def apply_copy_induction_prior(
                 if kda.w_beta.bias is not None:
                     kda.w_beta.bias[0] = 2.0  # beta ≈ 0.8808（耦合 Delta-Rule 精确不动点）
 
-            # 2) 跨层 SlotMHA 任意距离归纳链：L0:h1 (前移) -> L2:h1 & L6:h1 (复制)
+            # 2) 跨层 SlotMHA 任意距离归纳链：prelude[0]:h1 (L0:h1 前移) -> model._slot_modules (L3:h1 复制)
             if has_slot_chain:
                 P1 = U[dh : 2 * dh, :]
                 Q1 = U[2 * dh : 3 * dh, :]
@@ -418,7 +420,7 @@ def apply_copy_induction_prior(
                 if l0.w_beta.bias is not None:
                     l0.w_beta.bias[1] = 2.0
 
-                for sm in (model.core[0].attn, model.coda[0].attn):
+                for sm in slot_targets:
                     assert isinstance(sm, SlotPyramidAttentionV4)
                     sm.wq.weight[s1, :].copy_((c_q * P1).to(dtype=sm.wq.weight.dtype))
                     sm.wk.weight[s1, :].copy_((c_q * Q1).to(dtype=sm.wk.weight.dtype))
@@ -430,10 +432,16 @@ def apply_copy_induction_prior(
             dist.broadcast(p.data, src=0)
 
     model.refresh_bf16_shadows()
+    slot_ids = {id(sm) for sm in slot_targets}
+    slot_labels = [
+        f"{(n[:-5] if n.endswith('.attn') else n)}:h1"
+        for n, m in model.named_modules()
+        if id(m) in slot_ids
+    ]
     return {
         "kind": "a0_copy_rotation_invariant",
-        "kda_induction_layers": ["prelude.1:h0", "coda.1:h0"],
-        "slot_induction_chain": ("prelude.0:h1 -> core.0:h1 + coda.0:h1" if has_slot_chain else None),
+        "kda_induction_layers": [f"prelude.{len(model.prelude) - 1}:h0", f"coda.{len(model.coda) - 1}:h0"],
+        "slot_induction_chain": (f"prelude.0:h1 -> {' + '.join(slot_labels)}" if (has_slot_chain and slot_labels) else None),
         "lag1_conv_kernel": [0.0, 0.0, 0.99, 0.05],
         "c_q": round(c_q, 6),
         "c_o": round(c_o, 6),

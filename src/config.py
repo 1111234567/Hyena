@@ -114,9 +114,9 @@ DEFAULT_LOOP_OMNI_V3_PARAMS: dict[str, Any] = {
 
 
 DEFAULT_LOOP_OMNI_V4_PARAMS: dict[str, Any] = {
-    "prelude_layers": 2,
+    "prelude_layers": 3,
     "core_layers": 4,
-    "coda_layers": 2,
+    "coda_layers": 1,
     "loop_steps": 4,
     "anchor_orth_decay": 0.0,
     "kda_rank": 128,
@@ -609,7 +609,7 @@ def _derive_loop_omni_v4(raw: object, depth: int, n_embd: int, head_dim: int) ->
     _check(head_dim % 16 == 0, "loop_omni_v4 要求 head_dim 必须是 16 的倍数", "model")
     _check(merged["prelude_layers"] >= 2, "prelude_layers 必须 >= 2", "model.loop_omni_v4")
     _check(merged["core_layers"] >= 2, "core_layers 必须 >= 2", "model.loop_omni_v4")
-    _check(merged["coda_layers"] >= 2, "coda_layers 必须 >= 2", "model.loop_omni_v4")
+    _check(merged["coda_layers"] >= 1, "coda_layers 必须 >= 1", "model.loop_omni_v4")
     _check(
         merged["prelude_layers"] + merged["core_layers"] + merged["coda_layers"] == depth,
         f"prelude_layers + core_layers + coda_layers 必须等于 model.depth ({depth})",

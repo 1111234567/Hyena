@@ -501,6 +501,7 @@ def _eval_one_long_len(
         "tau_hot": [],
         "tau_bw": [],
         "b_ctrl_loop": [],
+        "alpha_loop": [],
         "lambda_loop": [],
     }
     captured_h: list[torch.Tensor] = []

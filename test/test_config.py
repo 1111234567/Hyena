@@ -392,6 +392,9 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
     """校验 v0.4.0 默认值（含 l2_page_min_slots=4、32/0.005、kp=1.0）、4 份活跃配置 JSON、ckpt_mode='kda' 及 WebUI 表单同步。"""
     import src.train as train_mod
 
+    assert DEFAULT_LOOP_OMNI_V4_PARAMS["prelude_layers"] == 3
+    assert DEFAULT_LOOP_OMNI_V4_PARAMS["core_layers"] == 4
+    assert DEFAULT_LOOP_OMNI_V4_PARAMS["coda_layers"] == 1
     assert DEFAULT_LOOP_OMNI_V4_PARAMS["l2_page_min_slots"] == 4
     assert DEFAULT_LOOP_OMNI_V4_PARAMS["l2_page_max_slots"] == 32
     assert DEFAULT_LOOP_OMNI_V4_PARAMS["page_rand_open_prob"] == pytest.approx(0.005)
@@ -401,9 +404,9 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
     def _v4_intent(ckpt_mode: str = "none", **extra_v4) -> dict:
         intent = _intent()
         v4_sub = {
-            "prelude_layers": 2,
+            "prelude_layers": 3,
             "core_layers": 4,
-            "coda_layers": 2,
+            "coda_layers": 1,
             "ckpt_mode": ckpt_mode,
         }
         v4_sub.update(extra_v4)
@@ -419,11 +422,28 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
         return intent
 
     cfg_default = derive(_v4_intent())
+    assert cfg_default.model.loop_omni_v4["prelude_layers"] == 3
+    assert cfg_default.model.loop_omni_v4["core_layers"] == 4
+    assert cfg_default.model.loop_omni_v4["coda_layers"] == 1
     assert cfg_default.model.loop_omni_v4["l2_page_min_slots"] == 4
     assert cfg_default.model.loop_omni_v4["l2_page_max_slots"] == 32
     assert cfg_default.model.loop_omni_v4["page_rand_open_prob"] == pytest.approx(0.005)
     for kp_key in ("loop_kp", "slot_kp", "page_kp", "bw_kp"):
         assert cfg_default.model.loop_omni_v4[kp_key] == pytest.approx(1.0)
+
+    # 校验 3+4+1 / 2+4+2 / 2+5+1 放宽边界（prelude>=2, core>=2, coda>=1）
+    cfg_242 = derive(_v4_intent(prelude_layers=2, core_layers=4, coda_layers=2))
+    assert (
+        cfg_242.model.loop_omni_v4["prelude_layers"],
+        cfg_242.model.loop_omni_v4["core_layers"],
+        cfg_242.model.loop_omni_v4["coda_layers"],
+    ) == (2, 4, 2)
+    with pytest.raises(ConfigError, match="coda_layers"):
+        derive(_v4_intent(prelude_layers=4, core_layers=4, coda_layers=0))
+    with pytest.raises(ConfigError, match="prelude_layers"):
+        derive(_v4_intent(prelude_layers=1, core_layers=5, coda_layers=2))
+    with pytest.raises(ConfigError, match="core_layers"):
+        derive(_v4_intent(prelude_layers=5, core_layers=1, coda_layers=2))
 
     # 校验 1 <= l2_page_min_slots <= l2_page_max_slots
     cfg_eq = derive(_v4_intent(l2_page_min_slots=32, l2_page_max_slots=32))
@@ -453,6 +473,9 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
         "loop-omni-50m-v0.4.0-local.json",
     ):
         c_file = load_config(root / "configs" / cfg_name)
+        assert c_file.model.loop_omni_v4["prelude_layers"] == 3, cfg_name
+        assert c_file.model.loop_omni_v4["core_layers"] == 4, cfg_name
+        assert c_file.model.loop_omni_v4["coda_layers"] == 1, cfg_name
         assert c_file.model.loop_omni_v4["l2_page_min_slots"] == 4, cfg_name
         assert c_file.model.loop_omni_v4["l2_page_max_slots"] == 32, cfg_name
         for kp_key in ("loop_kp", "slot_kp", "page_kp", "bw_kp"):
@@ -476,9 +499,13 @@ def test_loop_omni_v4_defaults_ckpt_mode_kda_and_webui_sync():
         if ":" in ln and not ln.strip().startswith("//")
     }
     assert js_keys == set(DEFAULT_LOOP_OMNI_V4_PARAMS)
+    assert "prelude_layers: 3," in block
+    assert "core_layers: 4," in block
+    assert "coda_layers: 1," in block
     assert "l2_page_min_slots: 4," in block
     assert "l2_page_max_slots: 32," in block
     assert "page_rand_open_prob: 0.005," in block
+    assert '{ key: "coda_layers", label: "后置层数 (coda_layers)", type: "int", min: 1 }' in drawer_js
     for kp_key in ("loop_kp", "slot_kp", "page_kp", "bw_kp"):
         assert f"{kp_key}: 1.0," in block
     assert '"kda"' in drawer_js[drawer_js.index("LOOP_V4_VALID_CKPT_MODES"):drawer_js.index("LOOP_V4_VALID_CKPT_MODES") + 120]
