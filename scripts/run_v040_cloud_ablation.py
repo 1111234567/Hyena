@@ -1,13 +1,17 @@
 # -*- coding: utf-8 -*-
-r"""AutoDL 4×5090 一卡一臂并行消融启动与统一深度评测脚本（Tier-1 长上下文 + 方案 A 自适应 L2 章页）。
+r"""AutoDL 单卡或多卡 DDP（1–8×RTX 5090）统一消融启动与深度评测脚本（Tier-1 长上下文 + 方案 A 自适应 L2 章页）。
 
-支持 4 臂严格受控并行消融（等总 token、等语料配比、等 `A0_stat + A0_copy` 先验、等随机种子）：
+支持 4 臂严格受控消融（等总 token、等语料配比、等 `A0_stat + A0_copy` 先验、等随机种子）：
   - `ctrl_4k`           : `long_book_ratio=0.0`, `enable_adaptive_l2_pages=False`, `multi_lane_batch=True`, `kda_carry=True`
   - `tier1_32k_fixed_l2`: `long_seq_len=32768`, `long_book_ratio=0.25`, `enable_adaptive_l2_pages=False`
   - `tier1_32k_plan_a`  : `long_seq_len=32768`, `long_book_ratio=0.25`, `enable_adaptive_l2_pages=True`
   - `tier1_64k_plan_a`  : `long_seq_len=65536`, `long_book_ratio=0.25`, `enable_adaptive_l2_pages=True`
 
-AutoDL 4×5090 一卡一臂并行示例：
+单臂多卡 DDP 极速模式（1–8×RTX 5090，训练全卡 DDP、完训后仅 rank 0 做深度评测，零 NCCL 超时风险）：
+  torchrun --standalone --nproc_per_node=4 scripts/run_v040_cloud_ablation.py \
+      --arm tier1_32k_plan_a --out-dir runs/v040_ablation
+
+4×5090 一卡一臂并行示例：
   CUDA_VISIBLE_DEVICES=0 python scripts/run_v040_cloud_ablation.py --arm ctrl_4k --out-dir runs/v040_ablation &
   CUDA_VISIBLE_DEVICES=1 python scripts/run_v040_cloud_ablation.py --arm tier1_32k_fixed_l2 --out-dir runs/v040_ablation &
   CUDA_VISIBLE_DEVICES=2 python scripts/run_v040_cloud_ablation.py --arm tier1_32k_plan_a --out-dir runs/v040_ablation &
@@ -35,6 +39,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +51,13 @@ from src.common import pick_compute_dtype, pick_device, seed_all
 from src.config import Config, config_to_dict, derive
 from src.dataloader import TokenStream, take_eval_batches
 from src.dataset import prepare_corpus
+from src.ddp_utils import (
+    DistContext,
+    align_batch_tokens_for_world_size,
+    barrier as ddp_barrier,
+    cleanup_distributed,
+    init_distributed,
+)
 from src.evaluate import EVAL_BATCH_ROWS, evaluate_bpb
 from src.experiment import RunLogger
 from src.mm_dataloader import MMShardedDataset
@@ -53,6 +65,7 @@ from src.sleep_books import SLEEP_BOOK_INDEX_DTYPE, SLEEP_BOOKS_FORMAT
 from src.tokenizer import load_tokenizer
 from src.train import (
     PARETO_BETA_HOT_MIN,
+    _NoopRunLogger,
     _apply_cuda_memory_fraction,
     _build_model_for_cfg,
     _evaluate_mm_v3_bpb,
@@ -179,7 +192,11 @@ def _round_opt(val: float | None, ndigits: int = 6) -> float | None:
     return round(float(val), ndigits)
 
 
-def build_arm_intent(args: argparse.Namespace) -> tuple[dict[str, Any], Config, Path]:
+def build_arm_intent(
+    args: argparse.Namespace,
+    *,
+    world_size: int = 1,
+) -> tuple[dict[str, Any], Config, Path]:
     """根据基础配置 + 消融臂规格 + CLI 覆写构造严格通过 `derive()` 校验的意图与 Config。"""
     cfg_path = Path(args.config)
     if not cfg_path.is_absolute():
@@ -234,9 +251,22 @@ def build_arm_intent(args: argparse.Namespace) -> tuple[dict[str, Any], Config, 
         train_d["batch_tokens"] = int(args.batch_tokens)
     bt = int(train_d["batch_tokens"])
     unit = seq_len * micro
-    if bt % unit != 0:
+    ws = max(1, int(world_size))
+    if ws > 1 and bool(getattr(args, "auto_align_batch", False)) and args.batch_tokens is None:
+        aligned_bt, _ = align_batch_tokens_for_world_size(bt, micro, seq_len, ws)
+        bt = int(aligned_bt)
+        train_d["batch_tokens"] = bt
+    elif bt % unit != 0:
         bt = max(1, int(round(bt / float(unit)))) * unit
         train_d["batch_tokens"] = bt
+    if ws > 1:
+        accum_total = bt // unit
+        if accum_total % ws != 0:
+            raise ValueError(
+                f"DDP world_size={ws} 必须整除 grad_accum_steps={accum_total} "
+                f"(batch_tokens={bt}, micro={micro}, seq_len={seq_len})；"
+                "请使用可整除卡数（如 2/4/8 卡）或显式传入 --auto-align-batch"
+            )
 
     if args.data_dir:
         data_d["corpus"] = str(args.data_dir)
@@ -961,186 +991,236 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.0,
         help="可选 CUDA 显存上限比例（<=0 关闭）",
     )
+    parser.add_argument(
+        "--auto-align-batch",
+        action="store_true",
+        help="多卡 DDP 下自动将 batch_tokens 对齐到 world_size * micro_batch_size * sequence_len 的整数倍",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
-    intent, cfg, long_books_dir = build_arm_intent(args)
-    eval_long_lens = _parse_eval_long_lens(args.eval_long_lens)
-
-    out_root = Path(args.out_dir)
-    arm_dir = out_root if out_root.name == args.arm else (out_root / args.arm)
-    arm_dir.mkdir(parents=True, exist_ok=True)
-
-    device = _resolve_device(args.device)
-    _apply_cuda_memory_fraction(device, args.cuda_mem_fraction)
-    compute_dtype = pick_compute_dtype(device)
-
-    t0 = time.perf_counter()
-    train_result: dict[str, Any] | None = None
-    if not args.eval_only:
-        if device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(device)
-        run = RunLogger(arm_dir)
-        try:
-            if not args.resume:
-                run.write_intent(intent)
-                (arm_dir / "intent.json").write_text(
-                    json.dumps(intent, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-            run.write_job_info()
-            hot_lo, hot_hi = _pareto_beta_hot_bounds(
-                cfg.train.pareto_beta_min, cfg.train.pareto_beta_max
-            )
-            run.log_line(
-                f"[cloud-ablation] arm={args.arm} | device={device} | steps={cfg.train.num_steps} | "
-                f"batch_tokens={cfg.train.batch_tokens:,} | short_seq={cfg.model.sequence_len} | "
-                f"long_seq={cfg.train.long_seq_len} (ratio={cfg.train.long_book_ratio:.2f}) | "
-                f"adaptive_l2={cfg.model.loop_omni_v4['enable_adaptive_l2_pages']} "
-                f"(g2=[{cfg.model.loop_omni_v4['l2_page_min_slots']},{cfg.model.loop_omni_v4['l2_page_max_slots']}], "
-                f"beta_hot=[{hot_lo},{hot_hi}])"
-            )
-            train_result = run_training(
-                cfg,
-                run,
+    prefer_dev = args.device if args.device in ("auto", "cpu", "cuda") else "auto"
+    dist_ctx = init_distributed(prefer_device=prefer_dev)
+    try:
+        if dist_ctx.distributed:
+            device = dist_ctx.device
+        else:
+            device = _resolve_device(args.device)
+            dist_ctx = DistContext(
+                distributed=False,
+                rank=0,
+                local_rank=0,
+                world_size=1,
+                backend=None,
                 device=device,
-                max_steps=None,
-                project_root=PROJECT_ROOT,
-                resume=args.resume,
-                use_cuda_graph=False,
             )
-        finally:
-            run.close()
-    train_wall_s = time.perf_counter() - t0
-    peak_vram_alloc_gib = (
-        round(torch.cuda.max_memory_allocated(device) / (1024 ** 3), 3)
-        if device.type == "cuda"
-        else 0.0
-    )
-    peak_vram_res_gib = (
-        round(torch.cuda.max_memory_reserved(device) / (1024 ** 3), 3)
-        if device.type == "cuda"
-        else 0.0
-    )
 
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+        intent, cfg, long_books_dir = build_arm_intent(args, world_size=dist_ctx.world_size)
+        eval_long_lens = _parse_eval_long_lens(args.eval_long_lens)
 
-    # ---- 加载最新检查点并跑统一 4 项深度评测 ----
-    ckpt_path = latest_checkpoint(arm_dir)
-    if ckpt_path is None:
-        raise FileNotFoundError(f"未在 {arm_dir / 'checkpoints'} 下找到 step_*.pt 检查点")
+        out_root = Path(args.out_dir)
+        arm_dir = out_root if out_root.name == args.arm else (out_root / args.arm)
+        if dist_ctx.is_main:
+            arm_dir.mkdir(parents=True, exist_ok=True)
+        if dist_ctx.distributed:
+            ddp_barrier()
 
-    tok_dir = cfg.data.tokenizer_dir
-    if tok_dir is not None and not Path(tok_dir).is_absolute():
-        tok_dir = PROJECT_ROOT / tok_dir
-    tok_kind = "bpe" if cfg.data.kind == "mm_v3" else cfg.data.kind
-    tokenizer = load_tokenizer(tok_kind, tok_dir)
-    cfg.model.vocab_size = tokenizer.vocab_size
-    token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32, device=device)
+        _apply_cuda_memory_fraction(device, args.cuda_mem_fraction)
+        compute_dtype = pick_compute_dtype(device)
 
-    seed_all(cfg.train.seed)
-    model = _build_model_for_cfg(cfg.model, compute_dtype=compute_dtype).to(device)
-    if hasattr(model, "set_bos_id"):
-        model.set_bos_id(tokenizer.bos_id)
-    payload = load_checkpoint(ckpt_path, device="cpu")
-    model.load_state_dict(payload["model"])
-    if hasattr(model, "refresh_bf16_shadows"):
-        model.refresh_bf16_shadows()
-    model.eval()
+        t0 = time.perf_counter()
+        train_result: dict[str, Any] | None = None
+        if not args.eval_only:
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            run: Any = RunLogger(arm_dir) if dist_ctx.is_main else _NoopRunLogger(arm_dir)
+            try:
+                if dist_ctx.is_main:
+                    if not args.resume:
+                        run.write_intent(intent)
+                        (arm_dir / "intent.json").write_text(
+                            json.dumps(intent, ensure_ascii=False, indent=2) + "\n",
+                            encoding="utf-8",
+                        )
+                    run.write_job_info()
+                    hot_lo, hot_hi = _pareto_beta_hot_bounds(
+                        cfg.train.pareto_beta_min, cfg.train.pareto_beta_max
+                    )
+                    run.log_line(
+                        f"[cloud-ablation] arm={args.arm} | device={device} | world_size={dist_ctx.world_size} | "
+                        f"steps={cfg.train.num_steps} | batch_tokens={cfg.train.batch_tokens:,} | "
+                        f"short_seq={cfg.model.sequence_len} | long_seq={cfg.train.long_seq_len} "
+                        f"(ratio={cfg.train.long_book_ratio:.2f}) | "
+                        f"adaptive_l2={cfg.model.loop_omni_v4['enable_adaptive_l2_pages']} "
+                        f"(g2=[{cfg.model.loop_omni_v4['l2_page_min_slots']},{cfg.model.loop_omni_v4['l2_page_max_slots']}], "
+                        f"beta_hot=[{hot_lo},{hot_hi}])"
+                    )
+                if dist_ctx.distributed:
+                    ddp_barrier()
+                train_result = run_training(
+                    cfg,
+                    run,
+                    device=device,
+                    max_steps=None,
+                    project_root=PROJECT_ROOT,
+                    resume=args.resume,
+                    use_cuda_graph=False,
+                    dist_ctx=dist_ctx,
+                )
+            finally:
+                run.close()
+        train_wall_s = time.perf_counter() - t0
+        peak_alloc_local = (
+            float(torch.cuda.max_memory_allocated(device)) / (1024 ** 3)
+            if device.type == "cuda"
+            else 0.0
+        )
+        peak_res_local = (
+            float(torch.cuda.max_memory_reserved(device)) / (1024 ** 3)
+            if device.type == "cuda"
+            else 0.0
+        )
+        if dist_ctx.distributed:
+            comm_dev = (
+                device
+                if (dist_ctx.backend == "nccl" and device.type == "cuda")
+                else torch.device("cpu")
+            )
+            v_t = torch.tensor([peak_alloc_local, peak_res_local], dtype=torch.float32, device=comm_dev)
+            dist.all_reduce(v_t, op=dist.ReduceOp.MAX)
+            peak_alloc_local = float(v_t[0].item())
+            peak_res_local = float(v_t[1].item())
+            ddp_barrier()
+            # 训练与最终 checkpoint 已落盘；先解散进程组再由 rank 0 独立做深度评测，彻底杜绝评测期 NCCL 超时
+            cleanup_distributed()
 
-    t_eval0 = time.perf_counter()
-    # 1. 常规验证集 val_bpb
-    val_bpb, first_val_batch = _eval_standard_val_bpb(model, cfg, tokenizer, token_bytes, device)
+        peak_vram_alloc_gib = round(peak_alloc_local, 3)
+        peak_vram_res_gib = round(peak_res_local, 3)
 
-    # 2. 未见长书单通 4k / 16k / 32k 整体 bpb + 分段位置桶
-    long_books_eval, eval_books = _eval_singlepass_long_books(
-        model,
-        long_books_dir,
-        eval_long_lens,
-        int(args.eval_long_books),
-        token_bytes,
-        device,
-    )
+        if not dist_ctx.is_main:
+            return {}
 
-    # 3. L2 检索诊断（page_rate / avg_page_slots / recall@4 / recall@8 / tightness_gap）
-    diag_max_len = min(max(eval_long_lens) if eval_long_lens else 4096, 8192)
-    if not eval_books and long_books_dir.is_dir():
-        eval_books = _load_unseen_val_books(long_books_dir, min_len=min(4096, diag_max_len), n_books=2)
-    l2_diagnostics = _eval_l2_diagnostics(model, eval_books, device, max_diag_len=diag_max_len)
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-    # 4. 四维 Pareto 预算扫描（beta_compute / beta_cold / beta_hot / beta_bw ∈ {0.5, 1.0, 2.0}）
-    if eval_books:
-        p_len = min(2048, int(eval_books[0][0].size(1)))
-        probe_x = eval_books[0][0][:, :p_len]
-        probe_y = eval_books[0][1][:, :p_len]
-    elif isinstance(first_val_batch, dict):
-        probe_x = first_val_batch["tokens"][:1]
-        probe_y = first_val_batch["targets"][:1]
-    elif isinstance(first_val_batch, tuple) and len(first_val_batch) >= 2:
-        probe_x = first_val_batch[0][:1]
-        probe_y = first_val_batch[1][:1]
-    else:
-        probe_x = torch.randint(1, tokenizer.vocab_size, (1, min(512, cfg.model.sequence_len)))
-        probe_y = torch.randint(1, tokenizer.vocab_size, (1, min(512, cfg.model.sequence_len)))
-    pareto_4d = _eval_pareto_4d_sweep(model, probe_x, probe_y, device)
-    eval_wall_s = time.perf_counter() - t_eval0
+        # ---- 加载最新检查点并跑统一 4 项深度评测（仅 rank 0） ----
+        ckpt_path = latest_checkpoint(arm_dir)
+        if ckpt_path is None:
+            raise FileNotFoundError(f"未在 {arm_dir / 'checkpoints'} 下找到 step_*.pt 检查点")
 
-    summary: dict[str, Any] = {
-        "arm": args.arm,
-        "arm_spec": ARM_SPECS[args.arm],
-        "config_name": cfg.name,
-        "checkpoint": ckpt_path.name,
-        "step": int(payload.get("step", 0)),
-        "device": str(device),
-        "gpu_name": (torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"),
-        "total_params": int(model.num_params()) if hasattr(model, "num_params") else sum(p.numel() for p in model.parameters()),
-        "train": {
-            "steps_completed": int(train_result["steps"]) if train_result else int(payload.get("step", 0)),
-            "total_tokens": int(cfg.train.total_tokens),
-            "batch_tokens": int(cfg.train.batch_tokens),
-            "short_seq_len": int(cfg.model.sequence_len),
-            "long_seq_len": int(cfg.train.long_seq_len),
-            "long_book_ratio": float(cfg.train.long_book_ratio),
-            "long_ckpt_mode": str(cfg.train.long_ckpt_mode),
-            "multi_lane_batch": bool(cfg.train.multi_lane_batch),
-            "kda_carry": bool(cfg.train.kda_carry),
-            "enable_adaptive_l2_pages": bool(cfg.model.loop_omni_v4["enable_adaptive_l2_pages"]),
-            "l2_page_min_slots": int(cfg.model.loop_omni_v4["l2_page_min_slots"]),
-            "l2_page_max_slots": int(cfg.model.loop_omni_v4["l2_page_max_slots"]),
-            "page_rand_open_prob": float(cfg.model.loop_omni_v4["page_rand_open_prob"]),
-            "pareto_beta_hot_bounds": list(
-                _pareto_beta_hot_bounds(cfg.train.pareto_beta_min, cfg.train.pareto_beta_max)
-            ),
-            "train_wall_s": round(train_wall_s, 2),
-            "peak_vram_alloc_gib": peak_vram_alloc_gib,
-            "peak_vram_res_gib": peak_vram_res_gib,
-            "stopped": bool(train_result["stopped"]) if train_result else False,
-        },
-        "eval": {
-            "eval_wall_s": round(eval_wall_s, 2),
-            "val_bpb": _round_opt(val_bpb),
-            "long_books": long_books_eval,
-            "l2_diagnostics": l2_diagnostics,
-            "pareto_4d": pareto_4d,
-        },
-        "config_snapshot": config_to_dict(cfg),
-    }
+        tok_dir = cfg.data.tokenizer_dir
+        if tok_dir is not None and not Path(tok_dir).is_absolute():
+            tok_dir = PROJECT_ROOT / tok_dir
+        tok_kind = "bpe" if cfg.data.kind == "mm_v3" else cfg.data.kind
+        tokenizer = load_tokenizer(tok_kind, tok_dir)
+        cfg.model.vocab_size = tokenizer.vocab_size
+        token_bytes = torch.tensor(tokenizer.token_bytes(), dtype=torch.float32, device=device)
 
-    summary_path = arm_dir / "summary.json"
-    tmp_path = summary_path.with_name(summary_path.name + ".tmp")
-    tmp_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_path, summary_path)
+        seed_all(cfg.train.seed)
+        model = _build_model_for_cfg(cfg.model, compute_dtype=compute_dtype).to(device)
+        if hasattr(model, "set_bos_id"):
+            model.set_bos_id(tokenizer.bos_id)
+        payload = load_checkpoint(ckpt_path, device="cpu")
+        model.load_state_dict(payload["model"])
+        if hasattr(model, "refresh_bf16_shadows"):
+            model.refresh_bf16_shadows()
+        model.eval()
 
-    print(
-        f"[DONE][{args.arm}] step={summary['step']} | val_bpb={summary['eval']['val_bpb']} | "
-        f"l2={l2_diagnostics} | summary={summary_path}",
-        flush=True,
-    )
-    return summary
+        t_eval0 = time.perf_counter()
+        # 1. 常规验证集 val_bpb
+        val_bpb, first_val_batch = _eval_standard_val_bpb(model, cfg, tokenizer, token_bytes, device)
+
+        # 2. 未见长书单通 4k / 16k / 32k 整体 bpb + 分段位置桶
+        long_books_eval, eval_books = _eval_singlepass_long_books(
+            model,
+            long_books_dir,
+            eval_long_lens,
+            int(args.eval_long_books),
+            token_bytes,
+            device,
+        )
+
+        # 3. L2 检索诊断（page_rate / avg_page_slots / recall@4 / recall@8 / tightness_gap）
+        diag_max_len = min(max(eval_long_lens) if eval_long_lens else 4096, 8192)
+        if not eval_books and long_books_dir.is_dir():
+            eval_books = _load_unseen_val_books(long_books_dir, min_len=min(4096, diag_max_len), n_books=2)
+        l2_diagnostics = _eval_l2_diagnostics(model, eval_books, device, max_diag_len=diag_max_len)
+
+        # 4. 四维 Pareto 预算扫描（beta_compute / beta_cold / beta_hot / beta_bw ∈ {0.5, 1.0, 2.0}）
+        if eval_books:
+            p_len = min(2048, int(eval_books[0][0].size(1)))
+            probe_x = eval_books[0][0][:, :p_len]
+            probe_y = eval_books[0][1][:, :p_len]
+        elif isinstance(first_val_batch, dict):
+            probe_x = first_val_batch["tokens"][:1]
+            probe_y = first_val_batch["targets"][:1]
+        elif isinstance(first_val_batch, tuple) and len(first_val_batch) >= 2:
+            probe_x = first_val_batch[0][:1]
+            probe_y = first_val_batch[1][:1]
+        else:
+            probe_x = torch.randint(1, tokenizer.vocab_size, (1, min(512, cfg.model.sequence_len)))
+            probe_y = torch.randint(1, tokenizer.vocab_size, (1, min(512, cfg.model.sequence_len)))
+        pareto_4d = _eval_pareto_4d_sweep(model, probe_x, probe_y, device)
+        eval_wall_s = time.perf_counter() - t_eval0
+
+        summary: dict[str, Any] = {
+            "arm": args.arm,
+            "arm_spec": ARM_SPECS[args.arm],
+            "config_name": cfg.name,
+            "checkpoint": ckpt_path.name,
+            "step": int(payload.get("step", 0)),
+            "device": str(device),
+            "gpu_name": (torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"),
+            "total_params": int(model.num_params()) if hasattr(model, "num_params") else sum(p.numel() for p in model.parameters()),
+            "train": {
+                "world_size": int(dist_ctx.world_size),
+                "steps_completed": int(train_result["steps"]) if train_result else int(payload.get("step", 0)),
+                "total_tokens": int(cfg.train.total_tokens),
+                "batch_tokens": int(cfg.train.batch_tokens),
+                "short_seq_len": int(cfg.model.sequence_len),
+                "long_seq_len": int(cfg.train.long_seq_len),
+                "long_book_ratio": float(cfg.train.long_book_ratio),
+                "long_ckpt_mode": str(cfg.train.long_ckpt_mode),
+                "multi_lane_batch": bool(cfg.train.multi_lane_batch),
+                "kda_carry": bool(cfg.train.kda_carry),
+                "enable_adaptive_l2_pages": bool(cfg.model.loop_omni_v4["enable_adaptive_l2_pages"]),
+                "l2_page_min_slots": int(cfg.model.loop_omni_v4["l2_page_min_slots"]),
+                "l2_page_max_slots": int(cfg.model.loop_omni_v4["l2_page_max_slots"]),
+                "page_rand_open_prob": float(cfg.model.loop_omni_v4["page_rand_open_prob"]),
+                "pareto_beta_hot_bounds": list(
+                    _pareto_beta_hot_bounds(cfg.train.pareto_beta_min, cfg.train.pareto_beta_max)
+                ),
+                "train_wall_s": round(train_wall_s, 2),
+                "peak_vram_alloc_gib": peak_vram_alloc_gib,
+                "peak_vram_res_gib": peak_vram_res_gib,
+                "stopped": bool(train_result["stopped"]) if train_result else False,
+            },
+            "eval": {
+                "eval_wall_s": round(eval_wall_s, 2),
+                "val_bpb": _round_opt(val_bpb),
+                "long_books": long_books_eval,
+                "l2_diagnostics": l2_diagnostics,
+                "pareto_4d": pareto_4d,
+            },
+            "config_snapshot": config_to_dict(cfg),
+        }
+
+        summary_path = arm_dir / "summary.json"
+        tmp_path = summary_path.with_name(summary_path.name + ".tmp")
+        tmp_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, summary_path)
+
+        print(
+            f"[DONE][{args.arm}] world_size={dist_ctx.world_size} | step={summary['step']} | "
+            f"val_bpb={summary['eval']['val_bpb']} | l2={l2_diagnostics} | summary={summary_path}",
+            flush=True,
+        )
+        return summary
+    finally:
+        cleanup_distributed()
 
 
 if __name__ == "__main__":

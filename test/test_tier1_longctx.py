@@ -1392,3 +1392,186 @@ def test_ddp_count_probes_use_reduce_sum_and_train_dead_imports_cleaned(monkeypa
         step_done=10, warmup_steps=5, v3_cfg={}, loss_val=1.0, grad_norm_val=1.0,
     )
     assert verdict["warnings"] and "slot_overflow_count=1 > 0" in verdict["warnings"][0]
+
+
+def test_cloud_ablation_multigpu_ddp_intent_and_two_rank_gloo(tmp_path):
+    """验证 run_v040_cloud_ablation 多卡 DDP 意图校验与 2-rank torchrun (gloo) 端到端训练+rank0 评测。"""
+    import os
+    import subprocess
+    import sys
+    import scripts.run_v040_cloud_ablation as cloud_abl
+    from src.sleep_books import SLEEP_BOOK_INDEX_DTYPE, SLEEP_BOOKS_FORMAT
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. 多卡 build_arm_intent 整除校验与 --auto-align-batch
+    args4 = cloud_abl.parse_args([
+        "--arm", "tier1_32k_plan_a",
+        "--config", str(repo_root / "configs" / "loop-omni-200m-v0.4.0-20b.json"),
+        "--batch-tokens", "262144",
+        "--micro-batch-size", "4",
+        "--target-tokens", "500000000",
+    ])
+    _, cfg4, _ = cloud_abl.build_arm_intent(args4, world_size=4)
+    assert cfg4.train.batch_tokens == 262144
+    assert cfg4.train.grad_accum_steps == 16
+
+    with pytest.raises(ValueError, match="必须整除 grad_accum_steps"):
+        cloud_abl.build_arm_intent(args4, world_size=3)
+
+    args4_align = cloud_abl.parse_args([
+        "--arm", "tier1_32k_plan_a",
+        "--config", str(repo_root / "configs" / "loop-omni-200m-v0.4.0-20b.json"),
+        "--target-tokens", "500000000",
+        "--auto-align-batch",
+    ])
+    _, cfg4_aligned, _ = cloud_abl.build_arm_intent(args4_align, world_size=4)
+    assert cfg4_aligned.train.grad_accum_steps % 4 == 0
+
+    # 2. 构造极小合成文本语料 + 合成长书库，走真实 2-rank torchrun (gloo, CPU) 端到端跑通
+    corpus_path = tmp_path / "tiny_corpus.txt"
+    text_block = ("The quick brown fox jumps over the lazy dog 12345. " * 200) + "\n"
+    corpus_path.write_text(text_block * 20, encoding="utf-8")
+
+    lb_dir = tmp_path / "tiny_books"
+    lb_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(7)
+    n_books = 6
+    book_len = 320
+    all_toks = rng.integers(5, 60, size=n_books * book_len, dtype=np.uint16)
+    all_toks.tofile(lb_dir / "tokens.bin")
+    idx_arr = np.zeros(n_books, dtype=SLEEP_BOOK_INDEX_DTYPE)
+    for bi in range(n_books):
+        idx_arr[bi]["tok_start"] = bi * book_len
+        idx_arr[bi]["tok_len"] = book_len
+        idx_arr[bi]["split"] = 1 if bi >= 4 else 0
+    idx_arr.tofile(lb_dir / "books_index.bin")
+    (lb_dir / "manifest.json").write_text(
+        json.dumps({
+            "format": SLEEP_BOOKS_FORMAT,
+            "gate_passed": True,
+            "total_tokens": int(all_toks.size),
+            "total_books": n_books,
+        }),
+        encoding="utf-8",
+    )
+
+    tiny_cfg = json.loads((repo_root / "configs" / "loop-omni-50m-v0.4.0-local.json").read_text(encoding="utf-8"))
+    tiny_cfg["name"] = "tiny-ddp-ablation"
+    tiny_cfg["model"]["depth"] = 8
+    tiny_cfg["model"]["sequence_len"] = 64
+    tiny_cfg["model"]["aspect_ratio"] = 8
+    tiny_cfg["model"]["head_dim"] = 32
+    v4 = tiny_cfg["model"]["loop_omni_v4"]
+    v4.update({
+        "prelude_layers": 3,
+        "core_layers": 4,
+        "coda_layers": 1,
+        "kda_rank": 32,
+        "d_raw": 64,
+        "l2_page_size": 4,
+        "l2_top_pages": 2,
+        "l2_page_min_slots": 2,
+        "l2_page_max_slots": 8,
+        "moe_shared_dim": 64,
+        "moe_routed_pc": 4,
+        "moe_routed_dim": 64,
+        "moe_pc_topk": 2,
+        "moe_core_shared_dim": 64,
+        "moe_routed_core": 4,
+        "moe_core_routed_dim": 64,
+        "moe_core_topk": 2,
+        "pkm_grid": 8,
+        "pkm_key_dim": 16,
+        "pkm_val_dim": 64,
+        "pkm_topk": 4,
+        "enable_multimodal": False,
+        "enable_sleep": False,
+        "grad_checkpoint": False,
+        "ckpt_mode": "none",
+        "loop_max_steps": 3,
+        "loop_target_depth": 1.5,
+        "loop_warmup_depth": 2.0,
+    })
+    tiny_cfg["data"] = {
+        "kind": "byte",
+        "corpus": str(corpus_path),
+        "val_fraction": 0.1,
+        "tokenizer_dir": None,
+    }
+    tiny_cfg["train"].update({
+        "total_tokens": 3 * 512,
+        "batch_tokens": 512,
+        "micro_batch_size": 2,
+        "warmup_steps": 1,
+        "log_every": 1,
+        "optimizer": "adamw",
+        "ddp_bf16_compress": False,
+    })
+    tiny_cfg["eval"].update({"eval_every": 10, "eval_batches": 2, "sample_every": -1})
+    tiny_cfg["checkpoint"]["save_every"] = 3
+    cfg_file = tmp_path / "tiny_ddp.json"
+    cfg_file.write_text(json.dumps(tiny_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        master_port = int(s.getsockname()[1])
+
+    out_dir = tmp_path / "ddp_out"
+    cmd = [
+        sys.executable,
+        str(repo_root / "scripts" / "run_v040_cloud_ablation.py"),
+        "--arm", "tier1_32k_plan_a",
+        "--config", str(cfg_file),
+        "--long-books-dir", str(lb_dir),
+        "--out-dir", str(out_dir),
+        "--steps", "3",
+        "--short-seq-len", "64",
+        "--long-seq-len", "128",
+        "--long-ckpt-mode", "none",
+        "--l2-page-min-slots", "2",
+        "--l2-page-max-slots", "8",
+        "--eval-long-lens", "128,256",
+        "--eval-long-books", "2",
+        "--eval-batches", "2",
+        "--device", "cpu",
+    ]
+    procs = []
+    for rk in range(2):
+        env = os.environ.copy()
+        env["USE_LIBUV"] = "0"
+        env["PYTHONUTF8"] = "1"
+        env["MASTER_ADDR"] = "127.0.0.1"
+        env["MASTER_PORT"] = str(master_port)
+        env["RANK"] = str(rk)
+        env["LOCAL_RANK"] = str(rk)
+        env["WORLD_SIZE"] = "2"
+        procs.append(
+            subprocess.Popen(
+                cmd,
+                cwd=str(repo_root),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        )
+
+    outs = [p.communicate(timeout=180) for p in procs]
+    for rk, (p, (so, se)) in enumerate(zip(procs, outs)):
+        assert p.returncode == 0, f"rank {rk} failed (rc={p.returncode}):\nSTDOUT:\n{so}\nSTDERR:\n{se}"
+
+    summary_path = out_dir / "tier1_32k_plan_a" / "summary.json"
+    assert summary_path.is_file(), f"Missing summary.json: {outs[0][0]}"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["train"]["world_size"] == 2
+    assert summary["train"]["steps_completed"] == 3
+    assert summary["eval"]["val_bpb"] is not None and math.isfinite(summary["eval"]["val_bpb"])
+    assert "128" in summary["eval"]["long_books"] and "256" in summary["eval"]["long_books"]
+    assert summary["eval"]["l2_diagnostics"].get("scorer") == "gaussmax"
+    assert summary["eval"]["pareto_4d"]["beta_compute"]["supported"] is True
+
