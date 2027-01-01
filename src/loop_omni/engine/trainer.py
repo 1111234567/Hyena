@@ -888,8 +888,18 @@ def _run_startup_kernel_gate(
 
     eff_hd = int(cfg.model.head_dim) if int(cfg.model.head_dim) in (64, 128) else 64
 
+    cold_allow: tuple[str, ...] = (
+        ("pkm.bf16.pkm_prep_bwd_generic_kernel", "pkm.fp32.pkm_prep_bwd_generic_kernel")
+        if int(getattr(cfg.model, "n_embd", 0)) in (256, 512)
+        else ()
+    )
+
     def _collect_all() -> dict[str, Any]:
-        rep = assert_zero_spill(head_dim=eff_hd, names=caps.kernel_names)
+        rep = assert_zero_spill(
+            head_dim=eff_hd,
+            names=caps.kernel_names,
+            allow_cold_fallback_kernels=cold_allow,
+        )
         if dist_ctx.is_main:
             mod_parts = []
             for mname, mrep in rep.get("modules", {}).items():

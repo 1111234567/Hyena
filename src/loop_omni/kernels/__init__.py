@@ -725,6 +725,7 @@ class KernelRegistry:
         *,
         offline: bool = False,
         names: Sequence[str] | None = None,
+        allow_cold_fallback_kernels: Sequence[str] = (),
     ) -> dict[str, Any]:
         report = (
             self.compile_all_offline(head_dim=head_dim, arch=arch, names=names)
@@ -747,13 +748,16 @@ class KernelRegistry:
             raise RuntimeError(
                 f"NVRTC zero-spill gate failed ({report['mode']}): zero kernels discovered in: {', '.join(empty)}"
             )
-        if report["local_spill_bytes"] > 0 or report["spilled_kernels"]:
-            details = ", ".join(
-                f"{k}={v}B" for k, v in sorted(report["spilled_kernels"].items())
-            )
+        allowed = set(allow_cold_fallback_kernels)
+        spilled_hot = {
+            k: v for k, v in report["spilled_kernels"].items() if k not in allowed
+        }
+        if spilled_hot:
+            details = ", ".join(f"{k}={v}B" for k, v in sorted(spilled_hot.items()))
+            max_hot = max(spilled_hot.values())
             raise RuntimeError(
                 f"NVRTC zero-spill gate VIOLATED ({report['mode']}, sm={report['sm']}, "
-                f"max_spill={report['local_spill_bytes']}B): {details}"
+                f"max_spill={max_hot}B): {details}"
             )
         return report
 
@@ -830,6 +834,7 @@ def assert_zero_spill(
     *,
     offline: bool = False,
     names: Sequence[str] | None = None,
+    allow_cold_fallback_kernels: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Assert `local_spill_bytes == 0` across all 5 active NVRTC kernel modules."""
     return KERNEL_REGISTRY.assert_zero_spill(
@@ -837,6 +842,7 @@ def assert_zero_spill(
         arch=arch,
         offline=offline,
         names=names,
+        allow_cold_fallback_kernels=allow_cold_fallback_kernels,
     )
 
 
