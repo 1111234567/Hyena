@@ -2,6 +2,15 @@
 
 > 版本历程（倒序、只追加）。
 
+## 2027-01-02 · `Loop-Omni v0.5.0-r2` 顺序串行跳步 7 臂实测归档、`v050-seq-pareto-50m` 第 7 套冻结证据包与 11 臂全轴帕累托定音
+
+- **两批共 7 臂 RTX 5090 50M 云端实测完训与原字节冻结归档（commit `aa530a7`, `B = 64, W = 256`, `1,200` 步 / `19.66M tok/臂`, 总计 `72m 32s` / `¥4.40`）**：
+  - Round-2 正交三臂（AutoDL 西北 E `E01机`, `28m 32s`, `¥1.81`）与帕累托等带宽四臂补点（AutoDL 西北 D `D32机`, `44m`, `¥2.59`）全员 `DONE_RC=0` 完训并原字节冻结至第 7 套证据包 [`docs/evidence/v050-seq-pareto-50m/README.md`](docs/evidence/v050-seq-pareto-50m/README.md)（`7` 份严格零 `NaN` JSON，`108,575 B`；全仓累计 `7` 套 `35` 份 `509,352 B`），补齐独立可复现脚本 [`scripts/ablate_v050_seq_pareto_50m.py`](scripts/ablate_v050_seq_pareto_50m.py) 与第 13 篇独立实验长文 [`docs/experiments/05-loop-omni-v0.5.0/v0.5.0-r2-seq-jump-and-pareto-50m.md`](docs/experiments/05-loop-omni-v0.5.0/v0.5.0-r2-seq-jump-and-pareto-50m.md)。
+  - **`seq0_stateless_k1` 刷新全 50M 历史最佳并确立为 `v0.5.0` 新黄金底座**：`val_bpb_body = 1.9980`（首次破 `2.00`，胜 `arm1_stateless 2.0049` `-0.0069 bpb`、胜 `v0.4.0 2.0680` `-0.0700 bpb`），`rare_val_bpb = 1.4904` 全场第一，`niah_2hop R1→R4 = +0.3057`；解耦 `u_0` 后真 `R = 0` 首次激活（纯视听 `100%` 跳过 Core，文本 `9.33%` 自主跳核），`b=1` 提速至 `46.85 tok/s`（`arm1` 的 `1.91×`），`ckpt=none` 显存仅 `7.00 GiB`。
+  - **11 臂全轴帕累托定音**：`seq0` 族（`seq0_ultra_d075` `17.5 MF / 8.74M HBM / 2.0366 / 79.34 tok/s / carry +0.009422`、`seq0_fast_d13` `23.1 MF / 11.55M / 2.0336`、`seq0_stateless_k1` `36.8 MF / 18.39M / 1.9980`）彻底垄断单 token 算力轴与 8B–30B 访存带宽 HBM 轴；同 `11.6M` HBM 下 `seq0_fast_d13` 压杀 `seq2_wide_m4_jump4 (2.2065)` **`-0.1729 bpb`**。
+  - **彻底证伪当前宽流 `seq1` 与裸词跳步 `seq2`**：`seq1_wide_m4_k1` 拿 `3.76×` 算力与 `1.29×` 带宽反输 `+0.0463 bpb` 且 `2-hop = -0.0165`（实锤 `MicroCoda2L` 残差直连 `e_txt` 绕过 Core）；`seq2_bigcore_isobw` 将 Core MoE 翻倍至 `59.37M` 精确拉齐 `seq0` 的 `18.27M` HBM 带宽后 `body_bpb = 2.2079` 较原版 `2.2065` **零增益**，铁证跳步内 `64%` 词元吃 0 层 `x_embed` 绕过 `4L Prelude KDA+` 已将地板焊死在 `2.20`。
+- **五层文档与门禁全量同步**：同步更新 [`docs/roadmap-v0.5.0-and-rl.md`](docs/roadmap-v0.5.0-and-rl.md) §5.5、[`docs/evidence/README.md`](docs/evidence/README.md)、[`docs/experiments.md`](docs/experiments.md)、[`docs/README.md`](docs/README.md)、[`README.md`](README.md)、[`scripts/README.md`](scripts/README.md) 与 [`scripts/check_docs.py`](scripts/check_docs.py) `REQUIRED`（扩至 `51` 项）。
+
 ## 2027-01-01 · `Loop-Omni v0.5.0` 首轮 RTX 5090 四臂 50M 证伪归档、`v050-ablation-50m` 冻结证据包与 `v0.5.0-r2` 去输入切块收敛
 
 - **RTX 5090 四臂 50M 云端证伪完训与原字节冻结归档（AutoDL 北京 B1 `408机`, commit `78c7230`, `31m 22s`, `¥1.82`）**：

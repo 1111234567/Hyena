@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# G1：必达入口注册表（47 项，覆盖五层顶层文档、12 篇实验报告、6 套证据包、9 份目录 README 与 8 份核心脚本）
+# G1：必达入口注册表（51 项，覆盖五层顶层文档、13 篇实验报告、7 套证据包、9 份目录 README 与 10 份核心脚本）
 REQUIRED = (
     ".gitattributes",
     "README.md",
@@ -37,7 +37,7 @@ REQUIRED = (
     "docs/benchmark-standard-v1.md",
     "docs/reference.md",
     "docs/roadmap-v0.5.0-and-rl.md",
-    # 5 阶段 12 篇独立正式实验文档
+    # 5 阶段 13 篇独立正式实验文档
     "docs/experiments/01-baseline-gpt/d4-100m-bf16-vs-fp8.md",
     "docs/experiments/01-baseline-gpt/d12-10b-pretrain.md",
     "docs/experiments/02-loop-omni-50m/v0.1.0-50m-and-v0.2.0-ablation11.md",
@@ -50,13 +50,15 @@ REQUIRED = (
     "docs/experiments/04-loop-omni-v0.4.0/v0.4.0-500m-tier1-plan-a-evolution.md",
     "docs/experiments/04-loop-omni-v0.4.0/v0.4.0-500m-geo-single-pyramid-seal.md",
     "docs/experiments/05-loop-omni-v0.5.0/v0.5.0-design-and-post-core-oracle.md",
-    # 冻结证据包索引与 6 套证据包 Manifest
+    "docs/experiments/05-loop-omni-v0.5.0/v0.5.0-r2-seq-jump-and-pareto-50m.md",
+    # 冻结证据包索引与 7 套证据包 Manifest
     "docs/evidence/README.md",
     "docs/evidence/legacy-gpt-and-50m/README.md",
     "docs/evidence/v030-200m-20b/README.md",
     "docs/evidence/v040-efficiency-wave1-wave2/README.md",
     "docs/evidence/v040-ablation-500m/README.md",
     "docs/evidence/v050-ablation-50m/README.md",
+    "docs/evidence/v050-seq-pareto-50m/README.md",
     "docs/evidence/corpus-manifests-v040/README.md",
     # 全部 9 份代码、配置、测试、前端与运行态目录 README
     "src/README.md",
@@ -72,6 +74,8 @@ REQUIRED = (
     "scripts/check_docs.py",
     "scripts/run_v040_cloud_ablation.py",
     "scripts/ablate_v050_50m.py",
+    "scripts/ablate_v050_seq_50m.py",
+    "scripts/ablate_v050_seq_pareto_50m.py",
     "scripts/prepare_50m_mix.py",
     "scripts/prepare_v030_50b_corpus.py",
     "scripts/prepare_v040_sleep_books.py",

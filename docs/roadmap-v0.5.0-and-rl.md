@@ -231,6 +231,14 @@ $$
    - **`R = 0` 经同一镜像展开器恒等穿透 + 解耦 `u_0`（移除 `+b_ctrl_loop`）**；
    - **无态镜像 `Micro-Coda` 直接读取不压缩 `H_final[t]` 解码 `1..K` 词**：训练期 100% 位置训 `j = 0` 完整主任务 + 随机抽样位置训 `j = 1..K-1` 因果多词解包（`O(B·T)` 显存），推理期靠多词输出 + 并行校验取代有损输入切块。
 
+### 5.5 二轮 `v0.5.0-r2` 顺序跳步与 11 臂全轴帕累托终验（`2027-01-02`）
+
+按 §5.4 净设计落地 `B = 64, W = 256` 单流顺序滚动与 29 个 `0 B` spill 流式新核（[`loop_omni_v5_seq.py`](../src/loop_omni/models/loop_omni_v5_seq.py) / [`kda_ragged.py`](../src/loop_omni/kernels/kda_ragged.py) / [`stream_pyramid.py`](../src/loop_omni/nn/stream_pyramid.py)），在 AutoDL 西北 E/D 两台 `1×RTX 5090` 上先后完成 Round-2 正交三臂（`E01机`, `28m 32s`, `¥1.81`）与等带宽帕累托四臂补点（`D32机`, `44m`, `¥2.59`），全部 7 份原字节零 `NaN` 证据已冻结至 [`evidence/v050-seq-pareto-50m/README.md`](evidence/v050-seq-pareto-50m/README.md)，完整三轴账本与 11 臂分析见 [`v0.5.0-r2-seq-jump-and-pareto-50m.md`](experiments/05-loop-omni-v0.5.0/v0.5.0-r2-seq-jump-and-pareto-50m.md)：
+
+1. **`seq0_stateless_k1` 正式确立为 `v0.5.0` 新黄金底座**：`val_bpb_body = 1.9980` 首次跌破 `2.00`（胜 `arm1_stateless 2.0049` `-0.0069 bpb`、胜 `v0.4.0 2.0680` `-0.0700 bpb`），`rare = 1.4904` 全 11 臂第一，`niah_2hop R1→R4 = +0.3057`；解耦 `u_0` 后真 `R = 0` 首次激活（纯视听 `100%` 跳过 Core，文本 `9.33%` 自主跳核），`b=1` 提速至 `46.85 tok/s`（`arm1` 的 `1.91×`），`ckpt=none` 显存仅 `7.00 GiB`。
+2. **`seq0` 族垄断全部 11 臂单 token 算力轴与 HBM 搬运轴**：压深后的 `seq0_ultra_d075`（`dep=0.80, r0_txt=20.45%, 17.5 MF, HBM=8.74M`）打出 `2.0366 bpb`、`79.34 tok/s` 与全 11 臂第一 `longbook_carry (+0.009422)`；同 `11.6M` HBM 搬运下 `seq0_fast_d13`（`2.0336`）正面压杀 `seq2_wide_m4_jump4`（`2.2065`, `-0.1729 bpb`）。
+3. **证伪当前 `MicroCoda2L` 接法并锁死两条底线**：`seq1_wide_m4_k1` 拿 `3.76×` 算力反输 `+0.0463 bpb` 且 `2-hop = -0.0165`（`MicroCoda2L` 残差接 `e_txt` 绕过 Core）；`seq2_bigcore_isobw` 把 Core MoE 翻倍至 `59.37M` 精确对齐 `seq0` 的 `18.3M` HBM 带宽后 `body_bpb = 2.2079` 较原版 `2.2065` **零收益**，证明只要跳步内词元仍吃 0 层 `x_embed` 绕过 `4L Prelude KDA+`，无论 Core 做多大都无法突破 `2.20` loss 地板。未来所有架构消融一律按**单 token 算力（FLOPs）+ 单 token HBM 搬运量（Iso-BW）+ 帕累托前沿**双轴核验，不再仅比总参。
+
 ---
 
 ## 六、`Phase 3B` 与 `1B–3B+` 后级联 RLVR / 多门控联合策略备忘
