@@ -232,6 +232,119 @@ _V5_CHECKPOINT_DEFAULTS: dict[str, Any] = {
     "use_1d_compaction": True,
 }
 
+LOOP_OMNI_V5_SEQ_VERSION = "0.5.0-r2"
+
+DEFAULT_LOOP_OMNI_V5_SEQ_PARAMS: dict[str, Any] = {
+    "variant": "seq_wide_m4_jump4",
+    "k_max": 4,
+    "m_slots": 4,
+    "k_va_bypass": 16,
+    "jump_target_k": 2.5,
+    "jump_warmup_k": 1.0,
+    "jump_warmup_steps": 200,
+    "jump_tau_lr": 0.25,
+    "init_tau_jump": 0.5,
+    "boundary_cal_weight": 0.0,
+    "max_hist_tokens": 4096,
+    "decouple_r0_ctrl": True,
+    "init_b_r0_raw": 0.0,
+    "moe_block_cap": 6,
+    "mhc_sinkhorn_iters": 12,
+    "micro_coda_layers": 2,
+    "micro_coda_ffn_dim": 768,
+    "stateless_mixer_ffn_dim": 384,
+    "prelude_layers": 4,
+    "core_layers": 4,
+    "coda_layers": 1,
+    "loop_steps": 4,
+    "anchor_orth_decay": 0.0,
+    "kda_rank": 64,
+    "d_raw": 128,
+    "slot_m_max": 1_000_000,
+    "raw_local_window": 48,
+    "raw_top_slots": 4,
+    "max_raw_tokens": 96,
+    "raw_group_size": 10,
+    "raw_lambda_route": 0.1,
+    "l2_page_size": 16,
+    "l2_top_pages": 4,
+    "enable_adaptive_l2_pages": True,
+    "l2_page_min_slots": 4,
+    "l2_page_max_slots": 32,
+    "page_target_rate": 0.0625,
+    "page_warmup_rate": 0.15,
+    "page_warmup_steps": 300,
+    "page_rand_open_prob": 0.005,
+    "page_dual_lr": 0.03,
+    "page_kp": 1.0,
+    "page_gate_bias_init": -0.15,
+    "moe_shared": 1,
+    "moe_shared_dim": 256,
+    "moe_routed_pc": 8,
+    "moe_routed_dim": 192,
+    "moe_pc_topk": 2,
+    "moe_core_shared_dim": 768,
+    "moe_routed_core": 26,
+    "moe_core_routed_dim": 128,
+    "moe_core_topk": 4,
+    "moe_core_unnorm_gate": True,
+    "pkm_grid": 128,
+    "pkm_key_dim": 64,
+    "pkm_val_dim": 256,
+    "pkm_topk": 8,
+    "pkm_bias_lr": 0.005,
+    "vision_rope_base": 100.0,
+    "tie_embeddings": True,
+    "grad_checkpoint": False,
+    "ckpt_mode": "none",
+    "router_bias_lr": 0.002,
+    "core_lr_scale": 0.5,
+    "enable_slot_compression": True,
+    "enable_core_skip": True,
+    "enable_raw_expand": True,
+    "enable_l2_fetch_gate": True,
+    "enable_multimodal": True,
+    "loop_max_steps": 8,
+    "loop_target_depth": 2.5,
+    "loop_warmup_depth": 4.0,
+    "loop_warmup_steps": 300,
+    "loop_explore_prob": 0.05,
+    "loop_dual_lr": 0.03,
+    "loop_kp": 1.0,
+    "slot_target_rate": 0.125,
+    "slot_warmup_rate": 0.35,
+    "slot_warmup_steps": 300,
+    "slot_rand_open_prob": 0.02,
+    "slot_dual_lr": 0.03,
+    "slot_kp": 1.0,
+    "slot_s_cap_ratio": 4.0,
+    "bw_target_rate": 0.15,
+    "bw_warmup_rate": 0.35,
+    "bw_warmup_steps": 300,
+    "bw_explore_prob": 0.05,
+    "bw_dual_lr": 0.03,
+    "bw_kp": 1.0,
+    "raw_drop_prob": 0.15,
+    "fp8_core_moe_and_head": False,
+}
+
+_V5_SEQ_CHECKPOINT_DEFAULTS: dict[str, Any] = {
+    "ckpt_mode": "none",
+    "decouple_r0_ctrl": True,
+    "init_b_r0_raw": 0.0,
+    "boundary_cal_weight": 0.0,
+    "max_hist_tokens": 4096,
+}
+
+_V5_SEQ_VARIANT_ALIASES: dict[str, str] = {
+    "seq_stateless_k1": "seq_stateless_k1",
+    "seq0_stateless_k1": "seq_stateless_k1",
+    "seq_wide_m4_k1": "seq_wide_m4_k1",
+    "seq1_wide_m4_k1": "seq_wide_m4_k1",
+    "seq_wide_m4_jump4": "seq_wide_m4_jump4",
+    "seq2_wide_m4_jump4": "seq_wide_m4_jump4",
+}
+
 # ---------------------------------------------------------------------------
 # Zero-torch OptimPolicy descriptors (exact field parity with optim.param_groups)
 # ---------------------------------------------------------------------------
@@ -326,6 +439,39 @@ V5_OPTIM_POLICY: OptimPolicy = OptimPolicy(
     strict_muon_isolation=True,
 )
 
+V5_SEQ_OPTIM_POLICY: OptimPolicy = OptimPolicy(
+    name="loop_omni_v5_seq",
+    muon_allowed_leaves=V4_OPTIM_POLICY.muon_allowed_leaves | frozenset({
+        "w_mgate.weight",
+        "w_exp_up.weight",
+        "w_exp_gate.weight",
+    }),
+    ctrl_exact_segments=V4_OPTIM_POLICY.ctrl_exact_segments,
+    conv_segments=DEFAULT_CONV_SEGMENTS,
+    embed_substrings=V4_OPTIM_POLICY.embed_substrings + (
+        ".slot_embed",
+        ".p_out",
+    ),
+    nodcy_exact_segments=frozenset({
+        "mhc_attn",
+        "mhc_moe",
+        "mhc_logits",
+        "b_mem_slot",
+        "q_pool_logits",
+    }),
+    forbidden_muon_segments=V4_OPTIM_POLICY.forbidden_muon_segments | frozenset({
+        "mhc_attn",
+        "mhc_moe",
+        "mhc_logits",
+        "b_mem_slot",
+        "q_pool_logits",
+        "slot_embed",
+        "p_out",
+    }),
+    enforce_muon_whitelist=True,
+    strict_muon_isolation=True,
+)
+
 
 def _derive_v5_config(
     raw: Any,
@@ -408,6 +554,92 @@ def _derive_v5_config(
     return merged
 
 
+def _derive_v5_seq_config(
+    raw: Any,
+    *,
+    depth: int,
+    n_embd: int,
+    head_dim: int,
+    **_: Any,
+) -> dict[str, Any]:
+    """Validate and merge `model.loop_omni_v5_seq` sub-config with zero top-level torch import."""
+    import math as _math
+
+    if raw is None:
+        raw_dict: dict[str, Any] = {}
+    elif isinstance(raw, dict):
+        raw_dict = raw
+    else:
+        raise ValueError("model.loop_omni_v5_seq must be a JSON object or null")
+
+    extra = sorted(set(raw_dict) - set(DEFAULT_LOOP_OMNI_V5_SEQ_PARAMS))
+    if extra:
+        raise ValueError(f"model.loop_omni_v5_seq contains unknown fields: {extra}")
+
+    merged = {
+        k: (list(v) if isinstance(v, list) else v)
+        for k, v in DEFAULT_LOOP_OMNI_V5_SEQ_PARAMS.items()
+    }
+    raw_var = raw_dict.get("variant", merged["variant"])
+    if not isinstance(raw_var, str) or raw_var not in _V5_SEQ_VARIANT_ALIASES:
+        raise ValueError(f"loop_omni_v5_seq.variant invalid: {raw_var!r}")
+    norm_var = _V5_SEQ_VARIANT_ALIASES[raw_var]
+    if norm_var == "seq_stateless_k1":
+        merged["k_max"] = 1
+        merged["m_slots"] = 1
+        merged["jump_target_k"] = 1.0
+        merged["moe_routed_core"] = 28
+    elif norm_var == "seq_wide_m4_k1":
+        merged["k_max"] = 1
+        merged["m_slots"] = 4
+        merged["jump_target_k"] = 1.0
+        merged["moe_routed_core"] = 26
+    merged.update(raw_dict)
+    merged["variant"] = norm_var
+
+    for k, default in DEFAULT_LOOP_OMNI_V5_SEQ_PARAMS.items():
+        val = merged[k]
+        if isinstance(default, bool):
+            if not isinstance(val, bool):
+                raise ValueError(f"model.loop_omni_v5_seq.{k} expects bool, got {type(val).__name__}")
+        elif isinstance(default, int):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"model.loop_omni_v5_seq.{k} expects int, got {type(val).__name__}")
+        elif isinstance(default, float):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"model.loop_omni_v5_seq.{k} expects float, got {type(val).__name__}")
+            fval = float(val)
+            if not _math.isfinite(fval):
+                raise ValueError(f"model.loop_omni_v5_seq.{k} must be finite")
+            merged[k] = fval
+        elif isinstance(default, str):
+            if not isinstance(val, str):
+                raise ValueError(f"model.loop_omni_v5_seq.{k} expects str, got {type(val).__name__}")
+
+    if n_embd % 16 != 0 or head_dim % 16 != 0:
+        raise ValueError("loop_omni_v5_seq requires n_embd and head_dim to be multiples of 16")
+    if merged["anchor_orth_decay"] != 0.0:
+        raise ValueError("loop_omni_v5_seq.anchor_orth_decay must be 0.0")
+    if merged["d_raw"] != 2 * head_dim:
+        raise ValueError("loop_omni_v5_seq.d_raw must equal 2 * head_dim")
+    if merged["prelude_layers"] < 2 or merged["core_layers"] < 2 or merged["coda_layers"] < 1:
+        raise ValueError("loop_omni_v5_seq requires prelude_layers >= 2, core_layers >= 2, coda_layers >= 1")
+    if merged["k_max"] < 1 or merged["m_slots"] < 1 or merged["k_va_bypass"] < 1:
+        raise ValueError("loop_omni_v5_seq requires k_max >= 1, m_slots >= 1, k_va_bypass >= 1")
+    if merged["max_hist_tokens"] < 16:
+        raise ValueError("loop_omni_v5_seq requires max_hist_tokens >= 16")
+    if merged["moe_block_cap"] < merged["moe_core_topk"]:
+        raise ValueError("loop_omni_v5_seq requires moe_block_cap >= moe_core_topk")
+    if merged["ckpt_mode"] not in {"none", "kda", "all", "deep3", "kda+deep3"}:
+        raise ValueError(f"loop_omni_v5_seq.ckpt_mode invalid: {merged['ckpt_mode']!r}")
+    if merged["loop_max_steps"] < 1 or not (0.0 < merged["loop_target_depth"] <= merged["loop_max_steps"]):
+        raise ValueError("loop_omni_v5_seq invalid loop_max_steps / loop_target_depth")
+    if not (0.0 < merged["loop_warmup_depth"] <= merged["loop_max_steps"]):
+        raise ValueError("loop_omni_v5_seq invalid loop_warmup_depth")
+    _ = depth
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # Lazy builder & ledger callbacks (keep top-level models import zero-torch)
 # ---------------------------------------------------------------------------
@@ -442,6 +674,15 @@ def _lazy_build_v5(model_cfg: Any, compute_dtype: Any = None) -> Any:
 
 
 def _v5_param_ledger(model: Any) -> dict[str, int]:
+    return {k: int(v) for k, v in model.param_ledger().items()}
+
+
+def _lazy_build_v5_seq(model_cfg: Any, compute_dtype: Any = None) -> Any:
+    from .loop_omni_v5_seq import build_loop_omni_v5_seq_model
+    return build_loop_omni_v5_seq_model(model_cfg, compute_dtype=compute_dtype)
+
+
+def _v5_seq_param_ledger(model: Any) -> dict[str, int]:
     return {k: int(v) for k, v in model.param_ledger().items()}
 
 
@@ -503,10 +744,32 @@ V5_MODEL_SPEC: ModelSpec = ModelSpec(
     checkpoint_defaults=_V5_CHECKPOINT_DEFAULTS,
 )
 
+V5_SEQ_MODEL_SPEC: ModelSpec = ModelSpec(
+    name="loop_omni_v5_seq",
+    default_params=DEFAULT_LOOP_OMNI_V5_SEQ_PARAMS,
+    build_model_fn=_lazy_build_v5_seq,
+    optim_policy=V5_SEQ_OPTIM_POLICY,
+    derive_config_fn=_derive_v5_seq_config,
+    param_ledger_fn=_v5_seq_param_ledger,
+    supports_multimodal=True,
+    supports_kda_carry=True,
+    supports_sleep=False,
+    supports_dynamic_loop=True,
+    supports_streaming=True,
+    supports_pareto_beta=True,
+    supports_fp8=True,
+    config_section="loop_omni_v5_seq",
+    display_name="Loop-Omni v0.5.0-r2 (Sequential-in-Time Jump)",
+    version_tag=LOOP_OMNI_V5_SEQ_VERSION,
+    description="Sequential-in-Time (B=64, W=256) 4L Prelude + StreamingSlotPyramidV5 + TokenExpander1ToM + Decoupled-r0 SplitLoopGate + 4L Wide Core (M=4, CAP=6) + MicroCoda2L Entropy-Stop Jump.",
+    checkpoint_defaults=_V5_SEQ_CHECKPOINT_DEFAULTS,
+)
+
 MODEL_REGISTRY: dict[str, ModelSpec] = {
     GPT_MODEL_SPEC.name: GPT_MODEL_SPEC,
     V4_MODEL_SPEC.name: V4_MODEL_SPEC,
     V5_MODEL_SPEC.name: V5_MODEL_SPEC,
+    V5_SEQ_MODEL_SPEC.name: V5_SEQ_MODEL_SPEC,
 }
 
 _COMPAT_FALLBACK_ARCHS: frozenset[str] = frozenset({"loop_omni", "loop_omni_v3"})
@@ -616,6 +879,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "SymPackerWideCoreV5Model": ("src.loop_omni.models.loop_omni_v5", "SymPackerWideCoreV5Model"),
     "SymPackerWideCoreV5State": ("src.loop_omni.models.loop_omni_v5", "SymPackerWideCoreV5State"),
     "build_loop_omni_v5_model": ("src.loop_omni.models.loop_omni_v5", "build_loop_omni_v5_model"),
+    "loop_omni_v5_seq": ("src.loop_omni.models.loop_omni_v5_seq", None),
+    "LoopOmniV5SeqConfig": ("src.loop_omni.models.loop_omni_v5_seq", "LoopOmniV5SeqConfig"),
+    "LoopOmniV5SeqModel": ("src.loop_omni.models.loop_omni_v5_seq", "LoopOmniV5SeqModel"),
+    "RollingStreamState": ("src.loop_omni.models.loop_omni_v5_seq", "RollingStreamState"),
+    "TokenExpander1ToM": ("src.loop_omni.models.loop_omni_v5_seq", "TokenExpander1ToM"),
+    "build_loop_omni_v5_seq_model": ("src.loop_omni.models.loop_omni_v5_seq", "build_loop_omni_v5_seq_model"),
 }
 
 
@@ -637,14 +906,18 @@ def __dir__() -> list[str]:
 __all__ = sorted({
     "DEFAULT_LOOP_OMNI_V4_PARAMS",
     "DEFAULT_LOOP_OMNI_V5_PARAMS",
+    "DEFAULT_LOOP_OMNI_V5_SEQ_PARAMS",
     "GPT_MODEL_SPEC",
     "LOOP_OMNI_V4_VERSION",
     "LOOP_OMNI_V5_VERSION",
+    "LOOP_OMNI_V5_SEQ_VERSION",
     "MODEL_REGISTRY",
     "V4_MODEL_SPEC",
     "V4_OPTIM_POLICY",
     "V5_MODEL_SPEC",
     "V5_OPTIM_POLICY",
+    "V5_SEQ_MODEL_SPEC",
+    "V5_SEQ_OPTIM_POLICY",
     "build_model",
     "get_model_spec",
     "list_models",

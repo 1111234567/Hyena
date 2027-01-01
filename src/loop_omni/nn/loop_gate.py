@@ -243,10 +243,12 @@ def compute_split_loop_gate_logits(
     loop_zr_mean_ema: torch.Tensor,
     zr_std_inv: torch.Tensor,
     sqrt_d: float,
+    decouple_r0_ctrl: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """拆分 `r=0 / r>=1` 因果球面 EMA 标准化 + `tanh` 外有界 `b_r0 / w_depth` 门控 logit 计算。
 
-    返回 `(u_r, s_raw, z_raw, h_n, dh_n, log1p_rel)`，运算次序与原 `LoopOmniV4Model` 100% 逐比特一致。
+    当 `decouple_r0_ctrl=False`（默认）时，运算次序与原 `LoopOmniV4Model` 100% 逐比特一致；
+    当 `decouple_r0_ctrl=True` 时，`r=0` 去除 `+ b_ctrl_loop`，避免全局深度截距锁死易词入核。
     """
     h_n = skip_norm(h_in)
     h_c = h_n.float() - loop_h_mean_ema
@@ -256,7 +258,10 @@ def compute_split_loop_gate_logits(
         z_raw = proj_h
         z_std = (z_raw - loop_z0_mean_ema) * z0_std_inv
         s_raw = alpha_l * z_std
-        u_r = 4.0 * torch.tanh(s_raw / 4.0) + b_r0 + b_ctrl_loop + lb_term
+        if decouple_r0_ctrl:
+            u_r = 4.0 * torch.tanh(s_raw / 4.0) + b_r0 + lb_term
+        else:
+            u_r = 4.0 * torch.tanh(s_raw / 4.0) + b_r0 + b_ctrl_loop + lb_term
         return u_r, s_raw, z_raw, h_n, None, None
 
     dh_n = fused_soft_floor_norm_nvrtc(dh_in, None, floor=_DELTA_H_SOFT_FLOOR_SQ).to(dtype=h_n.dtype)
@@ -532,6 +537,8 @@ class SplitLoopGate(nn.Module):
         init_alpha: float = 0.35,
         init_b_ctrl: float = 1.6,
         init_lambda: float = 0.002,
+        decouple_r0_ctrl: bool = False,
+        init_b_r0_raw: float | None = None,
     ):
         super().__init__()
         d = int(d_model)
@@ -541,10 +548,16 @@ class SplitLoopGate(nn.Module):
         self._init_alpha = float(init_alpha)
         self._init_b_ctrl = float(init_b_ctrl)
         self._init_lambda = float(init_lambda)
+        self.decouple_r0_ctrl = bool(decouple_r0_ctrl)
+        self._init_b_r0_raw = (
+            (0.0 if self.decouple_r0_ctrl else 0.65)
+            if init_b_r0_raw is None
+            else float(init_b_r0_raw)
+        )
 
         self.skip_norm = AnchorRMSNorm(d, init_scale=1.0)
         self.w_loop = BF16Linear(2 * d, 1, bias=False)
-        self.w_loop_meta = nn.Parameter(torch.tensor([0.0, 0.3, 0.65], dtype=torch.float32))
+        self.w_loop_meta = nn.Parameter(torch.tensor([0.0, 0.3, self._init_b_r0_raw], dtype=torch.float32))
         init_raw_alpha = math.log(math.exp(self._init_alpha) - 1.0)
         self.raw_alpha_loop = nn.Parameter(torch.tensor(init_raw_alpha, dtype=torch.float32))
         init_raw_wb = math.log(math.e - 1.0)
@@ -589,7 +602,7 @@ class SplitLoopGate(nn.Module):
             nn.init.normal_(self.w_loop.weight, mean=0.0, std=0.5)
             self.w_loop_meta[0] = 0.0
             self.w_loop_meta[1] = 0.3
-            self.w_loop_meta[2] = 0.65
+            self.w_loop_meta[2] = self._init_b_r0_raw
             self.raw_alpha_loop.fill_(math.log(math.exp(self._init_alpha) - 1.0))
             self.raw_w_beta_loop.fill_(math.log(math.e - 1.0))
             self.b_ctrl_loop.fill_(self._init_b_ctrl)
@@ -678,6 +691,7 @@ class SplitLoopGate(nn.Module):
             loop_zr_mean_ema=self.loop_zr_mean_ema,
             zr_std_inv=cache["zr_std_inv"],
             sqrt_d=cache["sqrt_d"],
+            decouple_r0_ctrl=self.decouple_r0_ctrl,
         )
         p_r_bud = torch.sigmoid(u_r)
         ht_w = ht_survival_weight(r, eps=self.explore_prob, training_grad=in_train_grad)

@@ -1,6 +1,6 @@
 # `test/` 全仓回归与零漂移测试套件
 
-> **目录定位**：本目录收录全仓 **`45` 套 `pytest` 自动化测试套件**与 **`1` 份黄金零漂移指纹夹具**（[`golden_v040_fingerprint.json`](golden_v040_fingerprint.json)），全面覆盖公共库零漂移重构、8 大评测探针、统一消融外壳、`v0.5.0` 动态 `K+M` 原型、NVRTC `0 B` spill 核函数、训练/续训/DDP、分词器/多模态语料管线及本地零 `torch` 控制台。
+> **目录定位**：本目录收录全仓 **`46` 套 `pytest` 自动化测试套件**与 **`1` 份黄金零漂移指纹夹具**（[`golden_v040_fingerprint.json`](golden_v040_fingerprint.json)），全面覆盖公共库零漂移重构、8 大评测探针、统一消融外壳、`v0.5.0` 动态 `K+M` 与 `v0.5.0-r2` 时序流式跳跃原型、NVRTC `0 B` spill 核函数、训练/续训/DDP、分词器/多模态语料管线及本地零 `torch` 控制台。
 > **关联入口**：[`../src/README.md`](../src/README.md) · [`../src/loop_omni/README.md`](../src/loop_omni/README.md) · [`../scripts/README.md`](../scripts/README.md) · [`../docs/benchmark-standard-v1.md`](../docs/benchmark-standard-v1.md)
 
 ---
@@ -13,11 +13,11 @@
 # 1. 纯 CPU 快速回归（零 GPU 依赖，适合快速验证控制面/配置/数据/协议改动）
 .\.venv\Scripts\pytest.exe -p no:cacheprovider test -q
 
-# 2. 全仓 CPU + GPU 完整回归（45 套，需本机 NVIDIA GPU；RTX 4060 Ti 实测全绿约 10–11 分钟）
+# 2. 全仓 CPU + GPU 完整回归（46 套，需本机 NVIDIA GPU；RTX 4060 Ti 实测全绿约 10–11 分钟）
 $env:RUN_GPU_TESTS="1"; .\.venv\Scripts\pytest.exe -p no:cacheprovider test -q
 
-# 3. 公共库零漂移 + 探针 + 消融外壳 + v0.5.0 原型核心 4 套件专项验收
-$env:RUN_GPU_TESTS="1"; .\.venv\Scripts\pytest.exe -p no:cacheprovider test/test_refactor_zero_drift.py test/test_probes_suite.py test/test_ablation_shell.py test/test_v050_proto.py -v
+# 3. 公共库零漂移 + 探针 + 消融外壳 + v0.5.0 / v0.5.0-r2 原型核心 5 套件专项验收
+$env:RUN_GPU_TESTS="1"; .\.venv\Scripts\pytest.exe -p no:cacheprovider test/test_refactor_zero_drift.py test/test_probes_suite.py test/test_ablation_shell.py test/test_v050_proto.py test/test_v050_seq.py -v
 ```
 
 ```bash
@@ -27,9 +27,9 @@ RUN_GPU_TESTS=1 pytest -p no:cacheprovider test -q
 
 ---
 
-## 二、全量测试套件分类清单（`45` 套 `.py` + `1` 份黄金指纹）
+## 二、全量测试套件分类清单（`46` 套 `.py` + `1` 份黄金指纹）
 
-### 2.1 公共库零漂移、探针、消融与 `v0.5.0` 原型（`4` 套新增 + 黄金夹具）
+### 2.1 公共库零漂移、探针、消融与 `v0.5.0` / `v0.5.0-r2` 原型（`5` 套新增 + 黄金夹具）
 
 | 文件 | 覆盖范围与门禁要点 |
 | :--- | :--- |
@@ -38,6 +38,7 @@ RUN_GPU_TESTS=1 pytest -p no:cacheprovider test -q
 | [`test_probes_suite.py`](test_probes_suite.py) | `src/loop_omni/probes/` 8 大评测探针家族（`val_bpb` / `copy_niah` / `longbook` / `memory_l2` / `pareto_and_mm` / `health` / `b1_bench`）与 `PROBE_REGISTRY` 全量单测 |
 | [`test_ablation_shell.py`](test_ablation_shell.py) | 统一消融外壳 `engine/ablation.py` 与 `scripts/run_v040_cloud_ablation.py` 薄壳化、DDP 编排、断点续训与 `summary.json` schema 单测 |
 | [`test_v050_proto.py`](test_v050_proto.py) | **`v0.5.0` 动态 `K+M` 11 项硬验收（19 个参数化用例）**：4 臂清醒等参对齐、任意 `t_cut` 严格零未来泄题、并行 vs 流式 `BoundaryScanner` 逐位一致、`SubBirkhoffMHC` `off_leak==0` & 谱范数、纯 V/A `K=8` + `R=0` 恒等穿透、非整除长度流式等价与 `V5_OPTIM_POLICY` 0 Muon 泄漏 |
+| [`test_v050_seq.py`](test_v050_seq.py) | **`v0.5.0-r2` 时序流式跳跃 10 项硬门禁（15 个参数化 CPU+GPU 用例）**：3 臂清醒等参对齐与 `V5_SEQ_OPTIM_POLICY` 100% 覆盖、`kda_ragged` NVRTC `0 B` spill 与前反向对拍、`StreamingSlotPyramidV5` 可微梯度与 `detach_window` 显存压实、精确链式法则单次预测覆盖、严格零未来泄题、解耦 `r=0` 恒等穿透与纯 V/A 旁路、`seq2(k_max=1)==seq1`、`Batch=1` 流式跳跃等价、`tau_jump` 2 步 TBTT 冒烟及零 `torch` 导入与 `--dry-run` 验收 |
 
 ### 2.2 Loop-Omni 各代模型架构与长上下文集成（`6` 套）
 
