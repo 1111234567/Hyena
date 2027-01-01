@@ -1,3 +1,5 @@
+> **[只读历史归档]** 本文件完整保留历史正文零修改；现行五层文档总导航请见 [`docs/README.md`](../docs/README.md) · 纯净设计主文档 [`docs/design.md`](../docs/design.md) · 实验总地图 [`docs/experiments.md`](../docs/experiments.md)。
+
 # task-checklist-2026-10-15 — 流式推送改造（gzip 统一管线 + per-客户端消息序列）
 
 > 状态：实施完成（2026-10-15）——待重启生效 + 公网一轮（发布验证）

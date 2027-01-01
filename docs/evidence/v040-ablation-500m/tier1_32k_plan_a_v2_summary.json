@@ -1,0 +1,398 @@
+{
+  "arm": "tier1_32k_plan_a",
+  "arm_spec": {
+    "long_seq_len": 32768,
+    "long_book_ratio": 0.25,
+    "long_ckpt_mode": "all",
+    "enable_adaptive_l2_pages": true,
+    "l2_page_max_slots": 32,
+    "page_rand_open_prob": 0.005,
+    "multi_lane_batch": true,
+    "kda_carry": true
+  },
+  "config_name": "loop-omni-200m-v0.4.0-500m-ablation-tier1_32k_plan_a",
+  "checkpoint": "step_001907.pt",
+  "step": 1907,
+  "device": "cuda:0",
+  "gpu_name": "NVIDIA GeForce RTX 5090",
+  "total_params": 212137791,
+  "train": {
+    "steps_completed": 1907,
+    "total_tokens": 499908608,
+    "batch_tokens": 262144,
+    "short_seq_len": 4096,
+    "long_seq_len": 32768,
+    "long_book_ratio": 0.25,
+    "long_ckpt_mode": "all",
+    "multi_lane_batch": true,
+    "kda_carry": true,
+    "enable_adaptive_l2_pages": true,
+    "l2_page_max_slots": 32,
+    "page_rand_open_prob": 0.005,
+    "pareto_beta_hot_bounds": [
+      0.5,
+      2.0
+    ],
+    "train_wall_s": 17996.24,
+    "peak_vram_alloc_gib": 15.029,
+    "peak_vram_res_gib": 17.99,
+    "stopped": false
+  },
+  "eval": {
+    "eval_wall_s": 18.27,
+    "val_bpb": 1.264893,
+    "long_books": {
+      "4096": {
+        "seq_len": 4096,
+        "n_books": 10,
+        "bpb": 1.234714,
+        "buckets_bpb": {
+          "0k..1k": 1.316367,
+          "1k..4k": 1.210881
+        },
+        "depth_mean": 3.08787,
+        "slot_rate": 0.1574,
+        "page_rate": 0.08971,
+        "avg_page_slots": 18.96231,
+        "fetch_rate": 0.18739
+      },
+      "16384": {
+        "seq_len": 16384,
+        "n_books": 10,
+        "bpb": 1.208062,
+        "buckets_bpb": {
+          "0k..1k": 1.316244,
+          "1k..4k": 1.210819,
+          "4k..8k": 1.219278,
+          "8k..16k": 1.190545
+        },
+        "depth_mean": 3.1222,
+        "slot_rate": 0.1594,
+        "page_rate": 0.0977,
+        "avg_page_slots": 18.75238,
+        "fetch_rate": 0.18743
+      },
+      "32768": {
+        "seq_len": 32768,
+        "n_books": 10,
+        "bpb": 1.193347,
+        "buckets_bpb": {
+          "0k..1k": 1.316197,
+          "1k..4k": 1.210928,
+          "4k..8k": 1.21939,
+          "8k..16k": 1.190532,
+          "16k..32k": 1.179165
+        },
+        "depth_mean": 3.14564,
+        "slot_rate": 0.16072,
+        "page_rate": 0.09955,
+        "avg_page_slots": 18.78257,
+        "fetch_rate": 0.18745
+      },
+      "65536": {
+        "seq_len": 65536,
+        "n_books": 10,
+        "bpb": 1.18244,
+        "buckets_bpb": {
+          "0k..1k": 1.316572,
+          "1k..4k": 1.211031,
+          "4k..8k": 1.21959,
+          "8k..16k": 1.19065,
+          "16k..32k": 1.179169,
+          "32k..64k": 1.171702
+        },
+        "depth_mean": 3.15365,
+        "slot_rate": 0.16146,
+        "page_rate": 0.0981,
+        "avg_page_slots": 18.76305,
+        "fetch_rate": 0.18746
+      }
+    },
+    "l2_diagnostics": {
+      "page_rate": 0.03127,
+      "avg_page_slots": 31.979,
+      "pages_per_head_mean": 64.0,
+      "recall_at_4": 0.11133,
+      "recall_at_8": 0.19531,
+      "tightness_gap": 84.23685
+    },
+    "pareto_4d": {
+      "beta_compute": {
+        "supported": true,
+        "primary_metric": "depth_mean",
+        "monotonic_non_increasing": true,
+        "points": {
+          "0.5": {
+            "loss": 3.457034,
+            "depth_mean": 3.23389,
+            "slot_rate": 0.15651,
+            "page_rate": 0.09732,
+            "avg_page_slots": 18.479,
+            "fetch_rate": 0.18741
+          },
+          "1.0": {
+            "loss": 3.457803,
+            "depth_mean": 3.08643,
+            "slot_rate": 0.15642,
+            "page_rate": 0.09423,
+            "avg_page_slots": 18.548,
+            "fetch_rate": 0.18743
+          },
+          "2.0": {
+            "loss": 3.457482,
+            "depth_mean": 2.96973,
+            "slot_rate": 0.15645,
+            "page_rate": 0.0951,
+            "avg_page_slots": 18.525,
+            "fetch_rate": 0.18743
+          }
+        }
+      },
+      "beta_cold": {
+        "supported": true,
+        "primary_metric": "slot_rate",
+        "monotonic_non_increasing": true,
+        "points": {
+          "0.5": {
+            "loss": 3.456961,
+            "depth_mean": 3.08496,
+            "slot_rate": 0.18249,
+            "page_rate": 0.07333,
+            "avg_page_slots": 19.261,
+            "fetch_rate": 0.18742
+          },
+          "1.0": {
+            "loss": 3.457803,
+            "depth_mean": 3.08643,
+            "slot_rate": 0.15642,
+            "page_rate": 0.09423,
+            "avg_page_slots": 18.548,
+            "fetch_rate": 0.18743
+          },
+          "2.0": {
+            "loss": 3.467923,
+            "depth_mean": 3.08154,
+            "slot_rate": 0.12607,
+            "page_rate": 0.12,
+            "avg_page_slots": 18.018,
+            "fetch_rate": 0.18745
+          }
+        }
+      },
+      "beta_hot": {
+        "supported": true,
+        "primary_metric": "page_rate",
+        "monotonic_non_increasing": true,
+        "points": {
+          "0.5": {
+            "loss": 3.455327,
+            "depth_mean": 3.08643,
+            "slot_rate": 0.15642,
+            "page_rate": 0.5,
+            "avg_page_slots": 16.445,
+            "fetch_rate": 0.18743
+          },
+          "1.0": {
+            "loss": 3.457803,
+            "depth_mean": 3.08643,
+            "slot_rate": 0.15642,
+            "page_rate": 0.09423,
+            "avg_page_slots": 18.548,
+            "fetch_rate": 0.18743
+          },
+          "2.0": {
+            "loss": 3.458821,
+            "depth_mean": 3.08643,
+            "slot_rate": 0.15642,
+            "page_rate": 0.0,
+            "avg_page_slots": 31.718,
+            "fetch_rate": 0.18743
+          }
+        }
+      },
+      "beta_bw": {
+        "supported": true,
+        "primary_metric": "fetch_rate",
+        "monotonic_non_increasing": true,
+        "points": {
+          "0.5": {
+            "loss": 3.456983,
+            "depth_mean": 3.08594,
+            "slot_rate": 0.15645,
+            "page_rate": 0.09462,
+            "avg_page_slots": 18.537,
+            "fetch_rate": 0.1875
+          },
+          "1.0": {
+            "loss": 3.457803,
+            "depth_mean": 3.08643,
+            "slot_rate": 0.15642,
+            "page_rate": 0.09423,
+            "avg_page_slots": 18.548,
+            "fetch_rate": 0.18743
+          },
+          "2.0": {
+            "loss": 3.457315,
+            "depth_mean": 3.08594,
+            "slot_rate": 0.15645,
+            "page_rate": 0.09366,
+            "avg_page_slots": 18.563,
+            "fetch_rate": 0.18614
+          }
+        }
+      }
+    }
+  },
+  "config_snapshot": {
+    "name": "loop-omni-200m-v0.4.0-500m-ablation-tier1_32k_plan_a",
+    "model": {
+      "depth": 8,
+      "sequence_len": 4096,
+      "aspect_ratio": 64,
+      "head_dim": 64,
+      "n_kv_heads": null,
+      "vocab_size": 65536,
+      "n_embd": 512,
+      "n_head": 8,
+      "n_head_kv": 8,
+      "arch": "loop_omni_v4",
+      "loop_omni": null,
+      "loop_omni_v3": null,
+      "loop_omni_v4": {
+        "prelude_layers": 2,
+        "core_layers": 4,
+        "coda_layers": 2,
+        "loop_steps": 4,
+        "anchor_orth_decay": 0.0,
+        "kda_rank": 128,
+        "d_raw": 128,
+        "m_max": 1000000,
+        "raw_local_window": 32,
+        "raw_top_slots": 4,
+        "max_raw_tokens": 96,
+        "raw_group_size": 10,
+        "raw_lambda_route": 0.1,
+        "l2_page_size": 16,
+        "l2_top_pages": 4,
+        "enable_adaptive_l2_pages": true,
+        "l2_page_max_slots": 32,
+        "page_target_rate": 0.0625,
+        "page_warmup_rate": 0.15,
+        "page_warmup_steps": 400,
+        "page_rand_open_prob": 0.005,
+        "page_dual_lr": 0.03,
+        "page_kp": 0.01,
+        "page_gate_bias_init": -0.15,
+        "moe_shared": 1,
+        "moe_shared_dim": 512,
+        "moe_routed_pc": 8,
+        "moe_routed_dim": 384,
+        "moe_pc_topk": 2,
+        "moe_core_shared_dim": 1536,
+        "moe_routed_core": 64,
+        "moe_core_routed_dim": 256,
+        "moe_core_topk": 4,
+        "moe_core_unnorm_gate": true,
+        "pkm_grid": 192,
+        "pkm_key_dim": 64,
+        "pkm_val_dim": 512,
+        "pkm_topk": 8,
+        "pkm_bias_lr": 0.005,
+        "vision_rope_base": 100.0,
+        "sleep_layers": 2,
+        "sleep_mlp_mult": 2,
+        "sleep_rope_base": 10000.0,
+        "sleep_beta": 0.2,
+        "sleep_max_steps": 16,
+        "sleep_alpha_max": 20.0,
+        "sleep_anchor_weight": 0.7,
+        "sleep_ce_chunk": 512,
+        "sleep_jvp_eps": 0.001,
+        "tie_embeddings": true,
+        "grad_checkpoint": true,
+        "ckpt_mode": "deep3",
+        "router_bias_lr": 0.002,
+        "core_lr_scale": 0.5,
+        "enable_slot_compression": true,
+        "enable_core_skip": true,
+        "enable_raw_expand": true,
+        "enable_l2_fetch_gate": true,
+        "enable_multimodal": true,
+        "enable_sleep": false,
+        "loop_max_steps": 8,
+        "loop_target_depth": 2.5,
+        "loop_warmup_depth": 4.0,
+        "loop_warmup_steps": 400,
+        "loop_explore_prob": 0.05,
+        "loop_dual_lr": 0.03,
+        "loop_kp": 0.02,
+        "slot_target_rate": 0.125,
+        "slot_warmup_rate": 0.35,
+        "slot_warmup_steps": 400,
+        "slot_rand_open_prob": 0.02,
+        "slot_dual_lr": 0.03,
+        "slot_kp": 0.01,
+        "slot_s_cap_ratio": 4.0,
+        "bw_target_rate": 0.15,
+        "bw_warmup_rate": 0.35,
+        "bw_warmup_steps": 400,
+        "bw_explore_prob": 0.05,
+        "bw_dual_lr": 0.03,
+        "bw_kp": 0.01,
+        "raw_drop_prob": 0.15,
+        "fp8_core_moe_and_head": false
+      }
+    },
+    "data": {
+      "kind": "mm_v3",
+      "corpus": "/root/autodl-fs/loop-omni-v0.3.0-50b-mm",
+      "val_fraction": 0.005,
+      "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+    },
+    "train": {
+      "total_tokens": 499908608,
+      "batch_tokens": 262144,
+      "micro_batch_size": 4,
+      "lr": 0.008,
+      "warmup_steps": 200,
+      "warmdown_ratio": 0.15,
+      "final_lr_frac": 0.01,
+      "grad_clip": 1.0,
+      "weight_decay": 0.1,
+      "log_every": 20,
+      "seed": 0,
+      "compute": "bf16",
+      "num_steps": 1907,
+      "rows_per_batch": 64,
+      "grad_accum_steps": 16,
+      "optimizer": "normuon",
+      "lr_schedule": "wsd",
+      "wsd_decay_steps": null,
+      "wsd_decay_ratio": 0.15,
+      "wsd_stable_ratio": null,
+      "pareto_beta_prob": 0.2,
+      "pareto_beta_min": 0.2,
+      "pareto_beta_max": 2.0,
+      "ddp_bf16_compress": true,
+      "init_vocab_stat_prior": true,
+      "init_copy_prior": true,
+      "multi_lane_batch": true,
+      "kda_carry": true,
+      "long_books_dir": "/root/autodl-tmp/sleep-books",
+      "long_seq_len": 32768,
+      "long_book_ratio": 0.25,
+      "long_ckpt_mode": "all"
+    },
+    "eval": {
+      "eval_every": 400,
+      "eval_batches": 16,
+      "sample_every": 5000,
+      "sample_prompts": [
+        "关于量子计算的本质，核心在于"
+      ]
+    },
+    "checkpoint": {
+      "save_every": 1000
+    }
+  }
+}

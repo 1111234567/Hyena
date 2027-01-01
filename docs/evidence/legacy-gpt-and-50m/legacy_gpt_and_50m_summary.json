@@ -1,0 +1,1325 @@
+{
+  "schema_version": "1.0",
+  "extraction_note": "Programmatically extracted directly from local runs/{d4-100m*,d12-200m*,d12-10b*,loop-omni-50m-*}/{config.json,env.json,metrics.jsonl}; 100% traceable real measurements with zero fabrication.",
+  "run_count": 8,
+  "runs": {
+    "d4-100m-20261004-002605": {
+      "stage": "01-baseline-gpt",
+      "source_run_dir": "runs/d4-100m-20261004-002605",
+      "config_summary": {
+        "model": {
+          "depth": 4,
+          "sequence_len": 2048,
+          "aspect_ratio": 64,
+          "head_dim": 128,
+          "n_embd": 256,
+          "n_head": 2,
+          "n_head_kv": 2
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/skypile-zh-subset44-bpe-32768-3f9f0162",
+          "val_fraction": 0.005,
+          "tokenizer_dir": "assets/tokenizer/bpe-32k"
+        },
+        "train": {
+          "total_tokens": 100007936,
+          "batch_tokens": 32768,
+          "micro_batch_size": 4,
+          "num_steps": 3052,
+          "lr": 0.003,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 3052,
+        "eval": 7,
+        "ckpt": 4,
+        "exit": 1
+      },
+      "steps": {
+        "raw_step_records": 3052,
+        "unique_steps": 3052,
+        "last_step": 3052,
+        "num_resumes": 0,
+        "exit_reasons": [
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 2070.19,
+        "raw_sum_dt_h": 0.5751,
+        "unique_step_sum_dt_s": 2070.19,
+        "unique_step_sum_dt_h": 0.5751,
+        "tok_per_sec_mean": 52307.3,
+        "tok_per_sec_median": 57197.9,
+        "tok_per_sec_max": 77358.9
+      },
+      "final_step": {
+        "step": 3052,
+        "loss": 5.047914,
+        "lr": 0.00015,
+        "epoch": 0,
+        "dt_s": 0.476158,
+        "tok_per_sec": 68817.536712
+      },
+      "eval_summary": {
+        "num_evals": 7,
+        "first_eval": {
+          "step": 500,
+          "val_bpb": 2.186073
+        },
+        "final_eval": {
+          "step": 3052,
+          "val_bpb": 1.62361
+        },
+        "min_val_bpb": {
+          "step": 3052,
+          "val_bpb": 1.62361
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 500,
+          "val_bpb": 2.186073
+        },
+        {
+          "step": 1000,
+          "val_bpb": 2.017365
+        },
+        {
+          "step": 1500,
+          "val_bpb": 1.861236
+        },
+        {
+          "step": 2000,
+          "val_bpb": 1.727677
+        },
+        {
+          "step": 2500,
+          "val_bpb": 1.672075
+        },
+        {
+          "step": 3000,
+          "val_bpb": 1.625823
+        },
+        {
+          "step": 3052,
+          "val_bpb": 1.62361
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 516706,
+        "sha256": "5bdb4604c88308a47abc0ce89247a248b5cfbf8ad89ddcdea71fcfe3e708c8a0"
+      }
+    },
+    "d4-100m-fp8-20261004-010705": {
+      "stage": "01-baseline-gpt",
+      "source_run_dir": "runs/d4-100m-fp8-20261004-010705",
+      "config_summary": {
+        "model": {
+          "depth": 4,
+          "sequence_len": 2048,
+          "aspect_ratio": 64,
+          "head_dim": 128,
+          "n_embd": 256,
+          "n_head": 2,
+          "n_head_kv": 2
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/skypile-zh-subset44-bpe-32768-3f9f0162",
+          "val_fraction": 0.005,
+          "tokenizer_dir": "assets/tokenizer/bpe-32k"
+        },
+        "train": {
+          "total_tokens": 100007936,
+          "batch_tokens": 32768,
+          "micro_batch_size": 4,
+          "num_steps": 3052,
+          "compute": "fp8",
+          "lr": 0.003,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 3052,
+        "eval": 7,
+        "ckpt": 4,
+        "exit": 1
+      },
+      "steps": {
+        "raw_step_records": 3052,
+        "unique_steps": 3052,
+        "last_step": 3052,
+        "num_resumes": 0,
+        "exit_reasons": [
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 2954.59,
+        "raw_sum_dt_h": 0.8207,
+        "unique_step_sum_dt_s": 2954.59,
+        "unique_step_sum_dt_h": 0.8207,
+        "tok_per_sec_mean": 36628.8,
+        "tok_per_sec_median": 39515.3,
+        "tok_per_sec_max": 64630.7
+      },
+      "final_step": {
+        "step": 3052,
+        "loss": 5.135561,
+        "lr": 0.00015,
+        "epoch": 0,
+        "dt_s": 0.832792,
+        "tok_per_sec": 39347.178814
+      },
+      "eval_summary": {
+        "num_evals": 7,
+        "first_eval": {
+          "step": 500,
+          "val_bpb": 2.23655
+        },
+        "final_eval": {
+          "step": 3052,
+          "val_bpb": 1.651428
+        },
+        "min_val_bpb": {
+          "step": 3052,
+          "val_bpb": 1.651428
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 500,
+          "val_bpb": 2.23655
+        },
+        {
+          "step": 1000,
+          "val_bpb": 2.060189
+        },
+        {
+          "step": 1500,
+          "val_bpb": 1.91195
+        },
+        {
+          "step": 2000,
+          "val_bpb": 1.769588
+        },
+        {
+          "step": 2500,
+          "val_bpb": 1.703058
+        },
+        {
+          "step": 3000,
+          "val_bpb": 1.653381
+        },
+        {
+          "step": 3052,
+          "val_bpb": 1.651428
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 517238,
+        "sha256": "9371d062e6de2eeb87154d0af27722eded84e7f680d3491676e83e50acbf487d"
+      }
+    },
+    "d12-200m-20261008-071607": {
+      "stage": "01-baseline-gpt",
+      "source_run_dir": "runs/d12-200m-20261008-071607",
+      "config_summary": {
+        "model": {
+          "depth": 12,
+          "sequence_len": 2048,
+          "aspect_ratio": 64,
+          "head_dim": 128,
+          "n_embd": 768,
+          "n_head": 6,
+          "n_head_kv": 6
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/skypile-zh-subset44-bpe-32768-3f9f0162",
+          "val_fraction": 0.005,
+          "tokenizer_dir": "assets/tokenizer/bpe-32k"
+        },
+        "train": {
+          "total_tokens": 200015872,
+          "batch_tokens": 32768,
+          "micro_batch_size": 2,
+          "num_steps": 6104,
+          "compute": "bf16",
+          "lr": 0.002,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 6104,
+        "eval": 13,
+        "ckpt": 7,
+        "exit": 1,
+        "sample": 1
+      },
+      "steps": {
+        "raw_step_records": 6104,
+        "unique_steps": 6104,
+        "last_step": 6104,
+        "num_resumes": 0,
+        "exit_reasons": [
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 10724.88,
+        "raw_sum_dt_h": 2.9791,
+        "unique_step_sum_dt_s": 10724.88,
+        "unique_step_sum_dt_h": 2.9791,
+        "tok_per_sec_mean": 18659.6,
+        "tok_per_sec_median": 18815.2,
+        "tok_per_sec_max": 19250.8
+      },
+      "final_step": {
+        "step": 6104,
+        "loss": 3.808111,
+        "lr": 0.0001,
+        "epoch": 0,
+        "dt_s": 1.740681,
+        "tok_per_sec": 18824.810857
+      },
+      "eval_summary": {
+        "num_evals": 13,
+        "first_eval": {
+          "step": 500,
+          "val_bpb": 2.25104
+        },
+        "final_eval": {
+          "step": 6104,
+          "val_bpb": 1.192687
+        },
+        "min_val_bpb": {
+          "step": 6104,
+          "val_bpb": 1.192687
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 500,
+          "val_bpb": 2.25104
+        },
+        {
+          "step": 1000,
+          "val_bpb": 1.987094
+        },
+        {
+          "step": 1500,
+          "val_bpb": 1.74423
+        },
+        {
+          "step": 2000,
+          "val_bpb": 1.607916
+        },
+        {
+          "step": 2500,
+          "val_bpb": 1.542308
+        },
+        {
+          "step": 3000,
+          "val_bpb": 1.455469
+        },
+        {
+          "step": 3500,
+          "val_bpb": 1.390907
+        },
+        {
+          "step": 4000,
+          "val_bpb": 1.317218
+        },
+        {
+          "step": 4500,
+          "val_bpb": 1.277166
+        },
+        {
+          "step": 5000,
+          "val_bpb": 1.241838
+        },
+        {
+          "step": 5500,
+          "val_bpb": 1.215253
+        },
+        {
+          "step": 6000,
+          "val_bpb": 1.19445
+        },
+        {
+          "step": 6104,
+          "val_bpb": 1.192687
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 1039659,
+        "sha256": "1b7efc4eab22209a9af23e7da1515ce4b8b56e6664530401a580b1131f02a46a"
+      }
+    },
+    "d12-10b-20261013-013650": {
+      "stage": "01-baseline-gpt",
+      "source_run_dir": "runs/d12-10b-20261013-013650",
+      "config_summary": {
+        "model": {
+          "depth": 12,
+          "sequence_len": 2048,
+          "aspect_ratio": 64,
+          "head_dim": 128,
+          "n_embd": 768,
+          "n_head": 6,
+          "n_head_kv": 6
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/skypile-zh-subset44-bpe-32768-3f9f0162",
+          "val_fraction": 0.005,
+          "tokenizer_dir": "assets/tokenizer/bpe-32k"
+        },
+        "train": {
+          "total_tokens": 10000007168,
+          "batch_tokens": 32768,
+          "micro_batch_size": 2,
+          "num_steps": 305176,
+          "compute": "bf16",
+          "lr": 0.002,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 311682,
+        "eval": 623,
+        "ckpt": 164,
+        "resume": 18,
+        "exit": 14,
+        "sample": 2
+      },
+      "steps": {
+        "raw_step_records": 311682,
+        "unique_steps": 305176,
+        "last_step": 305176,
+        "num_resumes": 18,
+        "exit_reasons": [
+          "stopped",
+          "stopped",
+          "stopped",
+          "stopped",
+          "stopped",
+          "stopped",
+          "stopped",
+          "error",
+          "stopped",
+          "stopped",
+          "stopped",
+          "stopped",
+          "stopped",
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 586002.37,
+        "raw_sum_dt_h": 162.7784,
+        "unique_step_sum_dt_s": 571332.52,
+        "unique_step_sum_dt_h": 158.7035,
+        "tok_per_sec_mean": 18821.8,
+        "tok_per_sec_median": 18974.2,
+        "tok_per_sec_max": 24346.8
+      },
+      "final_step": {
+        "step": 305176,
+        "loss": 2.682079,
+        "lr": 0.0001,
+        "epoch": 0,
+        "dt_s": 1.355618,
+        "tok_per_sec": 24171.997691
+      },
+      "eval_summary": {
+        "num_evals": 623,
+        "first_eval": {
+          "step": 500,
+          "val_bpb": 1.984191
+        },
+        "final_eval": {
+          "step": 305176,
+          "val_bpb": 0.984317,
+          "manual": true
+        },
+        "min_val_bpb": {
+          "step": 305000,
+          "val_bpb": 0.983877
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 500,
+          "val_bpb": 1.984191
+        },
+        {
+          "step": 1000,
+          "val_bpb": 1.652192
+        },
+        {
+          "step": 5000,
+          "val_bpb": 1.292639
+        },
+        {
+          "step": 10000,
+          "val_bpb": 1.238009
+        },
+        {
+          "step": 25000,
+          "val_bpb": 1.184379
+        },
+        {
+          "step": 50000,
+          "val_bpb": 1.181418
+        },
+        {
+          "step": 100000,
+          "val_bpb": 1.16675
+        },
+        {
+          "step": 150000,
+          "val_bpb": 1.156301
+        },
+        {
+          "step": 200000,
+          "val_bpb": 1.142166
+        },
+        {
+          "step": 242000,
+          "val_bpb": 1.176423,
+          "manual": true
+        },
+        {
+          "step": 250000,
+          "val_bpb": 1.160508
+        },
+        {
+          "step": 278000,
+          "val_bpb": 1.123589
+        },
+        {
+          "step": 290000,
+          "val_bpb": 1.015485
+        },
+        {
+          "step": 300000,
+          "val_bpb": 1.0022
+        },
+        {
+          "step": 305000,
+          "val_bpb": 0.983877
+        },
+        {
+          "step": 305176,
+          "val_bpb": 0.984317,
+          "manual": true
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 53962158,
+        "sha256": "b1c76d8e521cf6b4480157fbf5a913de68141590a111d5e51369218f7e86cd17"
+      }
+    },
+    "loop-omni-50m-20261215-161533": {
+      "stage": "02-loop-omni-50m",
+      "source_run_dir": "runs/loop-omni-50m-20261215-161533",
+      "config_summary": {
+        "model": {
+          "arch": "loop_omni",
+          "depth": 12,
+          "sequence_len": 1024,
+          "aspect_ratio": 20,
+          "head_dim": 64,
+          "n_embd": 256,
+          "n_head": 4,
+          "n_head_kv": 4
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f",
+          "val_fraction": 0.02,
+          "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+        },
+        "train": {
+          "total_tokens": 209715200,
+          "batch_tokens": 32768,
+          "micro_batch_size": 2,
+          "num_steps": 6400,
+          "compute": "bf16",
+          "optimizer": "normuon",
+          "lr": 0.008,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 6400,
+        "health": 17,
+        "eval": 16,
+        "ckpt": 9,
+        "sample": 8,
+        "exit": 2,
+        "resume": 1
+      },
+      "steps": {
+        "raw_step_records": 6400,
+        "unique_steps": 6400,
+        "last_step": 6400,
+        "num_resumes": 1,
+        "exit_reasons": [
+          "stopped",
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 32713.12,
+        "raw_sum_dt_h": 9.087,
+        "unique_step_sum_dt_s": 32713.12,
+        "unique_step_sum_dt_h": 9.087,
+        "tok_per_sec_mean": 8509.9,
+        "tok_per_sec_median": 6022.1,
+        "tok_per_sec_max": 16157.5
+      },
+      "final_step": {
+        "step": 6400,
+        "loss": 4.008937,
+        "lr": 8e-05,
+        "epoch": 0,
+        "dt_s": 2.498319,
+        "tok_per_sec": 13116.019211
+      },
+      "eval_summary": {
+        "num_evals": 16,
+        "first_eval": {
+          "step": 400,
+          "val_bpb": 2.397225
+        },
+        "final_eval": {
+          "step": 6400,
+          "val_bpb": 1.333396
+        },
+        "min_val_bpb": {
+          "step": 6400,
+          "val_bpb": 1.333396
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 400,
+          "val_bpb": 2.397225
+        },
+        {
+          "step": 800,
+          "val_bpb": 1.849294
+        },
+        {
+          "step": 1200,
+          "val_bpb": 1.673944
+        },
+        {
+          "step": 1600,
+          "val_bpb": 1.603789
+        },
+        {
+          "step": 2000,
+          "val_bpb": 1.55537
+        },
+        {
+          "step": 2400,
+          "val_bpb": 1.535305
+        },
+        {
+          "step": 2800,
+          "val_bpb": 1.515938
+        },
+        {
+          "step": 3200,
+          "val_bpb": 1.492678
+        },
+        {
+          "step": 3600,
+          "val_bpb": 1.477454
+        },
+        {
+          "step": 4000,
+          "val_bpb": 1.467139
+        },
+        {
+          "step": 4400,
+          "val_bpb": 1.457108
+        },
+        {
+          "step": 4800,
+          "val_bpb": 1.452771
+        },
+        {
+          "step": 5200,
+          "val_bpb": 1.440794
+        },
+        {
+          "step": 5600,
+          "val_bpb": 1.401949
+        },
+        {
+          "step": 6000,
+          "val_bpb": 1.361931
+        },
+        {
+          "step": 6400,
+          "val_bpb": 1.333396
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 1536765,
+        "sha256": "fda2cc4a425c60fbac635c487bc1a82fa3e3e9a655e4fe68c755f322e067cdd6"
+      },
+      "vram_res_gib": {
+        "min": 2.736,
+        "median": 4.439,
+        "max": 4.479
+      },
+      "vram_alloc_gib": {
+        "min": 0.668,
+        "median": 0.669,
+        "max": 0.678
+      },
+      "grad_norm": {
+        "median": 0.7104,
+        "p95": 1.0167,
+        "max": 6.0733
+      },
+      "health_summary": {
+        "total_probes": 17,
+        "status_counts": {
+          "warn": 16,
+          "ok": 1
+        },
+        "final_health_step": 6400,
+        "final_health_status": "warn"
+      }
+    },
+    "loop-omni-50m-extrap-20261216-225721": {
+      "stage": "02-loop-omni-50m",
+      "source_run_dir": "runs/loop-omni-50m-extrap-20261216-225721",
+      "config_summary": {
+        "model": {
+          "arch": "loop_omni",
+          "depth": 12,
+          "sequence_len": 1024,
+          "aspect_ratio": 20,
+          "head_dim": 64,
+          "n_embd": 256,
+          "n_head": 4,
+          "n_head_kv": 4
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f",
+          "val_fraction": 0.02,
+          "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+        },
+        "train": {
+          "total_tokens": 209715200,
+          "batch_tokens": 32768,
+          "micro_batch_size": 8,
+          "num_steps": 6400,
+          "compute": "bf16",
+          "optimizer": "normuon",
+          "lr": 0.008,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 6400,
+        "health": 17,
+        "eval": 16,
+        "ckpt": 8,
+        "sample": 8,
+        "exit": 1
+      },
+      "steps": {
+        "raw_step_records": 6400,
+        "unique_steps": 6400,
+        "last_step": 6400,
+        "num_resumes": 0,
+        "exit_reasons": [
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 11676.43,
+        "raw_sum_dt_h": 3.2435,
+        "unique_step_sum_dt_s": 11676.43,
+        "unique_step_sum_dt_h": 3.2435,
+        "tok_per_sec_mean": 20497.0,
+        "tok_per_sec_median": 20100.8,
+        "tok_per_sec_max": 40217.2
+      },
+      "final_step": {
+        "step": 6400,
+        "loss": 4.052762,
+        "lr": 8e-05,
+        "epoch": 0,
+        "dt_s": 1.627081,
+        "tok_per_sec": 20139.130118
+      },
+      "eval_summary": {
+        "num_evals": 16,
+        "first_eval": {
+          "step": 400,
+          "val_bpb": 2.393997
+        },
+        "final_eval": {
+          "step": 6400,
+          "val_bpb": 1.348917
+        },
+        "min_val_bpb": {
+          "step": 6400,
+          "val_bpb": 1.348917
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 400,
+          "val_bpb": 2.393997
+        },
+        {
+          "step": 800,
+          "val_bpb": 1.869368
+        },
+        {
+          "step": 1200,
+          "val_bpb": 1.681418
+        },
+        {
+          "step": 1600,
+          "val_bpb": 1.608076
+        },
+        {
+          "step": 2000,
+          "val_bpb": 1.564206
+        },
+        {
+          "step": 2400,
+          "val_bpb": 1.541186
+        },
+        {
+          "step": 2800,
+          "val_bpb": 1.527973
+        },
+        {
+          "step": 3200,
+          "val_bpb": 1.503168
+        },
+        {
+          "step": 3600,
+          "val_bpb": 1.491236
+        },
+        {
+          "step": 4000,
+          "val_bpb": 1.480063
+        },
+        {
+          "step": 4400,
+          "val_bpb": 1.471806
+        },
+        {
+          "step": 4800,
+          "val_bpb": 1.467949
+        },
+        {
+          "step": 5200,
+          "val_bpb": 1.454749
+        },
+        {
+          "step": 5600,
+          "val_bpb": 1.418695
+        },
+        {
+          "step": 6000,
+          "val_bpb": 1.377517
+        },
+        {
+          "step": 6400,
+          "val_bpb": 1.348917
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 1645184,
+        "sha256": "0b58fcf3677e10223f9a07d47d8a20b5ba4526ecb7714c09003da50a5c4686e0"
+      },
+      "vram_res_gib": {
+        "min": 1.756,
+        "median": 1.857,
+        "max": 2.168
+      },
+      "vram_alloc_gib": {
+        "min": 0.671,
+        "median": 0.671,
+        "max": 0.676
+      },
+      "grad_norm": {
+        "median": 0.7288,
+        "p95": 1.0503,
+        "max": 5.8124
+      },
+      "loop_steps_hist": {
+        "1": 1752,
+        "2": 1345,
+        "3": 988,
+        "4": 767,
+        "5": 532,
+        "6": 421,
+        "7": 332,
+        "8": 263
+      },
+      "loop_steps_mean": 3.1387,
+      "health_summary": {
+        "total_probes": 17,
+        "status_counts": {
+          "ok": 11,
+          "warn": 6
+        },
+        "final_health_step": 6400,
+        "final_health_status": "warn"
+      }
+    },
+    "loop-omni-50m-v21-20261217-045010": {
+      "stage": "02-loop-omni-50m",
+      "source_run_dir": "runs/loop-omni-50m-v21-20261217-045010",
+      "config_summary": {
+        "model": {
+          "arch": "loop_omni",
+          "depth": 12,
+          "sequence_len": 1024,
+          "aspect_ratio": 20,
+          "head_dim": 64,
+          "n_embd": 256,
+          "n_head": 4,
+          "n_head_kv": 4
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/loop-omni-50m-mix-bpe-65536-6f668b5f",
+          "val_fraction": 0.02,
+          "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+        },
+        "train": {
+          "total_tokens": 209715200,
+          "batch_tokens": 32768,
+          "micro_batch_size": 4,
+          "num_steps": 6400,
+          "compute": "bf16",
+          "optimizer": "normuon",
+          "lr": 0.008,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 6400,
+        "health": 17,
+        "eval": 16,
+        "ckpt": 8,
+        "sample": 8,
+        "exit": 1
+      },
+      "steps": {
+        "raw_step_records": 6400,
+        "unique_steps": 6400,
+        "last_step": 6400,
+        "num_resumes": 0,
+        "exit_reasons": [
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 12501.45,
+        "raw_sum_dt_h": 3.4726,
+        "unique_step_sum_dt_s": 12501.45,
+        "unique_step_sum_dt_h": 3.4726,
+        "tok_per_sec_mean": 18688.6,
+        "tok_per_sec_median": 18377.2,
+        "tok_per_sec_max": 35301.4
+      },
+      "final_step": {
+        "step": 6400,
+        "loss": 4.058581,
+        "lr": 8e-05,
+        "epoch": 0,
+        "dt_s": 2.273333,
+        "tok_per_sec": 14414.080262
+      },
+      "eval_summary": {
+        "num_evals": 16,
+        "first_eval": {
+          "step": 400,
+          "val_bpb": 2.397568
+        },
+        "final_eval": {
+          "step": 6400,
+          "val_bpb": 1.352912
+        },
+        "min_val_bpb": {
+          "step": 6400,
+          "val_bpb": 1.352912
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 400,
+          "val_bpb": 2.397568
+        },
+        {
+          "step": 800,
+          "val_bpb": 1.875665
+        },
+        {
+          "step": 1200,
+          "val_bpb": 1.687897
+        },
+        {
+          "step": 1600,
+          "val_bpb": 1.613975
+        },
+        {
+          "step": 2000,
+          "val_bpb": 1.568399
+        },
+        {
+          "step": 2400,
+          "val_bpb": 1.545203
+        },
+        {
+          "step": 2800,
+          "val_bpb": 1.529478
+        },
+        {
+          "step": 3200,
+          "val_bpb": 1.509178
+        },
+        {
+          "step": 3600,
+          "val_bpb": 1.492129
+        },
+        {
+          "step": 4000,
+          "val_bpb": 1.487621
+        },
+        {
+          "step": 4400,
+          "val_bpb": 1.476605
+        },
+        {
+          "step": 4800,
+          "val_bpb": 1.472363
+        },
+        {
+          "step": 5200,
+          "val_bpb": 1.460265
+        },
+        {
+          "step": 5600,
+          "val_bpb": 1.42242
+        },
+        {
+          "step": 6000,
+          "val_bpb": 1.38192
+        },
+        {
+          "step": 6400,
+          "val_bpb": 1.352912
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 1648405,
+        "sha256": "7cc37cb6fef194c3f8f747320f6a42e77e8b265ad1c760efd86a7caca0e8f58e"
+      },
+      "vram_res_gib": {
+        "min": 1.178,
+        "median": 1.303,
+        "max": 1.445
+      },
+      "vram_alloc_gib": {
+        "min": 0.654,
+        "median": 0.656,
+        "max": 0.656
+      },
+      "grad_norm": {
+        "median": 0.7324,
+        "p95": 1.0448,
+        "max": 5.661
+      },
+      "loop_steps_hist": {
+        "1": 501,
+        "2": 774,
+        "3": 1034,
+        "4": 1398,
+        "5": 1044,
+        "6": 721,
+        "7": 535,
+        "8": 393
+      },
+      "loop_steps_mean": 4.2466,
+      "health_summary": {
+        "total_probes": 17,
+        "status_counts": {
+          "ok": 17
+        },
+        "final_health_step": 6400,
+        "final_health_status": "ok"
+      }
+    },
+    "loop-omni-50m-v21-1.5b-20261217-095801": {
+      "stage": "02-loop-omni-50m",
+      "source_run_dir": "runs/loop-omni-50m-v21-1.5b-20261217-095801",
+      "config_summary": {
+        "model": {
+          "arch": "loop_omni",
+          "depth": 12,
+          "sequence_len": 1024,
+          "aspect_ratio": 20,
+          "head_dim": 64,
+          "n_embd": 256,
+          "n_head": 4,
+          "n_head_kv": 4
+        },
+        "data": {
+          "kind": "bpe",
+          "corpus": "data/derived/loop-omni-1.5b-mix-bpe-65536-6f668b5f",
+          "val_fraction": 0.02,
+          "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+        },
+        "train": {
+          "total_tokens": 1507328000,
+          "batch_tokens": 32768,
+          "micro_batch_size": 4,
+          "num_steps": 46000,
+          "compute": "bf16",
+          "optimizer": "normuon",
+          "lr": 0.008,
+          "seed": 0
+        }
+      },
+      "env_summary": {
+        "gpu": "NVIDIA GeForce RTX 4060 Ti",
+        "device": "cuda",
+        "torch": "2.14.1+cu130",
+        "cuda_version": "13.0"
+      },
+      "event_counts": {
+        "step": 46000,
+        "health": 47,
+        "eval": 46,
+        "ckpt": 25,
+        "sample": 23,
+        "exit": 3,
+        "resume": 2
+      },
+      "steps": {
+        "raw_step_records": 46000,
+        "unique_steps": 46000,
+        "last_step": 46000,
+        "num_resumes": 2,
+        "exit_reasons": [
+          "stopped",
+          "stopped",
+          "done"
+        ]
+      },
+      "timing": {
+        "raw_sum_dt_s": 66505.8,
+        "raw_sum_dt_h": 18.4738,
+        "unique_step_sum_dt_s": 66505.8,
+        "unique_step_sum_dt_h": 18.4738,
+        "tok_per_sec_mean": 26172.4,
+        "tok_per_sec_median": 23777.2,
+        "tok_per_sec_max": 53486.9
+      },
+      "final_step": {
+        "step": 46000,
+        "loss": 3.301949,
+        "lr": 8e-05,
+        "epoch": 0,
+        "dt_s": 0.76266,
+        "tok_per_sec": 42965.415488
+      },
+      "eval_summary": {
+        "num_evals": 46,
+        "first_eval": {
+          "step": 1000,
+          "val_bpb": 1.787058
+        },
+        "final_eval": {
+          "step": 46000,
+          "val_bpb": 1.227844
+        },
+        "min_val_bpb": {
+          "step": 46000,
+          "val_bpb": 1.227844
+        }
+      },
+      "eval_milestones": [
+        {
+          "step": 1000,
+          "val_bpb": 1.787058
+        },
+        {
+          "step": 2000,
+          "val_bpb": 1.587237
+        },
+        {
+          "step": 4000,
+          "val_bpb": 1.498755
+        },
+        {
+          "step": 6000,
+          "val_bpb": 1.461955
+        },
+        {
+          "step": 8000,
+          "val_bpb": 1.443151
+        },
+        {
+          "step": 10000,
+          "val_bpb": 1.428693
+        },
+        {
+          "step": 12000,
+          "val_bpb": 1.417799
+        },
+        {
+          "step": 16000,
+          "val_bpb": 1.409267
+        },
+        {
+          "step": 20000,
+          "val_bpb": 1.391517
+        },
+        {
+          "step": 24000,
+          "val_bpb": 1.394039
+        },
+        {
+          "step": 28000,
+          "val_bpb": 1.380379
+        },
+        {
+          "step": 32000,
+          "val_bpb": 1.376421
+        },
+        {
+          "step": 36000,
+          "val_bpb": 1.371692
+        },
+        {
+          "step": 38000,
+          "val_bpb": 1.35938
+        },
+        {
+          "step": 40000,
+          "val_bpb": 1.325208
+        },
+        {
+          "step": 42000,
+          "val_bpb": 1.29647
+        },
+        {
+          "step": 44000,
+          "val_bpb": 1.258561
+        },
+        {
+          "step": 45000,
+          "val_bpb": 1.240176
+        },
+        {
+          "step": 46000,
+          "val_bpb": 1.227844
+        }
+      ],
+      "source_metrics_jsonl": {
+        "bytes": 11710082,
+        "sha256": "195fce43aeddef1c5b02f5a66d33cb6aabe526366199827fada23c6a5e423e42"
+      },
+      "vram_res_gib": {
+        "min": 1.232,
+        "median": 2.729,
+        "max": 2.75
+      },
+      "vram_alloc_gib": {
+        "min": 0.654,
+        "median": 0.693,
+        "max": 0.695
+      },
+      "grad_norm": {
+        "median": 0.932,
+        "p95": 1.3198,
+        "max": 8.4043
+      },
+      "loop_steps_hist": {
+        "1": 3829,
+        "2": 5302,
+        "3": 7435,
+        "4": 10264,
+        "5": 7361,
+        "6": 5220,
+        "7": 3822,
+        "8": 2767
+      },
+      "loop_steps_mean": 4.235,
+      "health_summary": {
+        "total_probes": 47,
+        "status_counts": {
+          "ok": 47
+        },
+        "final_health_step": 46000,
+        "final_health_status": "ok"
+      }
+    }
+  }
+}

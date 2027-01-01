@@ -8,9 +8,11 @@
 """
 from __future__ import annotations
 
+import copy
+from dataclasses import dataclass, asdict
+import importlib
 import json
 import math
-from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
@@ -221,10 +223,41 @@ class ModelConfig:
     n_embd: int                 # 推导：depth * aspect_ratio，向上对齐到 head_dim 的倍数
     n_head: int                 # 推导：n_embd // head_dim
     n_head_kv: int              # 推导：n_kv_heads 或 n_head
-    arch: str = "gpt"           # 架构："gpt"（既有基线）| "loop_omni" | "loop_omni_v3" | "loop_omni_v4"
+    arch: str = "gpt"           # 架构："gpt" | "loop_omni" | "loop_omni_v3" | "loop_omni_v4" | MODEL_REGISTRY 动态注册架构
     loop_omni: dict | None = None
     loop_omni_v3: dict | None = None
     loop_omni_v4: dict | None = None
+
+    def get_arch_config(self, section: str | None = None) -> dict[str, Any] | None:
+        """读取当前架构对应的子配置字典（兼容既有 v2/v3/v4 与动态注册架构）。"""
+        key = section if section is not None else self.arch
+        val = self.__dict__.get(key)
+        return val if isinstance(val, dict) else None
+
+    def dynamic_arch_configs(self) -> dict[str, dict[str, Any]]:
+        """返回动态注册架构附加在实例上的子配置字典映射（既有内置架构恒为空字典）。"""
+        return {
+            k: v
+            for k, v in self.__dict__.items()
+            if k not in _MODEL_BUILTIN_FIELDS and not k.startswith("_") and isinstance(v, dict)
+        }
+
+
+_MODEL_BUILTIN_FIELDS: frozenset[str] = frozenset({
+    "depth",
+    "sequence_len",
+    "aspect_ratio",
+    "head_dim",
+    "n_kv_heads",
+    "vocab_size",
+    "n_embd",
+    "n_head",
+    "n_head_kv",
+    "arch",
+    "loop_omni",
+    "loop_omni_v3",
+    "loop_omni_v4",
+})
 
 
 @dataclass
@@ -296,8 +329,130 @@ class Config:
 
 
 def config_to_dict(cfg: Config) -> dict:
-    """转为可 JSON 序列化的字典（供 run 目录写配置快照）。"""
-    return asdict(cfg)
+    """转为可 JSON 序列化的字典（供 run 目录写配置快照）。
+
+    对既有内置架构（gpt / loop_omni / loop_omni_v3 / loop_omni_v4），输出与
+    ``ModelConfig.__dict__`` 均与历史版本 100% 逐键一致；对通过 ``MODEL_REGISTRY`` 动态
+    注册的新架构（如 ``loop_omni_v5``），自动将附加在 ``cfg.model`` 上的架构子配置同步
+    序列化至 ``model.<section>``。
+    """
+    out = asdict(cfg)
+    model_dict = out.get("model")
+    if isinstance(model_dict, dict):
+        for sec_key, sec_val in cfg.model.dynamic_arch_configs().items():
+            if sec_key not in model_dict:
+                model_dict[sec_key] = copy.deepcopy(sec_val)
+    return out
+
+
+_BUILTIN_ARCHS: frozenset[str] = frozenset({
+    "gpt",
+    "loop_omni",
+    "loop_omni_v3",
+    "loop_omni_v4",
+})
+
+
+def _lookup_dynamic_model_spec(arch: str) -> Any | None:
+    """惰性查询 ``src.loop_omni.models.MODEL_REGISTRY``（零 ``torch`` 导入开销）。"""
+    try:
+        models_mod = importlib.import_module("src.loop_omni.models")
+    except ImportError:
+        return None
+    registry = getattr(models_mod, "MODEL_REGISTRY", None)
+    if not isinstance(registry, dict):
+        return None
+    if arch in registry:
+        return registry[arch]
+    low = arch.lower()
+    if low in registry:
+        return registry[low]
+    return None
+
+
+def _derive_dynamic_arch_section(
+    spec: Any,
+    raw: object,
+    *,
+    section: str,
+    depth: int,
+    sequence_len: int,
+    aspect_ratio: int,
+    n_embd: int,
+    n_head: int,
+    n_head_kv: int,
+    head_dim: int,
+    model_intent: dict[str, Any],
+) -> dict[str, Any]:
+    """基于 ``ModelSpec.default_params`` 与 ``ModelSpec.derive_config_fn`` 推导动态架构子配置。"""
+    where = f"model.{section}"
+    if raw is None:
+        raw_dict: dict[str, Any] = {}
+    elif isinstance(raw, dict):
+        raw_dict = dict(raw)
+    else:
+        raise ConfigError(f"{where} 必须是 JSON 对象或 null")
+
+    defaults_map = getattr(spec, "default_params", None) or {}
+    defaults = {
+        k: (list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v))
+        for k, v in defaults_map.items()
+    }
+
+    derive_fn = getattr(spec, "derive_config_fn", None)
+    if callable(derive_fn):
+        from src.loop_omni.spec import call_with_supported_kwargs
+        try:
+            derived = call_with_supported_kwargs(
+                derive_fn,
+                raw=raw_dict,
+                raw_dict=raw_dict,
+                defaults=defaults,
+                depth=depth,
+                sequence_len=sequence_len,
+                aspect_ratio=aspect_ratio,
+                n_embd=n_embd,
+                n_head=n_head,
+                n_head_kv=n_head_kv,
+                head_dim=head_dim,
+                model_intent=model_intent,
+                spec=spec,
+            )
+        except ConfigError:
+            raise
+        except ValueError as exc:
+            raise ConfigError(f"{where}: {exc}") from exc
+        if not isinstance(derived, dict):
+            raise ConfigError(f"{where}: derive_config_fn 必须返回 dict，得到 {type(derived).__name__}")
+        return derived
+
+    if defaults:
+        _no_extra(raw_dict, set(defaults), where)
+        merged = {**defaults, **raw_dict}
+        for k, default in defaults.items():
+            val = merged[k]
+            if isinstance(default, bool):
+                if not isinstance(val, bool):
+                    raise ConfigError(f"{where}: 字段 {k} 类型不正确（期望 bool）")
+            elif isinstance(default, int):
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ConfigError(f"{where}: 字段 {k} 类型不正确（期望 int）")
+            elif isinstance(default, float):
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ConfigError(f"{where}: 字段 {k} 类型不正确（期望 float）")
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ConfigError(f"{where}: 字段 {k} 必须是有限浮点数")
+                merged[k] = fval
+            elif isinstance(default, str):
+                if not isinstance(val, str):
+                    raise ConfigError(f"{where}: 字段 {k} 类型不正确（期望 str）")
+            elif isinstance(default, list):
+                if not isinstance(val, list):
+                    raise ConfigError(f"{where}: 字段 {k} 类型不正确（期望 list）")
+        return merged
+
+    return raw_dict
 
 
 # ---------------------------------------------------------------------------
@@ -714,17 +869,31 @@ def derive(intent: dict) -> Config:
 
     # ---- 模型段 ----
     m = _get(intent, "model", dict, "根")
-    _no_extra(m, {"depth", "sequence_len", "aspect_ratio", "head_dim", "n_kv_heads", "arch", "loop_omni", "loop_omni_v3", "loop_omni_v4"}, "model")
+    arch = m.get("arch", "gpt")
+    if not isinstance(arch, str):
+        raise ConfigError(f"model: 字段 arch 类型不正确（期望 str，得到 {type(arch).__name__}）")
+
+    dyn_spec = None if arch in _BUILTIN_ARCHS else _lookup_dynamic_model_spec(arch)
+    dyn_section = getattr(dyn_spec, "resolved_config_section", None) if dyn_spec is not None else None
+
+    allowed_model_keys = {
+        "depth", "sequence_len", "aspect_ratio", "head_dim", "n_kv_heads",
+        "arch", "loop_omni", "loop_omni_v3", "loop_omni_v4",
+    }
+    if dyn_section:
+        allowed_model_keys.add(dyn_section)
+    _no_extra(m, allowed_model_keys, "model")
+
     depth = _get(m, "depth", int, "model")
     sequence_len = _get(m, "sequence_len", int, "model")
     aspect_ratio = _get(m, "aspect_ratio", int, "model")
     head_dim = _get(m, "head_dim", int, "model")
     n_kv_heads = _get_int_or_none(m, "n_kv_heads", "model")
-    arch = m.get("arch", "gpt")
-    if not isinstance(arch, str):
-        raise ConfigError(f"model: 字段 arch 类型不正确（期望 str，得到 {type(arch).__name__}）")
-    _check(arch in {"gpt", "loop_omni", "loop_omni_v3", "loop_omni_v4"},
-           f"arch 仅支持 gpt、loop_omni、loop_omni_v3 或 loop_omni_v4，得到 {arch}", "model")
+    _check(
+        arch in _BUILTIN_ARCHS or dyn_spec is not None,
+        f"arch 仅支持 gpt、loop_omni、loop_omni_v3、loop_omni_v4 或 MODEL_REGISTRY 已注册架构，得到 {arch}",
+        "model",
+    )
     _check(depth >= 1, "depth 必须 >= 1", "model")
     _check(sequence_len >= 2, "sequence_len 必须 >= 2", "model")
     _check(aspect_ratio >= 1, "aspect_ratio 必须 >= 1", "model")
@@ -739,6 +908,7 @@ def derive(intent: dict) -> Config:
         _check(n_head % n_kv_heads == 0, "n_head 必须是 n_kv_heads 的整数倍", "model")
         n_head_kv = n_kv_heads
 
+    arch_configs: dict[str, dict[str, Any]] = {}
     if arch == "gpt":
         _check(m.get("loop_omni") is None, "arch=gpt 时不接受 loop_omni 子配置", "model")
         _check(m.get("loop_omni_v3") is None, "arch=gpt 时不接受 loop_omni_v3 子配置", "model")
@@ -758,12 +928,34 @@ def derive(intent: dict) -> Config:
         loop_omni = None
         loop_omni_v3 = _derive_loop_omni_v3(m.get("loop_omni_v3"), depth, n_embd, head_dim)
         loop_omni_v4 = None
-    else:
+    elif arch == "loop_omni_v4":
         _check(m.get("loop_omni") is None, "arch=loop_omni_v4 时请使用 loop_omni_v4 子配置", "model")
         _check(m.get("loop_omni_v3") is None, "arch=loop_omni_v4 时请使用 loop_omni_v4 子配置", "model")
         loop_omni = None
         loop_omni_v3 = None
         loop_omni_v4 = _derive_loop_omni_v4(m.get("loop_omni_v4"), depth, n_embd, head_dim)
+    else:
+        assert dyn_spec is not None
+        _check(m.get("loop_omni") is None, f"arch={arch} 时不接受 loop_omni 子配置", "model")
+        _check(m.get("loop_omni_v3") is None, f"arch={arch} 时不接受 loop_omni_v3 子配置", "model")
+        _check(m.get("loop_omni_v4") is None, f"arch={arch} 时不接受 loop_omni_v4 子配置", "model")
+        loop_omni = None
+        loop_omni_v3 = None
+        loop_omni_v4 = None
+        if dyn_section:
+            arch_configs[dyn_section] = _derive_dynamic_arch_section(
+                dyn_spec,
+                m.get(dyn_section),
+                section=dyn_section,
+                depth=depth,
+                sequence_len=sequence_len,
+                aspect_ratio=aspect_ratio,
+                n_embd=n_embd,
+                n_head=n_head,
+                n_head_kv=n_head_kv,
+                head_dim=head_dim,
+                model_intent=m,
+            )
 
     # ---- 数据段 ----
     d = _get(intent, "data", dict, "根")
@@ -869,7 +1061,10 @@ def derive(intent: dict) -> Config:
     if not isinstance(init_copy_prior, bool):
         raise ConfigError("train: 字段 init_copy_prior 类型不正确（期望 bool）")
     if init_copy_prior:
-        _check(arch == "loop_omni_v4", "train.init_copy_prior 仅支持 model.arch=loop_omni_v4", "train")
+        supports_copy_prior = (arch == "loop_omni_v4") or bool(
+            dyn_spec is not None and dyn_spec.extra.get("supports_init_copy_prior", False)
+        )
+        _check(supports_copy_prior, "train.init_copy_prior 仅支持 model.arch=loop_omni_v4", "train")
     multi_lane_batch = t.get("multi_lane_batch", False)
     if not isinstance(multi_lane_batch, bool):
         raise ConfigError("train: 字段 multi_lane_batch 类型不正确（期望 bool）")
@@ -936,15 +1131,19 @@ def derive(intent: dict) -> Config:
     save_every = _get(c, "save_every", int, "checkpoint")
     _check(save_every >= -1, "save_every 必须 >= -1（-1 表示只存最后）", "checkpoint")
 
+    model_cfg = ModelConfig(
+        depth=depth, sequence_len=sequence_len, aspect_ratio=aspect_ratio,
+        head_dim=head_dim, n_kv_heads=n_kv_heads, vocab_size=None,
+        n_embd=n_embd, n_head=n_head, n_head_kv=n_head_kv,
+        arch=arch, loop_omni=loop_omni, loop_omni_v3=loop_omni_v3,
+        loop_omni_v4=loop_omni_v4,
+    )
+    for sec_key, sec_val in arch_configs.items():
+        setattr(model_cfg, sec_key, sec_val)
+
     return Config(
         name=name,
-        model=ModelConfig(
-            depth=depth, sequence_len=sequence_len, aspect_ratio=aspect_ratio,
-            head_dim=head_dim, n_kv_heads=n_kv_heads, vocab_size=None,
-            n_embd=n_embd, n_head=n_head, n_head_kv=n_head_kv,
-            arch=arch, loop_omni=loop_omni, loop_omni_v3=loop_omni_v3,
-            loop_omni_v4=loop_omni_v4,
-        ),
+        model=model_cfg,
         data=DataConfig(kind=kind, corpus=corpus, val_fraction=val_fraction,
                         tokenizer_dir=tokenizer_dir),
         train=TrainConfig(

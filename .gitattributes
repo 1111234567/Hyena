@@ -1,0 +1,6 @@
+# 冻结研究证据 JSON 与离线看板 HTML 保留原始字节，避免跨平台 CRLF/LF 转换破坏 SHA-256 校验。
+docs/evidence/**/*.json -text
+docs/evidence/**/*.html -text
+
+# AutoDL / Linux 运维脚本强制保持 LF（CR=0），避免 Windows 检出注入 CRLF 导致 bash 报错。
+scripts/*.sh text eol=lf

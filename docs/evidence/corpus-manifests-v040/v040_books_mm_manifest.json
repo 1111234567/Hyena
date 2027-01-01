@@ -1,0 +1,420 @@
+{
+  "format": "loop-omni-v0.3.0-mm-bin",
+  "format_version": 2,
+  "preset": null,
+  "fingerprint": "bpe-65536-6f668b5f",
+  "vocab_size": 65536,
+  "bos_id": 65280,
+  "total_tokens": 12128120269,
+  "train_tokens": 11885554313,
+  "val_tokens": 242565956,
+  "total_docs": 10309806,
+  "total_vis_patches": 84739085,
+  "total_aud_mels": 26100211,
+  "shards": 128,
+  "disk_bytes": 67294345291,
+  "disk_gb": 62.6727,
+  "disk_bytes_by_pool": {
+    "text": 24401221278,
+    "vision": 26397291682,
+    "audio": 16495832331
+  },
+  "elapsed_s": 1885.48,
+  "gate_passed": true,
+  "by_domain": {
+    "zh": 4199983618,
+    "en": 2400034408,
+    "books": 2160039471,
+    "code": 1920043654,
+    "math": 1320003548,
+    "vision": 96014689,
+    "audio": 32000881
+  },
+  "domain_pct": {
+    "zh": 34.63,
+    "en": 19.79,
+    "books": 17.81,
+    "code": 15.83,
+    "math": 10.88,
+    "vision": 0.79,
+    "audio": 0.26
+  },
+  "modality_tokens": {
+    "text": 12017280973,
+    "vis": 84739085,
+    "aud": 26100211
+  },
+  "modality_pct": {
+    "text": 99.09,
+    "vis": 0.7,
+    "aud": 0.22
+  },
+  "by_bucket": {
+    "vision_finevision_ocr": 57897805,
+    "video_finevideo": 38116884,
+    "audio_emilia_en": 16001321,
+    "audio_emilia_zh": 15999560
+  },
+  "skipped_metadata_files": [
+    "math_megamath/megamath-code/00000.parquet",
+    "math_megamath/megamath-code/00001.parquet",
+    "math_megamath/megamath-code/00002.parquet",
+    "math_megamath/megamath-code/00003.parquet",
+    "math_megamath/megamath-code/00004.parquet",
+    "math_megamath/megamath-code/00005.parquet",
+    "math_megamath/megamath-code/00006.parquet",
+    "math_megamath/megamath-code/00007.parquet",
+    "math_megamath/megamath-code/00008.parquet",
+    "math_megamath/megamath-code/00009.parquet",
+    "math_megamath/megamath-code/00010.parquet",
+    "math_megamath/megamath-code/00011.parquet",
+    "math_megamath/megamath-code/00012.parquet",
+    "math_megamath/megamath-code/00013.parquet",
+    "math_megamath/megamath-code/00014.parquet",
+    "math_megamath/megamath-code/00015.parquet"
+  ],
+  "filtered_low_entropy_docs": 0,
+  "filtered_by_reason": {},
+  "doc_len_percentiles": {
+    "min": 5,
+    "p50": 708,
+    "p95": 3696,
+    "p99": 4096,
+    "max": 4096,
+    "mean": 1176.37
+  },
+  "config": {
+    "format_version": 2,
+    "preset": null,
+    "seed": 42,
+    "max_doc_chars": 12000,
+    "max_chunk_tokens": 4096,
+    "max_chunks_per_doc": 8,
+    "max_pixels": 262144,
+    "max_video_pixels": 102400,
+    "video_clip_seconds": 12.0,
+    "max_clips_per_video": 4,
+    "reservoir_size": 256,
+    "mm_reservoir_size": 64,
+    "l_bar": 1024.0,
+    "val_fraction": 0.02,
+    "seq_len": 4096,
+    "eval_batches": 32,
+    "train_window_tokens": 32768
+  },
+  "audit": {
+    "mode": "v2_independent_pools",
+    "target_ratios": {
+      "zh": 0.203,
+      "en": 0.116,
+      "books": 0.1044,
+      "code": 0.0928,
+      "math": 0.0638,
+      "vision": 0.27,
+      "audio": 0.15
+    },
+    "sampling_ratios": {
+      "text": 0.58,
+      "vision": 0.27,
+      "audio": 0.15
+    },
+    "pool_audit": {
+      "text": {
+        "passed": true,
+        "target_tokens": 12000000000,
+        "actual_tokens": 12000104699,
+        "train_tokens": 11760099456,
+        "val_tokens": 240005243,
+        "shards": 96,
+        "max_doc_tokens": 4096,
+        "disk_bytes": 24401221278
+      },
+      "vision": {
+        "passed": true,
+        "target_tokens": 96000000,
+        "actual_tokens": 96014689,
+        "train_tokens": 94094113,
+        "val_tokens": 1920576,
+        "shards": 16,
+        "max_doc_tokens": 4096,
+        "disk_bytes": 26397291682,
+        "bucket_tokens": {
+          "vision_finevision_ocr": 57897805,
+          "video_finevideo": 38116884
+        },
+        "bucket_max_diff": 0.00301,
+        "bucket_threshold": 0.05
+      },
+      "audio": {
+        "passed": true,
+        "target_tokens": 32000000,
+        "actual_tokens": 32000881,
+        "train_tokens": 31360744,
+        "val_tokens": 640137,
+        "shards": 16,
+        "max_doc_tokens": 1016,
+        "disk_bytes": 16495832331,
+        "bucket_tokens": {
+          "audio_emilia_en": 16001321,
+          "audio_emilia_zh": 15999560
+        },
+        "bucket_max_diff": 2.8e-05,
+        "bucket_threshold": 0.05
+      }
+    },
+    "val_cut": {
+      "mode": "per_modality_pool",
+      "val_tokens": 242565956,
+      "train_tokens": 11885554313,
+      "val_fraction": 0.02,
+      "pools": {
+        "text": {
+          "shard_idx": 94,
+          "shard_offset": 9996925,
+          "global_token": 11760099456,
+          "val_start_doc": 9825735,
+          "val_tokens": 240005243,
+          "train_tokens": 11760099456,
+          "val_fraction": 0.020000000001666653
+        },
+        "vision": {
+          "shard_idx": 15,
+          "shard_offset": 4080015,
+          "global_token": 94094113,
+          "val_start_doc": 70749,
+          "val_tokens": 1920576,
+          "train_tokens": 94094113,
+          "val_fraction": 0.02000000229131607
+        },
+        "audio": {
+          "shard_idx": 15,
+          "shard_offset": 1359898,
+          "global_token": 31360744,
+          "val_start_doc": 207727,
+          "val_tokens": 640137,
+          "train_tokens": 31360744,
+          "val_fraction": 0.020000011874673075
+        }
+      }
+    },
+    "global_domain": {
+      "passed": true,
+      "pool_sizes_ok": true,
+      "bucket_balance_ok": true,
+      "max_abs_diff": 2e-06,
+      "threshold": 0.015,
+      "ratios": {
+        "zh": 0.202998,
+        "en": 0.116001,
+        "books": 0.104401,
+        "code": 0.092801,
+        "math": 0.063799,
+        "vision": 0.27,
+        "audio": 0.15
+      },
+      "pct": {
+        "zh": 20.3,
+        "en": 11.6,
+        "books": 10.44,
+        "code": 9.28,
+        "math": 6.38,
+        "vision": 27.0,
+        "audio": 15.0
+      },
+      "abs_diffs": {
+        "zh": 2e-06,
+        "en": 1e-06,
+        "books": 1e-06,
+        "code": 1e-06,
+        "math": 1e-06,
+        "vision": 0.0,
+        "audio": 0.0
+      },
+      "tokens": {
+        "zh": 4199983618,
+        "en": 2400034408,
+        "books": 2160039471,
+        "code": 1920043654,
+        "math": 1320003548,
+        "vision": 96014689,
+        "audio": 32000881
+      }
+    },
+    "val_split": {
+      "passed": true,
+      "total_tokens": 242565956,
+      "max_abs_diff": 6e-06,
+      "threshold": 0.025,
+      "ratios": {
+        "zh": 0.202999,
+        "en": 0.116005,
+        "books": 0.104394,
+        "code": 0.092802,
+        "math": 0.063799,
+        "vision": 0.27,
+        "audio": 0.15
+      },
+      "pct": {
+        "zh": 20.3,
+        "en": 11.6,
+        "books": 10.44,
+        "code": 9.28,
+        "math": 6.38,
+        "vision": 27.0,
+        "audio": 15.0
+      },
+      "abs_diffs": {
+        "zh": 1e-06,
+        "en": 5e-06,
+        "books": 6e-06,
+        "code": 2e-06,
+        "math": 1e-06,
+        "vision": 0.0,
+        "audio": 0.0
+      }
+    },
+    "eval_window": {
+      "passed": true,
+      "window_tokens": 1048576,
+      "actual_tokens": 242565956,
+      "max_abs_diff": 0.00067,
+      "threshold": 0.04,
+      "min_ratio_of_target": 0.995245,
+      "min_ratio_floor": 0.5,
+      "ratios": {
+        "zh": 0.202643,
+        "en": 0.116031,
+        "books": 0.104358,
+        "code": 0.09347,
+        "math": 0.063497,
+        "vision": 0.27,
+        "audio": 0.15
+      },
+      "pct": {
+        "zh": 20.26,
+        "en": 11.6,
+        "books": 10.44,
+        "code": 9.35,
+        "math": 6.35,
+        "vision": 27.0,
+        "audio": 15.0
+      },
+      "abs_diffs": {
+        "zh": 0.000357,
+        "en": 3.1e-05,
+        "books": 4.2e-05,
+        "code": 0.00067,
+        "math": 0.000303,
+        "vision": 0.0,
+        "audio": 0.0
+      }
+    },
+    "window_32k_audit": {
+      "passed": true,
+      "window_tokens": 32768,
+      "num_windows": 366214,
+      "all_domains_present_windows": 365308,
+      "all_domains_present_frac": 0.997526,
+      "min_present_frac_threshold": 0.95,
+      "max_window_ratio_by_domain": {
+        "zh": 0.5802,
+        "en": 0.386658,
+        "books": 0.341614,
+        "code": 0.34433,
+        "math": 0.272308
+      },
+      "max_allowed_ratio_by_domain": {
+        "zh": 0.6,
+        "en": 0.45,
+        "books": 0.43,
+        "code": 0.41,
+        "math": 0.36
+      },
+      "spike_ok": true,
+      "max_single_doc_tokens": 4096,
+      "max_chunk_tokens": 4096,
+      "doc_cap_ok": true
+    },
+    "decontamination_audit": {
+      "passed": true,
+      "skipped_metadata_files_count": 16,
+      "filtered_low_entropy_docs": 0,
+      "filtered_by_reason": {},
+      "doc_len_percentiles": {
+        "min": 5,
+        "p50": 708,
+        "p95": 3696,
+        "p99": 4096,
+        "max": 4096,
+        "mean": 1176.37
+      }
+    },
+    "failed_gates": [],
+    "eval_window_131k": {
+      "passed": true,
+      "window_tokens": 131072,
+      "actual_tokens": 131072,
+      "max_abs_diff": 0.010254,
+      "threshold": 0.04,
+      "min_ratio_of_target": 0.943036,
+      "min_ratio_floor": 0.5,
+      "ratios": {
+        "zh": 0.345139,
+        "en": 0.208084,
+        "books": 0.169746,
+        "code": 0.163818,
+        "math": 0.113213
+      },
+      "pct": {
+        "zh": 34.51,
+        "en": 20.81,
+        "books": 16.97,
+        "code": 16.38,
+        "math": 11.32
+      },
+      "abs_diffs": {
+        "zh": 0.004861,
+        "en": 0.008084,
+        "books": 0.010254,
+        "code": 0.003818,
+        "math": 0.003213
+      },
+      "tokens": {
+        "zh": 45238,
+        "en": 27274,
+        "books": 22249,
+        "code": 21472,
+        "math": 14839
+      }
+    },
+    "multimodal_integrity": {
+      "passed": true,
+      "format_version": 2,
+      "checked_shards": 128,
+      "total_tokens": 12128120269,
+      "total_vis_patches": 84739085,
+      "total_aud_mels": 26100211,
+      "total_disk_bytes": 67294345291
+    }
+  },
+  "pool_targets": {
+    "text": 12000000000,
+    "vision": 96000000,
+    "audio": 32000000
+  },
+  "pool_tokens": {
+    "text": 12000104699,
+    "vision": 96014689,
+    "audio": 32000881
+  },
+  "sampling_ratios": {
+    "text": 0.58,
+    "vision": 0.27,
+    "audio": 0.15
+  },
+  "audio_quant": {
+    "dtype": "uint8",
+    "qmin": -12.0,
+    "qmax": 4.0
+  }
+}

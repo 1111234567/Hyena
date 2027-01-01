@@ -1,3 +1,5 @@
+> **[只读历史归档]** 本文件完整保留历史正文零修改；现行五层文档总导航请见 [`docs/README.md`](../../docs/README.md) · 纯净设计主文档 [`docs/design.md`](../../docs/design.md) · 实验总地图 [`docs/experiments.md`](../../docs/experiments.md)。
+
 # Loop-Omni v0.3.0（199M 全原生全模态 · 全链路自适应基座）正式设计规格书
 
 > **[已归档]** 本文档为已完成 20B 预训收官（`step 40,690`, `val_bpb = 0.8921`）的前代 `v0.3.0` 架构历史归档，不再随主线演进；现行主线规格书请见 [`../../docs/loop_omni_v0.4.0_spec.md`](../../docs/loop_omni_v0.4.0_spec.md)。

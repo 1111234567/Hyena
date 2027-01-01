@@ -1,0 +1,58 @@
+{
+  "format": "loop-omni-v0.4.0-sleep-books-v1",
+  "created_at": "2026-12-28 00:47:17",
+  "fingerprint": "bpe-65536-6f668b5f",
+  "vocab_size": 65536,
+  "bos_id": 65280,
+  "eos_id": 65281,
+  "total_tokens": 2000226996,
+  "train_tokens": 1900109919,
+  "val_tokens": 100117077,
+  "total_books": 23646,
+  "train_books": 22359,
+  "val_books": 1287,
+  "dedup_dropped_books": 1,
+  "disk_bytes": 4001021496,
+  "disk_gib": 3.7262,
+  "by_source_tokens": {
+    "books_modern_doab": 300029844,
+    "books_modern_libretexts": 10052459,
+    "books_modern_pressbooks": 21849125,
+    "books_harvard_en": 1668295568
+  },
+  "by_source_books": {
+    "books_modern_doab": 12102,
+    "books_modern_libretexts": 720,
+    "books_modern_pressbooks": 1540,
+    "books_harvard_en": 9284
+  },
+  "book_len_percentiles": {
+    "min": 8192,
+    "p10": 10608,
+    "p50": 31312,
+    "p90": 253426,
+    "max": 524288,
+    "mean": 84590.5
+  },
+  "config": {
+    "target_tokens": 2000000000,
+    "min_book_tokens": 8192,
+    "max_book_tokens": 524288,
+    "val_fraction": 0.05,
+    "seed": 42,
+    "source_weights": {
+      "books_harvard_en": 0.8,
+      "books_modern_doab": 0.15,
+      "books_modern_libretexts": 0.025,
+      "books_modern_pressbooks": 0.025
+    }
+  },
+  "books_index_sha256": "7b5bbbb72e75009c95abc2363c8e6a2a432e109a7f3fbe8cd53024246b782ba5",
+  "checks": {
+    "zero_train_val_book_leak": true,
+    "binary_size_exact": true,
+    "volume_ge_90pct": true
+  },
+  "gate_passed": true,
+  "elapsed_s": 447.03
+}

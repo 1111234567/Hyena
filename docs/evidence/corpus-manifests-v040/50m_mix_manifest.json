@@ -1,0 +1,275 @@
+{
+  "fingerprint": "bpe-65536-6f668b5f",
+  "vocab_size": 65536,
+  "bos_id": 65280,
+  "total_tokens": 268448565,
+  "total_docs": 242095,
+  "shards": 16,
+  "elapsed_s": 166.63,
+  "gate_passed": true,
+  "by_domain": {
+    "zh": 107371987,
+    "en": 80536000,
+    "code": 48328624,
+    "math": 32211954
+  },
+  "domain_pct": {
+    "zh": 40.0,
+    "en": 30.0,
+    "code": 18.0,
+    "math": 12.0
+  },
+  "by_bucket": {
+    "zh_ultrafineweb": 26366836,
+    "zh_finepdfs": 21990976,
+    "zh_fineweb_edu_v21_45": 15396150,
+    "zh_fineweb_edu_v21_34": 13187998,
+    "zh_industry2": 13188643,
+    "zh_fineweb2": 8804433,
+    "zh_mnbvc": 4032578,
+    "zh_wikipedia": 4404373,
+    "en_common_pile": 36249334,
+    "en_finepdfs": 24162814,
+    "en_ultrafineweb": 20123852,
+    "code_starcoder_core": 34791501,
+    "code_starcoder_js": 6762853,
+    "code_starcoder_md": 6774270,
+    "math_finemath4": 12254602,
+    "math_megamath": 19957352
+  },
+  "skipped_metadata_files": [
+    "math_megamath/megamath-code/00000.parquet",
+    "math_megamath/megamath-code/00001.parquet",
+    "math_megamath/megamath-code/00002.parquet",
+    "math_megamath/megamath-code/00003.parquet",
+    "math_megamath/megamath-code/00004.parquet",
+    "math_megamath/megamath-code/00005.parquet",
+    "math_megamath/megamath-code/00006.parquet",
+    "math_megamath/megamath-code/00007.parquet",
+    "math_megamath/megamath-code/00008.parquet",
+    "math_megamath/megamath-code/00009.parquet",
+    "math_megamath/megamath-code/00010.parquet",
+    "math_megamath/megamath-code/00011.parquet",
+    "math_megamath/megamath-code/00012.parquet",
+    "math_megamath/megamath-code/00013.parquet",
+    "math_megamath/megamath-code/00014.parquet",
+    "math_megamath/megamath-code/00015.parquet"
+  ],
+  "filtered_low_entropy_docs": 2518,
+  "filtered_by_reason": {
+    "repeated_lines": 101,
+    "low_entropy_64": 638,
+    "minified_single_line": 969,
+    "too_short": 787,
+    "control_corrupt": 23
+  },
+  "doc_len_percentiles": {
+    "min": 8,
+    "p50": 641,
+    "p95": 3953,
+    "p99": 4096,
+    "max": 4096,
+    "mean": 1108.86
+  },
+  "config": {
+    "seed": 42,
+    "max_doc_chars": 12000,
+    "max_chunk_tokens": 4096,
+    "max_chunks_per_doc": 8,
+    "reservoir_size": 256,
+    "l_bar": 1024.0,
+    "val_fraction": 0.02,
+    "seq_len": 1024,
+    "eval_batches": 32,
+    "eval_batch_rows": 8,
+    "eval_window_tokens": 262144,
+    "train_window_tokens": 32768
+  },
+  "audit": {
+    "target_ratios": {
+      "zh": 0.4,
+      "en": 0.3,
+      "code": 0.18,
+      "math": 0.12
+    },
+    "val_cut": {
+      "shard_idx": 15,
+      "shard_offset": 11407938,
+      "global_token": 263079102,
+      "val_start_doc": 237173,
+      "val_tokens": 5369463,
+      "train_tokens": 263079102,
+      "val_fraction": 0.02
+    },
+    "global_domain": {
+      "passed": true,
+      "max_abs_diff": 2.9e-05,
+      "threshold": 0.015,
+      "ratios": {
+        "zh": 0.399972,
+        "en": 0.300005,
+        "code": 0.180029,
+        "math": 0.119993
+      },
+      "pct": {
+        "zh": 40.0,
+        "en": 30.0,
+        "code": 18.0,
+        "math": 12.0
+      },
+      "abs_diffs": {
+        "zh": 2.8e-05,
+        "en": 5e-06,
+        "code": 2.9e-05,
+        "math": 7e-06
+      },
+      "tokens": {
+        "zh": 107371987,
+        "en": 80536000,
+        "code": 48328624,
+        "math": 32211954
+      }
+    },
+    "val_split": {
+      "passed": true,
+      "total_tokens": 5369463,
+      "max_abs_diff": 0.000136,
+      "threshold": 0.025,
+      "ratios": {
+        "zh": 0.399877,
+        "en": 0.30001,
+        "code": 0.180136,
+        "math": 0.119976
+      },
+      "pct": {
+        "zh": 39.99,
+        "en": 30.0,
+        "code": 18.01,
+        "math": 12.0
+      },
+      "abs_diffs": {
+        "zh": 0.000123,
+        "en": 1e-05,
+        "code": 0.000136,
+        "math": 2.4e-05
+      },
+      "tokens": {
+        "zh": 2147127,
+        "en": 1610891,
+        "code": 967236,
+        "math": 644209
+      }
+    },
+    "eval_window": {
+      "passed": true,
+      "window_tokens": 262144,
+      "actual_tokens": 262144,
+      "max_abs_diff": 0.005845,
+      "threshold": 0.04,
+      "min_ratio_of_target": 0.980517,
+      "min_ratio_floor": 0.5,
+      "ratios": {
+        "zh": 0.402279,
+        "en": 0.294155,
+        "code": 0.184761,
+        "math": 0.118805
+      },
+      "pct": {
+        "zh": 40.23,
+        "en": 29.42,
+        "code": 18.48,
+        "math": 11.88
+      },
+      "abs_diffs": {
+        "zh": 0.002279,
+        "en": 0.005845,
+        "code": 0.004761,
+        "math": 0.001195
+      },
+      "tokens": {
+        "zh": 105455,
+        "en": 77111,
+        "code": 48434,
+        "math": 31144
+      }
+    },
+    "window_32k_audit": {
+      "passed": true,
+      "window_tokens": 32768,
+      "num_windows": 8192,
+      "all_domains_present_windows": 8190,
+      "all_domains_present_frac": 0.999756,
+      "min_present_frac_threshold": 0.95,
+      "max_window_ratio_by_domain": {
+        "zh": 0.565338,
+        "en": 0.44339,
+        "code": 0.313171,
+        "math": 0.268219
+      },
+      "max_allowed_ratio_by_domain": {
+        "zh": 0.65,
+        "en": 0.55,
+        "code": 0.43,
+        "math": 0.37
+      },
+      "spike_ok": true,
+      "max_single_doc_tokens": 4096,
+      "max_chunk_tokens": 4096,
+      "doc_cap_ok": true
+    },
+    "decontamination_audit": {
+      "passed": true,
+      "skipped_metadata_files_count": 16,
+      "filtered_low_entropy_docs": 2518,
+      "filtered_by_reason": {
+        "repeated_lines": 101,
+        "low_entropy_64": 638,
+        "minified_single_line": 969,
+        "too_short": 787,
+        "control_corrupt": 23
+      },
+      "doc_len_percentiles": {
+        "min": 8,
+        "p50": 641,
+        "p95": 3953,
+        "p99": 4096,
+        "max": 4096,
+        "mean": 1108.86
+      }
+    },
+    "failed_gates": [],
+    "eval_window_131k": {
+      "passed": true,
+      "window_tokens": 131072,
+      "actual_tokens": 131072,
+      "max_abs_diff": 0.010388,
+      "threshold": 0.04,
+      "min_ratio_of_target": 0.965373,
+      "min_ratio_floor": 0.5,
+      "ratios": {
+        "zh": 0.404381,
+        "en": 0.289612,
+        "code": 0.184082,
+        "math": 0.121925
+      },
+      "pct": {
+        "zh": 40.44,
+        "en": 28.96,
+        "code": 18.41,
+        "math": 12.19
+      },
+      "abs_diffs": {
+        "zh": 0.004381,
+        "en": 0.010388,
+        "code": 0.004082,
+        "math": 0.001925
+      },
+      "tokens": {
+        "zh": 53003,
+        "en": 37960,
+        "code": 24128,
+        "math": 15981
+      }
+    }
+  }
+}

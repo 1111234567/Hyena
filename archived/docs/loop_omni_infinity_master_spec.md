@@ -1,3 +1,5 @@
+> **[只读历史归档]** 本文件完整保留历史正文零修改；现行五层文档总导航请见 [`docs/README.md`](../../docs/README.md) · 纯净设计主文档 [`docs/design.md`](../../docs/design.md) · 实验总地图 [`docs/experiments.md`](../../docs/experiments.md)。
+
 # Loop-Omni-∞ 8.3B-A1.3B（50B 原生真实世界版）统一工程规格书
 
 > **[已归档]** 本文档沉淀 `Loop-Omni v0.1.0–v0.2.1` 50M 实证演进与早期 `8.3B-A1.3B` MLA 规划档案，已归档留存；现行主线规格书请见 [`../../docs/loop_omni_v0.4.0_spec.md`](../../docs/loop_omni_v0.4.0_spec.md)。

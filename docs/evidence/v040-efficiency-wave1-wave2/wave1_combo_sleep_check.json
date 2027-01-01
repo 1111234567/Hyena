@@ -1,0 +1,63 @@
+{
+  "arm": "COMBO_w2",
+  "ckpt": "F:\\model-training\\runs\\ablate_v040_efficiency\\COMBO_w2\\final.pt",
+  "sleep_variant": "S0_vanilla",
+  "meta_steps": 10,
+  "seg_len": 512,
+  "wall_s": 31.99,
+  "peak_vram_res_gib": 3.064,
+  "step0": {
+    "base_val_x2_loss": 5.98405,
+    "base_val_old_loss": 5.17935,
+    "val_x2_gain_nats": 0.00676,
+    "val_old_drift_nats": -0.00055,
+    "val_net_score_nats": 0.00731
+  },
+  "final": {
+    "step": 10,
+    "base_val_x2_loss": 5.98491,
+    "base_val_old_loss": 5.17939,
+    "val_x2_gain_nats": 0.0122,
+    "val_old_drift_nats": -0.00325,
+    "val_net_score_nats": 0.01545
+  },
+  "curve": [
+    {
+      "step": 0,
+      "base_val_x2_loss": 5.98405,
+      "base_val_old_loss": 5.17935,
+      "val_x2_gain_nats": 0.00676,
+      "val_old_drift_nats": -0.00055,
+      "val_net_score_nats": 0.00731
+    },
+    {
+      "step": 5,
+      "base_val_x2_loss": 5.98406,
+      "base_val_old_loss": 5.17962,
+      "val_x2_gain_nats": 0.00843,
+      "val_old_drift_nats": -0.00106,
+      "val_net_score_nats": 0.00949
+    },
+    {
+      "step": 10,
+      "base_val_x2_loss": 5.98491,
+      "base_val_old_loss": 5.17939,
+      "val_x2_gain_nats": 0.0122,
+      "val_old_drift_nats": -0.00325,
+      "val_net_score_nats": 0.01545
+    }
+  ],
+  "b0_s0_reference": {
+    "step0": {
+      "val_x2_gain_nats": 0.00594,
+      "val_old_drift_nats": -5e-05,
+      "val_net_score_nats": 0.00599
+    },
+    "step10": {
+      "step": 10,
+      "val_x2_gain_nats": 0.0134,
+      "val_old_drift_nats": 0.00163,
+      "val_net_score_nats": 0.01177
+    }
+  }
+}

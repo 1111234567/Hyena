@@ -1,0 +1,86 @@
+{
+  "S0_random_sleep": {
+    "meta_steps": 30,
+    "wall_s": 154.51,
+    "peak_vram_res_gib": 3.041,
+    "step0": {
+      "val_x2_gain_nats": 0.00594,
+      "val_old_drift_nats": -5e-05,
+      "val_net_score_nats": 0.00599
+    },
+    "final": {
+      "step": 30,
+      "val_x2_gain_nats": 0.01642,
+      "val_old_drift_nats": -0.00244,
+      "val_net_score_nats": 0.01886
+    },
+    "curve": [
+      {
+        "step": 0,
+        "val_x2_gain_nats": 0.00594,
+        "val_old_drift_nats": -5e-05,
+        "val_net_score_nats": 0.00599
+      },
+      {
+        "step": 10,
+        "val_x2_gain_nats": 0.0134,
+        "val_old_drift_nats": 0.00163,
+        "val_net_score_nats": 0.01177
+      },
+      {
+        "step": 20,
+        "val_x2_gain_nats": 0.01883,
+        "val_old_drift_nats": -0.00128,
+        "val_net_score_nats": 0.0201
+      },
+      {
+        "step": 30,
+        "val_x2_gain_nats": 0.01642,
+        "val_old_drift_nats": -0.00244,
+        "val_net_score_nats": 0.01886
+      }
+    ]
+  },
+  "S1_handwritten_surprise": {
+    "meta_steps": 30,
+    "wall_s": 151.17,
+    "peak_vram_res_gib": 3.104,
+    "step0": {
+      "val_x2_gain_nats": 0.00231,
+      "val_old_drift_nats": -0.00035,
+      "val_net_score_nats": 0.00266
+    },
+    "final": {
+      "step": 30,
+      "val_x2_gain_nats": 0.00163,
+      "val_old_drift_nats": 0.00073,
+      "val_net_score_nats": 0.00089
+    },
+    "curve": [
+      {
+        "step": 0,
+        "val_x2_gain_nats": 0.00231,
+        "val_old_drift_nats": -0.00035,
+        "val_net_score_nats": 0.00266
+      },
+      {
+        "step": 10,
+        "val_x2_gain_nats": 0.00975,
+        "val_old_drift_nats": 0.00329,
+        "val_net_score_nats": 0.00646
+      },
+      {
+        "step": 20,
+        "val_x2_gain_nats": 0.00583,
+        "val_old_drift_nats": -0.00096,
+        "val_net_score_nats": 0.00679
+      },
+      {
+        "step": 30,
+        "val_x2_gain_nats": 0.00163,
+        "val_old_drift_nats": 0.00073,
+        "val_net_score_nats": 0.00089
+      }
+    ]
+  }
+}

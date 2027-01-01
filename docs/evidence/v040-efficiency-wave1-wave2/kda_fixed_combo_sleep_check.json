@@ -1,0 +1,51 @@
+{
+  "arm": "COMBO_w2",
+  "ckpt": "runs\\ablate_v040_kda_fixed\\COMBO_w2\\final.pt",
+  "sleep_variant": "S0_vanilla",
+  "meta_steps": 10,
+  "seg_len": 512,
+  "wall_s": 220.97,
+  "peak_vram_res_gib": 3.062,
+  "step0": {
+    "base_val_x2_loss": 5.90358,
+    "base_val_old_loss": 5.12135,
+    "val_x2_gain_nats": 0.0067,
+    "val_old_drift_nats": -0.00023,
+    "val_net_score_nats": 0.00693
+  },
+  "final": {
+    "step": 10,
+    "base_val_x2_loss": 5.90322,
+    "base_val_old_loss": 5.12164,
+    "val_x2_gain_nats": 0.00967,
+    "val_old_drift_nats": -0.00205,
+    "val_net_score_nats": 0.01172
+  },
+  "curve": [
+    {
+      "step": 0,
+      "base_val_x2_loss": 5.90358,
+      "base_val_old_loss": 5.12135,
+      "val_x2_gain_nats": 0.0067,
+      "val_old_drift_nats": -0.00023,
+      "val_net_score_nats": 0.00693
+    },
+    {
+      "step": 5,
+      "base_val_x2_loss": 5.9036,
+      "base_val_old_loss": 5.12092,
+      "val_x2_gain_nats": 0.00804,
+      "val_old_drift_nats": 0.00027,
+      "val_net_score_nats": 0.00777
+    },
+    {
+      "step": 10,
+      "base_val_x2_loss": 5.90322,
+      "base_val_old_loss": 5.12164,
+      "val_x2_gain_nats": 0.00967,
+      "val_old_drift_nats": -0.00205,
+      "val_net_score_nats": 0.01172
+    }
+  ],
+  "b0_s0_reference": null
+}

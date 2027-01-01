@@ -1,3 +1,5 @@
+> **[只读历史归档]** 本文件完整保留历史正文零修改；现行五层文档总导航请见 [`docs/README.md`](../docs/README.md) · 纯净设计主文档 [`docs/design.md`](../docs/design.md) · 实验总地图 [`docs/experiments.md`](../docs/experiments.md)。
+
 # model-training — 主文档
 
 > **[已归档]** 本文件为早期单文件主文档历史归档（正文停留在 `v0.2.1` 阶段）；现行平台/控制台/目录速览已吸收并入 [`../README.md`](../README.md)，现行架构规格书见 [`../docs/loop_omni_v0.4.0_spec.md`](../docs/loop_omni_v0.4.0_spec.md)。

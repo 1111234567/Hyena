@@ -1,0 +1,303 @@
+{
+  "format": "loop-omni-v0.3.0-mm-bin",
+  "fingerprint": "bpe-65536-6f668b5f",
+  "vocab_size": 65536,
+  "bos_id": 65280,
+  "total_tokens": 3001858,
+  "total_docs": 6689,
+  "total_vis_patches": 654030,
+  "total_aud_mels": 363911,
+  "shards": 4,
+  "elapsed_s": 110.42,
+  "gate_passed": true,
+  "by_domain": {
+    "zh": 696031,
+    "en": 523265,
+    "code": 314353,
+    "math": 209352,
+    "vision": 810576,
+    "audio": 448281
+  },
+  "domain_pct": {
+    "zh": 23.19,
+    "en": 17.43,
+    "code": 10.47,
+    "math": 6.97,
+    "vision": 27.0,
+    "audio": 14.93
+  },
+  "modality_tokens": {
+    "text": 1983917,
+    "vis": 654030,
+    "aud": 363911
+  },
+  "modality_pct": {
+    "text": 66.09,
+    "vis": 21.79,
+    "aud": 12.12
+  },
+  "by_bucket": {
+    "zh_ultrafineweb": 166675,
+    "zh_finepdfs": 138743,
+    "zh_fineweb_edu_v21_45": 96738,
+    "zh_fineweb_edu_v21_34": 83247,
+    "zh_industry2": 83991,
+    "zh_fineweb2": 54816,
+    "zh_mnbvc": 43702,
+    "zh_wikipedia": 28119,
+    "en_common_pile": 236042,
+    "en_finepdfs": 157979,
+    "en_ultrafineweb": 129244,
+    "code_starcoder_core": 227186,
+    "code_starcoder_js": 43881,
+    "code_starcoder_md": 43286,
+    "math_finemath4": 80392,
+    "math_megamath": 128960,
+    "vision_finevision_ocr": 484742,
+    "video_finevideo": 325834,
+    "audio_emilia_en": 224830,
+    "audio_emilia_zh": 223451
+  },
+  "skipped_metadata_files": [
+    "math_megamath/megamath-code/00000.parquet",
+    "math_megamath/megamath-code/00001.parquet",
+    "math_megamath/megamath-code/00002.parquet",
+    "math_megamath/megamath-code/00003.parquet",
+    "math_megamath/megamath-code/00004.parquet",
+    "math_megamath/megamath-code/00005.parquet",
+    "math_megamath/megamath-code/00006.parquet",
+    "math_megamath/megamath-code/00007.parquet",
+    "math_megamath/megamath-code/00008.parquet",
+    "math_megamath/megamath-code/00009.parquet",
+    "math_megamath/megamath-code/00010.parquet",
+    "math_megamath/megamath-code/00011.parquet",
+    "math_megamath/megamath-code/00012.parquet",
+    "math_megamath/megamath-code/00013.parquet",
+    "math_megamath/megamath-code/00014.parquet",
+    "math_megamath/megamath-code/00015.parquet"
+  ],
+  "filtered_low_entropy_docs": 102,
+  "filtered_by_reason": {
+    "low_entropy_64": 12,
+    "repeated_lines": 9,
+    "minified_single_line": 46,
+    "too_short": 34,
+    "control_corrupt": 1
+  },
+  "doc_len_percentiles": {
+    "min": 8,
+    "p50": 277,
+    "p95": 1024,
+    "p99": 1024,
+    "max": 1024,
+    "mean": 448.78
+  },
+  "config": {
+    "seed": 42,
+    "max_doc_chars": 4000,
+    "max_chunk_tokens": 1024,
+    "max_chunks_per_doc": 8,
+    "max_pixels": 147456,
+    "max_video_pixels": 65536,
+    "video_clip_seconds": 6.0,
+    "max_clips_per_video": 1,
+    "reservoir_size": 256,
+    "mm_reservoir_size": 24,
+    "l_bar": 1024.0,
+    "val_fraction": 0.02,
+    "seq_len": 1024,
+    "eval_batches": 32,
+    "train_window_tokens": 32768
+  },
+  "audit": {
+    "target_ratios": {
+      "zh": 0.232,
+      "en": 0.174,
+      "code": 0.1044,
+      "math": 0.0696,
+      "vision": 0.27,
+      "audio": 0.15
+    },
+    "val_cut": {
+      "shard_idx": 3,
+      "shard_offset": 689789,
+      "global_token": 2941432,
+      "val_start_doc": 6558,
+      "val_tokens": 60426,
+      "train_tokens": 2941432,
+      "val_fraction": 0.02
+    },
+    "global_domain": {
+      "passed": true,
+      "max_abs_diff": 0.000665,
+      "threshold": 0.015,
+      "ratios": {
+        "zh": 0.231867,
+        "en": 0.174314,
+        "code": 0.104719,
+        "math": 0.069741,
+        "vision": 0.270025,
+        "audio": 0.149335
+      },
+      "pct": {
+        "zh": 23.19,
+        "en": 17.43,
+        "code": 10.47,
+        "math": 6.97,
+        "vision": 27.0,
+        "audio": 14.93
+      },
+      "abs_diffs": {
+        "zh": 0.000133,
+        "en": 0.000314,
+        "code": 0.000319,
+        "math": 0.000141,
+        "vision": 2.5e-05,
+        "audio": 0.000665
+      },
+      "tokens": {
+        "zh": 696031,
+        "en": 523265,
+        "code": 314353,
+        "math": 209352,
+        "vision": 810576,
+        "audio": 448281
+      }
+    },
+    "val_split": {
+      "passed": true,
+      "total_tokens": 60426,
+      "max_abs_diff": 0.009957,
+      "threshold": 0.025,
+      "ratios": {
+        "zh": 0.227899,
+        "en": 0.181495,
+        "code": 0.108,
+        "math": 0.059643,
+        "vision": 0.27331,
+        "audio": 0.149654
+      },
+      "pct": {
+        "zh": 22.79,
+        "en": 18.15,
+        "code": 10.8,
+        "math": 5.96,
+        "vision": 27.33,
+        "audio": 14.97
+      },
+      "abs_diffs": {
+        "zh": 0.004101,
+        "en": 0.007495,
+        "code": 0.0036,
+        "math": 0.009957,
+        "vision": 0.00331,
+        "audio": 0.000346
+      },
+      "tokens": {
+        "zh": 13771,
+        "en": 10967,
+        "code": 6526,
+        "math": 3604,
+        "vision": 16515,
+        "audio": 9043
+      }
+    },
+    "eval_window": {
+      "passed": true,
+      "window_tokens": 262144,
+      "actual_tokens": 60426,
+      "max_abs_diff": 0.009957,
+      "threshold": 0.04,
+      "min_ratio_of_target": 0.856943,
+      "min_ratio_floor": 0.5,
+      "ratios": {
+        "zh": 0.227899,
+        "en": 0.181495,
+        "code": 0.108,
+        "math": 0.059643,
+        "vision": 0.27331,
+        "audio": 0.149654
+      },
+      "pct": {
+        "zh": 22.79,
+        "en": 18.15,
+        "code": 10.8,
+        "math": 5.96,
+        "vision": 27.33,
+        "audio": 14.97
+      },
+      "abs_diffs": {
+        "zh": 0.004101,
+        "en": 0.007495,
+        "code": 0.0036,
+        "math": 0.009957,
+        "vision": 0.00331,
+        "audio": 0.000346
+      },
+      "tokens": {
+        "zh": 13771,
+        "en": 10967,
+        "code": 6526,
+        "math": 3604,
+        "vision": 16515,
+        "audio": 9043
+      }
+    },
+    "window_32k_audit": {
+      "passed": true,
+      "window_tokens": 32768,
+      "num_windows": 91,
+      "all_domains_present_windows": 91,
+      "all_domains_present_frac": 1.0,
+      "min_present_frac_threshold": 0.95,
+      "max_window_ratio_by_domain": {
+        "zh": 0.265289,
+        "en": 0.202576,
+        "code": 0.133118,
+        "math": 0.100647,
+        "vision": 0.306183,
+        "audio": 0.166901
+      },
+      "max_allowed_ratio_by_domain": {
+        "zh": 0.482,
+        "en": 0.424,
+        "code": 0.3544,
+        "math": 0.3196,
+        "vision": 0.52,
+        "audio": 0.4
+      },
+      "spike_ok": true,
+      "max_single_doc_tokens": 1024,
+      "max_chunk_tokens": 1024,
+      "doc_cap_ok": true
+    },
+    "decontamination_audit": {
+      "passed": true,
+      "skipped_metadata_files_count": 16,
+      "filtered_low_entropy_docs": 102,
+      "filtered_by_reason": {
+        "low_entropy_64": 12,
+        "repeated_lines": 9,
+        "minified_single_line": 46,
+        "too_short": 34,
+        "control_corrupt": 1
+      },
+      "doc_len_percentiles": {
+        "min": 8,
+        "p50": 277,
+        "p95": 1024,
+        "p99": 1024,
+        "max": 1024,
+        "mean": 448.78
+      }
+    },
+    "failed_gates": [],
+    "multimodal_integrity": {
+      "passed": true,
+      "checked_shards": 4,
+      "total_tokens": 3001858,
+      "total_vis_patches": 654030,
+      "total_aud_mels": 363911
+    }
+  }
+}

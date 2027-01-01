@@ -1,3 +1,5 @@
+> **[只读历史归档]** 本文件完整保留历史正文零修改；现行五层文档总导航请见 [`docs/README.md`](../docs/README.md) · 纯净设计主文档 [`docs/design.md`](../docs/design.md) · 实验总地图 [`docs/experiments.md`](../docs/experiments.md)。
+
 # 控制台重设计——期 1 施工单（真实 + 单屏）
 
 > 方案：`console-design.md`（2026-10-03 重新设计）。期 1 目标：状态引擎 v2（机器事实）+ 单屏工作台。
