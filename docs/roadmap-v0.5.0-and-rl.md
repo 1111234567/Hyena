@@ -1,8 +1,9 @@
 # `Loop-Omni v0.5.0` 定稿演进蓝图（动态 $K/M$ · 无态宽流核）与 `Phase 3B` / `1B–3B+` 后级联 RL 策略备忘
 
-> **文档定位**：本页为 `F:\model-training` 下一代核心架构 **`Loop-Omni v0.5.0`（动态块跨度 $K_b \in [1, 8]$ + 动态概念流宽度 $M_b \in [1, 8]$ + 无跨时态宽流 `Core` + 对称 `TokenPacker / Micro-Coda`）** 的定稿演进蓝图、4 臂 50M 证伪实验门禁与 Post-Core Oracle 策略，并收口归档 **`Phase 3B`（主动 REM 造梦与离线反思）** 及 **`1B–3B+` 后级联 RLVR / 多门控联合策略**前瞻备忘。
-> - **与已封板 `v0.4.0` 的严格隔离边界**：封板主线 [`design.md`](design.md) / [`loop_omni_v0.4.0_spec.md`](loop_omni_v0.4.0_spec.md) / [`models/loop_omni_v4.py`](../src/loop_omni/models/loop_omni_v4.py) 与全部 5 个 0-spill NVRTC 核（[`kernels/__init__.py`](../src/loop_omni/kernels/__init__.py)）**严格保持 0 行改动**；`v0.5.0` 仅依托已预留的零 `torch` 协议 [`nn/packer.py`](../src/loop_omni/nn/packer.py) 与公共库 `MODEL_REGISTRY` / `engine.ablation` / `probes/` 独立落盘（计划源码路径 `src/loop_omni/models/loop_omni_v5.py`、证伪脚本 `scripts/ablate_v050_50m.py`、11 项单测 `test/test_v050_proto.py` 与未来实验报告 `docs/experiments/05-loop-omni-v0.5.0/v0.5.0-design-and-post-core-oracle.md`，均待实码与真机完训后再建活链）。
-> - **前序实证与权威配套**：[`v0.4.0-500m-geo-single-pyramid-seal.md`](experiments/04-loop-omni-v0.4.0/v0.4.0-500m-geo-single-pyramid-seal.md) · [`v040-ablation-500m/README.md`](evidence/v040-ablation-500m/README.md) · [`terms-and-symbols.md`](terms-and-symbols.md) · [`benchmark-standard-v1.md`](benchmark-standard-v1.md) · [`reference.md`](reference.md)
+> **文档定位**：本页记录 `F:\model-training` 下一代核心架构 **`Loop-Omni v0.5.0`** 的演进蓝图、首轮 RTX 5090 四臂 50M 证伪裁决（[`v050-ablation-50m/README.md`](evidence/v050-ablation-50m/README.md)）与由此收敛的 **`v0.5.0-r2` 去输入切块净设计**，并收口归档 **`Phase 3B`（主动 REM 造梦与离线反思）** 及 **`1B–3B+` 后级联 RLVR / 多门控联合策略**前瞻备忘。
+> - **首轮 50M 实测裁决快览（`2027-01-01`, commit `78c7230`, `408机` 1×RTX 5090 `¥1.82`）**：**`arm1_stateless`（去 Core 全部 `KDA+` 状态，`4L Prelude + 4L 无态 Core + 1L Coda`）硬 GO 全面反杀 `v0.4.0`**（`val_bpb_body 2.0049 vs 2.0680 = -0.0631 bpb`、长书 `2.47×`、2-hop 深度增益 `+32.5%`、训练快 `21.6%`、显存省 `20.7%`）；而下方 §2–§4 记载的**首版输入端强制切块方案**（`arm2a_fixed44 = 2.2633`、`arm2b_dyn_km = 2.2689`）已**触发硬 KILL**（`b1` 虽快 `2.14×/2.09×`，但输入强切 `K=4` 致 75% 词绕过 Prelude+Core 暴跌 `+0.26 bpb`），且实锤 `u_0` 耦合 `b_ctrl_loop` 锁死 `R=0`。据此下一轮确立 **`v0.5.0-r2`（见 §5.4）**：彻底砍掉输入切块与多词共用，保留 `arm1` 无态底座 + 单词 `1→M` 展开进宽工作记忆 Core + 出口不压缩直喂无态镜像 `Micro-Coda` 解多词 + 解耦 `u_0` 的 `R=0`（暂不叠单词多 KV 槽）。
+> - **与已封板 `v0.4.0` 的严格隔离边界**：封板主线 [`design.md`](design.md) / [`loop_omni_v0.4.0_spec.md`](loop_omni_v0.4.0_spec.md) / [`models/loop_omni_v4.py`](../src/loop_omni/models/loop_omni_v4.py) 与全部 5 个 0-spill NVRTC 核源码（[`kernels/__init__.py`](../src/loop_omni/kernels/__init__.py)）**严格保持 0 行改动**；`v0.5.0` 独立落盘于 [`nn/packer.py`](../src/loop_omni/nn/packer.py)、[`models/loop_omni_v5.py`](../src/loop_omni/models/loop_omni_v5.py)、[`scripts/ablate_v050_50m.py`](../scripts/ablate_v050_50m.py)、[`test/test_v050_proto.py`](../test/test_v050_proto.py) 与实验报告 [`v0.5.0-design-and-post-core-oracle.md`](experiments/05-loop-omni-v0.5.0/v0.5.0-design-and-post-core-oracle.md)。
+> - **前序实证与权威配套**：[`v0.4.0-500m-geo-single-pyramid-seal.md`](experiments/04-loop-omni-v0.4.0/v0.4.0-500m-geo-single-pyramid-seal.md) · [`v040-ablation-500m/README.md`](evidence/v040-ablation-500m/README.md) · [`v050-ablation-50m/README.md`](evidence/v050-ablation-50m/README.md) · [`terms-and-symbols.md`](terms-and-symbols.md) · [`benchmark-standard-v1.md`](benchmark-standard-v1.md) · [`reference.md`](reference.md)
 
 ---
 
@@ -216,6 +217,19 @@ $$
 关于“仅由 `Prelude` 写入金字塔 vs 由 `Core` 终态写回金字塔”的理论上限差值，经实盘核查本机 `runs/v040_ablation_500m/tier1_32k_p341_v2/` 下仅有日志与冻结汇总 JSON，而 200M 权重 `step_001907.pt` 留存在 AutoDL 西北 B AutoFS。因此采取**两步零阻塞策略**：
 1. **第一步（本机 ¥0 先跑）**：不等待云端开机，直接在本机 RTX 4060 Ti 跑完 4 臂 50M 证伪实验（`~1.65 h`）；完训后利用本地现成 `final.pt` 零成本顺手跑 2-Pass Post-Core 写回 Oracle 探针；
 2. **第二步（按需云端终裁）**：仅当 50M 实测证实 `Prelude`-only 写金字塔在 `2-hop NIAH` 或长距复制上确实暴露不可忽视的上限缺口时，才花约 `¥0.8` 租单卡西北 B RTX 5090 对 `step_001907.pt` 补跑 15 分钟 64k Post-Core Oracle 终裁，避免无谓云端冷启开销。
+
+### 5.4 首轮 50M 云端实测终裁与 `v0.5.0-r2` 去输入切块净设计收敛（`2027-01-01`）
+
+首轮四臂 50M 证伪实验已在 AutoDL `408机`（`1×RTX 5090 32GB`, commit `78c7230`, `31m 22s`, `¥1.82`）完整跑通并冻结归档（[`evidence/v050-ablation-50m/README.md`](evidence/v050-ablation-50m/README.md)，完整数据表与根因解剖见 [`v0.5.0-design-and-post-core-oracle.md`](experiments/05-loop-omni-v0.5.0/v0.5.0-design-and-post-core-oracle.md) §7）：
+
+1. **`arm1_stateless` 硬 GO 胜出**：去 Core 全部 `KDA+` 状态（`4L Prelude + 4L 无态 Core + 1L Coda`）以 `val_bpb_body = 2.0049` 全面反杀 `arm0_v040`（`2.0680`，**`-0.0631 bpb`**）、`rare_val_bpb = 1.4926`、`copy_real32 = 34.38%`、唯一攻破 `copy_gap24`（`2.08%`）、`niah_2hop R1→R4` 增益 `+0.3048`（`+32.5%`）、`longbook_carry_gain` 达 `2.47×`，且训练提速 `21.6%`、显存降 `20.7%`；因此 `Prelude 4L` 独占写金字塔已无需急迫触发云端 64k Post-Core Oracle。
+2. **`arm2a_fixed44` / `arm2b_dyn_km` 触发硬 KILL 并锁定根因**：虽 `b1_bench` 实测提速 `2.14× / 2.09×`（`57.28 / 55.87` vs `26.77 tok/s`），但 `val_bpb_body` 跌至 `2.2633 / 2.2689`（`+0.258 / +0.264 bpb` vs `arm1`）、`niah_2hop` 深度增益归零（`-0.035 / +0.002`）。核心根因锁定为**输入端强制按 `K=4` 切块多词共用**且 `MicroCoda2L` 吃 0 层 `x_embed`，令 75% 的 token 在预测时绕过了 `Prelude 4L`、`SlotPyramid` 与 `Core`；叠加 Route B2 0 层熵预测仅 $R^2 = 0.219$ 与 `WidthGate` 塌缩（`lambda_m = 0.0`）。
+3. **四臂全员 `r0_frac = 0.0` 根因实锤**：即便 `arm2b` 纯 V/A 块严格 `0` Core 态且 $\partial \mathcal{L}_{\text{CE}} / \partial H_b^{\text{final}} \equiv \mathbf{0}$，仍停在 `R = 2.04 / 2.11`，实锤 `SplitLoopGate` 将高正全局偏置 `b_ctrl_loop (+1.10)` 直接耦合加进 `u_0` 锁死了 `r = 0` 门槛（叠加 `arm1` 残余 `1L Coda KDA+` 跨词梯度）。
+4. **下一轮 `v0.5.0-r2` 净设计共识（暂不叠单词多 KV 槽）**：
+   - **彻底取消输入端切块与多词共用**（移除 `BoundaryScanner`、`WidthGate` 与输入 `K→M` 强压块），全部词元逐词完整过 `4L Prelude`；
+   - **单词 `1 → M` 展开 + 无态宽激活流 Core 纯做扩展工作记忆**：利用 `batch = 1` 空转 Tensor Core 算力在 `M × d` 工作记忆矩阵上执行 `[M×M]` 槽间无掩码注意力 + `mHC` + 只读唯一 `SlotPyramid` + 共享 `CAP` 专家 `CoreMoE`，**槽位绝不绑定输出词位**，出口**不压缩**直出 `H_final[t] ∈ R^{M × d}`；
+   - **`R = 0` 经同一镜像展开器恒等穿透 + 解耦 `u_0`（移除 `+b_ctrl_loop`）**；
+   - **无态镜像 `Micro-Coda` 直接读取不压缩 `H_final[t]` 解码 `1..K` 词**：训练期 100% 位置训 `j = 0` 完整主任务 + 随机抽样位置训 `j = 1..K-1` 因果多词解包（`O(B·T)` 显存），推理期靠多词输出 + 并行校验取代有损输入切块。
 
 ---
 

@@ -2,6 +2,16 @@
 
 > 版本历程（倒序、只追加）。
 
+## 2027-01-01 · `Loop-Omni v0.5.0` 首轮 RTX 5090 四臂 50M 证伪归档、`v050-ablation-50m` 冻结证据包与 `v0.5.0-r2` 去输入切块收敛
+
+- **RTX 5090 四臂 50M 云端证伪完训与原字节冻结归档（AutoDL 北京 B1 `408机`, commit `78c7230`, `31m 22s`, `¥1.82`）**：
+  - 上云前修复 `loop_omni_v5.py` `ckpt_mode="deep3"` 闭包晚绑定（[`test/test_v050_proto.py`](test/test_v050_proto.py) 扩至 `22/22 passed`）、`max_raw_tokens` 对齐 `MAX_RAW_CAP=96`（`W_local=48`）防静默 PyTorch 回退，以及 `cu128 sm_120` 预检冷回退核 `pkm_prep_bwd_generic_kernel` 白名单（`259/259` 热核严格 `0 B` spill，零改动 CUDA 源码）。
+  - 四臂等参（`46.74M ± 0.20%`、`1,200` 步 / `19.66M tok/臂`、同掩码 `104,447 / 104,029`）全部 `DONE_RC=0` 完训并原字节冻结归档至第 6 套证据包 [`docs/evidence/v050-ablation-50m/README.md`](docs/evidence/v050-ablation-50m/README.md)（`4` 份严格零 `NaN` JSON，`57,483 B`，全仓累计 `6` 套 `28` 份 `400,777 B`）：
+    - **`arm1_stateless` 硬 GO 全面反杀 `arm0_v040`**：`val_bpb_body = 2.0049 vs 2.0680`（**`-0.0631 bpb`**）、`rare_val_bpb = 1.4926 vs 1.5329`、`copy_real32 = 34.38% vs 29.69%`、全场唯一破零 `copy_gap24`（`2.08%`）、`niah_2hop R1→R4` 增益 `+0.3048 vs +0.2300`（`+32.5%`）、`longbook_carry_gain` 达 **`2.47×`**（`+0.007504 vs +0.003040`）、训练提速 **`21.6%`**（`297.3s / 82.1k` vs `379.4s / 67.6k tok/s`）、显存省 **`20.7%`**（`9.35 vs 11.79 GiB`）；
+    - **`arm2a_fixed44`（`2.2633`）与 `arm2b_dyn_km`（`2.2689`）触发硬 KILL**：虽 `b1_bench` 实测确达 `2.14× / 2.09×`（`57.28 / 55.87` vs `26.77 tok/s`，活跃权重 `-40.6%`），但因**输入端强制 `K=4` 切块多词共用**且 `MicroCoda2L` 吃 0 层 `x_embed` 令 75% 词绕过 Prelude+SlotPyramid+Core，致使 `val_bpb_body` 恶化 `+0.258 / +0.264 bpb`、2-hop 深度增益归零（`-0.035 / +0.002`）、训练慢 `72.9%–88.8%`；
+    - **实锤 `R=0` 全员拒走门控真凶**：即便 `arm2b` 纯 V/A 块严格 `0` Core 态、`0` CE 梯度仍停在 `R=2.04/2.11`（`r0_frac=0.0`），定位为 `SplitLoopGate` 将高正 `b_ctrl_loop (+1.10)` 直接耦合加进 `u_0` 锁死了 `r=0` 门槛。
+- **文档全量同步与 `v0.5.0-r2` 净设计定稿**：补写 [`docs/experiments/05-loop-omni-v0.5.0/v0.5.0-design-and-post-core-oracle.md`](docs/experiments/05-loop-omni-v0.5.0/v0.5.0-design-and-post-core-oracle.md) §7 与 [`docs/roadmap-v0.5.0-and-rl.md`](docs/roadmap-v0.5.0-and-rl.md) §5.4，确立 `v0.5.0-r2` 收敛路线（彻底取消输入切块与多词共用，以 `arm1` 为底座做单词 `1→M` 宽工作记忆 Core + 不压缩 `M×d` 直喂无态镜像 `Micro-Coda` 解多词 + 解耦 `u_0` 的 `R=0`，暂不叠单词多 KV 槽），同步更新 [`docs/evidence/README.md`](docs/evidence/README.md)、[`docs/experiments.md`](docs/experiments.md)、[`docs/README.md`](docs/README.md)、[`README.md`](README.md) 与 [`scripts/check_docs.py`](scripts/check_docs.py) `REQUIRED`。
+
 ## 2027-01-01 · `src/loop_omni/` 公共库零漂移重构、AGI 级五层文档与冻结证据体系、`Loop-Omni v0.5.0` 动态 $K/M$ 落地与 19/19 GPU 预检
 
 - **① `src/loop_omni/` 公共库零漂移重构（Stage 0–4 独立 Verifier `6/6` 硬门禁终审通过）**：

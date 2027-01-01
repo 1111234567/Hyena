@@ -1,0 +1,543 @@
+{
+  "arm": "arm0_v040",
+  "arm_spec": {
+    "model": {
+      "arch": "loop_omni_v4",
+      "sequence_len": 1024,
+      "loop_omni_v4": {
+        "enable_multimodal": true,
+        "enable_sleep": false,
+        "ckpt_mode": "none",
+        "grad_checkpoint": false
+      }
+    },
+    "train": {
+      "batch_tokens": 16384,
+      "micro_batch_size": 4,
+      "total_tokens": 19660800,
+      "lr": 0.008,
+      "warmup_steps": 200,
+      "wsd_decay_ratio": 0.2,
+      "seed": 0,
+      "optimizer": "normuon",
+      "lr_schedule": "wsd",
+      "init_vocab_stat_prior": true,
+      "init_copy_prior": false,
+      "multi_lane_batch": true,
+      "kda_carry": true
+    },
+    "data": {
+      "kind": "mm_v3",
+      "corpus": "data/derived/loop-omni-v0.4.0-books-mm",
+      "val_fraction": 0.02,
+      "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+    },
+    "eval": {
+      "eval_every": 400,
+      "eval_batches": 16,
+      "sample_every": 800
+    }
+  },
+  "config_name": "loop-omni-50m-v0.4.0-local-arm0_v040",
+  "checkpoint": "step_001200.pt",
+  "step": 1200,
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 5090",
+  "total_params": 49694237,
+  "train": {
+    "world_size": 1,
+    "steps_completed": 1200,
+    "total_tokens": 19660800,
+    "batch_tokens": 16384,
+    "short_seq_len": 1024,
+    "long_seq_len": 0,
+    "long_book_ratio": 0.0,
+    "long_ckpt_mode": "all",
+    "multi_lane_batch": true,
+    "kda_carry": true,
+    "enable_adaptive_l2_pages": true,
+    "l2_page_min_slots": 4,
+    "l2_page_max_slots": 32,
+    "page_rand_open_prob": 0.005,
+    "pareto_beta_hot_bounds": [
+      0.5,
+      2.0
+    ],
+    "train_wall_s": 379.38,
+    "peak_vram_alloc_gib": 11.792,
+    "peak_vram_res_gib": 11.855,
+    "stopped": false
+  },
+  "eval": {
+    "eval_wall_s": 28.06,
+    "val_bpb": 2.070606,
+    "val_bpb_details": {
+      "val_bpb": 2.0706055528499894,
+      "val_bpb_full": 2.0706055528499894,
+      "val_bpb_body": 2.0679737179690565,
+      "delta_body_minus_full": -0.0026318348809328818,
+      "body_start_idx": 4,
+      "full_tokens": 104447,
+      "body_tokens": 104029,
+      "full_bytes": 408242.0,
+      "body_bytes": 406808.0,
+      "rare_val_bpb": 1.5301014246335674,
+      "rare_tokens": 11860,
+      "rare_frac": 0.11400667121667997,
+      "rare_criterion": "rank_tail"
+    },
+    "rare_val_bpb": {
+      "rare_val_bpb": 1.5329436783403445,
+      "val_bpb": 2.0706055528499894,
+      "rare_tokens": 11957,
+      "total_tokens": 104447,
+      "rare_frac": 0.11447911380891744,
+      "rare_bytes": 70992.0,
+      "rare_criterion": "rank_tail"
+    },
+    "mm_r0": {
+      "mod_token_counts": {
+        "text": 104563,
+        "vis": 16296,
+        "aud": 10213
+      },
+      "va_to_text_boundary_tokens": 111,
+      "has_dynamic_km": false,
+      "r0_frac_text": 0.0,
+      "core_active_rate_text": 1.0,
+      "loop_depth_mean_text": 2.893337,
+      "r0_frac_vis": 0.0,
+      "core_active_rate_vis": 1.0,
+      "loop_depth_mean_vis": 1.0,
+      "r0_frac_aud": 0.0,
+      "core_active_rate_aud": 1.0,
+      "loop_depth_mean_aud": 1.000783,
+      "va_to_text_boundary_active_rate": null,
+      "val_bpb_mm": 2.070606
+    },
+    "copy": {
+      "copy_real32_nll": 4.87289,
+      "copy_real32_acc": 0.29688,
+      "copy_gap24_nll": 11.63511,
+      "copy_gap24_acc": 0.0,
+      "copy_gap120_nll": 11.67586,
+      "copy_gap120_acc": 0.0,
+      "phase_balanced": true,
+      "details": {
+        "copy_real32": {
+          "nll": 4.87289,
+          "acc": 0.29688,
+          "n_samples": 16,
+          "n_targets": 448,
+          "span_len": 32,
+          "gap": 32,
+          "cue_len": 4,
+          "start_phase_counts": [
+            4,
+            4,
+            4,
+            4
+          ],
+          "target_phase_counts": [
+            112,
+            112,
+            112,
+            112
+          ],
+          "phase_balanced": true,
+          "used_real_source": true
+        },
+        "copy_gap24": {
+          "nll": 11.63511,
+          "acc": 0.0,
+          "n_samples": 16,
+          "n_targets": 192,
+          "span_len": 16,
+          "gap": 24,
+          "cue_len": 4,
+          "start_phase_counts": [
+            4,
+            4,
+            4,
+            4
+          ],
+          "target_phase_counts": [
+            48,
+            48,
+            48,
+            48
+          ],
+          "phase_balanced": true,
+          "used_real_source": false
+        },
+        "copy_gap120": {
+          "nll": 11.67586,
+          "acc": 0.0,
+          "n_samples": 16,
+          "n_targets": 192,
+          "span_len": 16,
+          "gap": 120,
+          "cue_len": 4,
+          "start_phase_counts": [
+            4,
+            4,
+            4,
+            4
+          ],
+          "target_phase_counts": [
+            48,
+            48,
+            48,
+            48
+          ],
+          "phase_balanced": true,
+          "used_real_source": false
+        }
+      }
+    },
+    "niah_2hop": {
+      "niah_2hop_nll": 11.87111,
+      "niah_2hop_top1_acc": 0.0,
+      "niah_2hop_top5_acc": 0.0,
+      "depth_sweep_supported": true,
+      "depth_sweep": {
+        "1": {
+          "nll": 12.10114,
+          "top1_acc": 0.0,
+          "top5_acc": 0.0
+        },
+        "2": {
+          "nll": 11.95231,
+          "top1_acc": 0.0,
+          "top5_acc": 0.0
+        },
+        "4": {
+          "nll": 11.87111,
+          "top1_acc": 0.0,
+          "top5_acc": 0.0
+        }
+      },
+      "niah_2hop_nll_r1": 12.10114,
+      "niah_2hop_nll_r4": 11.87111,
+      "niah_2hop_top5_r1": 0.0,
+      "niah_2hop_top5_r4": 0.0,
+      "niah_2hop_nll_gain_r1_to_r4": 0.23003,
+      "niah_2hop_top5_gain_r1_to_r4": 0.0,
+      "niah_2hop_top1_gain_r1_to_r4": 0.0,
+      "seq_len": 1024,
+      "local_window": 64,
+      "n_shots": 3,
+      "n_samples": 16,
+      "pos_ab_list": [
+        120,
+        121,
+        122,
+        123,
+        120,
+        121,
+        122,
+        123,
+        120,
+        121,
+        122,
+        123,
+        120,
+        121,
+        122,
+        123
+      ],
+      "pos_bc_list": [
+        420,
+        421,
+        422,
+        423,
+        420,
+        421,
+        422,
+        423,
+        420,
+        421,
+        422,
+        423,
+        420,
+        421,
+        422,
+        423
+      ],
+      "pos_query_list": [
+        780,
+        781,
+        782,
+        783,
+        780,
+        781,
+        782,
+        783,
+        780,
+        781,
+        782,
+        783,
+        780,
+        781,
+        782,
+        783
+      ],
+      "min_hop_distance": 120,
+      "all_anchors_gt_local_window": true,
+      "niah_1hop_nll": 11.66404,
+      "niah_1hop_top1_acc": 0.0,
+      "niah_1hop_top5_acc": 0.0,
+      "niah_1hop": {
+        "niah_1hop_nll": 11.66404,
+        "niah_1hop_top1_acc": 0.0,
+        "niah_1hop_top5_acc": 0.0,
+        "seq_len": 1024,
+        "local_window": 64,
+        "n_shots": 3,
+        "n_samples": 16,
+        "min_distance": 660,
+        "all_anchors_gt_local_window": true,
+        "depth_sweep_supported": true,
+        "depth_sweep": {
+          "1": {
+            "nll": 11.76443,
+            "top1_acc": 0.0,
+            "top5_acc": 0.0
+          },
+          "2": {
+            "nll": 11.71535,
+            "top1_acc": 0.0,
+            "top5_acc": 0.0
+          },
+          "4": {
+            "nll": 11.66404,
+            "top1_acc": 0.0,
+            "top5_acc": 0.0
+          }
+        }
+      }
+    },
+    "longbook_carry": {
+      "longbook_reset_bpb": 1.783152,
+      "longbook_carry_bpb": 1.780112,
+      "longbook_carry_gain": 0.00304,
+      "n_books": 2,
+      "seg_len": 1024,
+      "n_segments": 4,
+      "skip_first_segment": true,
+      "carry_supported": true,
+      "per_segment": [
+        {
+          "segment_idx": 0,
+          "reset_bpb": 2.283988,
+          "carry_bpb": 2.283957,
+          "gain": 3.1e-05
+        },
+        {
+          "segment_idx": 1,
+          "reset_bpb": 1.904169,
+          "carry_bpb": 1.901543,
+          "gain": 0.002626
+        },
+        {
+          "segment_idx": 2,
+          "reset_bpb": 1.790379,
+          "carry_bpb": 1.787726,
+          "gain": 0.002653
+        },
+        {
+          "segment_idx": 3,
+          "reset_bpb": 1.675831,
+          "carry_bpb": 1.672085,
+          "gain": 0.003746
+        }
+      ]
+    },
+    "b1_bench": {
+      "mode": "prefill_step_decode",
+      "device": "cuda",
+      "prefill_len": 512,
+      "decode_len": 128,
+      "warmup_iters": 1,
+      "measure_iters": 3,
+      "ttft_ms": 110.753,
+      "ttft_p50_ms": 110.718,
+      "prefill_tok_per_sec": 4622.88,
+      "decode_tok_per_sec": 26.77,
+      "decode_p50_tok_per_sec": 26.76,
+      "ms_per_decode_tok": 37.3593,
+      "total_tok_per_sec": 130.81,
+      "peak_vram_alloc_gib": 0.4282,
+      "peak_vram_res_gib": 1.6152,
+      "peak_vram_alloc_mb": 438.48,
+      "peak_vram_res_mb": 1653.96,
+      "total_params": 49694237,
+      "waking_params": 46735375,
+      "active_params_per_tok": 41013927.7,
+      "bytes_per_param": 4.0,
+      "assumed_depth_mean": 2.6316,
+      "assumed_mean_k": 1.0,
+      "total_weight_mb": 189.5685,
+      "est_active_weight_mb_per_tok": 156.4557,
+      "est_active_weight_mb_per_tok_bf16": 78.2279,
+      "est_active_weight_mb_per_tok_w4": 19.557,
+      "effective_bandwidth_gb_per_sec": 4.0897
+    }
+  },
+  "config_snapshot": {
+    "name": "loop-omni-50m-v0.4.0-local-arm0_v040",
+    "model": {
+      "depth": 8,
+      "sequence_len": 1024,
+      "aspect_ratio": 32,
+      "head_dim": 64,
+      "n_kv_heads": null,
+      "vocab_size": 65536,
+      "n_embd": 256,
+      "n_head": 4,
+      "n_head_kv": 4,
+      "arch": "loop_omni_v4",
+      "loop_omni": null,
+      "loop_omni_v3": null,
+      "loop_omni_v4": {
+        "prelude_layers": 3,
+        "core_layers": 4,
+        "coda_layers": 1,
+        "loop_steps": 4,
+        "anchor_orth_decay": 0.0,
+        "kda_rank": 64,
+        "d_raw": 128,
+        "m_max": 1000000,
+        "raw_local_window": 32,
+        "raw_top_slots": 4,
+        "max_raw_tokens": 96,
+        "raw_group_size": 10,
+        "raw_lambda_route": 0.1,
+        "l2_page_size": 16,
+        "l2_top_pages": 4,
+        "enable_adaptive_l2_pages": true,
+        "l2_page_min_slots": 4,
+        "l2_page_max_slots": 32,
+        "page_target_rate": 0.0625,
+        "page_warmup_rate": 0.15,
+        "page_warmup_steps": 300,
+        "page_rand_open_prob": 0.005,
+        "page_dual_lr": 0.03,
+        "page_kp": 1.0,
+        "page_gate_bias_init": -0.15,
+        "moe_shared": 1,
+        "moe_shared_dim": 256,
+        "moe_routed_pc": 8,
+        "moe_routed_dim": 192,
+        "moe_pc_topk": 2,
+        "moe_core_shared_dim": 768,
+        "moe_routed_core": 32,
+        "moe_core_routed_dim": 128,
+        "moe_core_topk": 4,
+        "moe_core_unnorm_gate": true,
+        "pkm_grid": 128,
+        "pkm_key_dim": 64,
+        "pkm_val_dim": 256,
+        "pkm_topk": 8,
+        "pkm_bias_lr": 0.005,
+        "vision_rope_base": 100.0,
+        "sleep_layers": 2,
+        "sleep_mlp_mult": 2,
+        "sleep_rope_base": 10000.0,
+        "sleep_beta": 0.2,
+        "sleep_max_steps": 16,
+        "sleep_alpha_max": 20.0,
+        "sleep_anchor_weight": 0.7,
+        "sleep_ce_chunk": 512,
+        "sleep_jvp_eps": 0.001,
+        "tie_embeddings": true,
+        "grad_checkpoint": false,
+        "ckpt_mode": "none",
+        "router_bias_lr": 0.002,
+        "core_lr_scale": 0.5,
+        "enable_slot_compression": true,
+        "enable_core_skip": true,
+        "enable_raw_expand": true,
+        "enable_l2_fetch_gate": true,
+        "enable_multimodal": true,
+        "enable_sleep": false,
+        "loop_max_steps": 8,
+        "loop_target_depth": 2.5,
+        "loop_warmup_depth": 4.0,
+        "loop_warmup_steps": 300,
+        "loop_explore_prob": 0.05,
+        "loop_dual_lr": 0.03,
+        "loop_kp": 1.0,
+        "slot_target_rate": 0.125,
+        "slot_warmup_rate": 0.35,
+        "slot_warmup_steps": 300,
+        "slot_rand_open_prob": 0.02,
+        "slot_dual_lr": 0.03,
+        "slot_kp": 1.0,
+        "slot_s_cap_ratio": 4.0,
+        "bw_target_rate": 0.15,
+        "bw_warmup_rate": 0.35,
+        "bw_warmup_steps": 300,
+        "bw_explore_prob": 0.05,
+        "bw_dual_lr": 0.03,
+        "bw_kp": 1.0,
+        "raw_drop_prob": 0.15,
+        "fp8_core_moe_and_head": false
+      }
+    },
+    "data": {
+      "kind": "mm_v3",
+      "corpus": "/root/autodl-fs/loop-omni-v0.3.0-50b-mm",
+      "val_fraction": 0.02,
+      "tokenizer_dir": "assets/tokenizer/superbpe-64k"
+    },
+    "train": {
+      "total_tokens": 19660800,
+      "batch_tokens": 16384,
+      "micro_batch_size": 16,
+      "lr": 0.008,
+      "warmup_steps": 200,
+      "warmdown_ratio": 0.2,
+      "final_lr_frac": 0.01,
+      "grad_clip": 1.0,
+      "weight_decay": 0.1,
+      "log_every": 20,
+      "seed": 0,
+      "compute": "bf16",
+      "num_steps": 1200,
+      "rows_per_batch": 16,
+      "grad_accum_steps": 1,
+      "optimizer": "normuon",
+      "lr_schedule": "wsd",
+      "wsd_decay_steps": null,
+      "wsd_decay_ratio": 0.2,
+      "wsd_stable_ratio": null,
+      "pareto_beta_prob": 0.2,
+      "pareto_beta_min": 0.2,
+      "pareto_beta_max": 2.0,
+      "ddp_bf16_compress": false,
+      "init_vocab_stat_prior": true,
+      "init_copy_prior": false,
+      "multi_lane_batch": true,
+      "kda_carry": true,
+      "long_books_dir": "",
+      "long_seq_len": 0,
+      "long_book_ratio": 0.0,
+      "long_ckpt_mode": "all"
+    },
+    "eval": {
+      "eval_every": 400,
+      "eval_batches": 16,
+      "sample_every": 800,
+      "sample_prompts": [
+        "关于量子计算的本质，核心在于",
+        "In distributed consensus protocols, the key challenge is",
+        "def binary_search(arr: list[int], target: int) -> int:\n",
+        "已知等差数列前 n 项和为 S_n = 2n^2 + 3n，求"
+      ]
+    },
+    "checkpoint": {
+      "save_every": 1200
+    }
+  }
+}
